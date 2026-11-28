@@ -2689,8 +2689,14 @@ func runPubSubConnection(cfg *Config) error {
 			// /device/:agentId/browser/result, so nothing is published here and
 			// the message is acked at once; a redelivery is recognised by its
 			// commandId and ignored.
+			//
+			// Only terminal-service's browser front door publishes these
+			// (isBrowserFrontDoorCommand); one from a generic command path is
+			// dropped, never run and never retried.
 			if cfg.CommandSecret == "" {
 				fmt.Printf("%s[browser] refused: this agent has no command secret%s\n", colorYellow, colorReset)
+			} else if !isBrowserFrontDoorCommand(cmd) {
+				fmt.Printf("%s[browser] refused: not published by the browser front door%s\n", colorYellow, colorReset)
 			} else {
 				handleBrowserCommand(cmd)
 			}
