@@ -91,6 +91,24 @@ func logBrowser(commandID, msg string) {
 	fmt.Printf("[browser] %s %s\n", commandID, msg)
 }
 
+// browserFrontDoorWorkspaceID is the scope every `__browser__` command is
+// published under. terminal-service's browser front door (the /browser/*
+// routes → publishBrowserCommand → publishDeviceCommand) is the only publisher,
+// after it checks that the caller owns this computer, and publishDeviceCommand
+// uses the device scope. The generic command paths (/terminal/run,
+// run-and-wait, session starts, the queue drain) carry the caller's own
+// workspace and refuse the name themselves; `__device__` cannot be a workspace
+// id. Same rule, and the same scope, as whatsAppFrontDoorWorkspaceID.
+const browserFrontDoorWorkspaceID = "__device__"
+
+// isBrowserFrontDoorCommand reports whether a `__browser__` command was
+// published by terminal-service's browser front door. One that was not had no
+// owner check behind it: a teammate whose work was routed to this computer
+// would be driving its owner's signed-in Chrome.
+func isBrowserFrontDoorCommand(cmd commandMsg) bool {
+	return cmd.WorkspaceID == browserFrontDoorWorkspaceID
+}
+
 // handleBrowserCommand runs a verified `__browser__` command. It never blocks
 // on Chrome; the caller acks the message when it returns.
 func handleBrowserCommand(cmd commandMsg) {

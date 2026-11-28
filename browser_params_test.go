@@ -203,3 +203,28 @@ func TestParseBrowserCurrentAppOrigin(t *testing.T) {
 		t.Error("a numeric appOrigin must be refused as the wrong type")
 	}
 }
+
+// Every `__browser__` command comes from terminal-service's browser front door,
+// which publishes under the device scope after checking the caller owns this
+// computer; a generic command path carries the caller's workspace, and its
+// browser command is refused.
+func TestBrowserCommandsOnlyFromTheFrontDoor(t *testing.T) {
+	for _, c := range []struct {
+		workspaceID string
+		want        bool
+	}{
+		{"__device__", true},
+		{"ws-1", false},
+		{"", false},
+		{"__DEVICE__", false},
+	} {
+		cmd := commandMsg{Command: browserDeviceCommand, WorkspaceID: c.workspaceID}
+		if got := isBrowserFrontDoorCommand(cmd); got != c.want {
+			t.Errorf("workspaceID %q: got %v, want %v", c.workspaceID, got, c.want)
+		}
+	}
+	// The same scope the WhatsApp front door uses: publishDeviceCommand's.
+	if browserFrontDoorWorkspaceID != whatsAppFrontDoorWorkspaceID {
+		t.Fatalf("browser scope %q, WhatsApp scope %q", browserFrontDoorWorkspaceID, whatsAppFrontDoorWorkspaceID)
+	}
+}
