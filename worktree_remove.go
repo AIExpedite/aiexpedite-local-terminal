@@ -94,11 +94,15 @@ type worktreeRemoveRequest struct {
 }
 
 type worktreeRemoveResult struct {
-	Path            string `json:"path"`
-	Rel             string `json:"rel"`
-	Removed         bool   `json:"removed"`
-	Kept            bool   `json:"kept"`
-	KeptReason      string `json:"keptReason,omitempty"`
+	Path       string `json:"path"`
+	Rel        string `json:"rel"`
+	Removed    bool   `json:"removed"`
+	Kept       bool   `json:"kept"`
+	KeptReason string `json:"keptReason,omitempty"`
+	// KeptCode is the finer cause beside a kept reason
+	// (worktree_remove_proofs.go): `operation_in_progress` or `submodule_work`.
+	// Additive: an older server stores the reason and the detail and ignores it.
+	KeptCode        string `json:"keptCode,omitempty"`
 	Detail          string `json:"detail,omitempty"`
 	AdminDir        string `json:"adminDir,omitempty"`
 	AdminDirRemoved bool   `json:"adminDirRemoved"`
@@ -204,8 +208,17 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	res.ChecksPassed = append(res.ChecksPassed, "head_and_branch_match")
 
 	if req.DiscardChanges {
-		// A confirmed feature delete: the work proofs are skipped, nothing is
-		// pushed, and what was here is reported rather than kept.
+		// A confirmed feature delete: the person was told the worktree goes
+		// with its uncommitted changes, so those proofs are skipped and nothing
+		// is pushed. A SUBMODULE'S COMMITS are not uncommitted changes, and
+		// unlike the superproject's (which outlive the worktree on their branch)
+		// they live only inside the admin directory this deletes, so they are
+		// still proved and still keep the worktree.
+		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, false); work != nil {
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
+			return res, nil
+		}
+		res.ChecksPassed = append(res.ChecksPassed, "submodule_commits_pushed")
 		if state.Dirty {
 			res.DirtyPaths = state.DirtyPaths
 			res.ChangesDiscarded = true
@@ -215,6 +228,22 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "changes_discarded_on_request")
 	} else {
+		// FIRST, a git operation stopped part-way. Its state lives in this
+		// worktree's admin directory, which the delete removes, and a stopped
+		// `rebase --autostash` holds the person's edits there while `git status`
+		// reads clean, so the dirty proof below cannot see it.
+		operation, oerr := wtOperationInProgress(ctx, wt.Abs)
+		if oerr != nil {
+			res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeOperationInProgress
+			res.Detail = "could not check for a git operation in progress: " + oerr.Error()
+			return res, nil
+		}
+		if operation != "" {
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, operation
+			return res, nil
+		}
+		res.ChecksPassed = append(res.ChecksPassed, "no_operation_in_progress")
+
 		if state.Dirty {
 			// Uncommitted work is NEVER deleted — and "dirty" includes untracked
 			// files, which are precisely what git cannot recover.
@@ -224,6 +253,14 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			return res, nil
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "nothing_uncommitted")
+
+		// The submodules' own repositories, which the superproject's status
+		// cannot fully see (worktree_remove_proofs.go).
+		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, true); work != nil {
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
+			return res, nil
+		}
+		res.ChecksPassed = append(res.ChecksPassed, "submodules_pushed_and_clean")
 
 		// The unpushed check runs for a DETACHED worktree too, not only a branch.
 		// A companion is detached, and a detached HEAD can hold commits an earlier
