@@ -190,6 +190,12 @@ func makeRejectionResult(cmd commandMsg, agentID, status, reason, output string)
 		res.Type = rejectionResultType(cmd.Type)
 		res.SessionID = cmd.SessionID
 	}
+	// A refused effort change answers as its own settings result, never as the
+	// kind's error frame: the backend reads a session's error frame as the
+	// session failing, and a change the device never ran must not end it.
+	if isSessionSettingsCommand(cmd.Type) {
+		res.EffortChange = rejectedEffortChange(cmd)
+	}
 	return res
 }
 
@@ -221,6 +227,10 @@ func redactRejectionArgs(cmd commandMsg) []string {
 // when the command is rejected. Centralised so adding a new family of
 // interactive commands only requires updating one switch.
 func rejectionResultType(cmdType string) string {
+	// Before the kind checks: a settings command answers as its own result.
+	if isSessionSettingsCommand(cmdType) {
+		return cmdType + sessionSettingsResultSuffix
+	}
 	if isCodexAppServerCommand(cmdType) {
 		return "codex_appserver_error"
 	}

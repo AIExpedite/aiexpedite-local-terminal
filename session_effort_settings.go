@@ -54,6 +54,8 @@ const (
 	effortChangeErrControl          = "control_error"
 	effortChangeErrTimeout          = "timeout"
 	effortChangeErrMismatch         = "mismatch"
+	// Refused before the handler ran (makeRejectionResult): nothing changed.
+	effortChangeErrRejected = "rejected"
 
 	// sessionEffortChangeProtocol is DEVICE_RELAY_CAPABILITIES.SESSION_EFFORT_CHANGE's
 	// `protocol` (shared-constants SESSION_EFFORT_CHANGE_PROTOCOL).
@@ -99,6 +101,19 @@ func (e *effortChangeError) Error() string {
 
 func newEffortChangeError(code, format string, args ...any) *effortChangeError {
 	return &effortChangeError{code: code, detail: fmt.Sprintf(format, args...)}
+}
+
+// rejectedEffortChange is the `effortChange` of a settings command the device
+// refused before its handler ran (stale, signature, rate limit, allowlist):
+// nothing changed. The change id is read from the input only when it is
+// well-formed, so the backend can settle that change at once rather than wait
+// for it to time out; an unreadable input answers with none.
+func rejectedEffortChange(cmd commandMsg) *effortChangeResult {
+	changeID := ""
+	if in, err := parseSessionSettingsInput(cmd.Input); err == nil {
+		changeID = in.ChangeID
+	}
+	return &effortChangeResult{ChangeID: changeID, Error: effortChangeErrRejected}
 }
 
 // sessionSettingsInput is the signed `input` of a settings command.
