@@ -136,9 +136,14 @@ type OpenCodeNativeSession struct {
 	Transcript []openCodeTurn
 	// LaunchArgs are the START's `--model` / `--variant`
 	// (openCodeNativeLaunchArgs), appended to every turn's argv: the first,
-	// each resumed one and the replay recovery alike. Set before the session
-	// is registered and never changed, so a turn reads it without a lock.
+	// each resumed one and the replay recovery alike. Changed only by
+	// beginTurn (under mu, with turnMu held), so the turn that holds turnMu
+	// reads it without a lock and a running turn is never touched.
 	LaunchArgs []string
+	// nextLaunchArgs is an effort change staged for the NEXT turn
+	// (SetLaunchEffort), promoted into LaunchArgs by beginTurn. nil = none.
+	// Guarded by mu.
+	nextLaunchArgs []string
 
 	mu            sync.Mutex
 	status        string // "idle" | "running" | "ended"
@@ -193,6 +198,7 @@ func (s *OpenCodeNativeSession) beginTurn() bool {
 	if s.status == "ended" {
 		return false
 	}
+	promoteNextLaunchArgs(&s.LaunchArgs, &s.nextLaunchArgs)
 	s.status = "running"
 	return true
 }
@@ -431,6 +437,8 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 	if !session.beginTurn() {
 		return fmt.Errorf("opencode native session %s has ended", id)
 	}
+	// The effort this turn's argv carries, fixed now (see oneShotNativeManager).
+	launchEffort := launchArgsEffort(session.LaunchArgs, openCodeNativeEffortFlag)
 	defer func() {
 		// Noted before the session reads idle: a watcher that sees the turn
 		// over always sees when it ended.
@@ -615,6 +623,7 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 		// or the binary is below the resume floor; omitempty drops it and the
 		// cloud leaves any previously committed pointer intact.
 		ConversationID: session.NativeSessionID,
+		LaunchEffort:   launchEffort,
 	}
 	// Preflight marshaled size: JSON escaping can push an under-cap payload over
 	// Pub/Sub's 10 MB limit, and newSessionPublishFn only LOGS publish failures.
@@ -1405,6 +1414,23 @@ func (m *OpenCodeNativeManager) retainOrResolveDrainTombstone(id string, session
 // HasSession reports whether id is registered (handleOneShotNativeCommand).
 func (m *OpenCodeNativeManager) HasSession(id string) bool {
 	return m.Get(id) != nil
+}
+
+// openCodeNativeEffortFlag is the effort flag openCodeNativeLaunchArgs keeps.
+// On OpenCode 2 a turn re-spells it inside `--model` (opencode_variant.go);
+// the stored flag keeps the platform's spelling.
+const openCodeNativeEffortFlag = "--variant"
+
+// SetLaunchEffort stages an effort change for the session's NEXT turn
+// (session_effort_settings.go); see oneShotNativeManager.SetLaunchEffort.
+func (m *OpenCodeNativeManager) SetLaunchEffort(id string, effortArgs []string) (string, error) {
+	session := m.Get(id)
+	if session == nil {
+		return "", newEffortChangeError(effortChangeErrSessionNotFound, "opencode native session %s not found", id)
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return setNextLaunchArgs(session.status, session.LaunchArgs, &session.nextLaunchArgs, effortArgs, openCodeNativeLaunchArgs, openCodeNativeEffortFlag)
 }
 
 func (m *OpenCodeNativeManager) Get(id string) *OpenCodeNativeSession {

@@ -286,6 +286,12 @@ type capabilitiesInfo struct {
 	// never omitempty, an empty list meaning "the CLI does not qualify", and
 	// re-read with it.
 	MSPDrivers *mspDriversCapability `json:"mspDrivers"`
+	// SessionEffortChange (DEVICE_RELAY_CAPABILITIES.SESSION_EFFORT_CHANGE,
+	// session_effort_settings.go): the CLIs whose RUNNING session this build
+	// can change the effort of — `claudeCode` only when the installed `claude`
+	// meets sessionEffortChangeMinClaudeVersion, the one-shot kinds always.
+	// Re-read with the drivers after every CLI usage refresh.
+	SessionEffortChange *sessionEffortChangeCapability `json:"sessionEffortChange,omitempty"`
 	// BrowserControl (shared-constants BROWSER_CONTROL_CAPABILITY_KEY,
 	// isBrowserControlCapable): this build runs the `__browser__` built-in
 	// (browser_*.go) at `protocol`, over the listed routes (devtools
@@ -449,6 +455,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		BrowserControl:           currentBrowserControlCapability(),
 		ACPDrivers:               newACPDriversCapability(),
 		MSPDrivers:               newMSPDriversCapability(),
+		SessionEffortChange:      newSessionEffortChangeCapability(),
 	}
 }
 

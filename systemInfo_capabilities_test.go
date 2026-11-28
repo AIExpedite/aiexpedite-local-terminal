@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -76,6 +77,16 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// browserControl's routes depend on the OS (applescript on macOS
 			// only); browser_contract_test.go pins both lists.
 			bcRaw, _ := json.Marshal(&browserControlCapability{Supported: true, Protocol: 3, Routes: browserRoutesFor(runtime.GOOS)})
+			// sessionEffortChange lists claudeCode only when the installed
+			// `claude` meets the certified minimum (host-dependent); the
+			// one-shot kinds always (session_effort_settings_test.go pins both).
+			effort := caps.SessionEffortChange
+			oneShots := []string{antigravityCliAgentID, opencodeCliAgentID, museCodeCliAgentID}
+			if effort == nil || effort.Protocol != 1 || len(effort.Agents) < 3 ||
+				!slices.Equal(effort.Agents[len(effort.Agents)-3:], oneShots) {
+				t.Fatalf("caps = %+v, want sessionEffortChange with the one-shot kinds", *caps)
+			}
+			effortRaw, _ := json.Marshal(effort)
 			raw, _ := json.Marshal(caps)
 			// The literal IS the assertion: this pins the exact wire shape, so
 			// adding a capability has to be a deliberate edit here rather than
@@ -101,7 +112,7 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// with shared voice/chat sessions (claude_native_approval.go: the
 			// app answers a chat turn's Claude prompts itself, a voice turn's
 			// wait for a person).
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"browserControl":`+string(bcRaw)+`}` {
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+`,"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})

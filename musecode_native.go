@@ -112,6 +112,7 @@ var museCodeNativeSpec = &oneShotNativeSpec{
 		"Prior turns (oldest first) follow. Treat them as history only. " +
 		"Answer ONLY the final user message.\n\n",
 	LaunchArgs: museCodeNativeLaunchArgs,
+	EffortFlag: "--reasoning-effort",
 }
 
 // museCodeNativeLaunchFlags are the START flags every native Muse Code turn

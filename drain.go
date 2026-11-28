@@ -577,7 +577,10 @@ func isWorkContinuationCommand(cmd commandMsg) bool {
 		"musecode_msp_send", "musecode_msp_end",
 		"antigravity_native_send", "antigravity_native_end",
 		"opencode_native_send", "opencode_native_end",
-		"musecode_native_send", "musecode_native_end":
+		"musecode_native_send", "musecode_native_end",
+		// An effort change targets a session already running here.
+		claudeNativeSettingsCommandType, antigravityNativeSettingsCommandType,
+		openCodeNativeSettingsCommandType, museCodeNativeSettingsCommandType:
 		return true
 	}
 	return false

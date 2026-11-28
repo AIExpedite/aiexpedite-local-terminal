@@ -1375,6 +1375,14 @@ type resultMsg struct {
 	// shared-constants ANTIGRAVITY_TURN_FAILURE_CATEGORIES; absent for errors
 	// outside that table. Readers ignore it when unknown.
 	FailureCategory string `json:"failureCategory,omitempty"`
+	// EffortChange is a `<prefix>_settings_result` frame's answer
+	// (session_effort_settings.go): the change id, the level really in force,
+	// when it applies, and an error code. Absent on every other frame.
+	EffortChange *effortChangeResult `json:"effortChange,omitempty"`
+	// LaunchEffort is the effort level a one-shot turn's argv carried, on
+	// that turn's completion message frame (empty when it carried none).
+	// terminal-service promotes a pending effort change to applied from it.
+	LaunchEffort string `json:"launchEffort,omitempty"`
 
 	// __cli_usage_refresh_result__ payload — populated only when
 	// Type == "__cli_usage_refresh_result__". The backend's results
@@ -7476,6 +7484,12 @@ func dispatchSessionCommand(ctx context.Context, topic *pubsub.Publisher, cmd co
 		if err := publishMsg(ctx, topic, readOnlyRefusalResult(cmd, agentID, reason)); err != nil {
 			logSession(cmd.SessionID, "%s[session] Failed to publish read-only refusal: %v%s\n", colorRed, err, colorReset)
 		}
+		return
+	}
+	// An effort change in a running session (any kind's `<prefix>_settings`):
+	// one answer frame, never a turn and never a restart.
+	if isSessionSettingsCommand(cmd.Type) {
+		handleSessionSettingsCommand(ctx, topic, cmd, cfg)
 		return
 	}
 	if isCodexAppServerCommand(cmd.Type) {
