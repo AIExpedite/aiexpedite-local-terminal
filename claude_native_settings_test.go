@@ -31,6 +31,12 @@ type fakeClaudeChild struct {
 // newFakeClaudeChild registers a running session on m whose stdio is the
 // fake's, and runs the session's real readStream on it.
 func newFakeClaudeChild(t *testing.T, m *ClaudeNativeManager, id string) *fakeClaudeChild {
+	return newFakeClaudeChildLaunched(t, m, id, "")
+}
+
+// newFakeClaudeChildLaunched is newFakeClaudeChild for a child spawned from a
+// `claude` of launchedVersion ("" = unknown).
+func newFakeClaudeChildLaunched(t *testing.T, m *ClaudeNativeManager, id, launchedVersion string) *fakeClaudeChild {
 	t.Helper()
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
@@ -42,6 +48,8 @@ func newFakeClaudeChild(t *testing.T, m *ClaudeNativeManager, id string) *fakeCl
 		status:     "running",
 		done:       make(chan struct{}),
 		streamDone: make(chan struct{}),
+
+		launchedVersion: launchedVersion,
 	}
 	f := &fakeClaudeChild{t: t, session: session, stdout: stdoutW, received: make(chan string, 16)}
 	m.mu.Lock()
@@ -271,8 +279,7 @@ func TestClaudeSetEffort_RefusesBeforeWriting(t *testing.T) {
 
 func TestClaudeSetEffort_RefusesASessionLaunchedBelowTheCertifiedCLI(t *testing.T) {
 	m := NewClaudeNativeManager(nil)
-	child := newFakeClaudeChild(t, m, "s-old")
-	child.session.launchedVersion = "2.1.300"
+	child := newFakeClaudeChildLaunched(t, m, "s-old", "2.1.300")
 	if _, err := m.SetEffort("s-old", "chg12345", "high"); effortCode(err) != effortChangeErrControl {
 		t.Fatalf("err = %v, want control_error", err)
 	}
