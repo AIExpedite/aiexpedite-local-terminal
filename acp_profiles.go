@@ -597,13 +597,18 @@ func envNameEqual(a, b string) bool {
    capabilities.acpDrivers
    -------------------------------------------------------------------------- */
 
-// acpDriversCapability is DEVICE_RELAY_CAPABILITIES.ACP_DRIVERS: the selected
-// ACP drivers this computer can run now. Always reported, never omitted: an
-// empty list means "this build has them, the CLI is too old or missing".
-type acpDriversCapability struct {
+// agentListCapability is the `{ protocol, agents }` shape several device
+// capabilities share (ACP_DRIVERS, MSP_DRIVERS, SESSION_EFFORT_CHANGE): the
+// CLIs (CLI_AGENT_IDS values) this build can do one thing for, at `protocol`.
+type agentListCapability struct {
 	Protocol int      `json:"protocol"`
 	Agents   []string `json:"agents"`
 }
+
+// acpDriversCapability is DEVICE_RELAY_CAPABILITIES.ACP_DRIVERS: the selected
+// ACP drivers this computer can run now. Always reported, never omitted: an
+// empty list means "this build has them, the CLI is too old or missing".
+type acpDriversCapability = agentListCapability
 
 // newACPDriversCapability lists every driver this build has whose installed
 // CLI meets its minimum.
@@ -649,10 +654,14 @@ var scheduleACPDriversRefresh = func() { go refreshACPDriversCapability() }
 func refreshACPDriversCapability() bool {
 	caps := newACPDriversCapability()
 	mspCaps := newMSPDriversCapability()
+	// The installed `claude` decides the effort-change list too, and is
+	// re-read here with the drivers' CLIs.
+	effortCaps := newSessionEffortChangeCapability()
 	machineInfoMu.Lock()
 	if machineInfoCache == nil || machineInfoCache.Capabilities == nil ||
 		(sameACPDrivers(machineInfoCache.Capabilities.ACPDrivers, caps) &&
-			sameACPDrivers(machineInfoCache.Capabilities.MSPDrivers, mspCaps)) {
+			sameACPDrivers(machineInfoCache.Capabilities.MSPDrivers, mspCaps) &&
+			sameACPDrivers(machineInfoCache.Capabilities.SessionEffortChange, effortCaps)) {
 		machineInfoMu.Unlock()
 		return false
 	}
@@ -660,6 +669,7 @@ func refreshACPDriversCapability() bool {
 	updatedCaps := *updated.Capabilities
 	updatedCaps.ACPDrivers = caps
 	updatedCaps.MSPDrivers = mspCaps
+	updatedCaps.SessionEffortChange = effortCaps
 	updated.Capabilities = &updatedCaps
 	machineInfoCache = &updated
 	machineInfoMu.Unlock()

@@ -184,6 +184,39 @@ func spellOpenCodeEffort(args []string, version func() string, variantsOf func(m
 	return out, prefix + "; " + strings.Join(notes, "; ")
 }
 
+// openCodeSpelledEffort is the effort level a run argv really carries once
+// spellOpenCodeEffort has spelled it: the last `--variant` (OpenCode 1), else
+// the `#level` every named model carries (OpenCode 2), else "". A level the
+// spelling dropped (no model, a variant the model lacks, an unreadable model
+// list) therefore reads as none, so a completion never reports an effort the
+// run did not use.
+func openCodeSpelledEffort(args []string) string {
+	scan := scanOpenCodeEffort(args)
+	if scan.hasVariant {
+		if openCodeUsableVariantLevel(scan.level) {
+			return scan.level
+		}
+		return ""
+	}
+	level := ""
+	for _, at := range scan.modelAt {
+		_, model, ok := openCodeModelValueAt(scan.kept, at)
+		if !ok {
+			return ""
+		}
+		base := openCodeModelRefBase(model)
+		if len(model) <= len(base)+1 {
+			return ""
+		}
+		carried := model[len(base)+1:]
+		if level != "" && carried != level {
+			return ""
+		}
+		level = carried
+	}
+	return level
+}
+
 // openCodeEffortScan is what one run argv says about its effort.
 type openCodeEffortScan struct {
 	// kept is argv with every --variant flag and its value removed.

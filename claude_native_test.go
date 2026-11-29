@@ -807,3 +807,39 @@ func TestClaudeNativeWriteUserTurnClearsSettledTurn(t *testing.T) {
 			"otherwise an abnormal exit before the next frame skips the utilization probe")
 	}
 }
+
+// The device's own settings answers (request ids prefixed `aix-settings-`)
+// are consumed and never published; every other control_response (an
+// approval's) is forwarded exactly as before.
+func TestClaudeNativeReadStream_ConsumesOnlyDeviceSettingsResponses(t *testing.T) {
+	m := NewClaudeNativeManager(nil)
+	child := newFakeClaudeChild(t, m, "s-stream")
+	device := `{"type":"control_response","response":{"subtype":"success","request_id":"aix-settings-chg12345-get","response":{"applied":{"effort":"high"}}}}`
+	approval := `{"type":"control_response","response":{"subtype":"success","request_id":"req-approval-1","response":{"behavior":"allow"}}}`
+	// An assistant line that merely mentions the prefix is not a control_response.
+	mention := `{"type":"assistant","message":{"content":[{"type":"text","text":"aix-settings-x"}]}}`
+	child.print(device)
+	child.print(approval)
+	child.print(mention)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(child.publishedMessages()) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("published %d frames, want 2", len(child.publishedMessages()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	msgs := child.publishedMessages()
+	if len(msgs) != 2 || msgs[0].Output != approval || msgs[1].Output != mention {
+		var outs []string
+		for _, msg := range msgs {
+			outs = append(outs, msg.Output)
+		}
+		t.Fatalf("published %q, want the approval and the assistant line verbatim", outs)
+	}
+	for _, msg := range msgs {
+		if msg.Type != "claude_native_message" {
+			t.Fatalf("type %q, want claude_native_message", msg.Type)
+		}
+	}
+}

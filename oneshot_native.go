@@ -209,6 +209,10 @@ type oneShotNativeSpec struct {
 	// spelling a turn carries (selectNativeLaunchArgs). Every other START arg
 	// is dropped, as it always was.
 	LaunchArgs func(startArgs []string) []string
+	// EffortFlag is the canonical effort flag LaunchArgs keeps (Muse Code
+	// `--reasoning-effort`): the one a settings command may replace
+	// (SetLaunchEffort) and a completion frame reports (launchEffort).
+	EffortFlag string
 }
 
 /* --------------------------------------------------------------------------
@@ -332,9 +336,14 @@ type oneShotNativeSession struct {
 	Transcript    []oneShotTurn
 	// LaunchArgs are the START's model and effort flags (spec.LaunchArgs),
 	// appended to every turn's argv: the first, each resumed one and the
-	// replay recovery alike. Set before the session is registered and never
-	// changed, so a turn reads it without a lock.
+	// replay recovery alike. Changed only by beginTurn (under mu, with turnMu
+	// held), so the turn that holds turnMu reads it without a lock and a
+	// running turn is never touched.
 	LaunchArgs []string
+	// nextLaunchArgs is an effort change staged for the NEXT turn
+	// (SetLaunchEffort), promoted into LaunchArgs by beginTurn. nil = none.
+	// Guarded by mu.
+	nextLaunchArgs []string
 
 	mu            sync.Mutex
 	status        string // "idle" | "running" | "ended"
@@ -371,6 +380,7 @@ func (s *oneShotNativeSession) beginTurn() bool {
 	if s.status == "ended" {
 		return false
 	}
+	promoteNextLaunchArgs(&s.LaunchArgs, &s.nextLaunchArgs)
 	s.status = "running"
 	return true
 }
@@ -608,6 +618,9 @@ func (m *oneShotNativeManager) SendTurn(id, text string, publishFn PublishFunc, 
 	if !session.beginTurn() {
 		return fmt.Errorf("%s native session %s has ended", name, id)
 	}
+	// The effort this turn's argv carries, fixed now: a change made during
+	// the turn is staged for the next one.
+	launchEffort := launchArgsEffort(session.LaunchArgs, m.spec.EffortFlag)
 	defer func() {
 		// Noted before the session reads idle: a watcher that sees the turn
 		// over always sees when it ended.
@@ -798,6 +811,7 @@ func (m *oneShotNativeManager) SendTurn(id, text string, publishFn PublishFunc, 
 		// Published only after the success gate so the cloud never commits an
 		// id whose latest turn did not land in the transcript.
 		ConversationID: conversationID,
+		LaunchEffort:   launchEffort,
 	}
 	if err := m.envelopePublishable(msg); err != nil {
 		return m.publishTurnError(session, publishFn, err.Error())
@@ -809,6 +823,20 @@ func (m *oneShotNativeManager) SendTurn(id, text string, publishFn PublishFunc, 
 	publishFn(msg)
 	m.logf(colorGreen, "Turn complete on %s (chars=%d replay=%v)", id, len(result.text), usedReplay)
 	return nil
+}
+
+// SetLaunchEffort stages an effort change for the session's NEXT turn
+// (session_effort_settings.go): only the effort flag is replaced, the model
+// flag is kept, and a turn already running keeps its own argv. Returns the
+// level now stored.
+func (m *oneShotNativeManager) SetLaunchEffort(id string, effortArgs []string) (string, error) {
+	session := m.Get(id)
+	if session == nil || m.spec.LaunchArgs == nil || m.spec.EffortFlag == "" {
+		return "", newEffortChangeError(effortChangeErrSessionNotFound, "%s native session %s not found", m.spec.DisplayName, id)
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return setNextLaunchArgs(session.status, session.LaunchArgs, &session.nextLaunchArgs, effortArgs, m.spec.LaunchArgs, m.spec.EffortFlag)
 }
 
 // rotateUnconfirmedID replaces a minted id that no turn has confirmed after a

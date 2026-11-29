@@ -116,9 +116,14 @@ type AntigravityNativeSession struct {
 	Transcript []antigravityTurn
 	// LaunchArgs are the START's `--model` / `--effort`
 	// (antigravityNativeLaunchArgs), appended to every turn's argv: the first,
-	// each resumed one and the replay recovery alike. Set before the session
-	// is registered and never changed, so a turn reads it without a lock.
+	// each resumed one and the replay recovery alike. Changed only by
+	// beginTurn (under mu, with turnMu held), so the turn that holds turnMu
+	// reads it without a lock and a running turn is never touched.
 	LaunchArgs []string
+	// nextLaunchArgs is an effort change staged for the NEXT turn
+	// (SetLaunchEffort), promoted into LaunchArgs by beginTurn. nil = none.
+	// Guarded by mu.
+	nextLaunchArgs []string
 
 	mu            sync.Mutex
 	status        string // "idle" | "running" | "ended"
@@ -177,6 +182,7 @@ func (s *AntigravityNativeSession) beginTurn() bool {
 	if s.status == "ended" {
 		return false
 	}
+	promoteNextLaunchArgs(&s.LaunchArgs, &s.nextLaunchArgs)
 	s.status = "running"
 	return true
 }
@@ -466,6 +472,8 @@ func (m *AntigravityNativeManager) SendTurn(id, text string, publishFn PublishFu
 	if !session.beginTurn() {
 		return fmt.Errorf("antigravity native session %s has ended", id)
 	}
+	// The effort this turn's argv carries, fixed now (see oneShotNativeManager).
+	launchEffort := launchArgsEffort(session.LaunchArgs, antigravityNativeEffortFlag)
 	defer func() {
 		// Noted before the session reads idle: a watcher that sees the turn
 		// over always sees when it ended.
@@ -650,6 +658,7 @@ func (m *AntigravityNativeManager) SendTurn(id, text string, publishFn PublishFu
 		// "nothing new to commit", leaving any previously committed pointer
 		// intact rather than clearing it.
 		ConversationID: session.NativeConversationID,
+		LaunchEffort:   launchEffort,
 	}
 	// Preflight marshaled size: JSON escaping of quotes/backslashes can push an
 	// under-stdout-cap payload over Pub/Sub's 10 MB limit. newSessionPublishFn
@@ -1325,6 +1334,21 @@ func (m *AntigravityNativeManager) retainOrResolveDrainTombstone(id string, sess
 		return staleEndError("antigravity native", id)
 	}
 	return fmt.Errorf("antigravity native session %s not found", id)
+}
+
+// antigravityNativeEffortFlag is the effort flag antigravityNativeLaunchArgs keeps.
+const antigravityNativeEffortFlag = "--effort"
+
+// SetLaunchEffort stages an effort change for the session's NEXT turn
+// (session_effort_settings.go); see oneShotNativeManager.SetLaunchEffort.
+func (m *AntigravityNativeManager) SetLaunchEffort(id string, effortArgs []string) (string, error) {
+	session := m.Get(id)
+	if session == nil {
+		return "", newEffortChangeError(effortChangeErrSessionNotFound, "antigravity native session %s not found", id)
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return setNextLaunchArgs(session.status, session.LaunchArgs, &session.nextLaunchArgs, effortArgs, antigravityNativeLaunchArgs, antigravityNativeEffortFlag)
 }
 
 func (m *AntigravityNativeManager) Get(id string) *AntigravityNativeSession {

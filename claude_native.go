@@ -135,6 +135,12 @@ type ClaudeNativeSession struct {
 	// are gated on it rather than on the installed version, which an in-place
 	// upgrade can change under a running session. Set once at construction.
 	launchedVersion string
+	// settingsWaiters are the device's own stream-json settings requests
+	// still waiting on their control_response, by request_id (an effort
+	// change, claude_native_settings.go). readStream hands each answer here
+	// and never forwards it. Guarded by settingsMu.
+	settingsMu      sync.Mutex
+	settingsWaiters map[string]chan claudeControlAnswer
 	// terminalPublishState reserves this session's ID while its claude_native_ended
 	// frame is in flight — see end_confirm.go.
 	terminalPublishState
@@ -959,6 +965,12 @@ func (m *ClaudeNativeManager) readStream(session *ClaudeNativeSession, publishFn
 				recordClaudeOwnSessionID(id)
 			}
 			if trimmed == "" {
+				continue
+			}
+			// The answer to one of the device's OWN settings requests (an
+			// effort change): handed to the waiting call, never published, so
+			// the chat never renders it and the turn state is not touched.
+			if session.consumeSettingsResponse(trimmed) {
 				continue
 			}
 			// The child is producing again, so any earlier `result` no longer

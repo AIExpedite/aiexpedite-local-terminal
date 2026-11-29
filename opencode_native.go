@@ -136,9 +136,14 @@ type OpenCodeNativeSession struct {
 	Transcript []openCodeTurn
 	// LaunchArgs are the START's `--model` / `--variant`
 	// (openCodeNativeLaunchArgs), appended to every turn's argv: the first,
-	// each resumed one and the replay recovery alike. Set before the session
-	// is registered and never changed, so a turn reads it without a lock.
+	// each resumed one and the replay recovery alike. Changed only by
+	// beginTurn (under mu, with turnMu held), so the turn that holds turnMu
+	// reads it without a lock and a running turn is never touched.
 	LaunchArgs []string
+	// nextLaunchArgs is an effort change staged for the NEXT turn
+	// (SetLaunchEffort), promoted into LaunchArgs by beginTurn. nil = none.
+	// Guarded by mu.
+	nextLaunchArgs []string
 
 	mu            sync.Mutex
 	status        string // "idle" | "running" | "ended"
@@ -193,6 +198,7 @@ func (s *OpenCodeNativeSession) beginTurn() bool {
 	if s.status == "ended" {
 		return false
 	}
+	promoteNextLaunchArgs(&s.LaunchArgs, &s.nextLaunchArgs)
 	s.status = "running"
 	return true
 }
@@ -615,6 +621,11 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 		// or the binary is below the resume floor; omitempty drops it and the
 		// cloud leaves any previously committed pointer intact.
 		ConversationID: session.NativeSessionID,
+		// The level the spawned argv carried AFTER it was spelled for the
+		// installed OpenCode, not the stored request: OpenCode 2 drops a
+		// level its model cannot take, and reporting it would promote a
+		// pending change the run never used.
+		LaunchEffort: result.launchEffort,
 	}
 	// Preflight marshaled size: JSON escaping can push an under-cap payload over
 	// Pub/Sub's 10 MB limit, and newSessionPublishFn only LOGS publish failures.
@@ -705,7 +716,11 @@ type openCodeRunResult struct {
 	frameOverflow  bool
 	authRefused    bool
 	authProviderID string
-	err            error
+	// launchEffort is the effort level the spawned argv really carried, after
+	// it was spelled for the installed OpenCode (openCodeSpelledEffort); ""
+	// when the spelling dropped the requested level or none was requested.
+	launchEffort string
+	err          error
 }
 
 // killOpenCodeProcessTree force-kills the `opencode` process and its tool
@@ -761,6 +776,7 @@ func (m *OpenCodeNativeManager) runOneShot(
 	if effortNote != "" {
 		fmt.Printf("%s[opencode-native] Session %s: %s%s\n", colorYellow, session.ID, effortNote, colorReset)
 	}
+	launchEffort := openCodeSpelledEffort(args)
 	cmd, launchErr := newOpenCodeCmd(context.Background(), openCodeLaunch{
 		Path:       executable,
 		Args:       args,
@@ -889,6 +905,7 @@ func (m *OpenCodeNativeManager) runOneShot(
 		frameOverflow:  stream.overflow,
 		authRefused:    stream.authRefused,
 		authProviderID: stream.authProviderID,
+		launchEffort:   launchEffort,
 	}
 }
 
@@ -1405,6 +1422,23 @@ func (m *OpenCodeNativeManager) retainOrResolveDrainTombstone(id string, session
 // HasSession reports whether id is registered (handleOneShotNativeCommand).
 func (m *OpenCodeNativeManager) HasSession(id string) bool {
 	return m.Get(id) != nil
+}
+
+// openCodeNativeEffortFlag is the effort flag openCodeNativeLaunchArgs keeps.
+// On OpenCode 2 a turn re-spells it inside `--model` (opencode_variant.go);
+// the stored flag keeps the platform's spelling.
+const openCodeNativeEffortFlag = "--variant"
+
+// SetLaunchEffort stages an effort change for the session's NEXT turn
+// (session_effort_settings.go); see oneShotNativeManager.SetLaunchEffort.
+func (m *OpenCodeNativeManager) SetLaunchEffort(id string, effortArgs []string) (string, error) {
+	session := m.Get(id)
+	if session == nil {
+		return "", newEffortChangeError(effortChangeErrSessionNotFound, "opencode native session %s not found", id)
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return setNextLaunchArgs(session.status, session.LaunchArgs, &session.nextLaunchArgs, effortArgs, openCodeNativeLaunchArgs, openCodeNativeEffortFlag)
 }
 
 func (m *OpenCodeNativeManager) Get(id string) *OpenCodeNativeSession {
