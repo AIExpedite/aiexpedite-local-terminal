@@ -464,32 +464,39 @@ func TestOpenCodeNativeTurn_SpellsTheEffortForTheInstalledVersion(t *testing.T) 
 		wantArgv string
 		// wantAPI is whether the model list must have been read.
 		wantAPI bool
+		// wantEffort is the completion's launchEffort: the level the run
+		// really carried, "" when the spelling dropped it.
+		wantEffort string
 	}{
 		{
-			name:     "OpenCode 2: an offered level joins the model",
-			version:  "opencode v2.2.7",
-			launch:   []string{"--model", "opencode/flint-40b-free", "--variant", "high"},
-			wantArgv: "run --format json --model opencode/flint-40b-free#high",
-			wantAPI:  true,
+			name:       "OpenCode 2: an offered level joins the model",
+			version:    "opencode v2.2.7",
+			launch:     []string{"--model", "opencode/flint-40b-free", "--variant", "high"},
+			wantArgv:   "run --format json --model opencode/flint-40b-free#high",
+			wantAPI:    true,
+			wantEffort: "high",
 		},
 		{
-			name:     "OpenCode 2: a level the model lacks is dropped",
-			version:  "opencode v2.2.7",
-			launch:   []string{"--model", "ollama/qwen3.8:27b-mlx", "--variant", "high"},
-			wantArgv: "run --format json --model ollama/qwen3.8:27b-mlx",
-			wantAPI:  true,
+			name:       "OpenCode 2: a level the model lacks is dropped",
+			version:    "opencode v2.2.7",
+			launch:     []string{"--model", "ollama/qwen3.8:27b-mlx", "--variant", "high"},
+			wantArgv:   "run --format json --model ollama/qwen3.8:27b-mlx",
+			wantAPI:    true,
+			wantEffort: "",
 		},
 		{
-			name:     "OpenCode 2: no model, so the level is dropped",
-			version:  "opencode v2.2.7",
-			launch:   []string{"--variant", "medium"},
-			wantArgv: "run --format json",
+			name:       "OpenCode 2: no model, so the level is dropped",
+			version:    "opencode v2.2.7",
+			launch:     []string{"--variant", "medium"},
+			wantArgv:   "run --format json",
+			wantEffort: "",
 		},
 		{
-			name:     "OpenCode 1: --variant as before",
-			version:  "1.19.6",
-			launch:   []string{"--model", "opencode/flint-40b-free", "--variant", "high"},
-			wantArgv: "run --format json --model opencode/flint-40b-free --variant high",
+			name:       "OpenCode 1: --variant as before",
+			version:    "1.19.6",
+			launch:     []string{"--model", "opencode/flint-40b-free", "--variant", "high"},
+			wantArgv:   "run --format json --model opencode/flint-40b-free --variant high",
+			wantEffort: "high",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -500,12 +507,21 @@ func TestOpenCodeNativeTurn_SpellsTheEffortForTheInstalledVersion(t *testing.T) 
 			sess := injectOpenCodeSession(t, m, id, cwd)
 			sess.LaunchArgs = openCodeNativeLaunchArgs(tc.launch)
 
-			if err := m.Send(id, "say ok", func(resultMsg) {}, 60*time.Second); err != nil {
+			sink := &frameSink{}
+			if err := m.Send(id, "say ok", sink.publish, 60*time.Second); err != nil {
 				t.Fatalf("Send failed: %v", err)
 			}
 			runs := readLogLines(t, argvLog)
 			if len(runs) != 1 || runs[0] != tc.wantArgv {
 				t.Fatalf("the turn ran %q, want [%q]", runs, tc.wantArgv)
+			}
+			// The completion is the turn's last message frame.
+			msgs := sink.ofType("opencode_native_message")
+			if len(msgs) == 0 {
+				t.Fatal("the turn published no message frame")
+			}
+			if got := msgs[len(msgs)-1].LaunchEffort; got != tc.wantEffort {
+				t.Fatalf("completion launchEffort = %q, want %q", got, tc.wantEffort)
 			}
 			api := readLogLines(t, apiLog)
 			if !tc.wantAPI {
@@ -523,6 +539,25 @@ func TestOpenCodeNativeTurn_SpellsTheEffortForTheInstalledVersion(t *testing.T) 
 				t.Fatalf("model list read as %q, want [%q]", api, want)
 			}
 		})
+	}
+}
+
+func TestOpenCodeSpelledEffort(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"run", "--format", "json", "--model", "p/m", "--variant", "high"}, "high"},
+		{[]string{"run", "--format", "json", "--model", "p/m#high"}, "high"},
+		{[]string{"run", "--format", "json", "--model=p/m#low"}, "low"},
+		{[]string{"run", "--format", "json", "--model", "p/m"}, ""},
+		{[]string{"run", "--format", "json"}, ""},
+		{[]string{"run", "--format", "json", "--model", "p/m#high", "-m", "p/n"}, ""},
+		{[]string{"run", "--format", "json", "--variant", "-x"}, ""},
+	} {
+		if got := openCodeSpelledEffort(tc.args); got != tc.want {
+			t.Errorf("openCodeSpelledEffort(%q) = %q, want %q", tc.args, got, tc.want)
+		}
 	}
 }
 

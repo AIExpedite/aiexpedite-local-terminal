@@ -437,8 +437,6 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 	if !session.beginTurn() {
 		return fmt.Errorf("opencode native session %s has ended", id)
 	}
-	// The effort this turn's argv carries, fixed now (see oneShotNativeManager).
-	launchEffort := launchArgsEffort(session.LaunchArgs, openCodeNativeEffortFlag)
 	defer func() {
 		// Noted before the session reads idle: a watcher that sees the turn
 		// over always sees when it ended.
@@ -623,7 +621,11 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 		// or the binary is below the resume floor; omitempty drops it and the
 		// cloud leaves any previously committed pointer intact.
 		ConversationID: session.NativeSessionID,
-		LaunchEffort:   launchEffort,
+		// The level the spawned argv carried AFTER it was spelled for the
+		// installed OpenCode, not the stored request: OpenCode 2 drops a
+		// level its model cannot take, and reporting it would promote a
+		// pending change the run never used.
+		LaunchEffort: result.launchEffort,
 	}
 	// Preflight marshaled size: JSON escaping can push an under-cap payload over
 	// Pub/Sub's 10 MB limit, and newSessionPublishFn only LOGS publish failures.
@@ -714,7 +716,11 @@ type openCodeRunResult struct {
 	frameOverflow  bool
 	authRefused    bool
 	authProviderID string
-	err            error
+	// launchEffort is the effort level the spawned argv really carried, after
+	// it was spelled for the installed OpenCode (openCodeSpelledEffort); ""
+	// when the spelling dropped the requested level or none was requested.
+	launchEffort string
+	err          error
 }
 
 // killOpenCodeProcessTree force-kills the `opencode` process and its tool
@@ -770,6 +776,7 @@ func (m *OpenCodeNativeManager) runOneShot(
 	if effortNote != "" {
 		fmt.Printf("%s[opencode-native] Session %s: %s%s\n", colorYellow, session.ID, effortNote, colorReset)
 	}
+	launchEffort := openCodeSpelledEffort(args)
 	cmd, launchErr := newOpenCodeCmd(context.Background(), openCodeLaunch{
 		Path:       executable,
 		Args:       args,
@@ -898,6 +905,7 @@ func (m *OpenCodeNativeManager) runOneShot(
 		frameOverflow:  stream.overflow,
 		authRefused:    stream.authRefused,
 		authProviderID: stream.authProviderID,
+		launchEffort:   launchEffort,
 	}
 }
 
