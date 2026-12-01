@@ -329,6 +329,12 @@ func (m *OpenCodeNativeManager) StartWithArgs(id, cwd string, workspaceID, uid, 
 		NativeSessionID: resumeSessionID,
 		LaunchArgs:      openCodeNativeLaunchArgs(startArgs),
 	}
+	// The session's directory joins the feature-folder fence before the
+	// session exists (worktree_busy.go): its turns run there, one process at
+	// a time, and between them nothing else would say so.
+	if err := registerLiveWorkDir(id, resolvedCwd); err != nil {
+		return err
+	}
 	m.sessions[id] = session
 	// The session lives here between its per-turn processes; the ledger keeps
 	// it so a restart can report it gone (session_ledger.go).
@@ -820,7 +826,12 @@ func (m *OpenCodeNativeManager) runOneShot(
 
 	// opencode already leads its own group (Setsid above). Recorded in the
 	// spawn ledger for this turn only (session_ledger.go).
-	beginSessionSpawn(session.ID, cmd)
+	if err := beginSessionSpawn(session.ID, cmd, cmd.Dir); err != nil {
+		// The feature-folder fence refused the turn: nothing ran.
+		abortSessionSpawn(session.ID)
+		disarmOpenCodeUsageRun(usageRun)
+		return openCodeRunResult{err: err}
+	}
 	if err := cmd.Start(); err != nil {
 		abortSessionSpawn(session.ID)
 		disarmOpenCodeUsageRun(usageRun)

@@ -271,7 +271,9 @@ func TestKeepAwakeFollowsTheSpawnLedgerHelpers(t *testing.T) {
 	globalSpawnLedger = newTestLedger(t, dir, "boot-1")
 	t.Cleanup(func() { globalSpawnLedger = prev })
 
-	beginSessionSpawn("s1", nil)
+	if err := beginSessionSpawn("s1", nil, ""); err != nil {
+		t.Fatalf("beginSessionSpawn: %v", err)
+	}
 	if !f.holding() {
 		t.Fatal("beginSessionSpawn did not hold the computer awake")
 	}
@@ -281,7 +283,9 @@ func TestKeepAwakeFollowsTheSpawnLedgerHelpers(t *testing.T) {
 	}
 
 	// A start that failed for a session that never ran releases.
-	beginSessionSpawn("s2", nil)
+	if err := beginSessionSpawn("s2", nil, ""); err != nil {
+		t.Fatalf("beginSessionSpawn: %v", err)
+	}
 	abortSessionSpawn("s2")
 	if f.holding() {
 		t.Fatal("an aborted spawn of a never-started session kept the computer awake")
@@ -289,7 +293,9 @@ func TestKeepAwakeFollowsTheSpawnLedgerHelpers(t *testing.T) {
 
 	// A logical session (one process per turn) stays held across a failed turn.
 	openLedgerLogicalSession("s3")
-	beginSessionSpawn("s3", nil)
+	if err := beginSessionSpawn("s3", nil, ""); err != nil {
+		t.Fatalf("beginSessionSpawn: %v", err)
+	}
 	abortSessionSpawn("s3")
 	if !f.holding() {
 		t.Fatal("a failed turn released a logical session that is still open")

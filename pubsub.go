@@ -590,6 +590,43 @@ func getTrackedCwdExact(scope cwdScope) string {
 	return ""
 }
 
+// trackedCwdsWithin reports whether any tracked cwd, of any scope, is inside
+// one of dirs: the busy check a removal runs (worktree_busy.go, busy reason
+// `recent_cwd`).
+//
+// It NEVER writes lastAccess. getTrackedCwd refreshes an entry on every read,
+// so a check that read through it on every maintenance pass would keep a dead
+// entry alive for ever, and its folder busy for ever with it. An entry this
+// check sees still ages out on its TTL.
+//
+// The comparison is string work only (pathIdentityKey, isPathWithin), so
+// nothing slow runs under trackedCwdLock.
+func trackedCwdsWithin(dirs ...string) bool {
+	keys := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d != "" {
+			keys = append(keys, pathIdentityKey(d))
+		}
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	trackedCwdLock.Lock()
+	defer trackedCwdLock.Unlock()
+	for _, entry := range trackedCwds {
+		if entry == nil || entry.cwd == "" {
+			continue
+		}
+		cwd := pathIdentityKey(entry.cwd)
+		for _, k := range keys {
+			if isPathWithin(k, cwd) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // setTrackedCwd records cwd against the most specific key scope carries, so a
 // `cd` only ever moves its own sender's later commands.
 func setTrackedCwd(scope cwdScope, cwd string) {
@@ -3551,6 +3588,15 @@ func executeTerminalCommand(cfg *Config, cmd commandMsg) (string, string, error)
 	refreshCommandPath()
 	scope := cwdScopeFor(cmd)
 	workDir := resolveWorkDir(cfg, cmd.Cwd, scope)
+	// The feature-folder fence (worktree_busy.go): the directory is registered
+	// BEFORE anything runs, so a removal of the feature folder it is in
+	// answers busy `command` while it runs, and a command inside a folder a
+	// removal holds is refused here, having run nothing.
+	liveKey := liveWorkDirCommandKey(cmd.ID)
+	if err := registerLiveWorkDir(liveKey, workDir); err != nil {
+		return "", workDir, err
+	}
+	defer releaseLiveWorkDir(liveKey)
 	// PTY is an allowlist: only a recognized resident TUI agent may run under a
 	// PTY. Everything else (git, test runners, bash/sh/PowerShell, ssh, …) stays
 	// on the hardened pipe path even with tty=true, so unsigned tty can't flip a

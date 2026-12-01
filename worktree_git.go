@@ -55,6 +55,14 @@ type wtGitError struct {
 	Args   []string
 	Stderr string
 	Err    error
+	// TimedOut is true when the call's own deadline or the caller's context
+	// ended before git answered: git was stopped, it did not say no. Such a
+	// failure is never evidence of anything (plan §9.2.5): a killed
+	// `merge-base --is-ancestor` exits 1 on Windows, which is also its "not an
+	// ancestor", and a killed `rev-parse` can leave stderr empty, which is also
+	// its "does not exist". A removal answers busy `status_timeout` instead
+	// (worktree_remove.go).
+	TimedOut bool
 }
 
 func (e *wtGitError) Error() string {
@@ -62,14 +70,54 @@ func (e *wtGitError) Error() string {
 	if msg == "" {
 		msg = e.Err.Error()
 	}
+	if e.TimedOut {
+		msg += " (timed out)"
+	}
 	return fmt.Sprintf("git %s: %s", strings.Join(e.Args, " "), msg)
 }
 
 func (e *wtGitError) Unwrap() error { return e.Err }
 
+// wtGitTimedOut reports whether err is, or wraps, a git call that ran out of
+// time (wtGitError.TimedOut), or a bare context error from a caller that never
+// reached git.
+func wtGitTimedOut(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ge *wtGitError
+	if errors.As(err, &ge) {
+		return ge.TimedOut
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
 // wtRunGitIn runs one git command in dir with a timeout, returning trimmed
 // stdout. A non-zero exit is an error carrying stderr.
 func wtRunGitIn(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
+	return wtRunGitEnv(ctx, dir, timeout, nil, args...)
+}
+
+// wtRunGitEnv is wtRunGitRaw with stdout trimmed: for a value, never for
+// porcelain.
+func wtRunGitEnv(ctx context.Context, dir string, timeout time.Duration, env []string, args ...string) (string, error) {
+	out, err := wtRunGitRaw(ctx, dir, timeout, env, args...)
+	return strings.TrimSpace(out), err
+}
+
+// wtRunGitRaw is the one git runner of the worktree built-ins. It runs one git
+// command in dir with a timeout and returns stdout EXACTLY as git wrote it.
+//
+// Untrimmed, because porcelain is positional: `git status --porcelain` starts
+// an unstaged change with a space (` M a.txt`), and trimming the output takes
+// that space off its first entry only, so the entry reads `M a.txt`, a STAGED
+// change, and its path one character early. Every output that is parsed as
+// porcelain or digested is read through here (wtReadState's status).
+//
+// env entries are added AFTER the process environment and BEFORE the headless
+// overlay, so they override what the agent inherited while the overlay still
+// wins: git must never reach for a terminal prompt or an editor on this path.
+func wtRunGitRaw(ctx context.Context, dir string, timeout time.Duration, env []string, args ...string) (string, error) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return "", fmt.Errorf("git is not on PATH: %w", err)
 	}
@@ -100,16 +148,60 @@ func wtRunGitIn(ctx context.Context, dir string, timeout time.Duration, args ...
 	cmd.WaitDelay = wtGitWaitDelay
 	hideWindow(cmd)
 	// The headless overlay is appended last so it always wins: git must never
-	// reach for a terminal prompt or an editor on this path.
-	cmd.Env = append(append([]string(nil), cmd.Environ()...), headlessEnvOverlay()...)
+	// reach for a terminal prompt or an editor on this path. The caller's
+	// entries sit between the two (os/exec keeps the last value of a key).
+	environ := append([]string(nil), cmd.Environ()...)
+	environ = append(environ, env...)
+	cmd.Env = append(environ, headlessEnvOverlay()...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return strings.TrimSpace(stdout.String()), &wtGitError{Args: full, Stderr: stderr.String(), Err: err}
+		// Read before the deferred cancel runs, so it says only whether the
+		// deadline passed or the caller's context ended.
+		timedOut := cctx.Err() != nil
+		return stdout.String(), &wtGitError{Args: full, Stderr: stderr.String(), Err: err, TimedOut: timedOut}
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.String(), nil
 }
+
+// wtReadOnlyGitEnv is the environment of the read-only git calls a removal
+// makes (wtGitRead). GIT_OPTIONAL_LOCKS=0 stops `git status` refreshing the
+// index on disk, which would itself be a write in the folder the removal is
+// judging, and would take the index lock from a person's own git command.
+// Neither it nor wtReadOnlyGitConfig changes an answer any caller relies on:
+// status computes the same result in memory.
+var wtReadOnlyGitEnv = []string{"GIT_OPTIONAL_LOCKS=0"}
+
+// wtReadOnlyGitConfig turns git's file-system monitor off for one call, so the
+// read never starts the fsmonitor daemon inside a worktree, and never runs a
+// repository's own fsmonitor hook (`core.fsmonitor` names a program on git
+// older than 2.36). T1.13's review: on a git without the CVE-2026-111760 fix
+// (GHSA-vp2w-7xxj-jvxr) a crafted tree can overwrite `.git`, so a read inside a
+// freshly created worktree must never start the daemon. wtReadState,
+// wtUnpushedCommits and wtAdminDir's `git worktree list` carry it, for every
+// caller: a removal, ensure (which reads the state right after `git worktree
+// add`), the inventory and the root restore.
+var wtReadOnlyGitConfig = []string{"-c", "core.fsmonitor=false"}
+
+// wtGitRead runs a read-only git call (wtReadOnlyGitEnv, wtReadOnlyGitConfig)
+// with the ordinary local timeout and returns trimmed stdout: for a value.
+func wtGitRead(ctx context.Context, dir string, args ...string) (string, error) {
+	return wtRunGitEnv(ctx, dir, wtGitTimeout, wtReadOnlyGitEnv, wtReadOnlyGitArgs(args)...)
+}
+
+// wtGitReadRaw is wtGitRead with stdout as git wrote it: for porcelain.
+func wtGitReadRaw(ctx context.Context, dir string, args ...string) (string, error) {
+	return wtRunGitRaw(ctx, dir, wtGitTimeout, wtReadOnlyGitEnv, wtReadOnlyGitArgs(args)...)
+}
+
+func wtReadOnlyGitArgs(args []string) []string {
+	return append(append([]string(nil), wtReadOnlyGitConfig...), args...)
+}
+
+// wtGitRunner is one way of running a git call that returns stdout: wtGit, or
+// a read-only runner (wtGitRead, wtGitReadRaw).
+type wtGitRunner func(ctx context.Context, dir string, args ...string) (string, error)
 
 // wtNoHooksArgs points git at an EMPTY hooks directory for the duration of one
 // invocation, so none of the worktree built-ins can trigger a hook the
@@ -228,7 +320,13 @@ func parseWorktreeListPorcelain(out string) []gitWorktreeEntry {
 
 // wtListWorktrees returns every worktree git has registered for mainRepo.
 func wtListWorktrees(ctx context.Context, mainRepo string) ([]gitWorktreeEntry, error) {
-	out, err := wtGit(ctx, mainRepo, "worktree", "list", "--porcelain")
+	return wtListWorktreesWith(ctx, wtGit, mainRepo)
+}
+
+// wtListWorktreesWith is wtListWorktrees through run. A removal lists through
+// wtGitReadRaw (wtAdminDir): it is porcelain, and a read.
+func wtListWorktreesWith(ctx context.Context, run wtGitRunner, mainRepo string) ([]gitWorktreeEntry, error) {
+	out, err := run(ctx, mainRepo, "worktree", "list", "--porcelain")
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +369,12 @@ func wtFindWorktree(entries []gitWorktreeEntry, want string) (gitWorktreeEntry, 
 //
 // (3) and (4) then pick the RIGHT record inside that bookkeeping; (1) is what
 // makes a wrong answer survivable.
+//
+// The list in (4) is the one git call here, and it is a read
+// (wtGitReadRaw). Its error is returned as it is, so a list that ran out of
+// time is still a timeout to the caller (wtGitTimedOut): a removal answers
+// that busy `status_timeout`, never `not_registered`, because git did not say
+// the worktree is missing, it said nothing.
 func wtAdminDir(ctx context.Context, mainRepo, path string) (string, error) {
 	gitDir, commonDir, ok := resolveGitDirs(path)
 	if !ok {
@@ -302,7 +406,7 @@ func wtAdminDir(ctx context.Context, mainRepo, path string) (string, error) {
 	if pathIdentityKey(back) != pathIdentityKey(filepath.Join(path, ".git")) {
 		return "", fmt.Errorf("admin directory %s points back at %s, not at %s", gitDir, back, filepath.Join(path, ".git"))
 	}
-	entries, err := wtListWorktrees(ctx, mainRepo)
+	entries, err := wtListWorktreesWith(ctx, wtGitReadRaw, mainRepo)
 	if err != nil {
 		return "", err
 	}
@@ -323,30 +427,56 @@ type wtWorktreeState struct {
 	Ahead       int  `json:"ahead"`
 	Behind      int  `json:"behind"`
 	HasUpstream bool `json:"hasUpstream"`
-	// DirtyPaths is a bounded sample, so a refusal can say WHAT was dirty.
+	// DirtyPaths is a bounded sample, so a refusal can say WHAT was dirty: the
+	// porcelain lines as git wrote them, the first one's leading space
+	// included.
 	DirtyPaths []string `json:"dirtyPaths,omitempty"`
+	// dirtyFiles is up to wtMaxParsedDirtyPaths of the dirty PATHS, parsed out
+	// of the porcelain lines (parsePorcelainStatusPath): relative to the
+	// worktree, slash-separated, unquoted, a rename's destination. Never
+	// reported; a removal's recent-edit check reads it (worktree_busy.go).
+	dirtyFiles []string
 }
 
 // wtMaxDirtySample bounds the dirty-path sample in a result.
 const wtMaxDirtySample = 10
+
+// wtMaxParsedDirtyPaths bounds the dirty paths wtReadState keeps for a
+// removal's recent-edit check. A FIXED bound: the check looks at the first 200
+// and says so (plan §9.2.4).
+const wtMaxParsedDirtyPaths = 200
 
 // wtReadState reads a worktree's branch, head, dirtiness and ahead/behind.
 //
 // "Dirty" includes UNTRACKED files: §4.8 condition 1 is "no uncommitted or
 // untracked changes", and an untracked file is precisely the content git cannot
 // recover, so it is the one that most needs to block a destructive step.
+//
+// Every call is a read (wtGitRead): no optional locks, so `git status` never
+// rewrites the index, and no fsmonitor, so no daemon is started in the
+// worktree (ensure calls this right after `git worktree add`). The status is
+// read UNTRIMMED (wtGitReadRaw), because it is porcelain.
+//
+// A call that ran out of time fails the read (wtGitTimedOut), even where an
+// ordinary failure is an answer: a stopped `rev-parse HEAD` is not an unborn
+// branch, and a stopped `symbolic-ref` is not a detached HEAD.
 func wtReadState(ctx context.Context, path string) (wtWorktreeState, error) {
 	var st wtWorktreeState
-	head, err := wtGit(ctx, path, "rev-parse", "--verify", "-q", "HEAD")
+	head, err := wtGitRead(ctx, path, "rev-parse", "--verify", "-q", "HEAD")
 	if err == nil {
 		st.Head = head
+	} else if wtGitTimedOut(err) {
+		return st, err
 	}
-	if branch, berr := wtGit(ctx, path, "symbolic-ref", "--short", "-q", "HEAD"); berr == nil && branch != "" {
+	branch, berr := wtGitRead(ctx, path, "symbolic-ref", "--short", "-q", "HEAD")
+	if berr == nil && branch != "" {
 		st.Branch = branch
+	} else if wtGitTimedOut(berr) {
+		return st, berr
 	} else {
 		st.Detached = true
 	}
-	status, err := wtGit(ctx, path, "status", "--porcelain", "--untracked-files=all")
+	status, err := wtGitReadRaw(ctx, path, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
 		return st, err
 	}
@@ -358,27 +488,104 @@ func wtReadState(ctx context.Context, path string) (wtWorktreeState, error) {
 		if len(st.DirtyPaths) < wtMaxDirtySample {
 			st.DirtyPaths = append(st.DirtyPaths, line)
 		}
+		if len(st.dirtyFiles) < wtMaxParsedDirtyPaths {
+			if p, ok := parsePorcelainStatusPath(line); ok {
+				st.dirtyFiles = append(st.dirtyFiles, p)
+			}
+		}
 	}
 	if st.Branch != "" {
-		if counts, cerr := wtGit(ctx, path, "rev-list", "--left-right", "--count", "@{u}...HEAD"); cerr == nil {
+		counts, cerr := wtGitRead(ctx, path, "rev-list", "--left-right", "--count", "@{u}...HEAD")
+		if cerr == nil {
 			fields := strings.Fields(counts)
 			if len(fields) == 2 {
 				st.HasUpstream = true
 				st.Behind, _ = strconv.Atoi(fields[0])
 				st.Ahead, _ = strconv.Atoi(fields[1])
 			}
+		} else if wtGitTimedOut(cerr) {
+			return st, cerr
 		}
 	}
 	return st, nil
+}
+
+// parsePorcelainStatusPath returns the path of one `git status --porcelain`
+// (v1) entry, or false when the entry does not parse.
+//
+// The path is the text after the two status columns and a space. git C-quotes
+// a path holding a space, a quote, a backslash, a control or a non-ASCII byte
+// (`"with space.txt"`, `"\303\251.txt"`), and strconv.Unquote reads its octal
+// escapes. A rename or copy reads `old -> new`, each side quoted on its own,
+// and gives `new`: that is the file on disk. An entry whose first column was
+// trimmed away (`M a.txt`, from a trimmed read) does not parse, which is why
+// the status is read untrimmed.
+func parsePorcelainStatusPath(line string) (string, bool) {
+	if len(line) < 4 || line[2] != ' ' {
+		return "", false
+	}
+	first, rest, ok := splitPorcelainPathToken(line[3:])
+	if !ok || first == "" {
+		return "", false
+	}
+	if rest == "" {
+		return first, true
+	}
+	const arrow = " -> "
+	if !strings.HasPrefix(rest, arrow) {
+		return "", false
+	}
+	second, tail, ok := splitPorcelainPathToken(rest[len(arrow):])
+	if !ok || second == "" || tail != "" {
+		return "", false
+	}
+	return second, true
+}
+
+// splitPorcelainPathToken reads one path off the front of s: a C-quoted string
+// up to its closing quote, or plain text up to a rename's ` -> `. It returns
+// the path and what follows it.
+func splitPorcelainPathToken(s string) (path, rest string, ok bool) {
+	if !strings.HasPrefix(s, `"`) {
+		if i := strings.Index(s, " -> "); i >= 0 {
+			return s[:i], s[i:], true
+		}
+		return s, "", true
+	}
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++ // the escaped byte cannot close the string
+		case '"':
+			unquoted, err := strconv.Unquote(s[:i+1])
+			if err != nil {
+				return "", "", false
+			}
+			return unquoted, s[i+1:], true
+		}
+	}
+	return "", "", false
 }
 
 // wtIsAncestor reports whether ancestor is an ancestor of (or equal to)
 // descendant. `merge-base --is-ancestor` exits 0 for yes and 1 for no, so an
 // error is only ambiguous when it is not that exit.
 func wtIsAncestor(ctx context.Context, repo, ancestor, descendant string) (bool, error) {
-	_, err := wtGit(ctx, repo, "merge-base", "--is-ancestor", ancestor, descendant)
+	return wtIsAncestorWith(ctx, wtGit, repo, ancestor, descendant)
+}
+
+// wtIsAncestorWith is wtIsAncestor through run.
+//
+// A call that ran out of time is an error, never "no": the process tree is
+// killed at the deadline, and a killed process on Windows exits 1, the very
+// code that means "not an ancestor".
+func wtIsAncestorWith(ctx context.Context, run wtGitRunner, repo, ancestor, descendant string) (bool, error) {
+	_, err := run(ctx, repo, "merge-base", "--is-ancestor", ancestor, descendant)
 	if err == nil {
 		return true, nil
+	}
+	if wtGitTimedOut(err) {
+		return false, err
 	}
 	var ge *wtGitError
 	if errors.As(err, &ge) {
@@ -393,10 +600,19 @@ func wtIsAncestor(ctx context.Context, repo, ancestor, descendant string) (bool,
 // wtRevParse resolves a revision, returning "" with no error when it does not
 // exist (`--verify -q` exits non-zero and prints nothing).
 func wtRevParse(ctx context.Context, repo, rev string) (string, error) {
-	out, err := wtGit(ctx, repo, "rev-parse", "--verify", "-q", rev)
+	return wtRevParseWith(ctx, wtGit, repo, rev)
+}
+
+// wtRevParseWith is wtRevParse through run.
+//
+// A call that ran out of time is an error, never "does not exist": a git
+// killed at its deadline leaves stderr empty too, and reading that as absence
+// is exactly how a stopped read becomes a false answer.
+func wtRevParseWith(ctx context.Context, run wtGitRunner, repo, rev string) (string, error) {
+	out, err := run(ctx, repo, "rev-parse", "--verify", "-q", rev)
 	if err != nil {
 		var ge *wtGitError
-		if errors.As(err, &ge) && strings.TrimSpace(ge.Stderr) == "" {
+		if errors.As(err, &ge) && !ge.TimedOut && strings.TrimSpace(ge.Stderr) == "" {
 			return "", nil
 		}
 		return "", err
@@ -428,8 +644,15 @@ func wtRemoteBranchExists(ctx context.Context, repo, remote, branch string) (boo
 // Two ways to be pushed, per §9.2: `@{u}..HEAD` is empty, OR the branch is
 // already reachable from `origin/<default>` (a merged PR whose branch was
 // deleted on the remote has no upstream any more).
+//
+// Every call is a read (wtGitRead). A call that ran out of time is returned as
+// that error, wherever it happens (wtGitTimedOut is true for it): a stopped
+// `@{u}..HEAD` is not "no upstream", a stopped `rev-parse` is not "the default
+// branch does not exist", and a stopped `merge-base` is not "not merged". A
+// removal answers it busy `status_timeout` (worktree_remove.go); every other
+// failure still means "could not prove it is pushed".
 func wtUnpushedCommits(ctx context.Context, path, remote, defaultBranch string) (unpushed bool, sample []string, err error) {
-	out, uerr := wtGit(ctx, path, "rev-list", "--max-count=10", "@{u}..HEAD")
+	out, uerr := wtGitRead(ctx, path, "rev-list", "--max-count=10", "@{u}..HEAD")
 	if uerr == nil {
 		lines := nonEmptyLines(out)
 		if len(lines) == 0 {
@@ -437,23 +660,32 @@ func wtUnpushedCommits(ctx context.Context, path, remote, defaultBranch string) 
 		}
 		return true, lines, nil
 	}
+	if wtGitTimedOut(uerr) {
+		return true, nil, uerr
+	}
 	// No upstream: fall back to reachability from the default branch.
 	if defaultBranch == "" {
 		return true, nil, fmt.Errorf("no upstream for %s and no default branch to compare against: %w", path, uerr)
 	}
 	target := remote + "/" + defaultBranch
-	sha, rerr := wtRevParse(ctx, path, "refs/remotes/"+target)
+	sha, rerr := wtRevParseWith(ctx, wtGitRead, path, "refs/remotes/"+target)
+	if wtGitTimedOut(rerr) {
+		return true, nil, rerr
+	}
 	if rerr != nil || sha == "" {
 		return true, nil, fmt.Errorf("no upstream for %s and %s does not exist locally", path, target)
 	}
-	merged, merr := wtIsAncestor(ctx, path, "HEAD", sha)
+	merged, merr := wtIsAncestorWith(ctx, wtGitRead, path, "HEAD", sha)
 	if merr != nil {
 		return true, nil, merr
 	}
 	if merged {
 		return false, nil, nil
 	}
-	out, _ = wtGit(ctx, path, "rev-list", "--max-count=10", sha+"..HEAD")
+	out, serr := wtGitRead(ctx, path, "rev-list", "--max-count=10", sha+"..HEAD")
+	if wtGitTimedOut(serr) {
+		return true, nil, serr
+	}
 	return true, nonEmptyLines(out), nil
 }
 
