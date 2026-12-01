@@ -585,19 +585,12 @@ func TestGrokACPLifecycle_StartSendEnd(t *testing.T) {
 	enableTestGrokLogin(t)
 	store := withTempGrokSessionStore(t)
 
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "grok"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "grok-acp-echo")
@@ -781,19 +774,12 @@ func TestGrokACPLifecycle_CancelTerminatesSession(t *testing.T) {
 	}
 	enableTestGrokLogin(t)
 
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "grok"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "grok-acp-echo")
 
@@ -867,19 +853,12 @@ func TestGrokACPLifecycle_CancelTerminatesSession(t *testing.T) {
 // malformed line as a JSON-RPC response.
 func TestGrokACPLifecycle_ForwardsBadFrameAsError(t *testing.T) {
 	enableTestGrokLogin(t)
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "grok"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "grok-acp-bad-frame")
@@ -942,19 +921,12 @@ func TestGrokACPLifecycle_ForwardsBadFrameAsError(t *testing.T) {
 // stays Unknown for the primary Grok flow.
 func TestGrokACPLifecycle_CapturesUsageLimitFromStream(t *testing.T) {
 	enableTestGrokLogin(t)
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "grok"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 
 	cachePath := filepath.Join(tmpDir, "grok_usage_limit.json")
 	t.Setenv("AIEXPEDITE_GROK_LIMIT_CACHE", cachePath)
@@ -1030,18 +1002,12 @@ func TestGrokACPLifecycle_PersistsFreshRedactedBillingForRefresh(t *testing.T) {
 	t.Setenv("XAI_API_KEY", "")
 	withTempGrokSessionStore(t)
 
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	binDir := t.TempDir()
 	mockName := "grok"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	if err := copyTestBinary(testExe, filepath.Join(binDir, mockName)); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, binDir, mockName)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "grok-acp-billing")
 
@@ -1084,19 +1050,12 @@ func TestGrokACPLifecycle_TimeoutKillsRunawaySession(t *testing.T) {
 		t.Skip("integration test only runs on win/linux/darwin")
 	}
 	enableTestGrokLogin(t)
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "grok"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "grok-acp-hang")
 
@@ -1179,19 +1138,12 @@ func TestGrokACPLifecycle_TimeoutKillsBeforeBlockingPublish(t *testing.T) {
 		t.Skip("liveness probe via Signal(0) only runs on unix")
 	}
 	enableTestGrokLogin(t)
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "grok"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "grok-acp-hang")
 
@@ -1547,15 +1499,8 @@ func TestWaitForExit_StatusFlipsBeforeStreamDrain(t *testing.T) {
 		t.Skip("mock-binary path uses unix exec semantics")
 	}
 	enableTestGrokLogin(t)
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
-	mockPath := filepath.Join(tmpDir, "grok")
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, "grok")
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	// grok-acp-quick-exit returns immediately with status 0 so waitForExit
 	// reaches the status-flip block as quickly as possible.
@@ -1634,15 +1579,8 @@ func TestWaitForExit_FinalFrameSurvivesQuickExit(t *testing.T) {
 		t.Skip("mock-binary path uses unix exec semantics")
 	}
 	enableTestGrokLogin(t)
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
-	mockPath := filepath.Join(tmpDir, "grok")
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, "grok")
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "grok-acp-final-frame-and-exit")
 
@@ -2044,18 +1982,12 @@ func TestGrokACPLifecycle_ExitOwesOneBillingReadWithoutDelayingEnded(t *testing.
 	var once sync.Once
 	t.Cleanup(func() { once.Do(func() { close(release) }) })
 
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	binDir := t.TempDir()
 	mockName := "grok"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	if err := copyTestBinary(testExe, filepath.Join(binDir, mockName)); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, binDir, mockName)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "grok-acp-quick-exit")
 
@@ -2126,18 +2058,12 @@ func TestGrokACPLifecycle_ContestedCredentialsOweNoRefresh(t *testing.T) {
 			t.Setenv("XAI_API_KEY", tc.key)
 			withTempGrokSessionStore(t)
 
-			testExe, err := os.Executable()
-			if err != nil {
-				t.Fatalf("os.Executable: %v", err)
-			}
 			binDir := t.TempDir()
 			mockName := "grok"
 			if runtime.GOOS == "windows" {
 				mockName += ".exe"
 			}
-			if err := copyTestBinary(testExe, filepath.Join(binDir, mockName)); err != nil {
-				t.Fatalf("copy mock binary: %v", err)
-			}
+			installMockCLI(t, binDir, mockName)
 			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv(mockCLIEnvVar, "grok-acp-billing")
 

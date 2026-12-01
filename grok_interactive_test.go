@@ -1866,9 +1866,7 @@ func TestKillSessionProcess_TerminatesShimWrappedAndOrdinarySessions(t *testing.
 			// this test never writes to — a builtin, so no new process — and
 			// cmd.exe cannot leave the tree on its own.
 			dir := t.TempDir()
-			if err := copyTestBinary(exe, filepath.Join(dir, "hang-mock.exe")); err != nil {
-				t.Fatalf("copy test binary: %v", err)
-			}
+			installMockCLI(t, dir, "hang-mock.exe")
 			shim := filepath.Join(dir, "hang.cmd")
 			if err := os.WriteFile(shim, []byte("@echo off\r\n\"%~dp0hang-mock.exe\" %*\r\nset /p AIEXPEDITE_KILL_TEST_BLOCK=\r\n"), 0o600); err != nil {
 				t.Fatal(err)

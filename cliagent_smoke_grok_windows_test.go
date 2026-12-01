@@ -92,15 +92,8 @@ func TestGrokSmokeShimCommand_RoutesCmdShimThroughCmdExeAndHidesTheWindow(t *tes
 // ladder's tokens — with the prompt path (spaces and metacharacters included)
 // intact and no empty element dropped.
 func TestGrokSmokeShimCommand_RoundTripsEveryTokenThroughARealShim(t *testing.T) {
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
-	mockExe := filepath.Join(dir, "grok-mock.exe")
-	if err := copyTestBinary(testExe, mockExe); err != nil {
-		t.Fatal(err)
-	}
+	installMockCLI(t, dir, "grok-mock.exe")
 	// The shape npm writes: a batch file that forwards %* to the real program.
 	shim := filepath.Join(dir, "grok.cmd")
 	if err := os.WriteFile(shim, []byte("@echo off\r\n\"%~dp0grok-mock.exe\" %*\r\n"), 0o600); err != nil {
@@ -229,14 +222,8 @@ func TestStartSession_GrokMaintenanceSmokeLaunchesThroughACmdShim(t *testing.T) 
 	resetCLISmokeState()
 	t.Cleanup(resetCLISmokeState)
 
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
-	if err := copyTestBinary(testExe, filepath.Join(dir, "grok-mock.exe")); err != nil {
-		t.Fatal(err)
-	}
+	installMockCLI(t, dir, "grok-mock.exe")
 	// Only the shim carries the `grok` name, so PATH resolution lands on it.
 	shim := filepath.Join(dir, "grok.cmd")
 	if err := os.WriteFile(shim, []byte("@echo off\r\n\"%~dp0grok-mock.exe\" %*\r\n"), 0o600); err != nil {
@@ -260,7 +247,7 @@ func TestStartSession_GrokMaintenanceSmokeLaunchesThroughACmdShim(t *testing.T) 
 	var captured []resultMsg
 	sm := NewSessionManager(nil)
 	const id = "grok-smoke-cmd-shim"
-	err = sm.StartSession(id, "grok", grokMaintenanceSmokeStartArgs(), dir, "ws", "uid", 30000, false, func(res resultMsg) {
+	err := sm.StartSession(id, "grok", grokMaintenanceSmokeStartArgs(), dir, "ws", "uid", 30000, false, func(res resultMsg) {
 		mu.Lock()
 		captured = append(captured, res)
 		mu.Unlock()
@@ -328,15 +315,8 @@ func TestStartSession_GrokMaintenanceSmokeLaunchesThroughACmdShim(t *testing.T) 
 // keeps the smoke's stdout/stderr handles open (so Run never returns) and
 // leaks a provider process on every timed out attempt.
 func TestGrokSmokeShimCommand_KillsTheShimsChildOnDeadline(t *testing.T) {
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
-	mockExe := filepath.Join(dir, "grok-mock.exe")
-	if err := copyTestBinary(testExe, mockExe); err != nil {
-		t.Fatal(err)
-	}
+	installMockCLI(t, dir, "grok-mock.exe")
 	shim := filepath.Join(dir, "grok.cmd")
 	if err := os.WriteFile(shim, []byte("@echo off\r\n\"%~dp0grok-mock.exe\" %*\r\n"), 0o600); err != nil {
 		t.Fatal(err)

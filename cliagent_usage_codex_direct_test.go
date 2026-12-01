@@ -203,7 +203,20 @@ func TestCodexDirectScan_NewFileOrAppendReconcilesOnce(t *testing.T) {
 	codexDirectRunScanIfChanged()
 	h.wantReconciles(t, 1, "baseline")
 
+	before, err := os.Stat(today)
+	if err != nil {
+		t.Fatalf("stat day dir: %v", err)
+	}
 	h.writeRollout(t, today, "b", "{}\n", h.clock())
+	// NTFS stamps a directory's mtime at clock-tick granularity, so creating
+	// "b" in the same tick as "a" can leave the directory's stat unchanged on
+	// Windows. Stand in for the later tick a real new rollout arrives in.
+	if after, err := os.Stat(today); err == nil && after.ModTime().Equal(before.ModTime()) {
+		bumped := before.ModTime().Add(time.Second)
+		if err := os.Chtimes(today, bumped, bumped); err != nil {
+			t.Fatalf("chtimes day dir: %v", err)
+		}
+	}
 	h.poll()
 	h.wantReconciles(t, 2, "a new rollout in local-today")
 	h.poll()

@@ -670,19 +670,12 @@ func TestProcessScanFindsTheAgentsOwnChildAsOwn(t *testing.T) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("process table read only on win/linux/darwin")
 	}
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
 	name := "codex"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	mock := filepath.Join(dir, name)
-	if err := copyTestBinary(testExe, mock); err != nil {
-		t.Fatal(err)
-	}
+	mock := installMockCLI(t, dir, name)
 	cmd := exec.Command(mock, "resume", owTestThread)
 	cmd.Env = setEnvVar(os.Environ(), mockCLIEnvVar, "stdin-deaf-hang")
 	if err := cmd.Start(); err != nil {

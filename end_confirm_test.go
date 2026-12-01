@@ -62,7 +62,7 @@ func liveTestProcess(t *testing.T) *exec.Cmd {
 	} else {
 		cmd = exec.Command("sleep", "60")
 	}
-	if err := cmd.Start(); err != nil {
+	if err := startTestChild(t, cmd); err != nil {
 		t.Fatalf("failed to start helper process: %v", err)
 	}
 	t.Cleanup(func() {
