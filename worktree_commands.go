@@ -42,6 +42,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -332,6 +333,16 @@ type worktreeEnsureRequest struct {
 	// false skips it, so a repository whose submodules are optional (or whose
 	// owner says so in `.aix/worktree.yml`) is not made to clone them.
 	Submodules *bool `json:"submodules"`
+	// EnforceGitFloor asks this computer to refuse a NEW worktree, and a new
+	// companion, while its git is below worktreeMinGitVersion: rule
+	// git_too_old, with nothing created (worktreeGitFloorGate). Without it such
+	// a worktree is created as before, with a git_too_old note. terminal-service
+	// is to send it only under TERMINAL_WORKTREE_GIT_FLOOR=enforce, and only to
+	// a computer that reports `capabilities.worktree.gitVersion` (Not built
+	// (T1.14)); nothing sends it yet. An older desktop app ignores it and
+	// creates the worktree, which is today's behaviour. The reuse of an
+	// existing worktree is never refused.
+	EnforceGitFloor bool `json:"enforceGitFloor"`
 }
 
 type worktreeSeedReport struct {
@@ -376,6 +387,12 @@ type worktreeCompanionResult struct {
 	// stale Target may be, and collapsing them would make an offline run look
 	// like a broken one.
 	FetchSkipped bool `json:"fetchSkipped,omitempty"`
+
+	// gitFloorNote is worktreeGitFloorGate's note for a companion this call
+	// created on a git below the floor, without enforceGitFloor. Not on the
+	// wire: ensureWorktree moves it into the ensure's own notes, once per
+	// ensure, beside the one the worktree's own creation adds.
+	gitFloorNote string
 }
 
 // worktreeSubmoduleResult is what a NEW worktree's submodules did. Absent
@@ -488,6 +505,16 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if parentErr != nil {
 			return res, parentErr
 		}
+		// The git floor (D34), for a NEW worktree only, and BEFORE the stale
+		// admin record is cleared: a refusal changes nothing on disk or in
+		// git's bookkeeping. Reuse, listing and removal never read the version.
+		gitNote, gerr := worktreeGitFloorGate(req.EnforceGitFloor)
+		if gerr != nil {
+			return res, gerr
+		}
+		if gitNote != "" {
+			res.Notes = append(res.Notes, gitNote)
+		}
 		if registered {
 			res.Notes = append(res.Notes,
 				"git had a registered worktree at this path with no directory on disk; recreating")
@@ -530,11 +557,15 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 
 	// Step 4: companions.
 	for _, c := range req.Companions {
-		// The same switch the top-level fetch above honours.
-		res.Companions = append(
-			res.Companions,
-			ensureCompanion(ctx, req.Root, c, req.Fetch == nil || *req.Fetch),
-		)
+		// The same switch the top-level fetch above honours, and the same git
+		// floor.
+		companion := ensureCompanion(ctx, req.Root, c, req.Fetch == nil || *req.Fetch, req.EnforceGitFloor)
+		// The note is about this computer's git, not about one worktree, so an
+		// ensure that created several below the floor carries it once.
+		if companion.gitFloorNote != "" && !slices.Contains(res.Notes, companion.gitFloorNote) {
+			res.Notes = append(res.Notes, companion.gitFloorNote)
+		}
+		res.Companions = append(res.Companions, companion)
 	}
 
 	// Step 4: reconcile (and optionally record) dependency provenance.
@@ -627,11 +658,17 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 // local modifications, is left EXACTLY as it is and reported — nothing in the
 // platform should ever have committed in a companion, so this is a signal, not
 // a case to resolve silently.
+//
+// A MISSING companion passes the git floor first, as the worktree itself does
+// (worktreeGitFloorGate): with enforceGitFloor, a git below it refuses the
+// companion with its rule as the Reason and nothing created; without it, the
+// companion is created and the note goes to the ensure's notes.
 func ensureCompanion(
 	ctx context.Context,
 	root string,
 	c worktreeCompanionSpec,
 	fetchRemotes bool,
+	enforceGitFloor bool,
 ) worktreeCompanionResult {
 	out := worktreeCompanionResult{Path: c.Path}
 	wt, err := resolveWorktreePath(root, c.Path)
@@ -698,6 +735,13 @@ func ensureCompanion(
 	out.Target = target
 
 	if !wt.Exists {
+		// Before the feature folder is made, so a refusal creates nothing.
+		gitNote, gerr := worktreeGitFloorGate(enforceGitFloor)
+		if gerr != nil {
+			out.Error = gerr.Error()
+			out.Reason = worktreePolicyRuleOf(gerr)
+			return out
+		}
 		if err := os.MkdirAll(filepath.Dir(wt.Abs), 0o755); err != nil {
 			out.Error = err.Error()
 			return out
@@ -709,6 +753,7 @@ func ensureCompanion(
 		}
 		out.Created = true
 		out.Head = target
+		out.gitFloorNote = gitNote
 		return out
 	}
 	state, serr := wtReadState(ctx, wt.Abs)

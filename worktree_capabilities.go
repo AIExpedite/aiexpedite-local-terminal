@@ -11,6 +11,11 @@
 // field is never omitempty: a build that one day reports `false` must say so,
 // not vanish into "an older desktop app".
 //
+// Beside the flags sit three facts about this computer's git,
+// DEVICE_WORKTREE_GIT_FIELDS (worktree_git_version.go). They are not flags, and
+// for them absence means "not known": all three are omitted together when git's
+// version does not parse.
+//
 // `worktreeBuiltIns`, `signedExecutionId` and `signedCommandExpiry` are not
 // worktree features. They stay at the top level of `capabilities` under their
 // own readers (systemInfo.go), and never move into this block.
@@ -31,4 +36,27 @@ type worktreeCapabilities struct {
 	// neither; and a submodule's own uncommitted files. No server card reads it
 	// in Phase 1; it shows which computers run the proofs.
 	SubmoduleProof bool `json:"submoduleProof"`
+
+	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
+	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they
+	// come from a probe, and the flags above do not.
+	//
+	// GitVersion (`gitVersion`) is git's version as <major>.<minor>.<patch>.
+	// Nothing branches on it; it explains the other two, and terminal-service
+	// is to send `enforceGitFloor` only to a computer that reports it, because
+	// that is the build that reads the field (Not built (T1.14)).
+	GitVersion string `json:"gitVersion,omitempty"`
+	// GitMeetsFloor (`gitMeetsFloor`) is whether git is at or above
+	// WORKTREE_MIN_GIT_VERSION. terminal-service is to read it only through
+	// shared-constants `deviceGitBelowWorktreeFloor` (Not built (T1.14)), which
+	// is true only for a literal `false`. omitempty on the POINTER, so a
+	// measured `false` is still sent: absent means "not known", which never
+	// turns worktrees off, and `false` means below the floor.
+	GitMeetsFloor *bool `json:"gitMeetsFloor,omitempty"`
+	// GitSubmoduleSafe (`gitSubmoduleSafe`) is whether git carries every fix
+	// for the vulnerabilities a branch-controlled `.gitmodules` reaches
+	// (gitSubmoduleFixes). The reader is this desktop app itself, once T4.7
+	// skips the submodule init on a git that is not safe; nothing reads it
+	// yet. A pointer for the same reason as GitMeetsFloor.
+	GitSubmoduleSafe *bool `json:"gitSubmoduleSafe,omitempty"`
 }
