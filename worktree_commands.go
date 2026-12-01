@@ -515,6 +515,15 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if gitNote != "" {
 			res.Notes = append(res.Notes, gitNote)
 		}
+		// Pointers left in the trash (worktree_trash.go), over every root the
+		// reaper knows and this one, also BEFORE the stale admin record is
+		// cleared and before createWorktree's `git worktree add`: git gives a
+		// freed admin name to the next worktree of the same repository folder
+		// name, so while one cannot be unlinked nothing is created, and nothing
+		// of git's bookkeeping is removed either.
+		if perr := trashPointersPendingError(wt.Root); perr != nil {
+			return res, perr
+		}
 		if registered {
 			res.Notes = append(res.Notes,
 				"git had a registered worktree at this path with no directory on disk; recreating")
@@ -583,6 +592,11 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 // state. So the three cases are: attach an existing local branch unchanged,
 // track a remote-only one into a new local branch, or branch from the default.
 // The ahead/behind report then tells the run what to reconcile.
+//
+// Its one caller, ensureWorktree, has already refused the creation while a
+// `.git` pointer in the trash could not be unlinked (trashPointersPendingError,
+// worktree_trash.go): the `git worktree add` below would take the admin name
+// such a pointer may still name.
 func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
 	req worktreeEnsureRequest, remote string, entries []gitWorktreeEntry, res *worktreeEnsureResult) error {
 	defaultBranch := strings.TrimSpace(req.DefaultBranch)
@@ -740,6 +754,12 @@ func ensureCompanion(
 		if gerr != nil {
 			out.Error = gerr.Error()
 			out.Reason = worktreePolicyRuleOf(gerr)
+			return out
+		}
+		// No new companion while a pointer in the trash cannot be unlinked
+		// (worktree_trash.go), as for the worktree itself.
+		if perr := trashPointersPendingError(wt.Root); perr != nil {
+			out.Error = perr.Error()
 			return out
 		}
 		if err := os.MkdirAll(filepath.Dir(wt.Abs), 0o755); err != nil {

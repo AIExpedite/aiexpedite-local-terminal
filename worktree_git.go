@@ -10,7 +10,9 @@
 //   - `git worktree remove` deletes the working tree recursively ITSELF, so it
 //     would traverse junctions before anything link-safe looked at the path.
 //     `--force` only waives its dirty / locked refusals; it is not what makes it
-//     delete. Removal is linkSafeRemoveAll, then the one admin record.
+//     delete. Removal is a rename into the trash, then the one admin record,
+//     and the trash reaper's linkSafeRemoveAll after the answer
+//     (worktree_trash.go).
 //   - `git worktree prune` takes NO target operand: it drops the record of
 //     every worktree whose tree is missing, which is exactly what a person's
 //     own worktree on an unmounted drive or a disconnected share looks like.

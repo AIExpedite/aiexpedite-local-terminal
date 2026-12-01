@@ -3664,11 +3664,10 @@ func commandUploadScanRoot(cfg *Config, scope cwdScope, resolved string) string 
 // worktree_busy.go) ran nothing, so it made nothing to collect, and the
 // directory it was refused in is inside a feature folder Computer Maintenance
 // is deleting at that moment: the one folder the fence exists to keep the
-// desktop app out of. A walk there opens its directories while the delete
-// removes them, and on Windows, until the removal renames the folder away
-// (T1.12, not built), the in-place delete can fail part-way on a directory
-// the walk holds open, leaving the remains that neither a removal nor an
-// ensure will touch. So no root at all: not ranIn, and not the tracked or
+// desktop app out of. A walk there opens its directories while the removal
+// moves them, and on Windows a directory the walk holds open refuses the
+// removal's rename to trash (worktree_trash.go), so the folder would be asked
+// about again for nothing. So no root at all: not ranIn, and not the tracked or
 // configured directory commandUploadScanRoot falls back to either. Any other
 // failure still scans, because a failing command is often the one whose
 // screenshot matters most.

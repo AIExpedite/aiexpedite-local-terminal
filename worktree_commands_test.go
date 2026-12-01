@@ -748,7 +748,9 @@ func TestRemoveWorktreeRefusesALinkedPath(t *testing.T) {
 
 // TestRemoveWorktreeDeletesLinkSafely puts a junction into the worktree's own
 // dependency directory — the common case, not the rare one — and proves the
-// sibling survives.
+// sibling survives. The removal renames the folder into the trash and answers;
+// the reaper's link-safe walk is what deletes it, so the unlinked link is
+// counted on the reap's stats, not the answer's.
 func TestRemoveWorktreeDeletesLinkSafely(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	ctx := context.Background()
@@ -766,16 +768,24 @@ func TestRemoveWorktreeDeletesLinkSafely(t *testing.T) {
 		t.Fatal(err)
 	}
 	makeAbsDirLink(t, filepath.Join(scope, "shared-constants"), sibling)
+	// The junction moves into the trash with the folder, past the original
+	// path makeAbsDirLink unlinks at cleanup: the trash is removed link-safely
+	// before tempRootDir's own cleanup could follow it.
+	cleanTrashLinkSafely(t, fx.Root)
 
 	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
 	if err != nil {
 		t.Fatalf("removeWorktree: %v", err)
 	}
-	if !res.Removed {
+	if !res.Removed || res.Reclaim != trashReclaimDeferred {
 		t.Fatalf("res = %+v", res)
 	}
-	if res.Deleted.Links != 1 {
-		t.Fatalf("links unlinked = %d, want 1", res.Deleted.Links)
+	stats := reapWorktreeTrash(fx.Root)
+	if stats.Reaped != 1 || stats.Failed != 0 {
+		t.Fatalf("reap = %+v, want the entry reaped", stats)
+	}
+	if stats.Deleted.Links != 1 {
+		t.Fatalf("links unlinked = %d, want 1", stats.Deleted.Links)
 	}
 	if _, serr := os.Stat(filepath.Join(sibling, "src", "index.js")); serr != nil {
 		t.Fatalf("the sibling repository was emptied through the junction: %v", serr)

@@ -37,7 +37,7 @@
 // (processCwdsWithin, worktree_busy_proc_*.go); Windows runs no process scan,
 // because reading another process's current directory means reading its
 // memory, which endpoint security treats like credential dumping. There the
-// rename to trash is the probe (T1.12, not built). What the scan cannot see is
+// rename to trash is the probe (worktree_trash.go). What the scan cannot see is
 // written down in the plan's §9.2.4, "What the busy check cannot see".
 //
 // ─── A REGISTRATION THAT IS NEVER RELEASED ──────────────────────────────────
@@ -84,10 +84,10 @@ const (
 	worktreeBusyRecentCwd = "recent_cwd"
 	// Linux and macOS: a process's current directory is inside.
 	worktreeBusyProcessCwd = "process_cwd"
-	// The rename was refused three times (T1.12, not built).
+	// The rename to trash was refused three times (worktree_trash.go).
 	worktreeBusyRenameDenied = "rename_denied"
-	// Files changed between the proofs and the rename (T1.12 and T2.4, not
-	// built).
+	// Files changed between the proofs and the rename (worktree_trash.go; the
+	// snapshot's verify is T2.4, not built).
 	worktreeBusyChanging = "changing"
 	// With minIdleMs: the newest HEAD reflog entry is younger than it.
 	// Carries busyObservedAgeMs.
@@ -260,7 +260,7 @@ func releaseLiveWorkDir(key string) {
 }
 
 // liveWorkDirCount is how many sessions and commands hold a registration. The
-// trash reaper slows down while it is above zero (T1.12, not built).
+// trash reaper slows down while it is above zero (worktree_trash.go).
 func liveWorkDirCount() int {
 	liveWorkDirs.mu.Lock()
 	defer liveWorkDirs.mu.Unlock()
@@ -380,7 +380,8 @@ func featureFolderBusy(ctx context.Context, wt resolvedWorktreePath, minIdle tim
 	hits, err := processCwdsWithinFn(ctx, dirs)
 	switch {
 	case errors.Is(err, errProcessScanUnsupported):
-		// No scan on this build: the rename is its probe (T1.12).
+		// No scan on this build: the rename to trash is its probe
+		// (worktree_trash.go).
 	case err != nil:
 		return &worktreeBusy{Reason: worktreeBusyProbeFailed,
 			Detail: fmt.Sprintf("could not check which programs are using %s: %v", featureDir, err)}

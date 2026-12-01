@@ -1,0 +1,85 @@
+//go:build linux || darwin
+
+package main
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"testing"
+)
+
+// The rename to trash and the reaper on Linux and macOS (worktree_trash.go,
+// worktree_trash_other.go): a rename succeeds while a process is inside the
+// folder, so the busy check's process scan runs before it, and the reaper scans
+// again before each delete.
+
+func TestIsRenameBusyErrorReadsEBUSY(t *testing.T) {
+	if !isRenameBusyError(&os.LinkError{Op: "rename", Old: "/a", New: "/b", Err: syscall.EBUSY}) {
+		t.Error("isRenameBusyError(EBUSY) = false, want true")
+	}
+	for _, errno := range []syscall.Errno{syscall.ENOENT, syscall.EXDEV, syscall.ENOTEMPTY, syscall.EACCES} {
+		if isRenameBusyError(&os.LinkError{Op: "rename", Old: "/a", New: "/b", Err: errno}) {
+			t.Errorf("isRenameBusyError(%v) = true, want false", errno)
+		}
+	}
+}
+
+// A rename refused with EBUSY every time: busy `rename_denied` after three
+// tries, nothing changed.
+func TestRemoveWorktreeAnswersEBUSYAsRenameDenied(t *testing.T) {
+	fx, created := busyFixture(t, "feature/ebusy")
+	pauses := stubTrashRenamePause(t)
+	tries := 0
+	stubTrashRename(t, func(from, to string) error {
+		tries++
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EBUSY}
+	})
+	res, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertRemoveBusy(t, res, worktreeBusyRenameDenied)
+	if tries != trashRenameTries || *pauses != trashRenameTries-1 {
+		t.Fatalf("%d tries and %d pauses, want %d tries", tries, *pauses, trashRenameTries)
+	}
+	assertStillRegistered(t, fx, created.Path)
+	if _, serr := os.Lstat(trashDirOf(fx.Root)); !errors.Is(serr, fs.ErrNotExist) {
+		t.Fatalf("a refused rename left its trash folder: %v", serr)
+	}
+}
+
+// A real `sleep 30` whose current directory is in a trash entry the app
+// crashed in the middle of (renamed, pointer still there): the reap unlinks
+// the pointer and leaves the entry; once the child has exited, the next reap
+// deletes it.
+func TestReapSkipsAnEntryAProcessIsInsideUntilItExits(t *testing.T) {
+	fx, _ := busyFixture(t, "feature/sleep-in-trash")
+	entry := handRenameIntoTrash(t, fx, fx.wtPath("demo"))
+	child := startChildIn(t, exec.Command("sleep", "30"), entry)
+
+	stats := reapWorktreeTrash(fx.Root)
+	if stats.Reaped != 0 || stats.Skipped != 1 || stats.PointersLeft != 0 {
+		t.Fatalf("reap = %+v, want the entry skipped and its pointer unlinked", stats)
+	}
+	if _, err := os.Lstat(filepath.Join(entry, ".git")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the skipped entry kept its git pointer: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(entry, "README.md")); err != nil {
+		t.Fatalf("the reap deleted from an entry a process is inside: %v", err)
+	}
+
+	_ = child.Process.Kill()
+	_ = child.Wait()
+	stats = reapWorktreeTrash(fx.Root)
+	if stats.Reaped != 1 {
+		t.Fatalf("reap after the child exited = %+v, want the entry reaped", stats)
+	}
+	if _, err := os.Lstat(entry); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the entry survived once nothing was inside it: %v", err)
+	}
+}
