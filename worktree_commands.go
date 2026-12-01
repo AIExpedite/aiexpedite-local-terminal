@@ -435,6 +435,11 @@ type worktreeEnsureResult struct {
 	Notes       []string                  `json:"notes,omitempty"`
 }
 
+// worktreeEnsureBeforeCreationHold runs when an ensure that found its path
+// absent is about to take the creation hold (holdWorktreeCreation). A test
+// seam: a test lets a removal of the same path move the folder back there.
+var worktreeEnsureBeforeCreationHold = func() {}
+
 // ensureWorktree is §4.4 steps 1–5.
 func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEnsureResult, error) {
 	var res worktreeEnsureResult
@@ -521,11 +526,28 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		// may put the folder back. Held until the creation returns, so no
 		// removal takes the folder while the record is cleared and the
 		// worktree added.
+		worktreeEnsureBeforeCreationHold()
 		releaseCreation, ferr := holdWorktreeCreation(wt)
 		if ferr != nil {
 			return res, ferr
 		}
 		defer releaseCreation()
+		// What was read before the hold may be stale by now: a removal of this
+		// path that had it in the trash (so it read as absent, and git still
+		// listed it) may have found a write there and moved it back, then let
+		// go of the folder, just before the hold. With the hold taken no
+		// removal can move it again, so the path is read once more here, and
+		// a folder standing there now refuses the creation with nothing
+		// changed: clearing the "stale" record would take the record of a
+		// worktree that is back on disk, with a write in it, and
+		// `git worktree add` would then fail on the path that exists.
+		if _, lerr := os.Lstat(wt.Abs); !errors.Is(lerr, fs.ErrNotExist) {
+			releaseCreation()
+			if lerr != nil {
+				return res, fmt.Errorf("not creating the worktree %s: whether something stands at its path cannot be read (%v); nothing was changed", wt.Abs, lerr)
+			}
+			return res, fmt.Errorf("not creating the worktree %s: it is on disk again (a removal of it moved it back while this ensure started); nothing was changed, so ensure it again", wt.Abs)
+		}
 		// Pointers left in the trash (worktree_trash.go), over every root the
 		// reaper knows and this one, also BEFORE the stale admin record is
 		// cleared and before createWorktree's `git worktree add`: git gives a
@@ -548,6 +570,12 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 					wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
 			}
 			if adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs); aerr == nil && adminDir != "" {
+				// Read again at the moment of its removal: still the record
+				// of this path, with no folder standing there
+				// (adminRecordNotOursError).
+				if why := adminRecordNotOursError(adminDir, wt.Abs); why != nil {
+					return res, fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, wt.Abs, why)
+				}
 				if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
 					return res, fmt.Errorf("clearing the stale admin record %s: %w", adminDir, derr)
 				}

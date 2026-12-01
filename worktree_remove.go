@@ -722,7 +722,8 @@ func pruneEmptyFeatureDir(wt resolvedWorktreePath) bool {
 // It scans the admin directories and matches BY PATH. That is the opposite of
 // `git worktree prune`, which has no target at all: this touches one record,
 // the one that names the path the server asked about, and returns "" when no
-// record names it.
+// record names it. The back-pointer is read by adminRecordBackPointer, as
+// every other reader of one in the trash reads it.
 func findAdminDirForPath(mainRepo, path string) (string, error) {
 	_, commonDir, ok := resolveGitDirs(mainRepo)
 	if !ok {
@@ -742,15 +743,37 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 			continue
 		}
 		admin := filepath.Join(worktreesDir, e.Name())
-		raw, rerr := os.ReadFile(filepath.Join(admin, "gitdir"))
+		back, rerr := adminRecordBackPointer(admin)
 		if rerr != nil {
 			continue
 		}
-		if pathIdentityKey(filepath.Clean(strings.TrimSpace(string(raw)))) == want {
+		if pathIdentityKey(back) == want {
 			return admin, nil
 		}
 	}
 	return "", nil
+}
+
+// adminRecordBackPointer is the `<path>/.git` an admin record's `gitdir` file
+// names, absolute and cleaned: the one reading of that back-pointer, shared by
+// findAdminDirForPath, adminRecordNotOursError and trashRecordWorktree
+// (worktree_trash.go), so none of them can read a record differently from
+// another. git writes it absolute, or, under `worktree.useRelativePaths` (git
+// 2.48), relative to the admin record itself, which is resolved against
+// adminDir. An empty one is an error.
+func adminRecordBackPointer(adminDir string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(adminDir, "gitdir"))
+	if err != nil {
+		return "", err
+	}
+	back := strings.TrimSpace(string(raw))
+	if back == "" {
+		return "", errors.New("its back-pointer is empty")
+	}
+	if !filepath.IsAbs(back) {
+		back = filepath.Join(adminDir, back)
+	}
+	return filepath.Clean(back), nil
 }
 
 // removeMarkersUnder forgets the dependency markers of a worktree that no

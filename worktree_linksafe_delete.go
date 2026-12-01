@@ -119,6 +119,19 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 		pace()
 		return nil
 	}
+	// A real directory its owner cannot write or enter, on Linux and macOS (an
+	// in-repo Go module cache is 0555, so is a vendored read-only tree): none
+	// of its children can be unlinked until it can, because there an unlink is
+	// decided by the parent's permission. It is made owner-writable first,
+	// through no link: makeDirOwnerWritable opens it with O_NOFOLLOW, so a
+	// folder swapped for a link since the lstat above is never changed, and
+	// never a link's target. Failing that, the child's unlink fails and is
+	// reported as before. Windows reads no such bit on a folder (a no-op).
+	if info.Mode().Perm()&0o700 != 0o700 {
+		if cerr := makeDirOwnerWritable(path); cerr != nil {
+			logLocalOnly("[worktree] could not make %s writable before deleting what is in it: %v", path, cerr)
+		}
+	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		// An unreadable directory is never force-deleted around: report it.

@@ -208,3 +208,56 @@ func TestRemoveOneNeverChangesTheModeOfWhatALinkPointsAt(t *testing.T) {
 		t.Fatalf("the link's target is gone: %v", err)
 	}
 }
+
+// A trash entry holding a folder its owner cannot write (an in-repo Go module
+// cache is 0555, its files 0444): on Linux and macOS no child of such a folder
+// can be unlinked until the folder can be written, so the reap makes it
+// owner-writable, through no link, and deletes the entry. A link inside it is
+// unlinked, and what it points at keeps its mode. (A test run as root passes
+// either way: root ignores the folder's mode.)
+func TestReapDeletesAnEntryHoldingAReadOnlyFolder(t *testing.T) {
+	root := tempRootDir(t)
+	target := filepath.Join(root, "sibling-checkout")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(trashDirOf(root), "aabbccddeeff-7b3c91-ronly0001")
+	cache := filepath.Join(entry, "gomodcache")
+	module := filepath.Join(cache, "example.com", "mod@v1.0.0")
+	wtWrite(t, filepath.Join(module, "go.mod"), "module example.com/mod\n")
+	if err := os.Symlink(target, filepath.Join(module, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []struct {
+		path string
+		mode os.FileMode
+	}{{filepath.Join(module, "go.mod"), 0o444}, {module, 0o555}, {filepath.Dir(module), 0o555}, {cache, 0o555}} {
+		if err := os.Chmod(f.path, f.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// If the reap leaves it, tempRootDir's cleanup must still be able to remove it.
+	t.Cleanup(func() {
+		for _, d := range []string{cache, filepath.Dir(module), module} {
+			_ = os.Chmod(d, 0o755)
+		}
+	})
+
+	stats := reapWorktreeTrash(root)
+	if stats.Reaped != 1 || stats.Failed != 0 {
+		t.Fatalf("reap = %+v, want the entry with a read-only folder reaped", stats)
+	}
+	if _, err := os.Lstat(entry); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the entry survived the reap: %v", err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatalf("the link's target is gone: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("the link's target is now %o, want 0755 untouched", got)
+	}
+}
