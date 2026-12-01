@@ -26,6 +26,17 @@
 
 package main
 
+// newWorktreeCapabilities is the block's flags as this build sets them, in
+// newMachineCapabilities, before any probe runs. The git facts are added later
+// by the machine-info gather (applyWorktreeGitVerdict).
+func newWorktreeCapabilities() *worktreeCapabilities {
+	return &worktreeCapabilities{
+		SubmoduleProof: true,
+		ScopedBusy:     processCwdScanSupported || trashRenameIsBusyProbe,
+		Trash:          true,
+	}
+}
+
 // worktreeCapabilities is `terminalAgents/{agentId}.capabilities.worktree`.
 type worktreeCapabilities struct {
 	// SubmoduleProof (DEVICE_WORKTREE_FEATURES.SUBMODULE_PROOF):
@@ -39,16 +50,26 @@ type worktreeCapabilities struct {
 
 	// ScopedBusy (DEVICE_WORKTREE_FEATURES.SCOPED_BUSY): `__worktree_remove__`
 	// holds the feature-folder fence and checks that nothing is using the
-	// folder before it deletes it, otherwise it answers `busy`
+	// folder before it removes it, otherwise it answers `busy`
 	// (worktree_busy.go). terminal-service sends `minIdleMs` only to a
-	// computer that reports it (T1.8, not built), because an older build
-	// would ignore the field and drop the idle proof.
+	// computer that reports it (terminal-service #566, T1.8), because an
+	// older build would ignore the field and drop the idle proof.
 	//
 	// True only on a build whose probe works: Linux and macOS, whose process
-	// scan this is (processCwdScanSupported). Windows has no scan, and reports
-	// it from T1.12, whose rename to trash is its probe. A build that answered
-	// `probe_failed` on every removal would never be cleaned.
+	// scan this is (processCwdScanSupported), and Windows, whose probe is the
+	// rename to trash: a rename that something holds is refused there, and
+	// answered busy `rename_denied` (trashRenameIsBusyProbe,
+	// worktree_trash_windows.go). A build that answered `probe_failed` on
+	// every removal would never be cleaned.
 	ScopedBusy bool `json:"scopedBusy"`
+
+	// Trash (DEVICE_WORKTREE_FEATURES.TRASH): `__worktree_remove__` renames
+	// the worktree into `<root>/aixwt/.aix-trash`, answers `removed` with
+	// `reclaim: "deferred"`, and the reaper frees the bytes after the answer
+	// (worktree_trash.go). No server gates on it: the pass's removal cap is
+	// the same on every computer. It shows which computers answer without the
+	// in-place delete.
+	Trash bool `json:"trash"`
 
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they
