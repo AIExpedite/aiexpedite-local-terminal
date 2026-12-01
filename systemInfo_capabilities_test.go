@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"runtime"
 	"slices"
 	"testing"
@@ -198,4 +201,201 @@ func TestCapabilities_RegistrationCarriesRelayFlags(t *testing.T) {
 	if block, ok := caps["worktree"].(map[string]any); !ok || block["submoduleProof"] != true {
 		t.Fatalf("registration capabilities = %v, want worktree.submoduleProof true", caps)
 	}
+}
+
+// ─── the git verdict (T1.13) ─────────────────────────────────────────────────
+
+// gatheredCapabilities is the protocol flags with the git verdict applied, as
+// gatherMachineInfoBounded builds them, without the rest of the gather (whose
+// CLI usage pass reads the network).
+func gatheredCapabilities(t *testing.T) *capabilitiesInfo {
+	t.Helper()
+	caps := newMachineCapabilities()
+	applyWorktreeGitVerdict(caps)
+	return caps
+}
+
+// worktreeBlockOf is `capabilities.worktree` as the server receives it.
+func worktreeBlockOf(t *testing.T, caps *capabilitiesInfo) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(caps)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	block, ok := got["worktree"].(map[string]any)
+	if !ok {
+		t.Fatalf("capabilities JSON = %s, want a worktree block", raw)
+	}
+	if got["worktreeBuiltIns"] != true {
+		t.Fatalf("capabilities JSON = %s; worktreeBuiltIns must stay true whatever git says", raw)
+	}
+	return block
+}
+
+func TestCapabilities_ReportTheGitVerdictWhenTheVersionParses(t *testing.T) {
+	const v = "2.47.0"
+	pinWorktreeGitVersion(t, v, true)
+	block := worktreeBlockOf(t, gatheredCapabilities(t))
+	if block["gitVersion"] != v {
+		t.Fatalf("worktree block = %v, want gitVersion %q", block, v)
+	}
+	if block["gitMeetsFloor"] != gitMeetsWorktreeFloor(v) {
+		t.Fatalf("worktree block = %v, want gitMeetsFloor %v", block, gitMeetsWorktreeFloor(v))
+	}
+	if block["gitSubmoduleSafe"] != gitSubmoduleSafe(v, currentGOOS()) {
+		t.Fatalf("worktree block = %v, want gitSubmoduleSafe %v", block, gitSubmoduleSafe(v, currentGOOS()))
+	}
+	if block["submoduleProof"] != true {
+		t.Fatalf("worktree block = %v; the git facts sit beside the flags, not in place of them", block)
+	}
+}
+
+// Below the floor the verdict is SENT as false: terminal-service reads an
+// absent gitMeetsFloor as not below the floor, so omitting a false would hide
+// exactly the computer the floor is for.
+func TestCapabilities_SendAGitBelowTheFloorAsFalse(t *testing.T) {
+	pinWorktreeGitVersion(t, "2.20.0", true)
+	block := worktreeBlockOf(t, gatheredCapabilities(t))
+	for _, field := range []string{"gitMeetsFloor", "gitSubmoduleSafe"} {
+		if got, present := block[field]; !present || got != false {
+			t.Fatalf("worktree block = %v, want %s sent as false", block, field)
+		}
+	}
+	if block["gitVersion"] != "2.20.0" {
+		t.Fatalf("worktree block = %v, want gitVersion 2.20.0", block)
+	}
+}
+
+// git missing, a transient probe or an unknown line: all three are absent,
+// never false, and a verdict an earlier reading set is cleared.
+func TestCapabilities_OmitTheGitVerdictWhenTheVersionDoesNotParse(t *testing.T) {
+	pinWorktreeGitVersion(t, "2.47.0", true)
+	caps := gatheredCapabilities(t)
+	pinWorktreeGitVersion(t, "", false)
+	applyWorktreeGitVerdict(caps)
+	worktreeBlockOf(t, caps) // worktreeBuiltIns still true
+	raw, err := json.Marshal(caps.Worktree)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(raw) != `{"submoduleProof":true}` {
+		t.Fatalf("worktree block = %s, want no git field at all", raw)
+	}
+}
+
+// Contract pin of the wire shape: `gitVersion`, `gitMeetsFloor` and
+// `gitSubmoduleSafe` are shared-constants DEVICE_WORKTREE_GIT_FIELDS, and
+// terminal-service reads `gitMeetsFloor` at exactly this place
+// (deviceGitBelowWorktreeFloor) and sends `enforceGitFloor` only where
+// `gitVersion` is present (T1.14). The literal IS the assertion.
+func TestCapabilities_GitVerdictWireShape(t *testing.T) {
+	pinWorktreeGitVersion(t, "2.56.1", true)
+	raw, err := json.Marshal(gatheredCapabilities(t).Worktree)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(raw) != `{"submoduleProof":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
+		t.Fatalf("worktree block = %s", raw)
+	}
+}
+
+// The verdict reaches the agent doc through the registration payload, nested in
+// the worktree block, which is where the card's acceptance reads it.
+func TestCapabilities_RegistrationCarriesTheGitVerdict(t *testing.T) {
+	isolateMachineInfo(t)
+	pinWorktreeGitVersion(t, "2.47.0", true)
+	mi := baselineMachineInfo()
+	mi.Capabilities = gatheredCapabilities(t)
+	storeMachineInfo(mi)
+
+	rec, srv := newTokenRequestRecorder(t)
+	ts := NewWIFTokenSource(&Config{AgentID: "agent-1", CommandSecret: "secret", TokenEndpoint: srv.URL})
+	if _, err := ts.getOIDCToken(); err != nil {
+		t.Fatalf("getOIDCToken failed: %v", err)
+	}
+	payloads := rec.snapshot()
+	if len(payloads) == 0 {
+		t.Fatal("no token request recorded")
+	}
+	caps, ok := payloads[0]["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("registration payload lacks capabilities: %v", payloads[0])
+	}
+	block, ok := caps["worktree"].(map[string]any)
+	if !ok || block["gitVersion"] != "2.47.0" || block["gitMeetsFloor"] != true {
+		t.Fatalf("registration capabilities = %v, want worktree.gitVersion 2.47.0 and gitMeetsFloor true", caps)
+	}
+	if _, present := block["gitSubmoduleSafe"]; !present {
+		t.Fatalf("registration capabilities = %v, want worktree.gitSubmoduleSafe reported", caps)
+	}
+}
+
+// Where the verdict is set (the build plan's trap 10): the gather applies it
+// after newMachineCapabilities has set the protocol flags, and
+// newMachineCapabilities never reads git. A test cannot run the gather itself,
+// whose CLI usage pass reads the network, so the source says it.
+func TestGatherAppliesTheGitVerdictAfterTheProtocolFlags(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "systemInfo.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("parse systemInfo.go: %v", err)
+	}
+	funcs := map[string]*ast.FuncDecl{}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
+			funcs[fn.Name.Name] = fn
+		}
+	}
+	gather, build := funcs["gatherMachineInfoBounded"], funcs["newMachineCapabilities"]
+	if gather == nil || build == nil {
+		t.Fatal("gatherMachineInfoBounded or newMachineCapabilities is not in systemInfo.go")
+	}
+	readsGit := map[string]bool{"applyWorktreeGitVerdict": true, "worktreeGitVersion": true, "parseGitVersion": true}
+	ast.Inspect(build, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if id, ok := call.Fun.(*ast.Ident); ok && readsGit[id.Name] {
+				t.Errorf("newMachineCapabilities calls %s; the protocol flags never depend on git", id.Name)
+			}
+		}
+		return true
+	})
+
+	var flagsAt, verdictAt []token.Pos
+	ast.Inspect(gather, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if len(node.Lhs) == 1 && len(node.Rhs) == 1 && isSelector(node.Lhs[0], "info", "Capabilities") {
+				if call, ok := node.Rhs[0].(*ast.CallExpr); ok && isIdent(call.Fun, "newMachineCapabilities") {
+					flagsAt = append(flagsAt, node.Pos())
+				}
+			}
+		case *ast.CallExpr:
+			if isIdent(node.Fun, "applyWorktreeGitVerdict") && len(node.Args) == 1 && isSelector(node.Args[0], "info", "Capabilities") {
+				verdictAt = append(verdictAt, node.Pos())
+			}
+		}
+		return true
+	})
+	if len(flagsAt) != 1 || len(verdictAt) != 1 {
+		t.Fatalf("gatherMachineInfoBounded sets the protocol flags %d time(s) and applies the git verdict %d time(s); want once each",
+			len(flagsAt), len(verdictAt))
+	}
+	if verdictAt[0] < flagsAt[0] {
+		t.Fatalf("the git verdict (%s) is applied before the protocol flags are set (%s)",
+			fset.Position(verdictAt[0]), fset.Position(flagsAt[0]))
+	}
+}
+
+func isIdent(expr ast.Expr, name string) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == name
+}
+
+func isSelector(expr ast.Expr, x, sel string) bool {
+	s, ok := expr.(*ast.SelectorExpr)
+	return ok && isIdent(s.X, x) && s.Sel.Name == sel
 }

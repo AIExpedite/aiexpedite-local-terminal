@@ -910,6 +910,11 @@ func gatherMachineInfoBounded(usageBudget time.Duration) *MachineInfo {
 	if home, err := os.UserHomeDir(); err == nil {
 		info.Capabilities.FolderCaseInsensitive = probeFolderCaseInsensitive(home)
 	}
+	// The git verdict (gitVersion, gitMeetsFloor, gitSubmoduleSafe under
+	// `capabilities.worktree`), after the protocol flags and never inside
+	// newMachineCapabilities: it comes from a probe, and none of the three is
+	// reported when git's version does not parse (worktree_git_version.go).
+	applyWorktreeGitVerdict(info.Capabilities)
 
 	// CPU — gopsutil reads /proc/cpuinfo, sysctl, or WMI as appropriate.
 	if cpus, err := cpu.Info(); err == nil && len(cpus) > 0 {
