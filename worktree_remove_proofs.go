@@ -138,15 +138,18 @@ func wtOperationInProgress(ctx context.Context, path string) (string, error) {
 // no marker is a `git stash pop` that conflicted, and the admin record the
 // removal deletes holds that index.
 //
-// `--no-optional-locks` is git's own spelling of GIT_OPTIONAL_LOCKS=0 (git
-// sets exactly that variable for the command and its children), so this read
-// never takes the index lock away from a person's git command.
+// It is a read (wtGitReadRaw): GIT_OPTIONAL_LOCKS=0, which is also what git's
+// own `--no-optional-locks` sets, so it never takes the index lock away from a
+// person's git command; and core.fsmonitor off, because reading the index
+// with a file-system monitor configured queries it, so `ls-files` would start
+// git's fsmonitor daemon, or run the repository's own fsmonitor program,
+// inside the worktree being judged (measured on git 2.49).
 //
 // An error is returned when the index cannot be read, and the caller keeps the
 // worktree, or answers busy `status_timeout` when git ran out of time
 // (wtGitTimedOut): an unanswered question is not a "no".
 func wtUnmergedPaths(ctx context.Context, path string) (bool, error) {
-	out, err := wtGit(ctx, path, "--no-optional-locks", "ls-files", "-u", "-z")
+	out, err := wtGitReadRaw(ctx, path, "ls-files", "-u", "-z")
 	if err != nil {
 		return false, err
 	}
@@ -334,7 +337,14 @@ func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodule
 			// No checkout of this submodule: there are no files to lose.
 			continue
 		}
-		status, serr := wtGit(ctx, workTree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+		// A read (wtGitRead), as the worktree's own status is: no optional
+		// locks, so status never rewrites the submodule's index (a write inside
+		// the folder being judged, and the lock taken from a person's git
+		// there), and no fsmonitor, so it never starts git's daemon or runs a
+		// configured monitor program in that folder. Both are inherited by the
+		// nested submodules' status git runs for --ignore-submodules=none.
+		// Trimmed is fine: the lines are only counted.
+		status, serr := wtGitRead(ctx, workTree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 		if serr != nil {
 			return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(serr),
 				Detail: fmt.Sprintf("could not read the status of submodule %s: %v", sub.Name, serr)}

@@ -3016,9 +3016,13 @@ func runPubSubConnection(cfg *Config) error {
 			// its signed cwd put it, whoever chose the scope.
 			// Roots are never scanned together — walking the default home
 			// tree on top of the real exec dir would sweep up unrelated fresh
-			// media and make detection expensive.
-			effectiveDir := commandUploadScanRoot(cfg, cwdScopeFor(cmd), ranIn)
-			files := scanCommandArtifacts(cmd.ID, effectiveDir, cmdStartedAt, sessionArtifactCollectTimeout)
+			// media and make detection expensive. A command the
+			// feature-folder fence refused walks nothing at all
+			// (commandArtifactScanRoot).
+			var files []string
+			if effectiveDir, scan := commandArtifactScanRoot(cfg, cmd, ranIn, execErr); scan {
+				files = scanCommandArtifacts(cmd.ID, effectiveDir, cmdStartedAt, sessionArtifactCollectTimeout)
+			}
 			if len(files) > 0 {
 				// Security: Block file upload if workspaceID is missing
 				workspaceID := extractWorkspaceID(cmd)
@@ -3649,6 +3653,31 @@ func commandUploadScanRoot(cfg *Config, scope cwdScope, resolved string) string 
 		return cfg.WorkingDirectory
 	}
 	return ""
+}
+
+// commandArtifactScanRoot is the directory the post-command upload scan walks
+// for the execute command cmd, which executeTerminalCommand answered with
+// ranIn and execErr (commandUploadScanRoot), or false when the scan walks
+// nothing.
+//
+// A command the feature-folder fence refused (featureFolderFencedError,
+// worktree_busy.go) ran nothing, so it made nothing to collect, and the
+// directory it was refused in is inside a feature folder Computer Maintenance
+// is deleting at that moment: the one folder the fence exists to keep the
+// desktop app out of. A walk there opens its directories while the delete
+// removes them, and on Windows, until the removal renames the folder away
+// (T1.12, not built), the in-place delete can fail part-way on a directory
+// the walk holds open, leaving the remains that neither a removal nor an
+// ensure will touch. So no root at all: not ranIn, and not the tracked or
+// configured directory commandUploadScanRoot falls back to either. Any other
+// failure still scans, because a failing command is often the one whose
+// screenshot matters most.
+func commandArtifactScanRoot(cfg *Config, cmd commandMsg, ranIn string, execErr error) (string, bool) {
+	var fenced *featureFolderFencedError
+	if errors.As(execErr, &fenced) {
+		return "", false
+	}
+	return commandUploadScanRoot(cfg, cwdScopeFor(cmd), ranIn), true
 }
 
 // scanOutputFilesSinceFn is the walk scanCommandArtifacts runs. It is a

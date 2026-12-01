@@ -315,7 +315,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// proof. So a read that failed, a timeout included, says only that
 		// commits may go with the folder, and the delete goes on.
 		worktreeRemoveBeforeCheck("changes_discarded_on_request")
-		unpushed, _, uerr := wtUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
+		unpushed, _, uerr := removeWorktreeUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
 		if uerr != nil || unpushed {
 			res.ChangesDiscarded = true
 		}
@@ -399,7 +399,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// wtUnpushedCommits answers both shapes: `@{u}..HEAD` where there is an
 		// upstream, reachability from <remote>/<default> where there is not.
 		worktreeRemoveBeforeCheck("nothing_unpushed")
-		unpushed, sample, uerr := wtUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
+		unpushed, sample, uerr := removeWorktreeUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
 		if uerr != nil {
 			if wtGitTimedOut(uerr) {
 				// The proof did not finish: nothing was proved either way.
@@ -417,9 +417,23 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			// caller explicitly asked for one.
 			res.RescueCommits = len(sample)
 			if rerr := rescueUnpushedCommits(ctx, mainRepo, wt, state, req, rescueRef, &res); rerr != nil {
-				res.Kept, res.Detail = true, rerr.Error()
 				var pushErr *rescuePushError
-				if errors.As(rerr, &pushErr) {
+				isPush := errors.As(rerr, &pushErr)
+				if !isPush && wtGitTimedOut(rerr) {
+					// The local rescue's git ran out of time. git said nothing,
+					// so that is no evidence the commits cannot be saved: the
+					// folder is answered busy `status_timeout` and asked about
+					// again later, never kept for a person as rescue_failed.
+					// Nothing is deleted. A rescue branch the call may already
+					// have made holds the commits, and the retry finds it at
+					// this HEAD and keeps it (createLocalRescueBranch). The
+					// opt-in push is not the local rescue: any failure of it
+					// stays rescue_push_failed.
+					res.setBusy(worktreeBusyStatusTimeout, 0, rerr.Error())
+					return res, nil
+				}
+				res.Kept, res.Detail = true, rerr.Error()
+				if isPush {
 					res.KeptReason = keptReasonRescuePushFailed
 				} else {
 					res.KeptReason = keptReasonRescueFailed
@@ -438,9 +452,22 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 
 	// The busy check again, immediately before the delete and with the fence
 	// still held (plan §9.2.5 step 10): the proofs above took time, and a
-	// person's terminal or a git command could have arrived in it. A check
-	// that cannot run here (the command's context has ended) is a failed
-	// check, never a pass.
+	// person's terminal or a git command could have arrived in it.
+	//
+	// It runs only inside the removal's time. Once the command's context has
+	// ended, the server has stopped waiting for this answer, and the check can
+	// no longer stand for the folder on every build: on Linux and macOS its
+	// process scan runs on that context and fails, but on Windows it scans no
+	// process and reads nothing the context bounds, so it would pass and the
+	// delete would start unseen. So an ended context is a failed check on every
+	// build, answered busy `status_timeout`, the reason a git call of the
+	// proofs gets when the same time runs out; nothing is deleted.
+	worktreeRemoveBeforeCheck("folder_not_in_use_before_delete")
+	if cerr := ctx.Err(); cerr != nil {
+		res.setBusy(worktreeBusyStatusTimeout, 0,
+			fmt.Sprintf("the removal's time ran out before its last check of %s, so nothing was removed: %v", featureDir, cerr))
+		return res, nil
+	}
 	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
 		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
 		return res, nil
@@ -511,16 +538,22 @@ func fenceRefusalDetail(hit, featureDir string) string {
 // sessions and commands against its fence.
 var worktreeRemoveAfterBusyCheck = func() {}
 
-// worktreeRemoveBeforeCheck runs immediately before each git check that
-// follows the state read (the proofs, and a confirmed delete's unpushed read),
-// with the ChecksPassed entry that check adds when it holds. A test seam: a
-// test ends the command's context there, so that check's own git calls run
-// out of time.
+// worktreeRemoveBeforeCheck runs immediately before each check that follows
+// the state read (the proofs, a confirmed delete's unpushed read, and the busy
+// check before the delete), with the ChecksPassed entry that check adds when
+// it holds. A test seam: a test ends the command's context there, so that
+// check runs out of time.
 var worktreeRemoveBeforeCheck = func(check string) {}
 
-// removeWorktreeReadState is the state read of a removal. A test seam: a test
-// makes it time out, or fail otherwise.
-var removeWorktreeReadState = wtReadState
+// removeWorktreeReadState is the state read of a removal: the strict one,
+// because a removal decides from HEAD and the branch (wtReadStateStrict). A
+// test seam: a test makes it time out, or fail otherwise.
+var removeWorktreeReadState = wtReadStateStrict
+
+// removeWorktreeUnpushedCommits is the unpushed read of a removal: the proof,
+// and a confirmed delete's report. A test seam: a test makes it time out while
+// the command's context still runs, or ends that context once it has answered.
+var removeWorktreeUnpushedCommits = wtUnpushedCommits
 
 // pruneEmptyFeatureDir removes `<root>/aixwt/<featureFolder>` when this
 // worktree was the last thing inside it. Best effort, and deliberately narrow:

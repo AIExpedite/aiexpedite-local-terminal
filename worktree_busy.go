@@ -469,15 +469,15 @@ func lastReflogEntryTime(path string) (time.Time, bool) {
 //
 // (the tab and the message are absent when git wrote no message). The time is
 // the decimal seconds after the last `> ` before the tab. The two object ids
-// and the zone are checked too, so a line that is not a reflog entry is no
-// evidence.
+// (gitShaPattern, the one definition of an object id here) and the zone are
+// checked too, so a line that is not a reflog entry is no evidence.
 func parseReflogEntryTime(line string) (time.Time, bool) {
 	header := line
 	if i := strings.IndexByte(line, '\t'); i >= 0 {
 		header = line[:i]
 	}
 	fields := strings.SplitN(header, " ", 3)
-	if len(fields) < 3 || !isReflogObjectID(fields[0]) || !isReflogObjectID(fields[1]) {
+	if len(fields) < 3 || !gitShaPattern.MatchString(fields[0]) || !gitShaPattern.MatchString(fields[1]) {
 		return time.Time{}, false
 	}
 	j := strings.LastIndex(header, "> ")
@@ -493,19 +493,6 @@ func parseReflogEntryTime(line string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return time.Unix(n, 0), true
-}
-
-func isReflogObjectID(s string) bool {
-	if len(s) != 40 && len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 func isReflogZone(s string) bool {

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"os"
@@ -324,17 +326,22 @@ func TestRemoveWorktreeFenceRefusesStartsInsideTheFolderWhileItRuns(t *testing.T
 	}
 	abortSessionSpawn("t111-fence-sess") // the caller's failed-start cleanup is harmless
 
-	// A command starting inside: refused before it runs.
+	// A command starting inside: refused before it runs, and nothing walks
+	// the folder for its artifacts either. The upload scan follows every
+	// command, a failed one included; for a refused one it picks no root at
+	// all, not even the configured directory it would fall back to.
 	probe := filepath.Join(created.Path, "probe-inside")
-	_, ranIn, err := executeTerminalCommand(nil, commandMsg{
+	uploads := &Config{EnableFileUpload: true, WorkingDirectory: fx.Root}
+	insideCmd := commandMsg{
 		ID: "fence-cmd", Command: "git", Args: []string{"init", "-q", "probe-inside"},
 		Cwd: created.Path, TimeoutMs: 60000,
-	})
+	}
+	_, ranIn, err := executeTerminalCommand(nil, insideCmd)
 	if !errors.As(err, &fenced) {
 		t.Fatalf("executeTerminalCommand inside a fenced folder = %v, want the fence refusal", err)
 	}
-	if ranIn != created.Path {
-		t.Fatalf("a refused command reported directory %q, want %q", ranIn, created.Path)
+	if root, scan := commandArtifactScanRoot(uploads, insideCmd, ranIn, err); scan || root != "" {
+		t.Fatalf("the upload scan of a refused command would walk %q (scan %v), want no walk at all", root, scan)
 	}
 	if _, serr := os.Stat(probe); !os.IsNotExist(serr) {
 		t.Fatalf("a refused command ran: %v", serr)
@@ -351,14 +358,21 @@ func TestRemoveWorktreeFenceRefusesStartsInsideTheFolderWhileItRuns(t *testing.T
 	if _, ok := liveWorkDirOf("t111-outside-sess"); ok {
 		t.Fatal("an aborted spawn of a session that never ran kept its registration")
 	}
-	if _, _, err := executeTerminalCommand(nil, commandMsg{
+	outsideCmd := commandMsg{
 		ID: "outside-cmd", Command: "git", Args: []string{"init", "-q", "probe-outside"},
 		Cwd: fx.Base, TimeoutMs: 60000,
-	}); err != nil {
+	}
+	_, outsideRanIn, err := executeTerminalCommand(nil, outsideCmd)
+	if err != nil {
 		t.Fatalf("executeTerminalCommand outside the folder: %v", err)
 	}
 	if _, serr := os.Stat(filepath.Join(fx.Base, "probe-outside")); serr != nil {
 		t.Fatalf("the command outside the folder did not run: %v", serr)
+	}
+	// …and its upload scan walks where it ran, as before.
+	if root, scan := commandArtifactScanRoot(uploads, outsideCmd, outsideRanIn, err); !scan ||
+		root != commandUploadScanRoot(uploads, cwdScopeFor(outsideCmd), outsideRanIn) {
+		t.Fatalf("the upload scan of a command that ran = %q (scan %v), want the root it always had", root, scan)
 	}
 
 	resumed = true
@@ -406,6 +420,44 @@ func TestExecuteTerminalCommandReleasesItsRegistrationOnReturn(t *testing.T) {
 		t.Fatalf("executeTerminalCommand: %v", err)
 	}
 	assertNoNewLiveWorkDirs(t, before)
+}
+
+// The upload scan after an execute command walks the root commandUploadScanRoot
+// picks whatever the outcome, a failed command included (its screenshot is the
+// one most wanted), except for a command the feature-folder fence refused:
+// that one ran nothing, in a folder a removal is deleting, and walks nothing.
+func TestCommandArtifactScanRootSkipsOnlyAFenceRefusal(t *testing.T) {
+	resetTrackedCwds()
+	t.Cleanup(resetTrackedCwds)
+	cfg := &Config{EnableFileUpload: true, WorkingDirectory: "C:/work"}
+	cmd := commandMsg{ID: "scan-root", Command: "npm", Args: []string{"test"},
+		Cwd: "C:/work/aixwt/feature-aabbccddeeff/repo-a1b2c3"}
+	refusal := &featureFolderFencedError{Folder: "C:/work/aixwt/feature-aabbccddeeff", Dir: cmd.Cwd}
+	cases := []struct {
+		name string
+		err  error
+		scan bool
+	}{
+		{"a command that ran", nil, true},
+		{"a command that failed", errors.New("exit status 1"), true},
+		{"a command the fence refused", refusal, false},
+		{"a fence refusal, wrapped", fmt.Errorf("starting it: %w", refusal), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, scan := commandArtifactScanRoot(cfg, cmd, cmd.Cwd, tc.err)
+			if scan != tc.scan {
+				t.Fatalf("scan = %v, want %v", scan, tc.scan)
+			}
+			want := ""
+			if tc.scan {
+				want = commandUploadScanRoot(cfg, cwdScopeFor(cmd), cmd.Cwd)
+			}
+			if root != want {
+				t.Fatalf("root = %q, want %q", root, want)
+			}
+		})
+	}
 }
 
 // A second removal of the same feature folder, while the first one runs,
@@ -761,25 +813,189 @@ func TestRemoveWorktreeAnswersAProofThatTimedOutAsBusy(t *testing.T) {
 
 // A confirmed feature delete skips the unpushed proof; its unpushed read only
 // tells the report whether commits go with the folder. A read that ran out of
-// time reports that they may have, and the delete goes on: it is no proof, so
-// it is not answered busy.
+// its own time reports that they may have, and the delete goes on: it is no
+// proof, so it is not answered busy. The removal's own time is still running
+// here; once that has run out, the check before the delete answers busy
+// instead (TestRemoveWorktreeIsBusyWhenItsTimeRunsOutBeforeTheLastCheck).
 func TestRemoveWorktreeDiscardChangesGoesOnWhenItsUnpushedReadTimesOut(t *testing.T) {
-	// The check before the delete runs on the ended context too, where this
-	// build's process scan could not; that is not what this test is about.
-	stubProcessScan(t, noProcessInside)
 	fx, created := busyFixture(t, "feature/discard-read-timeout")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	endContextBefore(t, "changes_discarded_on_request", cancel)
+	prev := removeWorktreeUnpushedCommits
+	removeWorktreeUnpushedCommits = func(context.Context, string, string, string) (bool, []string, error) {
+		return true, nil, &wtGitError{Args: []string{"rev-list"}, Err: context.DeadlineExceeded, TimedOut: true}
+	}
+	t.Cleanup(func() { removeWorktreeUnpushedCommits = prev })
 	req := fx.removeReq(fx.wtPath("demo"))
 	req.DiscardChanges = true
-	res, err := removeWorktree(ctx, req)
+	res, err := removeWorktree(context.Background(), req)
 	if err != nil {
 		t.Fatalf("removeWorktree: %v", err)
 	}
 	assertRemoved(t, res, created.Path)
 	if !res.ChangesDiscarded || !hasCheck(res, "changes_discarded_on_request") {
 		t.Fatalf("res = %+v, want the delete done, reporting what it could not read as discarded", res)
+	}
+}
+
+// The check before the delete runs only inside the removal's time. Once the
+// command's context has ended the server has stopped waiting, and on Windows
+// the check reads nothing that context bounds, so it would pass and the
+// delete would start unseen. So an ended context is answered busy
+// `status_timeout` on every build, and nothing is deleted. The process scan is
+// stubbed to pass, as Windows' absent scan does, so this means the same on
+// every build.
+func TestRemoveWorktreeIsBusyWhenItsTimeRunsOutBeforeTheLastCheck(t *testing.T) {
+	stubProcessScan(t, noProcessInside)
+	for _, discard := range []bool{false, true} {
+		t.Run("discardChanges="+strconv.FormatBool(discard), func(t *testing.T) {
+			fx, created := busyFixture(t, "feature/time-ran-out")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			endContextBefore(t, "folder_not_in_use_before_delete", cancel)
+			req := fx.removeReq(fx.wtPath("demo"))
+			req.DiscardChanges = discard
+			res, err := removeWorktree(ctx, req)
+			if err != nil {
+				t.Fatalf("removeWorktree: %v", err)
+			}
+			assertRemoveBusy(t, res, worktreeBusyStatusTimeout)
+			lastProof := "nothing_unpushed"
+			if discard {
+				lastProof = "changes_discarded_on_request"
+			}
+			if !hasCheck(res, lastProof) || hasCheck(res, "folder_not_in_use_before_delete") {
+				t.Fatalf("res.ChecksPassed = %v, want every proof passed and the check before the delete not", res.ChecksPassed)
+			}
+			assertWorktreeIntact(t, created.Path)
+		})
+	}
+}
+
+// A local rescue whose git ran out of time is answered busy `status_timeout`,
+// never kept `rescue_failed`: git said nothing, so it is no evidence the
+// commits cannot be saved, and a kept folder waits for a person. Real git: a
+// detached companion holds a commit that is nowhere else, and the removal's
+// time runs out right after the unpushed proof found it, so the rescue's own
+// calls run out of time. Asked again with time left, it is rescued and
+// removed.
+func TestRemoveWorktreeAnswersARescueThatTimedOutAsBusy(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	companion, sha := fx.detachedCompanionWithACommit(t, "feature/rescue-timeout", "only-here.txt")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	prev := removeWorktreeUnpushedCommits
+	removeWorktreeUnpushedCommits = func(c context.Context, path, remote, defaultBranch string) (bool, []string, error) {
+		unpushed, sample, err := prev(c, path, remote, defaultBranch)
+		cancel() // the removal's time runs out right after the proof answered
+		return unpushed, sample, err
+	}
+	t.Cleanup(func() { removeWorktreeUnpushedCommits = prev })
+
+	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("lib")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertRemoveBusy(t, res, worktreeBusyStatusTimeout)
+	if res.RescueOutcome != "" || hasCheck(res, "rescue_branch_created") {
+		t.Fatalf("res = %+v, want no rescue claimed", res)
+	}
+	if !strings.Contains(res.Detail, "rescue branch") || !strings.Contains(res.Detail, "timed out") {
+		t.Fatalf("res.Detail = %q, want it to say the rescue's git timed out", res.Detail)
+	}
+	assertWorktreeIntact(t, companion)
+	if refs := wtMustGit(t, fx.MainRepo, "for-each-ref", "--format=%(refname)", "refs/heads/aix/rescue"); refs != "" {
+		t.Fatalf("a rescue that timed out left %q", refs)
+	}
+
+	removeWorktreeUnpushedCommits = prev
+	again, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("lib")))
+	if err != nil {
+		t.Fatalf("removeWorktree again: %v", err)
+	}
+	if !again.Removed || again.RescueOutcome != rescueOutcomeBranchCreated {
+		t.Fatalf("again = %+v, want rescued (%q) and removed", again, rescueOutcomeBranchCreated)
+	}
+	if held := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/"+again.RescueBranch); held != sha {
+		t.Fatalf("%s is at %s, want the companion's own commit %s", again.RescueBranch, held, sha)
+	}
+}
+
+// timeOutReadStateCall makes the state read's value call whose subcommand is
+// sub (`rev-parse`, `symbolic-ref` or `rev-list`) answer as a call that ran
+// out of time; every other call still runs on git.
+func timeOutReadStateCall(t *testing.T, sub string) {
+	t.Helper()
+	prev := wtReadStateGit
+	wtReadStateGit = func(ctx context.Context, dir string, args ...string) (string, error) {
+		if len(args) > 0 && args[0] == sub {
+			return "", &wtGitError{Args: args, Err: context.DeadlineExceeded, TimedOut: true}
+		}
+		return prev(ctx, dir, args...)
+	}
+	t.Cleanup(func() { wtReadStateGit = prev })
+}
+
+// The state read that ensure, a companion's update, the inventory and the
+// root restore make reports what it could read: a HEAD, branch or count read
+// that ran out of time leaves Head empty, Detached set or no counts, as any
+// other failure of those reads always has. Only a removal's read fails on a
+// HEAD or branch read that ran out of time (wtReadStateStrict), because a
+// removal decides from them; the count is no evidence there either.
+func TestWtReadStateReportsWhatItReadAndOnlyTheRemovalsReadFailsOnATimeout(t *testing.T) {
+	_, created := busyFixture(t, "feature/state-timeouts")
+	ctx := context.Background()
+	full, err := wtReadState(ctx, created.Path)
+	if err != nil || full.Head == "" || full.Branch == "" || full.Detached || !full.HasUpstream {
+		t.Fatalf("fixture: state = %+v, %v; want a head, a branch and an upstream", full, err)
+	}
+	cases := []struct {
+		name        string
+		sub         string
+		strictFails bool
+		reported    func(wtWorktreeState) bool
+	}{
+		{"HEAD", "rev-parse", true, func(st wtWorktreeState) bool {
+			return st.Head == "" && st.Branch == full.Branch
+		}},
+		{"the branch", "symbolic-ref", true, func(st wtWorktreeState) bool {
+			return st.Branch == "" && st.Detached && st.Head == full.Head
+		}},
+		{"the ahead/behind count", "rev-list", false, func(st wtWorktreeState) bool {
+			return !st.HasUpstream && st.Ahead == 0 && st.Behind == 0 && st.Branch == full.Branch && st.Head == full.Head
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			timeOutReadStateCall(t, tc.sub)
+			st, err := wtReadState(ctx, created.Path)
+			if err != nil || !tc.reported(st) {
+				t.Fatalf("wtReadState with %s timed out = %+v, %v; want what it could read, and no error", tc.sub, st, err)
+			}
+			strict, serr := wtReadStateStrict(ctx, created.Path)
+			if tc.strictFails && !wtGitTimedOut(serr) {
+				t.Fatalf("wtReadStateStrict with %s timed out = %+v, %v; want the timeout", tc.sub, strict, serr)
+			}
+			if !tc.strictFails && (serr != nil || !tc.reported(strict)) {
+				t.Fatalf("wtReadStateStrict with %s timed out = %+v, %v; want no counts, and no error", tc.sub, strict, serr)
+			}
+		})
+	}
+}
+
+// An ensure is not failed for a count it could not take: the worktree it has
+// just created and registered is reported with no counts, as when its branch
+// has no upstream.
+func TestEnsureWorktreeReportsNoCountsWhenItsCountTimesOut(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	timeOutReadStateCall(t, "rev-list")
+	res, err := ensureWorktree(context.Background(), fx.ensureReq("feature/count-timeout"))
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if !res.Created || !res.Registered || res.Branch != "feature/count-timeout" || res.Head == "" {
+		t.Fatalf("res = %+v, want the worktree created and reported", res)
+	}
+	if res.HasUpstream || res.Ahead != 0 || res.Behind != 0 {
+		t.Fatalf("res = %+v, want no counts", res)
 	}
 }
 
@@ -908,6 +1124,106 @@ func TestWtUnpushedCommitsReportsATimeout(t *testing.T) {
 	}
 	if _, err := wtReadState(ctx, created.Path); !wtGitTimedOut(err) {
 		t.Fatalf("wtReadState on an ended context = %v, want a timeout", err)
+	}
+}
+
+// ─── the removal's reads are reads ─────────────────────────────────────────
+
+// gitIndexOf is the index file of the repository whose files are in dir.
+func gitIndexOf(t *testing.T, dir string) string {
+	t.Helper()
+	return filepath.Join(wtMustGit(t, dir, "rev-parse", "--absolute-git-dir"), "index")
+}
+
+// No git read a removal makes starts git's file-system monitor in the folder it
+// is judging, runs a configured monitor program there, or rewrites an index
+// there: every read of an index runs with core.fsmonitor off and no optional
+// locks (wtReadOnlyGitConfig, wtReadOnlyGitEnv), the worktree's status, its
+// unmerged entries and each submodule's status alike. Real git, with the
+// owner's global core.fsmonitor naming a program that records each run (HOME
+// is sandboxed for the whole test binary), and stale stat data in the
+// worktree's and the submodule's indexes, which a `git status` taking optional
+// locks writes back. Every proof runs, the submodule's included, and the check
+// before the delete then holds the removal, so both indexes are still there.
+func TestRemoveWorktreeReadsStartNoFSMonitorAndRewriteNoIndex(t *testing.T) {
+	resetTrackedCwds()
+	t.Cleanup(resetTrackedCwds)
+	stubProcessScan(t, noProcessInside)
+	sw := newSubmoduleWorktree(t, "feature/read-only-proofs")
+	ctx := context.Background()
+
+	// Stale stat data: each index records a time its file no longer has.
+	twoHoursAgo := time.Now().Add(-2 * time.Hour)
+	for _, f := range []string{filepath.Join(sw.path, "README.md"), filepath.Join(sw.sub, "sub.txt")} {
+		if err := os.Chtimes(f, twoHoursAgo, twoHoursAgo); err != nil {
+			t.Fatalf("chtimes %s: %v", f, err)
+		}
+	}
+	indexes := map[string][]byte{}
+	for _, dir := range []string{sw.path, sw.sub} {
+		idx := gitIndexOf(t, dir)
+		raw, err := os.ReadFile(idx)
+		if err != nil {
+			t.Fatalf("read %s: %v", idx, err)
+		}
+		indexes[idx] = raw
+	}
+
+	// A repository of its own, to show git runs the program at all: otherwise
+	// nothing below would prove anything.
+	control := filepath.Join(sw.fx.Base, "control")
+	wtMustGit(t, sw.fx.Base, "init", "-q", control)
+	wtConfigRepo(t, control)
+	wtWrite(t, filepath.Join(control, "control.txt"), "control\n")
+	wtMustGit(t, control, "add", "-A")
+	wtMustGit(t, control, "commit", "-q", "-m", "control")
+
+	// The monitor program: it records that it ran, and where.
+	monitorDir := filepath.Join(sw.fx.Base, "monitor")
+	program := filepath.Join(monitorDir, "fsmonitor.sh")
+	ranLog := filepath.Join(monitorDir, "ran.log")
+	wtWrite(t, program, "#!/bin/sh\necho \"$PWD\" >> \"$(dirname \"$0\")/ran.log\"\nexit 1\n")
+	if err := os.Chmod(program, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wtMustGit(t, sw.fx.Base, "config", "--global", "core.fsmonitor", filepath.ToSlash(program))
+	t.Cleanup(func() {
+		_, _ = wtGit(context.Background(), sw.fx.Base, "config", "--global", "--unset", "core.fsmonitor")
+	})
+	wtMustGit(t, control, "status", "--porcelain")
+	if _, err := os.Stat(ranLog); err != nil {
+		t.Skipf("this git does not run a core.fsmonitor program (%v), so there is nothing to prove here", err)
+	}
+	if err := os.Remove(ranLog); err != nil {
+		t.Fatal(err)
+	}
+
+	// Held by the check before the delete, after every proof.
+	prevHook := worktreeRemoveAfterBusyCheck
+	worktreeRemoveAfterBusyCheck = func() { setTrackedCwd(cwdScope{executionID: "exec-read-only"}, sw.path) }
+	t.Cleanup(func() { worktreeRemoveAfterBusyCheck = prevHook })
+
+	res, err := removeWorktree(ctx, sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertRemoveBusy(t, res, worktreeBusyRecentCwd)
+	for _, check := range []string{"no_unmerged_paths", "submodules_pushed_and_clean", "nothing_unpushed"} {
+		if !hasCheck(res, check) {
+			t.Fatalf("res.ChecksPassed = %v, want %s: every proof must have run", res.ChecksPassed, check)
+		}
+	}
+	if ran, err := os.ReadFile(ranLog); err == nil {
+		t.Fatalf("a read of the removal ran the configured fsmonitor program, in:\n%s", ran)
+	}
+	for idx, before := range indexes {
+		after, err := os.ReadFile(idx)
+		if err != nil {
+			t.Fatalf("read %s: %v", idx, err)
+		}
+		if !bytes.Equal(after, before) {
+			t.Fatalf("a read of the removal rewrote the index %s", idx)
+		}
 	}
 }
 
@@ -1179,6 +1495,8 @@ func TestLastReflogEntryTime(t *testing.T) {
 		{"a message holding '> '", reflogLine(newer, "commit: quote > 1700000000 +0000") + "\n", newer},
 		{"a last line that does not parse", reflogLine(newer, "commit: x") + "\nnot a reflog line > 99 +0000\n", 0},
 		{"an object id that is not one", "xyz " + reflogOID1 + " N <e> 1796114429 +0000\tcommit\n", 0},
+		{"a SHA-256 repository's object ids", strings.Repeat("0", 64) + " " + strings.Repeat("ab", 32) + " N <e> 1796114429 +0000\tcommit\n", newer},
+		{"an object id in capitals is not one", strings.ToUpper(reflogOID1) + " " + reflogOID1 + " N <e> 1796114429 +0000\tcommit\n", 0},
 		{"a zone that is not one", reflogOID0 + " " + reflogOID1 + " N <e> 1796114429 0500\tcommit\n", 0},
 		{"seconds that are not decimal", reflogOID0 + " " + reflogOID1 + " N <e> 17961e4429 +0000\tcommit\n", 0},
 		{"no complete line", reflogLine(newer, "commit: x"), 0},

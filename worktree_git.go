@@ -181,7 +181,10 @@ var wtReadOnlyGitEnv = []string{"GIT_OPTIONAL_LOCKS=0"}
 // freshly created worktree must never start the daemon. wtReadState,
 // wtUnpushedCommits and wtAdminDir's `git worktree list` carry it, for every
 // caller: a removal, ensure (which reads the state right after `git worktree
-// add`), the inventory and the root restore.
+// add`), the inventory and the root restore. So do the removal's two other
+// reads of an index, the only other git calls a removal makes that query a
+// monitor at all (measured on git 2.49): the unmerged entries' `ls-files`
+// (wtUnmergedPaths) and each submodule's `status` (wtSubmoduleWork).
 var wtReadOnlyGitConfig = []string{"-c", "core.fsmonitor=false"}
 
 // wtGitRead runs a read-only git call (wtReadOnlyGitEnv, wtReadOnlyGitConfig)
@@ -446,7 +449,9 @@ const wtMaxDirtySample = 10
 // and says so (plan §9.2.4).
 const wtMaxParsedDirtyPaths = 200
 
-// wtReadState reads a worktree's branch, head, dirtiness and ahead/behind.
+// wtReadState reads a worktree's branch, head, dirtiness and ahead/behind, for
+// ensure (right after `git worktree add`, and on reuse), a companion's update,
+// the inventory and the root restore.
 //
 // "Dirty" includes UNTRACKED files: §4.8 condition 1 is "no uncommitted or
 // untracked changes", and an untracked file is precisely the content git cannot
@@ -457,21 +462,49 @@ const wtMaxParsedDirtyPaths = 200
 // worktree (ensure calls this right after `git worktree add`). The status is
 // read UNTRIMMED (wtGitReadRaw), because it is porcelain.
 //
-// A call that ran out of time fails the read (wtGitTimedOut), even where an
-// ordinary failure is an answer: a stopped `rev-parse HEAD` is not an unborn
-// branch, and a stopped `symbolic-ref` is not a detached HEAD.
+// It fails only when the status cannot be read. A HEAD that cannot be read
+// leaves Head empty, a branch that cannot be read sets Detached, and a count
+// that cannot be read leaves no counts (HasUpstream false, as for a branch
+// with no upstream), a call that ran out of time included: these callers
+// report what they could read, and a worktree ensure has just created is not
+// failed for a count it could not take. A removal reads more strictly
+// (wtReadStateStrict).
 func wtReadState(ctx context.Context, path string) (wtWorktreeState, error) {
+	return readWorktreeState(ctx, path, false)
+}
+
+// wtReadStateStrict is wtReadState for a removal, which DECIDES from HEAD and
+// the branch: it compares them with the request (head_mismatch,
+// branch_mismatch) and saves HEAD under the branch's name or a rescue
+// branch's. So a HEAD or branch read that ran out of time fails it
+// (wtGitTimedOut), as a status that cannot be read always does, and the
+// removal answers busy `status_timeout` rather than keep the folder on an
+// answer git never gave: a stopped `rev-parse HEAD` is not an unborn branch,
+// and a stopped `symbolic-ref` is not a detached HEAD. Any other failure reads
+// as wtReadState reads it. The count stays tolerant: no removal decision reads
+// it.
+func wtReadStateStrict(ctx context.Context, path string) (wtWorktreeState, error) {
+	return readWorktreeState(ctx, path, true)
+}
+
+// wtReadStateGit runs the state read's value reads (HEAD, the branch, the
+// count): wtGitRead. A test seam: a test makes one of those calls run out of
+// time while the others answer.
+var wtReadStateGit wtGitRunner = wtGitRead
+
+// readWorktreeState is wtReadState, and with failOnTimeout wtReadStateStrict.
+func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wtWorktreeState, error) {
 	var st wtWorktreeState
-	head, err := wtGitRead(ctx, path, "rev-parse", "--verify", "-q", "HEAD")
+	head, err := wtReadStateGit(ctx, path, "rev-parse", "--verify", "-q", "HEAD")
 	if err == nil {
 		st.Head = head
-	} else if wtGitTimedOut(err) {
+	} else if failOnTimeout && wtGitTimedOut(err) {
 		return st, err
 	}
-	branch, berr := wtGitRead(ctx, path, "symbolic-ref", "--short", "-q", "HEAD")
+	branch, berr := wtReadStateGit(ctx, path, "symbolic-ref", "--short", "-q", "HEAD")
 	if berr == nil && branch != "" {
 		st.Branch = branch
-	} else if wtGitTimedOut(berr) {
+	} else if failOnTimeout && wtGitTimedOut(berr) {
 		return st, berr
 	} else {
 		st.Detached = true
@@ -495,16 +528,13 @@ func wtReadState(ctx context.Context, path string) (wtWorktreeState, error) {
 		}
 	}
 	if st.Branch != "" {
-		counts, cerr := wtGitRead(ctx, path, "rev-list", "--left-right", "--count", "@{u}...HEAD")
-		if cerr == nil {
+		if counts, cerr := wtReadStateGit(ctx, path, "rev-list", "--left-right", "--count", "@{u}...HEAD"); cerr == nil {
 			fields := strings.Fields(counts)
 			if len(fields) == 2 {
 				st.HasUpstream = true
 				st.Behind, _ = strconv.Atoi(fields[0])
 				st.Ahead, _ = strconv.Atoi(fields[1])
 			}
-		} else if wtGitTimedOut(cerr) {
-			return st, cerr
 		}
 	}
 	return st, nil
