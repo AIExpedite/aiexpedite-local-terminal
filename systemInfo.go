@@ -224,6 +224,13 @@ type capabilitiesInfo struct {
 	// read as "field absent", which means the same thing here but for a
 	// different reason, and a reader should not have to know which.
 	WorktreeBuiltIns bool `json:"worktreeBuiltIns"`
+	// Worktree (`capabilities.worktree`, shared-constants
+	// DEVICE_WORKTREE_CAPABILITY_BLOCK): the worktree FEATURE flags, one per
+	// behaviour beyond the built-ins (worktree_capabilities.go), read on the
+	// server only through `deviceWorktreeFeature`. omitempty only on the
+	// pointer: every build reports the block, and no flag inside it is ever
+	// omitted. WorktreeBuiltIns above is not one of them and stays here.
+	Worktree *worktreeCapabilities `json:"worktree,omitempty"`
 	// SignedExecutionID (shared-constants DEVICE_COMMAND_CAPABILITIES.
 	// SIGNED_EXECUTION_ID): this build includes `executionId` in the signature
 	// canonical (signaturePayload in pubsub.go), so the field is covered by the
@@ -449,6 +456,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		ReadOnlySessions:         true,
 		CliSessionDiscovery:      newCliSessionDiscoveryCapability(),
 		WorktreeBuiltIns:         true,
+		Worktree:                 &worktreeCapabilities{SubmoduleProof: true},
 		SignedExecutionID:        true,
 		SignedCommandExpiry:      true,
 		WhatsApp:                 currentWhatsAppCapability(),
