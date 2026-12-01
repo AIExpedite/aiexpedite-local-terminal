@@ -843,3 +843,33 @@ func TestClaudeNativeReadStream_ConsumesOnlyDeviceSettingsResponses(t *testing.T
 		}
 	}
 }
+
+// The feature-folder fence (worktree_busy.go): the Claude session registers its
+// directory before the CLI starts and releases it when it ends; a start inside
+// a folder Computer Maintenance is removing is refused with nothing started.
+func TestClaudeNativeSessionHoldsItsWorkDirInTheFence(t *testing.T) {
+	skipIfUnsupportedOS(t)
+	tmpDir := installMockClaude(t, "claude-native-echo")
+	before := liveWorkDirKeys()
+
+	m := NewClaudeNativeManager(nil)
+	id := fmt.Sprintf("claude-fence-%d", time.Now().UnixNano())
+	if err := m.Start(id, tmpDir, nil, "", "ws", "uid", func(resultMsg) {}, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	assertLiveWorkDir(t, id, tmpDir)
+	if err := m.End(id); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	waitLiveWorkDirReleased(t, id)
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	refused := id + "-fenced"
+	assertFenceRefusal(t, m.Start(refused, fenced, nil, "", "ws", "uid", func(resultMsg) {}, nil))
+	if m.Get(refused) != nil {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+}

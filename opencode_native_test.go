@@ -1643,3 +1643,33 @@ func TestProbeOpenCodeVersionUncached_RoutesThroughTheSharedProbe(t *testing.T) 
 		t.Fatalf("openCodeProbeVersion = %q, want the cached raw line", raw)
 	}
 }
+
+// The feature-folder fence (worktree_busy.go): the logical session's
+// directory is registered when it opens, before it exists, and released when
+// it ends; an open inside a folder Computer Maintenance is removing is refused
+// and opens nothing.
+func TestOpenCodeNativeSessionHoldsItsWorkDirInTheFence(t *testing.T) {
+	installOpenCodeStub(t)
+	before := liveWorkDirKeys()
+	m := NewOpenCodeNativeManager()
+	cwd := t.TempDir()
+	id := fmt.Sprintf("oc-fence-%d", time.Now().UnixNano())
+	if err := m.Start(id, cwd, "ws", "uid", "", nil, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	assertLiveWorkDir(t, id, cwd)
+	if err := m.End(id); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	waitLiveWorkDirReleased(t, id)
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	refused := id + "-fenced"
+	assertFenceRefusal(t, m.Start(refused, fenced, "ws", "uid", "", nil, nil))
+	if m.HasSession(refused) {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+}

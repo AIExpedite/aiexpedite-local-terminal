@@ -300,3 +300,32 @@ func TestACPStartRefusalsKeepTheSettlePrefixAndTheirCode(t *testing.T) {
 		t.Errorf("no manager: %+v", got[2])
 	}
 }
+
+// The feature-folder fence (worktree_busy.go): the ACP driver's session
+// registers the directory its process runs in before it starts and releases
+// it when it ends; a start inside a folder Computer Maintenance is removing is
+// refused with nothing started.
+func TestACPSessionHoldsItsWorkDirInTheFence(t *testing.T) {
+	before := liveWorkDirKeys()
+	m, id, log := startMockACPDriver(t, openCodeACPProfile, "2.2.7")
+	sess := m.Get(id)
+	if sess == nil || sess.Process == nil {
+		t.Fatal("the started session is missing")
+	}
+	assertLiveWorkDir(t, id, sess.Process.Dir)
+	if err := m.End(id); err != nil {
+		t.Fatal(err)
+	}
+	waitForFrame(t, log, "opencode_acp_ended", "opencode acp ended")
+	waitLiveWorkDirReleased(t, id)
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	refused := id + "-fenced"
+	assertFenceRefusal(t, m.Start(refused, fenced, nil, "ws", "uid", ACPStartOptions{}, log.publish))
+	if m.Get(refused) != nil {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+}

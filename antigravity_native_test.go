@@ -1625,3 +1625,48 @@ func TestAntigravityNativeRunOneShot_ReleasesQuotaCaptureOnTimeout(t *testing.T)
 		t.Errorf("finishes=%d, want exactly one per turn", got)
 	}
 }
+
+// pinAntigravityCapabilityOK makes Start's agy capability probe answer from a
+// fresh positive cache entry, so a logical session can open with no agy here.
+func pinAntigravityCapabilityOK(t *testing.T) {
+	t.Helper()
+	antigravityCapabilityMu.Lock()
+	prevOK, prevErr, prevChecked := antigravityCapabilityOK, antigravityCapabilityErr, antigravityCapabilityChecked
+	antigravityCapabilityOK, antigravityCapabilityErr, antigravityCapabilityChecked = true, nil, time.Now()
+	antigravityCapabilityMu.Unlock()
+	t.Cleanup(func() {
+		antigravityCapabilityMu.Lock()
+		antigravityCapabilityOK, antigravityCapabilityErr, antigravityCapabilityChecked = prevOK, prevErr, prevChecked
+		antigravityCapabilityMu.Unlock()
+	})
+}
+
+// The feature-folder fence (worktree_busy.go): a logical session runs one
+// process per turn, so its directory is registered when it opens, before it
+// exists, held between turns, and released when it ends; an open inside a
+// folder Computer Maintenance is removing is refused and opens nothing.
+func TestAntigravityNativeSessionHoldsItsWorkDirInTheFence(t *testing.T) {
+	pinAntigravityCapabilityOK(t)
+	before := liveWorkDirKeys()
+	m := NewAntigravityNativeManager(nil)
+	cwd := t.TempDir()
+	id := fmt.Sprintf("agy-fence-%d", time.Now().UnixNano())
+	if err := m.Start(id, cwd, "ws", "uid", "", func(resultMsg) {}, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	assertLiveWorkDir(t, id, cwd)
+	if err := m.End(id); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	waitLiveWorkDirReleased(t, id)
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	refused := id + "-fenced"
+	assertFenceRefusal(t, m.Start(refused, fenced, "ws", "uid", "", func(resultMsg) {}, nil))
+	if m.Get(refused) != nil {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+}

@@ -1996,3 +1996,49 @@ func TestCodexUsageClassifiers_RecognisePreAndPostUpdateShapes(t *testing.T) {
 		}
 	}
 }
+
+// The feature-folder fence (worktree_busy.go): the app-server session
+// registers its directory before the CLI starts and releases it when it ends;
+// a start inside a folder Computer Maintenance is removing is refused with
+// nothing started.
+func TestCodexAppServerSessionHoldsItsWorkDirInTheFence(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("integration test only runs on win/linux/darwin")
+	}
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	tmpDir := t.TempDir()
+	mockName := "codex"
+	if runtime.GOOS == "windows" {
+		mockName += ".exe"
+	}
+	if err := copyTestBinary(testExe, filepath.Join(tmpDir, mockName)); err != nil {
+		t.Fatalf("copy mock binary: %v", err)
+	}
+	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(mockCLIEnvVar, "codex-appserver-echo")
+	before := liveWorkDirKeys()
+
+	m := NewCodexAppServerManager(nil)
+	id := fmt.Sprintf("appsrv-fence-%d", time.Now().UnixNano())
+	if err := m.Start(id, tmpDir, nil, "ws", "uid", func(resultMsg) {}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	assertLiveWorkDir(t, id, tmpDir)
+	if err := m.End(id); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	waitLiveWorkDirReleased(t, id)
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	refused := id + "-fenced"
+	assertFenceRefusal(t, m.Start(refused, fenced, nil, "ws", "uid", func(resultMsg) {}))
+	if m.Get(refused) != nil {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+}

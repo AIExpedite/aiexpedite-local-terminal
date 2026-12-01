@@ -884,3 +884,45 @@ func TestOneShotNative_FencedSessionIsEndedOnDevice(t *testing.T) {
 		t.Fatal("a fenced Muse session must be ended on the device")
 	}
 }
+
+// The feature-folder fence (worktree_busy.go) for the one-shot core: the
+// session's directory is registered when it opens and held between turns. A
+// turn whose process never starts leaves it registered, because the session
+// is still open (abortSessionSpawn releases only a session that is not
+// running otherwise); ending the session releases it. An open inside a folder
+// Computer Maintenance is removing is refused and opens nothing.
+func TestOneShotNative_SessionHoldsItsWorkDirInTheFence(t *testing.T) {
+	dir := t.TempDir()
+	prev := globalSpawnLedger
+	globalSpawnLedger = newTestLedger(t, dir, "boot-fence")
+	t.Cleanup(func() { globalSpawnLedger = prev })
+	before := liveWorkDirKeys()
+
+	m := installMuseCodeStub(t)
+	cwd := startMuse(t, m, "t111-s-fence", "")
+	assertLiveWorkDir(t, "t111-s-fence", cwd)
+
+	// A turn whose child cannot start.
+	missing := filepath.Join(t.TempDir(), "not-installed")
+	spec := *m.spec // the spec is a package-level singleton shared by every manager
+	spec.ResolveExecutable = func() string { return missing }
+	m.spec = &spec
+	if err := m.Send("t111-s-fence", "say hello", (&frameSink{}).publish, time.Minute); err == nil {
+		t.Fatal("a turn whose child cannot start must be an error")
+	}
+	assertLiveWorkDir(t, "t111-s-fence", cwd)
+
+	if err := m.End("t111-s-fence"); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	waitLiveWorkDirReleased(t, "t111-s-fence")
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	assertFenceRefusal(t, m.Start("t111-s-fenced-open", fenced, "ws", "uid", "", nil, nil))
+	if m.HasSession("t111-s-fenced-open") {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+}

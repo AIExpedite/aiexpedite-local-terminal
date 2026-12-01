@@ -117,3 +117,44 @@ func TestStartSession_PTY_AbortsOnQuietAfterPrompt(t *testing.T) {
 		t.Errorf("expected a captured abort message in the streamed frames, got %q", out)
 	}
 }
+
+// The feature-folder fence (worktree_busy.go): the PTY path passes no cmd to
+// beginSessionSpawn, so it passes its own directory; the session holds it
+// while it runs and releases it when it ends, and a start inside a folder
+// Computer Maintenance is removing is refused with nothing started.
+func TestStartSession_PTY_HoldsItsWorkDirInTheFence(t *testing.T) {
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	tmpDir := t.TempDir()
+	if err := copyTestBinary(testExe, filepath.Join(tmpDir, "agy")); err != nil {
+		t.Fatalf("copy test binary: %v", err)
+	}
+	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// A prompt, then quiet: it runs until it is ended (the quiet-after-prompt
+	// abort is 15 minutes away).
+	t.Setenv(mockCLIEnvVar, "agy-prompt-hang")
+	before := liveWorkDirKeys()
+
+	sm := NewSessionManager(nil)
+	id := fmt.Sprintf("pty-fence-%d", time.Now().UnixNano())
+	if err := sm.StartSession(id, "agy", nil, tmpDir, "ws", "uid", 30000, true, func(resultMsg) {}); err != nil {
+		t.Fatalf("StartSession(tty=true): %v", err)
+	}
+	assertLiveWorkDir(t, id, tmpDir)
+	if err := sm.EndSession(id); err != nil {
+		t.Fatalf("EndSession: %v", err)
+	}
+	waitLiveWorkDirReleased(t, id)
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	refused := id + "-fenced"
+	assertFenceRefusal(t, sm.StartSession(refused, "agy", nil, fenced, "ws", "uid", 30000, true, func(resultMsg) {}))
+	if sm.GetSession(refused) != nil {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+}
