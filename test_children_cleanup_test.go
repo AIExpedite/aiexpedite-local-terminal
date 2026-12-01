@@ -43,10 +43,10 @@ func TestChildrenCleanup_HangSessionSweptOnCleanup(t *testing.T) {
 	var subPID int
 	t.Run("hang_session", func(t *testing.T) {
 		subOwner = t.Name()
-		// Start a hang-mode session through captureSessionWithConfig; it will
-		// not emit session_ended within 15s, so t.Cleanup must shut it down
-		// and sweep any surviving mock child.
-		_, _, _, err := captureSessionWithConfig(t, "grok-acp-hang", "grok", []string{"--help"}, "", nil)
+		// Start a hang-mode session through captureSessionWithConfigTimeout; it
+		// will not emit session_ended within 500ms, so t.Cleanup must shut it
+		// down and sweep any surviving mock child.
+		_, _, _, err := captureSessionWithConfigTimeout(t, "grok-acp-hang", "grok", []string{"--help"}, "", nil, 500*time.Millisecond)
 		if err != nil {
 			t.Fatalf("captureSessionWithConfig: %v", err)
 		}
@@ -314,6 +314,7 @@ func TestChildrenCleanup_StartTestChildWithoutAIXEnv(t *testing.T) {
 }
 
 func TestChildrenCleanup_UnownedMockSkippedByPerTestSweepEndedByGlobalSweep(t *testing.T) {
+	t.Setenv(testChildDirEnv, t.TempDir())
 	testExe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)

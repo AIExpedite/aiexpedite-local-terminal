@@ -1066,22 +1066,13 @@ func readReadOnlyRecords(t *testing.T, path string) []readOnlyRecord {
 // Windows) in dir, answering in the recording mode.
 func installReadOnlyMock(t *testing.T, dir, name string) string {
 	t.Helper()
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, name)
-	if err := copyTestBinary(testExe, path); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
-	ownTestChildren(t)
-	return path
+	return installDistinctMockCLI(t, dir, name)
 }
 
 func sameReadOnlyFile(a, b string) bool {

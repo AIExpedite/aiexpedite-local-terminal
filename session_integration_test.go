@@ -1281,6 +1281,11 @@ func captureSessionTimed(t *testing.T, mockMode string, sessionCmd string, args 
 
 func captureSessionWithConfig(t *testing.T, mockMode string, sessionCmd string, args []string, sendInitialStdinPrompt string, cfg *Config) (sessionID string, messages []resultMsg, sessionElapsed time.Duration, finalErr error) {
 	t.Helper()
+	return captureSessionWithConfigTimeout(t, mockMode, sessionCmd, args, sendInitialStdinPrompt, cfg, 15*time.Second)
+}
+
+func captureSessionWithConfigTimeout(t *testing.T, mockMode string, sessionCmd string, args []string, sendInitialStdinPrompt string, cfg *Config, waitTimeout time.Duration) (sessionID string, messages []resultMsg, sessionElapsed time.Duration, finalErr error) {
+	t.Helper()
 
 	tmpDir := t.TempDir()
 	mockName := sessionCmd
@@ -1343,7 +1348,7 @@ func captureSessionWithConfig(t *testing.T, mockMode string, sessionCmd string, 
 	}
 
 	// Wait for session_ended or timeout.
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(waitTimeout)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		ended := false
@@ -1381,10 +1386,8 @@ func copyAndWarmTestBinary(t *testing.T, src, dst string) {
 	if err := copyTestBinary(src, dst); err != nil {
 		t.Fatalf("copy test binary: %v", err)
 	}
-	warm := exec.Command(dst)
-	warm.Env = setEnvVar(os.Environ(), mockCLIEnvVar, mockCLIWarmupMode)
-	if out, err := warm.CombinedOutput(); err != nil {
-		t.Fatalf("warm up copied test binary: %v (output=%q)", err, out)
+	if err := warmTestBinary(dst); err != nil {
+		t.Fatalf("warm up copied test binary: %v", err)
 	}
 	ownTestChildren(t)
 }

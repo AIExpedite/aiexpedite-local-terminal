@@ -64,27 +64,50 @@ func cachedMockBinaryPath(name string) (string, error) {
 // (hard-linked from the per-suite cache when possible, falling back to a
 // direct copy + warm-up), tags spawned children with t.Name(), and returns the
 // installed path.
+//
+// Installed mocks may be hard-linked to the shared per-suite cache and must
+// not be modified in place. Calls ownTestChildren (which uses t.Setenv), so
+// callers cannot use t.Parallel().
 func installMockCLI(t *testing.T, dir, name string) string {
+	t.Helper()
+	return installMockCLIWithOptions(t, dir, name, true)
+}
+
+// installDistinctMockCLI installs a warmed mock CLI binary as a distinct file
+// (never hard-linked to the shared cache), for tests that compare file
+// identities with os.SameFile. Cannot be used with t.Parallel().
+func installDistinctMockCLI(t *testing.T, dir, name string) string {
+	t.Helper()
+	return installMockCLIWithOptions(t, dir, name, false)
+}
+
+func installMockCLIWithOptions(t *testing.T, dir, name string, allowLink bool) string {
 	t.Helper()
 
 	dst := filepath.Join(dir, name)
-	cached, err := cachedMockBinaryPath(name)
-	if err == nil {
-		if linkErr := mockBinLinkFn(cached, dst); linkErr == nil {
-			ownTestChildren(t)
-			return dst
+	// Remove any pre-existing dst before linking or copying so O_TRUNC in
+	// directCopy can never overwrite a hard-linked shared cache file in place.
+	_ = os.Remove(dst)
+
+	if allowLink {
+		cached, err := cachedMockBinaryPath(name)
+		if err == nil {
+			if linkErr := mockBinLinkFn(cached, dst); linkErr == nil {
+				ownTestChildren(t)
+				return dst
+			}
 		}
 	}
 
 	testExe, exeErr := os.Executable()
 	if exeErr != nil {
-		t.Fatalf("installMockCLI: locate test executable failed")
+		t.Fatalf("installMockCLI: locate test executable failed: %s", redactWatchdogField(exeErr.Error(), false))
 	}
 	if copyErr := copyTestBinary(testExe, dst); copyErr != nil {
-		t.Fatalf("installMockCLI: copy mock binary failed")
+		t.Fatalf("installMockCLI: copy mock binary failed: %s", redactWatchdogField(copyErr.Error(), false))
 	}
 	if warmErr := mockBinWarmupFn(dst); warmErr != nil {
-		t.Fatalf("installMockCLI: warm up mock binary failed")
+		t.Fatalf("installMockCLI: warm up mock binary failed: %s", redactWatchdogField(warmErr.Error(), false))
 	}
 	ownTestChildren(t)
 	return dst

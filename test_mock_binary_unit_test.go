@@ -100,3 +100,48 @@ func TestMockBinary_CopyTestBinaryProducesIdenticalExecutable(t *testing.T) {
 		t.Fatalf("copied executable failed to run: %v (output=%q)", err, out)
 	}
 }
+
+func TestMockBinary_InstallOverExistingDstDoesNotCorruptCache(t *testing.T) {
+	name := "mock-existing-dst"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+
+	dir := t.TempDir()
+	dst := installMockCLI(t, dir, name)
+
+	cached, err := cachedMockBinaryPath(name)
+	if err != nil {
+		t.Fatalf("cachedMockBinaryPath: %v", err)
+	}
+	wantBytes, err := os.ReadFile(cached)
+	if err != nil {
+		t.Fatalf("read cached binary: %v", err)
+	}
+
+	// Force os.Link to fail on the second install over the same dst; directCopy
+	// must not truncate the hard-linked shared cache file in place.
+	origLink := mockBinLinkFn
+	mockBinLinkFn = func(oldname, newname string) error {
+		return errors.New("forced link failure")
+	}
+	t.Cleanup(func() { mockBinLinkFn = origLink })
+
+	dst2 := installMockCLI(t, dir, name)
+	if dst2 != dst {
+		t.Fatalf("dst mismatch: got %q, want %q", dst2, dst)
+	}
+	gotBytes, err := os.ReadFile(cached)
+	if err != nil {
+		t.Fatalf("read cached binary after reinstall: %v", err)
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatal("shared cached binary was modified when reinstalling over existing dst")
+	}
+
+	cmd := exec.Command(dst2)
+	cmd.Env = setEnvVar(os.Environ(), mockCLIEnvVar, mockCLIWarmupMode)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("reinstalled mock failed to run: %v (output=%q)", err, out)
+	}
+}

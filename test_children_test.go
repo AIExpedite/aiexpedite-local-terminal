@@ -125,7 +125,7 @@ func recordMockChild(mode string) {
 }
 
 // ownTestChildren tags children spawned during t with t.Name() and registers a
-// per-test cleanup sweep.
+// per-test cleanup sweep. Uses t.Setenv, so callers cannot use t.Parallel().
 func ownTestChildren(t *testing.T) {
 	t.Helper()
 	owner := t.Name()
@@ -237,15 +237,16 @@ func sweepTestChildren(owner string) (ended int) {
 	}
 	records, _ := readTestChildLedger()
 	for _, rec := range records {
+		filePath := filepath.Join(dir, fmt.Sprintf("%d.json", rec.PID))
+		res := probeRecordedProcess(rec.ledgerProcess())
+		if res == processGone {
+			_ = os.Remove(filePath)
+			continue
+		}
 		if owner != "" && rec.Owner != owner {
 			continue
 		}
-		filePath := filepath.Join(dir, fmt.Sprintf("%d.json", rec.PID))
-		res := probeRecordedProcess(rec.ledgerProcess())
-		switch res {
-		case processGone:
-			_ = os.Remove(filePath)
-		case processOurs:
+		if res == processOurs {
 			_ = endRecordedProcess(rec.ledgerProcess(), 5*time.Second)
 			ended++
 			_ = os.Remove(filePath)

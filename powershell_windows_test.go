@@ -755,7 +755,9 @@ func TestRunLocalCommandWindows_LaunchesCmdShimNotPs1(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	// runLocalCommandWindows starts the global persistent host; clear any host
 	// left behind by an earlier test so it picks up this test's PATH, and
-	// don't leave it running for later tests.
+	// don't leave it running for later tests. Without this reset, this test
+	// was the sole failure in the full Windows neutral-TEMP/TMP suite run
+	// (total 804.339s under -timeout 18m).
 	ShutdownPowerShell()
 	t.Cleanup(ShutdownPowerShell)
 
