@@ -33,10 +33,14 @@
 // The ONE exception is `discardChanges`, sent only by a confirmed feature
 // delete (VOICE_DELETE_GATE.md §5): the person was told, before confirming,
 // that the feature's code on this computer goes "including uncommitted
-// changes". It skips exactly the two work proofs (uncommitted, unpushed — and
-// with them the rescue push). The path policy, the registration check, the
-// branch / head checks and the link-safe walk all still run, so it can never
-// remove a path outside the registered worktree.
+// changes". It skips the two work proofs (uncommitted, unpushed — and with
+// them the rescue push) and the operation-in-progress checks (the markers and
+// the index's unmerged entries, worktree_remove_proofs.go), whose state is
+// uncommitted changes too. The path policy, the registration check, the
+// branch / head checks, the submodules' commit proof and the link-safe walk
+// all still run, so it can never remove a path outside the registered
+// worktree, nor a submodule commit that no remote ref and no default-branch
+// pin reach.
 // -----------------------------------------------------------------------------
 
 package main
@@ -207,6 +211,10 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "head_and_branch_match")
 
+	// Where a submodule's pin is read (worktree_remove_proofs.go): the commit
+	// the main repository's default branch records for it.
+	pins := submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch}
+
 	if req.DiscardChanges {
 		// A confirmed feature delete: the person was told the worktree goes
 		// with its uncommitted changes, so those proofs are skipped and nothing
@@ -214,7 +222,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// unlike the superproject's (which outlive the worktree on their branch)
 		// they live only inside the admin directory this deletes, so they are
 		// still proved and still keep the worktree.
-		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, false); work != nil {
+		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, pins, false); work != nil {
 			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
 			return res, nil
 		}
@@ -244,6 +252,22 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "no_operation_in_progress")
 
+		// Right after the markers, the index: a `git stash pop` that conflicted
+		// stops with unmerged entries and no marker at all. The dirty proof
+		// below would keep it too, but without saying it is an operation
+		// stopped part-way, which is what decides how its owner gets it back.
+		unmerged, merr := wtUnmergedPaths(ctx, wt.Abs)
+		if merr != nil {
+			res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeOperationInProgress
+			res.Detail = "could not check for unmerged paths: " + merr.Error()
+			return res, nil
+		}
+		if unmerged {
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, "unmerged paths"
+			return res, nil
+		}
+		res.ChecksPassed = append(res.ChecksPassed, "no_unmerged_paths")
+
 		if state.Dirty {
 			// Uncommitted work is NEVER deleted — and "dirty" includes untracked
 			// files, which are precisely what git cannot recover.
@@ -256,7 +280,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 
 		// The submodules' own repositories, which the superproject's status
 		// cannot fully see (worktree_remove_proofs.go).
-		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, true); work != nil {
+		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, pins, true); work != nil {
 			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
 			return res, nil
 		}

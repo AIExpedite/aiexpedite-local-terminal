@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -79,6 +80,114 @@ func (sw submoduleWorktree) commitInSubmodule(t *testing.T, name string) string 
 	wtMustGit(t, sw.sub, "add", "-A")
 	wtMustGit(t, sw.sub, "commit", "-m", "submodule work "+name)
 	return wtMustGit(t, sw.sub, "rev-parse", "HEAD")
+}
+
+// recordSubmodulePin commits the submodule's checked-out commit as the
+// superproject's pin on branch and pushes the branch. With onDefault the same
+// commit is pushed to the superproject's default branch too, as merging a pull
+// request puts it there, and the fixture checks which of the two the default
+// branch now records: that record, and only that one, is the pin.
+func (sw submoduleWorktree) recordSubmodulePin(t *testing.T, branch string, onDefault bool) {
+	t.Helper()
+	wtMustGit(t, sw.path, "add", "sub")
+	wtMustGit(t, sw.path, "commit", "-m", "pin the submodule")
+	wtMustGit(t, sw.path, "push", "-u", "origin", branch)
+	if onDefault {
+		wtMustGit(t, sw.path, "push", "origin", "HEAD:"+sw.fx.Default)
+	}
+	checkedOut := wtMustGit(t, sw.sub, "rev-parse", "HEAD")
+	recorded := wtMustGit(t, sw.fx.MainRepo, "rev-parse", "refs/remotes/origin/"+sw.fx.Default+":sub")
+	if (recorded == checkedOut) != onDefault {
+		t.Fatalf("fixture: origin/%s records %s for sub and the submodule is at %s; want them equal = %v",
+			sw.fx.Default, recorded, checkedOut, onDefault)
+	}
+	if status := wtMustGit(t, sw.path, "status", "--porcelain", "--untracked-files=all"); status != "" {
+		t.Fatalf("fixture: the superproject should read clean, got %q", status)
+	}
+}
+
+// pullRequestCommit makes a commit in seed that its remote holds only under a
+// pull-request ref, fetches it by that ref into checkout (FETCH_HEAD, no
+// remote-tracking ref) and checks it out detached: a pin fetched by its id.
+// No remote-tracking ref of checkout reaches it.
+func pullRequestCommit(t *testing.T, seed, checkout string) string {
+	t.Helper()
+	wtMustGit(t, seed, "switch", "-c", "pull-request")
+	wtWrite(t, filepath.Join(seed, "reviewed.txt"), "on a pull request, merged into no branch\n")
+	wtMustGit(t, seed, "add", "-A")
+	wtMustGit(t, seed, "commit", "-m", "pull request")
+	commit := wtMustGit(t, seed, "rev-parse", "HEAD")
+	wtMustGit(t, seed, "push", "origin", "HEAD:refs/pull/1/head")
+	wtMustGit(t, checkout, "fetch", "origin", "refs/pull/1/head")
+	wtMustGit(t, checkout, "checkout", "--detach", commit)
+	if reached := wtMustGit(t, checkout, "branch", "-r", "--contains", commit); reached != "" {
+		t.Fatalf("fixture: %s should be on no remote-tracking ref, but %q reach it", commit, reached)
+	}
+	return commit
+}
+
+// tagPinnedSubmodule checks the submodule out at a release commit that only
+// its tag reaches (the release branch is deleted, on the remote and in the
+// clone), and records that pin on branch, and on the default branch when
+// onDefault is set.
+func (sw submoduleWorktree) tagPinnedSubmodule(t *testing.T, branch string, onDefault bool) string {
+	t.Helper()
+	wtMustGit(t, sw.subSeed, "switch", "-c", "release")
+	wtWrite(t, filepath.Join(sw.subSeed, "release.txt"), "release\n")
+	wtMustGit(t, sw.subSeed, "add", "-A")
+	wtMustGit(t, sw.subSeed, "commit", "-m", "release")
+	tagged := wtMustGit(t, sw.subSeed, "rev-parse", "HEAD")
+	wtMustGit(t, sw.subSeed, "tag", "v2")
+	wtMustGit(t, sw.subSeed, "push", "origin", "release", "v2")
+	wtMustGit(t, sw.sub, "fetch", "origin", "--tags")
+	wtMustGit(t, sw.subSeed, "push", "origin", "--delete", "release")
+	wtMustGit(t, sw.sub, "fetch", "--prune", "origin")
+	wtMustGit(t, sw.sub, "checkout", "--detach", "v2")
+	if remoteBranches := wtMustGit(t, sw.sub, "branch", "-r", "--contains", tagged); remoteBranches != "" {
+		t.Fatalf("fixture: %s should be reachable only from its tag, remote branches: %q", tagged, remoteBranches)
+	}
+	sw.recordSubmodulePin(t, branch, onDefault)
+	return tagged
+}
+
+// nestedSubmoduleWorktree is a platform worktree whose submodule `sub` has a
+// submodule of its own, `inner`, both checked out by ensure as the desktop app
+// does it. inner's repository lives under sub's `modules/` in the admin record.
+type nestedSubmoduleWorktree struct {
+	fx        wtFixture
+	path      string // the worktree
+	sub       string // sub's files inside it
+	inner     string // inner's files, inside sub's
+	innerSeed string
+}
+
+func newNestedSubmoduleWorktree(t *testing.T, branch string) nestedSubmoduleWorktree {
+	t.Helper()
+	fx := newWorktreeFixture(t)
+	allowLocalSubmoduleClones(t, fx)
+	innerRemote, innerSeed, innerHead := newSubmoduleRemote(t, fx, "inner")
+	subRemote, subSeed, _ := newSubmoduleRemote(t, fx, "sub")
+	// The middle repository carries the inner one as its own submodule.
+	wtWrite(t, filepath.Join(subSeed, ".gitmodules"),
+		"[submodule \"inner\"]\n\tpath = inner\n\turl = "+filepath.ToSlash(innerRemote)+"\n")
+	wtMustGit(t, subSeed, "add", ".gitmodules")
+	wtMustGit(t, subSeed, "update-index", "--add", "--cacheinfo", "160000,"+innerHead+",inner")
+	wtMustGit(t, subSeed, "commit", "-m", "add inner")
+	wtMustGit(t, subSeed, "push", "origin", "main")
+	addSubmodule(t, fx, filepath.ToSlash(subRemote), wtMustGit(t, subSeed, "rev-parse", "HEAD"))
+
+	created, err := ensureWorktree(context.Background(), fx.ensureReq(branch))
+	if err != nil {
+		t.Fatalf("ensureWorktree: %v", err)
+	}
+	nw := nestedSubmoduleWorktree{fx: fx, path: created.Path, sub: filepath.Join(created.Path, "sub"),
+		inner: filepath.Join(created.Path, "sub", "inner"), innerSeed: innerSeed}
+	if _, serr := os.Stat(filepath.Join(nw.inner, "inner.txt")); serr != nil {
+		t.Fatalf("fixture: the nested submodule was not checked out: %v", serr)
+	}
+	wtConfigRepo(t, nw.sub)
+	wtConfigRepo(t, nw.inner)
+	return nw
 }
 
 func assertKept(t *testing.T, res worktreeRemoveResult, reason, code, path string) {
@@ -193,30 +302,155 @@ func TestRemoveWorktreeKeepsASubmoduleEditTheSuperprojectIgnores(t *testing.T) {
 	}
 }
 
-// A submodule pinned to a commit that only a tag reaches is not work: tags
-// are published. Without that rule every repository pinned to a release tag
-// would be kept for ever.
-func TestRemoveWorktreeTreatsATagPinnedSubmoduleAsPublished(t *testing.T) {
-	sw := newSubmoduleWorktree(t, "feature/sub-tag-pinned")
-	// A release commit on a branch that is then deleted, so only its tag
-	// reaches it.
-	wtMustGit(t, sw.subSeed, "switch", "-c", "release")
-	wtWrite(t, filepath.Join(sw.subSeed, "release.txt"), "release\n")
+// A submodule pinned to a release commit that only a tag reaches is not work
+// once the superproject's DEFAULT branch records that pin: the record is what
+// counts as published, not the tag. Without it every repository pinned to a
+// release tag would be kept for ever.
+func TestRemoveWorktreeRemovesATagPinnedSubmoduleTheDefaultBranchRecords(t *testing.T) {
+	branch := "feature/sub-tag-pinned"
+	sw := newSubmoduleWorktree(t, branch)
+	sw.tagPinnedSubmodule(t, branch, true)
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	if !res.Removed || res.Kept || !res.AdminDirRemoved {
+		t.Fatalf("res = %+v, want removed", res)
+	}
+}
+
+// ...and while only the pushed feature branch records it, the same folder is
+// kept: a tag inside the submodule's repository is no proof of a push, and a
+// feature branch can record any commit. It is removable once the pin reaches
+// the default branch (the card's stated risk). The first form of the proof
+// counted the tag and deleted it.
+func TestRemoveWorktreeKeepsATagPinnedSubmoduleOnlyAFeatureBranchRecords(t *testing.T) {
+	branch := "feature/sub-tag-pinned-unmerged"
+	sw := newSubmoduleWorktree(t, branch)
+	tagged := sw.tagPinnedSubmodule(t, branch, false)
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, sw.path)
+	if !strings.Contains(res.Detail, shortCommit(tagged)) {
+		t.Fatalf("res.Detail = %q, want it to name the tag-only commit %s", res.Detail, shortCommit(tagged))
+	}
+}
+
+// A commit on a branch inside the submodule is work even when a tag made there
+// reaches it too: the tag lives in the admin record the removal deletes, so it
+// proves nothing was pushed. The first form of the proof subtracted every tag
+// and deleted this commit with the folder.
+func TestRemoveWorktreeKeepsASubmoduleCommitThatALocalTagAlsoReaches(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/sub-tagged-side-branch")
+	pinned := wtMustGit(t, sw.sub, "rev-parse", "HEAD")
+	wtMustGit(t, sw.sub, "switch", "-c", "side")
+	work := sw.commitInSubmodule(t, "tagged.txt")
+	wtMustGit(t, sw.sub, "tag", "local-only")
+	wtMustGit(t, sw.sub, "switch", "--detach", pinned)
+	if status := wtMustGit(t, sw.path, "status", "--porcelain", "--untracked-files=all"); status != "" {
+		t.Fatalf("fixture: the superproject should read clean, got %q", status)
+	}
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, sw.path)
+	if !strings.Contains(res.Detail, shortCommit(work)) {
+		t.Fatalf("res.Detail = %q, want it to name the commit %s", res.Detail, shortCommit(work))
+	}
+	if got := wtMustGit(t, sw.sub, "rev-parse", "refs/tags/local-only"); got != work {
+		t.Fatalf("the submodule's tag is at %s, want %s", got, work)
+	}
+}
+
+// A submodule detached at a commit that no remote ref of the submodule
+// reaches (fetched by its id from a pull-request ref) is published once the
+// superproject's default branch records it: that pin and its history count as
+// pushed. The first form of the proof kept this folder for ever.
+func TestRemoveWorktreeRemovesASubmoduleAtACommitTheDefaultBranchRecords(t *testing.T) {
+	branch := "feature/sub-pr-pin-merged"
+	sw := newSubmoduleWorktree(t, branch)
+	pullRequestCommit(t, sw.subSeed, sw.sub)
+	sw.recordSubmodulePin(t, branch, true)
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	if !res.Removed || res.Kept || !res.AdminDirRemoved {
+		t.Fatalf("res = %+v, want removed", res)
+	}
+	if !hasCheck(res, "submodules_pushed_and_clean") {
+		t.Fatalf("res.ChecksPassed = %v, want the submodule proof reported", res.ChecksPassed)
+	}
+}
+
+// The same commit recorded only on the pushed FEATURE branch is not a pin:
+// a feature branch can record any commit, the very one whose only copy the
+// folder holds included.
+func TestRemoveWorktreeKeepsASubmoduleAtACommitOnlyAFeatureBranchRecords(t *testing.T) {
+	branch := "feature/sub-pr-pin-open"
+	sw := newSubmoduleWorktree(t, branch)
+	commit := pullRequestCommit(t, sw.subSeed, sw.sub)
+	sw.recordSubmodulePin(t, branch, false)
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, sw.path)
+	if !strings.Contains(res.Detail, shortCommit(commit)) || !strings.Contains(res.Detail, "origin/"+sw.fx.Default) {
+		t.Fatalf("res.Detail = %q, want it to name %s and the default branch whose pin does not hold it",
+			res.Detail, shortCommit(commit))
+	}
+}
+
+// A request that names no default branch has no pin for a submodule of the
+// worktree itself, so the record cannot vouch for anything and the folder is
+// kept as before pins.
+func TestRemoveWorktreeHasNoSubmodulePinWithoutADefaultBranch(t *testing.T) {
+	branch := "feature/sub-pr-pin-no-default"
+	sw := newSubmoduleWorktree(t, branch)
+	pullRequestCommit(t, sw.subSeed, sw.sub)
+	sw.recordSubmodulePin(t, branch, true)
+
+	req := sw.fx.removeReq(sw.fx.wtPath("demo"))
+	req.DefaultBranch = ""
+	res, err := removeWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, sw.path)
+	if strings.Contains(res.Detail, "records for it") {
+		t.Fatalf("res.Detail = %q, want no pin consulted without a default branch", res.Detail)
+	}
+}
+
+// The default branch moves on all the time, usually to a submodule commit
+// this clone never fetched. That record is not something this repository can
+// walk, so it is no pin, and it must never turn into a failed proof that keeps
+// every untouched submodule's folder.
+func TestRemoveWorktreeRemovesAPristineSubmoduleAfterTheDefaultBranchMovedOn(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/default-moved-on")
+	// The submodule's remote gets a commit the worktree's clone never sees,
+	// and the superproject's default branch records it.
+	wtWrite(t, filepath.Join(sw.subSeed, "later.txt"), "later\n")
 	wtMustGit(t, sw.subSeed, "add", "-A")
-	wtMustGit(t, sw.subSeed, "commit", "-m", "release")
-	tagged := wtMustGit(t, sw.subSeed, "rev-parse", "HEAD")
-	wtMustGit(t, sw.subSeed, "tag", "v2")
-	wtMustGit(t, sw.subSeed, "push", "origin", "release", "v2")
-	wtMustGit(t, sw.sub, "fetch", "origin", "--tags")
-	wtMustGit(t, sw.subSeed, "push", "origin", "--delete", "release")
-	wtMustGit(t, sw.sub, "fetch", "--prune", "origin")
-	wtMustGit(t, sw.sub, "checkout", "--detach", "v2")
-	// The superproject records the new pin, so it reads clean.
-	wtMustGit(t, sw.path, "add", "sub")
-	wtMustGit(t, sw.path, "commit", "-m", "pin the submodule to v2")
-	wtMustGit(t, sw.path, "push", "-u", "origin", "feature/sub-tag-pinned")
-	if remoteBranches := wtMustGit(t, sw.sub, "branch", "-r", "--contains", tagged); remoteBranches != "" {
-		t.Fatalf("fixture: %s should be reachable only from its tag, remote branches: %q", tagged, remoteBranches)
+	wtMustGit(t, sw.subSeed, "commit", "-m", "later")
+	later := wtMustGit(t, sw.subSeed, "rev-parse", "HEAD")
+	wtMustGit(t, sw.subSeed, "push", "origin", "main")
+	seed := filepath.Join(sw.fx.Base, "seed")
+	wtMustGit(t, seed, "update-index", "--cacheinfo", "160000,"+later+",sub")
+	wtMustGit(t, seed, "commit", "-m", "bump the submodule")
+	wtMustGit(t, seed, "push", "origin", "main")
+	wtMustGit(t, sw.fx.MainRepo, "fetch", "origin")
+	if recorded := wtMustGit(t, sw.fx.MainRepo, "rev-parse", "refs/remotes/origin/main:sub"); recorded != later {
+		t.Fatalf("fixture: origin/main records %s for sub, want %s", recorded, later)
 	}
 
 	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
@@ -231,42 +465,82 @@ func TestRemoveWorktreeTreatsATagPinnedSubmoduleAsPublished(t *testing.T) {
 // A submodule inside a submodule has its repository under its parent's
 // `modules/`, one more level into the admin record.
 func TestRemoveWorktreeKeepsANestedSubmoduleCommit(t *testing.T) {
-	fx := newWorktreeFixture(t)
-	allowLocalSubmoduleClones(t, fx)
-	innerRemote, _, innerHead := newSubmoduleRemote(t, fx, "inner")
-	subRemote, subSeed, _ := newSubmoduleRemote(t, fx, "sub")
-	// The middle repository carries the inner one as its own submodule.
-	wtWrite(t, filepath.Join(subSeed, ".gitmodules"),
-		"[submodule \"inner\"]\n\tpath = inner\n\turl = "+filepath.ToSlash(innerRemote)+"\n")
-	wtMustGit(t, subSeed, "add", ".gitmodules")
-	wtMustGit(t, subSeed, "update-index", "--add", "--cacheinfo", "160000,"+innerHead+",inner")
-	wtMustGit(t, subSeed, "commit", "-m", "add inner")
-	wtMustGit(t, subSeed, "push", "origin", "main")
-	addSubmodule(t, fx, filepath.ToSlash(subRemote), wtMustGit(t, subSeed, "rev-parse", "HEAD"))
+	nw := newNestedSubmoduleWorktree(t, "feature/nested-sub")
+	pinned := wtMustGit(t, nw.inner, "rev-parse", "HEAD")
+	wtMustGit(t, nw.inner, "switch", "-c", "side")
+	wtWrite(t, filepath.Join(nw.inner, "deep.txt"), "committed two submodules down\n")
+	wtMustGit(t, nw.inner, "add", "-A")
+	wtMustGit(t, nw.inner, "commit", "-m", "deep work")
+	wtMustGit(t, nw.inner, "switch", "--detach", pinned)
 
-	created, err := ensureWorktree(context.Background(), fx.ensureReq("feature/nested-sub"))
-	if err != nil {
-		t.Fatalf("ensureWorktree: %v", err)
-	}
-	inner := filepath.Join(created.Path, "sub", "inner")
-	if _, serr := os.Stat(filepath.Join(inner, "inner.txt")); serr != nil {
-		t.Fatalf("fixture: the nested submodule was not checked out: %v", serr)
-	}
-	wtConfigRepo(t, inner)
-	pinned := wtMustGit(t, inner, "rev-parse", "HEAD")
-	wtMustGit(t, inner, "switch", "-c", "side")
-	wtWrite(t, filepath.Join(inner, "deep.txt"), "committed two submodules down\n")
-	wtMustGit(t, inner, "add", "-A")
-	wtMustGit(t, inner, "commit", "-m", "deep work")
-	wtMustGit(t, inner, "switch", "--detach", pinned)
-
-	res, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	res, err := removeWorktree(context.Background(), nw.fx.removeReq(nw.fx.wtPath("demo")))
 	if err != nil {
 		t.Fatalf("removeWorktree: %v", err)
 	}
-	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, created.Path)
+	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, nw.path)
 	if !strings.Contains(res.Detail, "sub/modules/inner") && !strings.Contains(res.Detail, "inner") {
 		t.Fatalf("res.Detail = %q, want it to name the nested submodule", res.Detail)
+	}
+}
+
+// nestedPullRequestPin checks inner out at a commit its remote holds only
+// under a pull-request ref, records it in sub and publishes that commit of
+// sub: on sub's default branch when onDefault is set, else on a branch of its
+// own. The superproject then records sub's commit on its feature branch,
+// pushed. Returns inner's commit.
+func (nw nestedSubmoduleWorktree) nestedPullRequestPin(t *testing.T, branch string, onDefault bool) string {
+	t.Helper()
+	commit := pullRequestCommit(t, nw.innerSeed, nw.inner)
+	wtMustGit(t, nw.sub, "add", "inner")
+	wtMustGit(t, nw.sub, "commit", "-m", "pin inner to the pull request")
+	if onDefault {
+		wtMustGit(t, nw.sub, "push", "origin", "HEAD:main")
+	} else {
+		wtMustGit(t, nw.sub, "push", "origin", "HEAD:refs/heads/bump-inner")
+	}
+	wtMustGit(t, nw.path, "add", "sub")
+	wtMustGit(t, nw.path, "commit", "-m", "bump sub")
+	wtMustGit(t, nw.path, "push", "-u", "origin", branch)
+	recorded := wtMustGit(t, nw.sub, "rev-parse", "refs/remotes/origin/HEAD:inner")
+	if (recorded == commit) != onDefault {
+		t.Fatalf("fixture: sub's origin/HEAD records %s for inner, inner is at %s; want them equal = %v",
+			recorded, commit, onDefault)
+	}
+	if status := wtMustGit(t, nw.path, "status", "--porcelain", "--untracked-files=all"); status != "" {
+		t.Fatalf("fixture: the superproject should read clean, got %q", status)
+	}
+	return commit
+}
+
+// A nested submodule's parent is the enclosing submodule's repository, whose
+// origin/HEAD stands for its default branch: a commit recorded there is a pin.
+func TestRemoveWorktreeRemovesANestedSubmoduleAtTheCommitItsParentsDefaultBranchRecords(t *testing.T) {
+	branch := "feature/nested-pin-merged"
+	nw := newNestedSubmoduleWorktree(t, branch)
+	nw.nestedPullRequestPin(t, branch, true)
+
+	res, err := removeWorktree(context.Background(), nw.fx.removeReq(nw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	if !res.Removed || res.Kept || !res.AdminDirRemoved {
+		t.Fatalf("res = %+v, want removed", res)
+	}
+}
+
+// ...and one recorded only on a branch of the enclosing submodule is not.
+func TestRemoveWorktreeKeepsANestedSubmoduleAtACommitOnlyItsParentsFeatureBranchRecords(t *testing.T) {
+	branch := "feature/nested-pin-open"
+	nw := newNestedSubmoduleWorktree(t, branch)
+	commit := nw.nestedPullRequestPin(t, branch, false)
+
+	res, err := removeWorktree(context.Background(), nw.fx.removeReq(nw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, nw.path)
+	if !strings.Contains(res.Detail, "inner") || !strings.Contains(res.Detail, shortCommit(commit)) {
+		t.Fatalf("res.Detail = %q, want it to name inner and %s", res.Detail, shortCommit(commit))
 	}
 }
 
@@ -369,6 +643,93 @@ func TestRemoveWorktreeKeepsABisectInProgress(t *testing.T) {
 	}
 }
 
+// conflictedStashPop leaves a new worktree the way a `git stash pop` that
+// conflicts does: unmerged entries in the index, the stash still listed, and
+// none of the operation markers. Returns the worktree's path.
+func conflictedStashPop(t *testing.T, fx wtFixture, branch string) string {
+	t.Helper()
+	ctx := context.Background()
+	created, err := ensureWorktree(ctx, fx.ensureReq(branch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtWrite(t, filepath.Join(created.Path, "README.md"), "demo\nthe person's stashed edit\n")
+	wtMustGit(t, created.Path, "stash")
+	wtWrite(t, filepath.Join(created.Path, "README.md"), "demo\na committed edit to the same line\n")
+	wtMustGit(t, created.Path, "commit", "-am", "a conflicting edit")
+	// git exits non-zero for the conflict, which is the point.
+	_, _ = wtGit(ctx, created.Path, "stash", "pop")
+	if unmerged := wtMustGit(t, created.Path, "ls-files", "-u"); unmerged == "" {
+		t.Fatal("fixture: the stash pop left no unmerged entries")
+	}
+	if operation, oerr := wtOperationInProgress(ctx, created.Path); oerr != nil || operation != "" {
+		t.Fatalf("fixture: the stash pop should leave no operation marker, got %q (%v)", operation, oerr)
+	}
+	if stashes := wtMustGit(t, created.Path, "stash", "list"); stashes == "" {
+		t.Fatal("fixture: a conflicted pop keeps the stash, and it is gone")
+	}
+	return created.Path
+}
+
+// A conflicted `git stash pop` is a merge stopped on its conflicts with no
+// marker at all, so only the index shows it. It is kept as an operation in
+// progress, not merely as dirty files.
+func TestRemoveWorktreeKeepsAConflictedStashPop(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	path := conflictedStashPop(t, fx, "feature/stash-pop")
+
+	res, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertKept(t, res, keptReasonUncommittedWork, keptCodeOperationInProgress, path)
+	if res.Detail != "unmerged paths" {
+		t.Fatalf("res.Detail = %q, want %q", res.Detail, "unmerged paths")
+	}
+	if !hasCheck(res, "no_operation_in_progress") || hasCheck(res, "no_unmerged_paths") {
+		t.Fatalf("res.ChecksPassed = %v, want the markers passed and the index not", res.ChecksPassed)
+	}
+	if unmerged := wtMustGit(t, path, "ls-files", "-u"); unmerged == "" {
+		t.Fatal("the unmerged entries are gone from the kept worktree's index")
+	}
+}
+
+// A confirmed feature delete covers the conflicted pop too: what it holds is
+// uncommitted changes, and the stash itself is a ref of the main repository,
+// which outlives the folder.
+func TestRemoveWorktreeDiscardChangesRemovesAConflictedStashPop(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	conflictedStashPop(t, fx, "feature/discard-stash-pop")
+
+	req := fx.removeReq(fx.wtPath("demo"))
+	req.DiscardChanges = true
+	res, err := removeWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	if !res.Removed || res.Kept || !res.AdminDirRemoved || !res.ChangesDiscarded {
+		t.Fatalf("res = %+v, want removed with changes discarded", res)
+	}
+	if stashes := wtMustGit(t, fx.MainRepo, "stash", "list"); stashes == "" {
+		t.Fatal("the stash went with the folder")
+	}
+}
+
+// A clean worktree passes the index check and says so.
+func TestRemoveWorktreeReportsNoUnmergedPaths(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	if _, err := ensureWorktree(context.Background(), fx.ensureReq("feature/clean-index")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	if !res.Removed || !hasCheck(res, "no_unmerged_paths") {
+		t.Fatalf("res = %+v, want removed with no_unmerged_paths reported", res)
+	}
+}
+
 // A confirmed feature delete covers the stopped rebase's stashed edits: they
 // are uncommitted changes, and the person was told those go.
 func TestRemoveWorktreeDiscardChangesRemovesAStoppedRebase(t *testing.T) {
@@ -407,21 +768,97 @@ func fakeGitDir(t *testing.T, dir string) {
 
 // Slashed names nest without being repositories themselves, nested
 // submodules sit under their parent's modules/, and the result is sorted.
+// Each repository also carries the name its parent's `.gitmodules` knows it
+// by, and that parent's git directory, which is where its pin is read.
 func TestFindSubmoduleGitDirsFollowsSlashedNamesAndNesting(t *testing.T) {
 	admin := t.TempDir()
 	fakeGitDir(t, filepath.Join(admin, "modules", "libs", "a"))
 	fakeGitDir(t, filepath.Join(admin, "modules", "b"))
 	fakeGitDir(t, filepath.Join(admin, "modules", "b", "modules", "c"))
+	fakeGitDir(t, filepath.Join(admin, "modules", "b", "modules", "x", "y"))
 	dirs, overflow, err := findSubmoduleGitDirs(admin)
 	if err != nil || overflow {
 		t.Fatalf("findSubmoduleGitDirs: overflow=%v err=%v", overflow, err)
 	}
-	var names []string
+	var got []string
 	for _, d := range dirs {
-		names = append(names, d.Name)
+		parent := "-"
+		if d.ParentDir != "" {
+			rel, rerr := filepath.Rel(admin, d.ParentDir)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			parent = filepath.ToSlash(rel)
+		}
+		got = append(got, d.Name+"|"+d.ModuleName+"|"+parent)
 	}
-	if got := strings.Join(names, ","); got != "b,b/c,libs/a" {
-		t.Fatalf("names = %q, want b,b/c,libs/a", got)
+	want := "b|b|-,b/c|c|modules/b,b/x/y|x/y|modules/b,libs/a|libs/a|-"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("name|module name|parent = %q, want %q", strings.Join(got, ","), want)
+	}
+}
+
+// A submodule's path is read from its parent's `.gitmodules` only as a plain
+// file inside the worktree, reached through no link, and only a plain relative
+// path comes back: anything else names no entry of the parent's tree, so it is
+// no pin.
+func TestSubmodulePathInParentReadsOnlyAPlainEntry(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not on PATH")
+	}
+	ctx := context.Background()
+	wt := tempRootDir(t)
+	wtWrite(t, filepath.Join(wt, ".gitmodules"), "[submodule \"plain\"]\n\tpath = libs/plain\n"+
+		"[submodule \"libs/slashed.name\"]\n\tpath = libs/slashed\n"+
+		"[submodule \"dot\"]\n\tpath = ./libs/dot\n"+
+		"[submodule \"up\"]\n\tpath = ../outside\n"+
+		"[submodule \"abs\"]\n\tpath = /etc/x\n"+
+		"[submodule \"double\"]\n\tpath = libs//double\n"+
+		"[submodule \"empty\"]\n\tpath =\n")
+	for name, want := range map[string]string{"plain": "libs/plain", "libs/slashed.name": "libs/slashed"} {
+		if got, ok := submodulePathInParent(ctx, wt, wt, name); !ok || got != want {
+			t.Errorf("submodulePathInParent(%q) = %q, %v; want %q", name, got, ok, want)
+		}
+	}
+	for _, name := range []string{"dot", "up", "abs", "double", "empty", "missing"} {
+		if got, ok := submodulePathInParent(ctx, wt, wt, name); ok {
+			t.Errorf("submodulePathInParent(%q) = %q, want no path", name, got)
+		}
+	}
+
+	// A nested parent checkout is read where it is, never through a link to
+	// it, and never outside the worktree.
+	real := filepath.Join(wt, "real")
+	wtWrite(t, filepath.Join(real, ".gitmodules"), "[submodule \"inner\"]\n\tpath = inner\n")
+	if got, ok := submodulePathInParent(ctx, wt, real, "inner"); !ok || got != "inner" {
+		t.Fatalf("submodulePathInParent(real) = %q, %v; want inner", got, ok)
+	}
+	outside := tempRootDir(t)
+	wtWrite(t, filepath.Join(outside, ".gitmodules"), "[submodule \"inner\"]\n\tpath = inner\n")
+	if got, ok := submodulePathInParent(ctx, wt, outside, "inner"); ok {
+		t.Fatalf("a checkout outside the worktree was read: %q", got)
+	}
+	linked := filepath.Join(wt, "linked")
+	makeAbsDirLink(t, linked, real)
+	if got, ok := submodulePathInParent(ctx, wt, linked, "inner"); ok {
+		t.Fatalf("a checkout reached through a link was read: %q", got)
+	}
+}
+
+// Only a plain ref name may stand inside `refs/remotes/<remote>/<branch>`:
+// revision syntax there would make the pin some other commit than the default
+// branch's own record.
+func TestPlainRefNameRefusesRevisionSyntax(t *testing.T) {
+	for _, ok := range []string{"main", "origin", "release/2.x", "dev-1", "Main_2"} {
+		if !plainRefName(ok) {
+			t.Errorf("plainRefName(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"", "main:sub", "main^", "main~1", "main@{1}", "HEAD@{u}", "a..b",
+		"-main", ".main", "main/", "a//b", "a/.b", "main.lock", "ma in", "main\n"} {
+		if plainRefName(bad) {
+			t.Errorf("plainRefName(%q) = true, want false", bad)
+		}
 	}
 }
 
@@ -444,7 +881,7 @@ func TestFindSubmoduleGitDirsReportsOverflow(t *testing.T) {
 	if err != nil || !overflow {
 		t.Fatalf("overflow=%v err=%v, want overflow", overflow, err)
 	}
-	if work := wtSubmoduleWork(context.Background(), t.TempDir(), admin, true); work == nil || work.KeptReason != keptReasonUnpushedWork {
+	if work := wtSubmoduleWork(context.Background(), t.TempDir(), admin, submodulePinSource{}, true); work == nil || work.KeptReason != keptReasonUnpushedWork {
 		t.Fatalf("wtSubmoduleWork = %+v, want the worktree kept", work)
 	}
 }
