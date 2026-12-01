@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1395,5 +1396,266 @@ func TestRemoveWorktreeDiscardChangesStillKeepsOnABranchMismatch(t *testing.T) {
 	}
 	if res.Removed || res.KeptReason != keptReasonBranchMismatch {
 		t.Fatalf("res = %+v, want kept with %q", res, keptReasonBranchMismatch)
+	}
+}
+
+// ─── the git floor (T1.13) ──────────────────────────────────────────────────
+
+// wtTestGitBelowFloor is a git under worktreeMinGitVersion (Debian 10 ships
+// 2.20.1).
+const wtTestGitBelowFloor = "2.20.0"
+
+// Contract pin: `enforceGitFloor` is the request field terminal-service sends
+// (T1.14). The literal IS the assertion; a rename would leave every computer
+// creating worktrees below the floor under `enforce`, because an unknown field
+// is ignored.
+func TestEnsureRequestDecodesEnforceGitFloor(t *testing.T) {
+	var req worktreeEnsureRequest
+	if err := decodeEnvSetupArgs([]string{`{"enforceGitFloor":true}`}, &req); err != nil || !req.EnforceGitFloor {
+		t.Fatalf("enforceGitFloor did not decode: %+v, %v", req, err)
+	}
+	var absent worktreeEnsureRequest
+	if err := decodeEnvSetupArgs([]string{`{}`}, &absent); err != nil || absent.EnforceGitFloor {
+		t.Fatalf("an absent enforceGitFloor must read as false: %+v, %v", absent, err)
+	}
+}
+
+// wtGitFloorNote is the note an ensure carries for a worktree it created on
+// wtTestGitBelowFloor without enforceGitFloor.
+func wtGitFloorNote() string {
+	return ruleGitTooOld + ": git " + wtTestGitBelowFloor + " is below " + worktreeMinGitVersion
+}
+
+// assertNothingCreatedAt proves a refused creation left no trace of the
+// worktree at rel: no folder under the root, no worktree registered there, no
+// admin record naming it, and no branch.
+func assertNothingCreatedAt(t *testing.T, fx wtFixture, rel, branch string) {
+	t.Helper()
+	ctx := context.Background()
+	abs := filepath.Join(fx.Root, rel)
+	if _, err := os.Lstat(filepath.Dir(abs)); !os.IsNotExist(err) {
+		t.Fatalf("the feature folder %s exists (%v); a refusal creates nothing", filepath.Dir(abs), err)
+	}
+	entries, err := wtListWorktrees(ctx, fx.MainRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := wtFindWorktree(entries, abs); ok {
+		t.Fatalf("git registered a worktree at %s", abs)
+	}
+	if admin, err := findAdminDirForPath(fx.MainRepo, abs); err != nil || admin != "" {
+		t.Fatalf("an admin record names %s: %q (%v)", abs, admin, err)
+	}
+	if branch != "" {
+		if exists, err := wtLocalBranchExists(ctx, fx.MainRepo, branch); err != nil || exists {
+			t.Fatalf("branch %s exists = %v (%v); a refusal creates no branch", branch, exists, err)
+		}
+	}
+}
+
+func TestEnsureRefusesANewWorktreeBelowTheGitFloorWhenAsked(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	pinWorktreeGitVersion(t, wtTestGitBelowFloor, true)
+
+	req := fx.ensureReq("feature/old-git")
+	req.EnforceGitFloor = true
+	res, err := ensureWorktree(context.Background(), req)
+	if rule := worktreePolicyRuleOf(err); rule != ruleGitTooOld {
+		t.Fatalf("rule = %q, want %q (err: %v)", rule, ruleGitTooOld, err)
+	}
+	if res.Created || res.Registered {
+		t.Fatalf("res = %+v, want nothing created", res)
+	}
+	// The refusal travels to the server: it names the version, never a path.
+	assertNoLocalPaths(t, "the git_too_old refusal", err.Error(), fx.Base, fx.MainRepo)
+	assertNothingCreatedAt(t, fx, req.Path, req.Branch)
+}
+
+// Without the flag nothing is refused (the server's observe position): the
+// worktree is created as before, and the ensure says why it would not be.
+func TestEnsureCreatesBelowTheGitFloorWithANoteWithoutTheFlag(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	pinWorktreeGitVersion(t, wtTestGitBelowFloor, true)
+
+	res, err := ensureWorktree(context.Background(), fx.ensureReq("feature/old-git"))
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if !res.Created || !res.Registered || res.Branch != "feature/old-git" {
+		t.Fatalf("res = %+v, want the worktree created on feature/old-git", res)
+	}
+	if !slices.Contains(res.Notes, wtGitFloorNote()) {
+		t.Fatalf("notes = %q, want %q", res.Notes, wtGitFloorNote())
+	}
+}
+
+// A version that does not parse is unknown, never old: with the flag, the
+// worktree is still created, and nothing is said about git.
+func TestEnsureWithAnUnparsedGitVersionNeverRefuses(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	pinWorktreeGitVersion(t, "", false)
+
+	req := fx.ensureReq("feature/unknown-git")
+	req.EnforceGitFloor = true
+	res, err := ensureWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ensure refused on an unknown git version: %v", err)
+	}
+	if !res.Created {
+		t.Fatalf("res = %+v, want the worktree created", res)
+	}
+	for _, note := range res.Notes {
+		if strings.HasPrefix(note, ruleGitTooOld) {
+			t.Fatalf("notes = %q; an unknown version says nothing about the floor", res.Notes)
+		}
+	}
+}
+
+// Only the creation of a NEW worktree is gated. An existing one is reused, and
+// listed and removed, below the floor and with the flag, and none of those
+// paths reads the version at all.
+func TestEnsureReusesListsAndRemovesAnExistingWorktreeBelowTheGitFloor(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/existing")
+	created, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+
+	calls := pinWorktreeGitVersion(t, wtTestGitBelowFloor, true)
+	req.EnforceGitFloor = true
+	reused, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("an existing worktree was refused below the git floor: %v", err)
+	}
+	if reused.Created || !reused.Registered || reused.Head != created.Head {
+		t.Fatalf("reused = %+v, want the existing worktree at %s", reused, created.Head)
+	}
+	if slices.Contains(reused.Notes, wtGitFloorNote()) {
+		t.Fatalf("notes = %q; the reuse of an existing worktree is not gated", reused.Notes)
+	}
+
+	listed, err := listWorktrees(ctx, worktreeListRequest{Root: fx.Root, MainRepos: []string{fx.MainRepo}})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(listed.Worktrees) != 1 {
+		t.Fatalf("listed = %+v, want the one worktree", listed.Worktrees)
+	}
+
+	removed, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if !removed.Removed {
+		t.Fatalf("removed = %+v, want the worktree removed below the git floor", removed)
+	}
+	if *calls != 0 {
+		t.Fatalf("reuse, listing and removal read the git version %d time(s); only a creation may", *calls)
+	}
+}
+
+// A registered worktree whose folder is gone is RECREATED, which is a creation,
+// so the flag refuses it, and before the stale admin record is cleared: git's
+// bookkeeping is left exactly as it was.
+func TestEnsureRefusesRecreatingBelowTheGitFloorBeforeTheStaleRecordIsCleared(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/gone")
+	created, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	adminBefore, err := findAdminDirForPath(fx.MainRepo, created.Path)
+	if err != nil || adminBefore == "" {
+		t.Fatalf("precondition: no admin record for %s (%v)", created.Path, err)
+	}
+	// Deleted by hand, NOT with `git worktree remove`, so the admin record
+	// stays. The fixture's worktree holds no link.
+	if err := os.RemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	pinWorktreeGitVersion(t, wtTestGitBelowFloor, true)
+	req.EnforceGitFloor = true
+	_, err = ensureWorktree(ctx, req)
+	if rule := worktreePolicyRuleOf(err); rule != ruleGitTooOld {
+		t.Fatalf("rule = %q, want %q (err: %v)", rule, ruleGitTooOld, err)
+	}
+	if _, serr := os.Stat(created.Path); serr == nil {
+		t.Fatal("the worktree folder was recreated below the git floor")
+	}
+	if adminAfter, err := findAdminDirForPath(fx.MainRepo, created.Path); err != nil || adminAfter != adminBefore {
+		t.Fatalf("the stale admin record was touched: %q before, %q after (%v)", adminBefore, adminAfter, err)
+	}
+}
+
+// A NEW companion passes the same floor. With the flag it is refused with the
+// rule as its reason and nothing created, while the ensure of the worktree
+// that exists goes on.
+func TestEnsureCompanionBelowTheGitFloorReportsTheRuleAsItsReason(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/with-companion")
+	if _, err := ensureWorktree(ctx, req); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+
+	pinWorktreeGitVersion(t, wtTestGitBelowFloor, true)
+	req.EnforceGitFloor = true
+	req.Companions = []worktreeCompanionSpec{{
+		MainRepo: fx.MainRepo, Path: fx.wtPath("lib"), DefaultBranch: fx.Default, Remote: "origin",
+	}}
+	res, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("the ensure of an existing worktree failed on its companion: %v", err)
+	}
+	if len(res.Companions) != 1 {
+		t.Fatalf("companions = %+v, want one", res.Companions)
+	}
+	got := res.Companions[0]
+	if got.Reason != ruleGitTooOld || got.Created || got.Error == "" {
+		t.Fatalf("companion = %+v, want refused with reason %q", got, ruleGitTooOld)
+	}
+	companionAbs := filepath.Join(fx.Root, fx.wtPath("lib"))
+	if _, serr := os.Lstat(companionAbs); !os.IsNotExist(serr) {
+		t.Fatalf("the companion folder exists (%v); a refusal creates nothing", serr)
+	}
+	entries, err := wtListWorktrees(ctx, fx.MainRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := wtFindWorktree(entries, companionAbs); ok {
+		t.Fatal("git registered the refused companion")
+	}
+}
+
+// Without the flag a worktree and its companion are both created below the
+// floor, and the ensure carries the note once: it is about this computer's git,
+// not about either worktree.
+func TestEnsureBelowTheGitFloorCarriesItsNoteOnceForAWorktreeAndACompanion(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	pinWorktreeGitVersion(t, wtTestGitBelowFloor, true)
+
+	req := fx.ensureReq("feature/old-git-companion")
+	req.Companions = []worktreeCompanionSpec{{
+		MainRepo: fx.MainRepo, Path: fx.wtPath("lib"), DefaultBranch: fx.Default, Remote: "origin",
+	}}
+	res, err := ensureWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if !res.Created || len(res.Companions) != 1 || !res.Companions[0].Created {
+		t.Fatalf("res = %+v, want the worktree and its companion created", res)
+	}
+	count := 0
+	for _, note := range res.Notes {
+		if note == wtGitFloorNote() {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("notes = %q, want %q exactly once", res.Notes, wtGitFloorNote())
 	}
 }
