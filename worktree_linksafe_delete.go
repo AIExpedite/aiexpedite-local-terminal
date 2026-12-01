@@ -66,6 +66,13 @@ func (s *linkSafeDeleteStats) add(o linkSafeDeleteStats) {
 // descending a symlink or a Windows junction. An absent path is success with
 // zero stats, so a retry after a partial failure is safe.
 func linkSafeRemoveAll(path string) (linkSafeDeleteStats, error) {
+	return linkSafeRemoveAllPaced(path, nil)
+}
+
+// linkSafeRemoveAllPaced is linkSafeRemoveAll calling pace after every unlink,
+// so a long delete can give way to other work: the trash reaper sleeps in it
+// while sessions run (worktree_trash.go). A nil pace is no pace.
+func linkSafeRemoveAllPaced(path string, pace func()) (linkSafeDeleteStats, error) {
 	var stats linkSafeDeleteStats
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -74,15 +81,18 @@ func linkSafeRemoveAll(path string) (linkSafeDeleteStats, error) {
 		}
 		return stats, err
 	}
-	err = linkSafeRemoveEntry(path, info, 0, &stats)
+	if pace == nil {
+		pace = func() {}
+	}
+	err = linkSafeRemoveEntry(path, info, 0, &stats, pace)
 	return stats, err
 }
 
 // linkSafeRemoveEntry removes one lstat'd entry. info MUST come from os.Lstat
 // (or os.DirEntry.Info of a ReadDir entry, which is also lstat-based): a
 // Stat-derived mode describes the link TARGET and would send the walk through
-// it.
-func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSafeDeleteStats) error {
+// it. pace runs after every unlink.
+func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSafeDeleteStats, pace func()) error {
 	if depth > linkSafeDeleteMaxDepth {
 		return fmt.Errorf("refusing to delete below %d levels at %s: the layout is cyclic or pathological", linkSafeDeleteMaxDepth, path)
 	}
@@ -94,6 +104,7 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 			return err
 		}
 		stats.Links++
+		pace()
 		return nil
 	}
 	if !info.IsDir() {
@@ -104,6 +115,7 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 		if sz := info.Size(); sz > 0 {
 			stats.Bytes += sz
 		}
+		pace()
 		return nil
 	}
 	entries, err := os.ReadDir(path)
@@ -119,7 +131,7 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 			}
 			return fmt.Errorf("lstat %s: %w", filepath.Join(path, e.Name()), infoErr)
 		}
-		if err := linkSafeRemoveEntry(filepath.Join(path, e.Name()), childInfo, depth+1, stats); err != nil {
+		if err := linkSafeRemoveEntry(filepath.Join(path, e.Name()), childInfo, depth+1, stats, pace); err != nil {
 			return err
 		}
 	}
@@ -127,6 +139,7 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 		return err
 	}
 	stats.Dirs++
+	pace()
 	return nil
 }
 
