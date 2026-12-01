@@ -832,6 +832,38 @@ func newTrashReapPace() func() {
 	}
 }
 
+// trashScanDirs is what the reaper's process scan looks at: every candidate in
+// both its forms, as written and with its symlinks resolved (workDirFormsOf,
+// as the busy check does for the feature folder). A process's current
+// directory is reported resolved (/proc/<pid>/cwd on Linux, gopsutil on
+// macOS), while the root the reaper was given can reach its trash through a
+// link (a home folder on another volume; on macOS, /var is /private/var), so
+// matching only the written form would miss a person's terminal inside the
+// entry and delete under it. candidateOf maps each form's identity key back to
+// the candidate it stands for.
+func trashScanDirs(candidates []string) (dirs []string, candidateOf map[string]string) {
+	candidateOf = map[string]string{}
+	add := func(dir, candidate string) {
+		key := pathIdentityKey(dir)
+		if _, seen := candidateOf[key]; seen {
+			return
+		}
+		candidateOf[key] = candidate
+		dirs = append(dirs, dir)
+	}
+	for _, c := range candidates {
+		forms, ok := workDirFormsOf(c)
+		if !ok {
+			add(c, c)
+			continue
+		}
+		for _, f := range forms.list() {
+			add(f, c)
+		}
+	}
+	return dirs, candidateOf
+}
+
 // reapWorktreeTrash is one reaper pass over the trash of root: the pending
 // pointers first, then a delete of every entry that is the reaper's own, then
 // an empty trash folder, and one line in agent.log (local only: it names the
@@ -906,7 +938,8 @@ func reapWorktreeTrash(root string) trashReapStats {
 	// (Windows) deletes, and a folder something holds there fails its delete.
 	inUse := map[string]bool{}
 	if len(candidates) > 0 {
-		hits, serr := processCwdsWithinFn(context.Background(), candidates)
+		dirs, candidateOf := trashScanDirs(candidates)
+		hits, serr := processCwdsWithinFn(context.Background(), dirs)
 		switch {
 		case errors.Is(serr, errProcessScanUnsupported):
 		case serr != nil:
@@ -915,7 +948,9 @@ func reapWorktreeTrash(root string) trashReapStats {
 			candidates = nil
 		default:
 			for _, h := range hits {
-				inUse[pathIdentityKey(h)] = true
+				if c, ok := candidateOf[pathIdentityKey(h)]; ok {
+					inUse[pathIdentityKey(c)] = true
+				}
 			}
 		}
 	}

@@ -83,3 +83,36 @@ func TestReapSkipsAnEntryAProcessIsInsideUntilItExits(t *testing.T) {
 		t.Fatalf("the entry survived once nothing was inside it: %v", err)
 	}
 }
+
+// The root reaches its trash through a symlink (a home folder on another
+// volume; on macOS, /var is /private/var). A process reports its current
+// directory resolved, so the reap scans each entry in both forms: a real
+// `sleep 30` inside the entry still keeps it, and once it exits the entry
+// goes.
+func TestReapSkipsAnEntryAProcessIsInsideThroughALinkedRoot(t *testing.T) {
+	base := tempRootDir(t)
+	realRoot := filepath.Join(base, "real-root")
+	linkedRoot := filepath.Join(base, "linked-root")
+	name := "aabbccddeeff-7b3c91-link00003"
+	wtWrite(t, filepath.Join(trashDirOf(realRoot), name, "a.txt"), "x\n")
+	if err := os.Symlink(realRoot, linkedRoot); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(linkedRoot) })
+	entry := filepath.Join(trashDirOf(linkedRoot), name)
+	child := startChildIn(t, exec.Command("sleep", "30"), entry)
+
+	stats := reapWorktreeTrash(linkedRoot)
+	if stats.Reaped != 0 || stats.Skipped != 1 {
+		t.Fatalf("reap = %+v, want the entry a process is inside skipped", stats)
+	}
+	if _, err := os.Stat(filepath.Join(trashDirOf(realRoot), name, "a.txt")); err != nil {
+		t.Fatalf("the reap deleted from an entry a process is inside: %v", err)
+	}
+
+	_ = child.Process.Kill()
+	_ = child.Wait()
+	if stats := reapWorktreeTrash(linkedRoot); stats.Reaped != 1 {
+		t.Fatalf("reap after the child exited = %+v, want the entry reaped", stats)
+	}
+}

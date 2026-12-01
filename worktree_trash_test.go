@@ -1034,6 +1034,62 @@ func TestReapSkipsEverythingWhenTheProcessScanFails(t *testing.T) {
 	}
 }
 
+// The reap's one process scan is given every candidate in every form it has
+// (trashScanDirs), and a hit on an entry skips exactly that entry: the others
+// are deleted in the same pass.
+func TestReapScansEveryEntryAndSkipsOnlyTheOneInUse(t *testing.T) {
+	root := tempRootDir(t)
+	busy := filepath.Join(trashDirOf(root), "aabbccddeeff-7b3c91-scan00002")
+	idle := filepath.Join(trashDirOf(root), "aabbccddeeff-7b3c91-scan00003")
+	for _, e := range []string{busy, idle} {
+		wtWrite(t, filepath.Join(e, "a.txt"), "x\n")
+	}
+	scans := 0
+	var scanned []string
+	stubProcessScan(t, func(_ context.Context, dirs []string) ([]string, error) {
+		scans++
+		scanned = append(scanned, dirs...)
+		var hits []string
+		for _, d := range dirs {
+			if filepath.Base(d) == filepath.Base(busy) {
+				hits = append(hits, d)
+			}
+		}
+		return hits, nil
+	})
+
+	stats := reapWorktreeTrash(root)
+	if stats.Reaped != 1 || stats.Skipped != 1 || stats.Failed != 0 {
+		t.Fatalf("reap = %+v, want the idle entry reaped and the busy one skipped", stats)
+	}
+	if scans != 1 {
+		t.Fatalf("the pass scanned processes %d times, want once", scans)
+	}
+	for _, e := range []string{busy, idle} {
+		forms, ok := workDirFormsOf(e)
+		if !ok {
+			t.Fatalf("no forms for %s", e)
+		}
+		for _, f := range forms.list() {
+			found := false
+			for _, s := range scanned {
+				if pathIdentityKey(s) == pathIdentityKey(f) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("the scan was given %v, want %s among them", scanned, f)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(busy, "a.txt")); err != nil {
+		t.Fatalf("the entry in use was deleted: %v", err)
+	}
+	if _, err := os.Lstat(idle); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the idle entry survived: %v", err)
+	}
+}
+
 // An entry a removal is still working on is the removal's: the reaper and the
 // pointer sweep both leave it, and it is not a pending pointer.
 func TestReapLeavesAnEntryARemovalIsWorkingOn(t *testing.T) {
