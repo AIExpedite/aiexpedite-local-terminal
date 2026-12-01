@@ -126,18 +126,10 @@ func mockMSPBinary(t *testing.T, name string) string {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("integration test only runs on win/linux/darwin")
 	}
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if runtime.GOOS == "windows" && !strings.HasSuffix(name, ".exe") {
 		name += ".exe"
 	}
-	bin := filepath.Join(t.TempDir(), name)
-	if err := copyTestBinary(testExe, bin); err != nil {
-		t.Fatal(err)
-	}
-	return bin
+	return installMockCLI(t, t.TempDir(), name)
 }
 
 // pinMSPDriverBinary makes readMSPDriverBinary answer b for one test.

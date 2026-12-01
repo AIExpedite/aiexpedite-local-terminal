@@ -27,6 +27,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -114,6 +115,7 @@ const grokMaintenanceSmokeMarker = "AIEXPEDITE_GROK_SMOKE_MARKER_7F3C2A"
 // subprocess" pattern (see `go test` docs and stdlib os/exec tests).
 func TestMain(m *testing.M) {
 	if mode := os.Getenv(mockCLIEnvVar); mode != "" {
+		recordMockChild(mode)
 		runMockCLI(mode)
 		return
 	}
@@ -203,6 +205,11 @@ func TestMain(m *testing.M) {
 	// install — see sandboxTestConfigDir for the incident this pins.
 	// Called explicitly rather than deferred: os.Exit skips defers.
 	restoreSandbox := sandboxTestConfigDir()
+	armSuiteChildLedger()
+	if !flag.Parsed() {
+		flag.Parse()
+	}
+	stopWatchdog := armSuiteWatchdog()
 	// …and the developer's real `agy` is not on PATH, as on every CI runner: a
 	// stray classified spawn then retires its debt as "not installed" instead
 	// of starting a worker that outlives the test (pruneRealAntigravityFromPath).
@@ -212,6 +219,10 @@ func TestMain(m *testing.M) {
 			removed, keptForTools)
 	}
 	code := m.Run()
+	stopWatchdog()
+	if ended := sweepTestChildren(""); ended > 0 {
+		fmt.Fprintf(os.Stderr, "test sandbox: swept %d lingering child process(es)\n", ended)
+	}
 	restoreSandbox()
 	os.Exit(code)
 }
@@ -619,7 +630,7 @@ func runMockCLI(mode string) {
 		}
 		_, _ = os.Stdout.WriteString(`"}}}` + "\n")
 		// Block until killed.
-		select {}
+		blockUntilReleased()
 
 	case "codex-appserver-oversize-escaped":
 		// Emit a single valid-JSON frame whose raw size is UNDER
@@ -650,7 +661,7 @@ func runMockCLI(mode string) {
 			emitted += n
 		}
 		_, _ = os.Stdout.WriteString(`"}}}` + "\n")
-		select {}
+		blockUntilReleased()
 
 	case "claude-native-echo":
 		runMockClaudeNative()
@@ -758,7 +769,7 @@ func runMockCLI(mode string) {
 			emitted += n
 		}
 		_, _ = os.Stdout.WriteString(`"}]}}` + "\n")
-		select {}
+		blockUntilReleased()
 
 	case "claude-smoke-flood":
 		// A broken/half-upgraded CLI that spews far more than the smoke's
@@ -865,7 +876,7 @@ func runMockCLI(mode string) {
 		// before the root, and a root that exited 0 here would leave the
 		// tree on its own instead of by the kill under test.
 		_ = child.Wait()
-		select {}
+		blockUntilReleased()
 
 	case "ledger-tree-on-stdin":
 		// Like session-kill-tree, but the descendant is started only after a
@@ -885,7 +896,7 @@ func runMockCLI(mode string) {
 			os.Exit(1)
 		}
 		_ = child.Wait()
-		select {}
+		blockUntilReleased()
 
 	case "grok-smoke-argv-echo":
 		// Echoes every argv element it received as one streaming-json text
@@ -942,7 +953,7 @@ func runMockCLI(mode string) {
 		// per-session deadline kills a hung Grok child and publishes a typed
 		// grok_acp_error rather than waiting for the 6h stale GC.
 		fmt.Fprintln(os.Stderr, "[mock-grok-hang] running forever")
-		select {}
+		blockUntilReleased()
 
 	case "grok-acp-quick-exit":
 		// Exit immediately with status 0 — no stdout/stderr. Used by
@@ -971,7 +982,7 @@ func runMockCLI(mode string) {
 			fmt.Printf(`{"jsonrpc":"2.0","method":"item/started","params":{"item":{"i":%d}}}`+"\n", i)
 		}
 		// Block until killed.
-		select {}
+		blockUntilReleased()
 
 	case readOnlyRecordMockMode:
 		// A `claude` / `codex` that records the argv, executable, stdin and
@@ -1271,19 +1282,12 @@ func captureSessionTimed(t *testing.T, mockMode string, sessionCmd string, args 
 func captureSessionWithConfig(t *testing.T, mockMode string, sessionCmd string, args []string, sendInitialStdinPrompt string, cfg *Config) (sessionID string, messages []resultMsg, sessionElapsed time.Duration, finalErr error) {
 	t.Helper()
 
-	// Locate the test binary and copy it into a tempdir with the desired
-	// command name so PATH-based resolveExecutable finds it.
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-
 	tmpDir := t.TempDir()
 	mockName := sessionCmd
 	if runtime.GOOS == "windows" && !strings.HasSuffix(mockName, ".exe") {
 		mockName += ".exe"
 	}
-	copyAndWarmTestBinary(t, testExe, filepath.Join(tmpDir, mockName))
+	installMockCLI(t, tmpDir, mockName)
 
 	// Prepend tmpDir to PATH so exec.LookPath finds our mock.
 	origPath := os.Getenv("PATH")
@@ -1291,6 +1295,9 @@ func captureSessionWithConfig(t *testing.T, mockMode string, sessionCmd string, 
 	t.Setenv(mockCLIEnvVar, mockMode)
 
 	sm := NewSessionManager(cfg)
+	t.Cleanup(func() {
+		sm.ShutdownAllSessionsWithin(5 * time.Second)
+	})
 	id := fmt.Sprintf("test-session-%d", time.Now().UnixNano())
 
 	var mu sync.Mutex
@@ -1360,27 +1367,15 @@ func captureSessionWithConfig(t *testing.T, mockMode string, sessionCmd string, 
 	return id, out, elapsed, nil
 }
 
-// copyTestBinary is the test-only helper. The main package already has a
-// copyFile that uses io.Copy and atomic rename for the auto-updater; we use
-// the simpler ReadFile/WriteFile shape here so the test doesn't depend on the
-// updater's contract.
+// copyTestBinary is the test-only helper. It delegates to directCopy so large
+// binaries stream via io.Copy without buffering the whole image in memory.
 func copyTestBinary(src, dst string) error {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dst, data, 0o755)
+	return directCopy(src, dst)
 }
 
 // copyAndWarmTestBinary is copyTestBinary followed by one untimed run of the
-// copy in the no-op `warmup` mode. Every mock CLI is a ~170 MB copy of the test
-// binary at a NEW path, and on Windows its first spawn is scanned by real-time
-// AV -- up to 17 s on a loaded runner, far past the 3 s version probe and the
-// gather budget. Warming it here moves that one-time cost out of every timed
-// section, the way an installed CLI has been run before the device gathers.
-// The production behaviour for a genuinely cold binary (a CLI update) is
-// pinned separately, through the probe seam, by
-// cliagent_usage_post_update_cold_start_test.go.
+// copy in the no-op `warmup` mode. Used when a test needs a distinct copy
+// rather than a hard-linked cached mock.
 func copyAndWarmTestBinary(t *testing.T, src, dst string) {
 	t.Helper()
 	if err := copyTestBinary(src, dst); err != nil {
@@ -1391,6 +1386,7 @@ func copyAndWarmTestBinary(t *testing.T, src, dst string) {
 	if out, err := warm.CombinedOutput(); err != nil {
 		t.Fatalf("warm up copied test binary: %v (output=%q)", err, out)
 	}
+	ownTestChildren(t)
 }
 
 /* --------------------------------------------------------------------------

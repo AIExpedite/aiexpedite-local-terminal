@@ -73,7 +73,7 @@ func runGhAuthStatusMock(mode string) {
 		fmt.Fprint(os.Stderr, ghStatusInvalidToken)
 		os.Exit(1)
 	case ghAuthMockHang:
-		select {}
+		blockUntilReleased()
 	}
 }
 

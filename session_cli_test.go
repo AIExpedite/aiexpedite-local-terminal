@@ -4042,18 +4042,12 @@ func TestSessionLifecycle_CodexArgvSubcommandArmsAtStart(t *testing.T) {
 // would age into a stale-utilization warning.
 func TestSessionLifecycle_CodexDeferredPromptNeverDeliveredSettlesNothing(t *testing.T) {
 	rec := recordCodexRunHooks(t)
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "codex"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	if err := copyTestBinary(testExe, filepath.Join(tmpDir, mockName)); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "codex-reads-stdin")
 

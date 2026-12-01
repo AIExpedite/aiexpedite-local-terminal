@@ -130,13 +130,7 @@ func TestRemoveIsolatedGrokHome_KeepsCaseVariantStoreWhenUnlinkFails(t *testing.
 // forwards %* to the real program — next to a copy of this test binary.
 func writeCodexTestShim(t *testing.T, dir string) string {
 	t.Helper()
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := copyTestBinary(testExe, filepath.Join(dir, "codex-mock.exe")); err != nil {
-		t.Fatal(err)
-	}
+	installMockCLI(t, dir, "codex-mock.exe")
 	shim := filepath.Join(dir, "codex.cmd")
 	if err := os.WriteFile(shim, []byte("@echo off\r\n\"%~dp0codex-mock.exe\" %*\r\n"), 0o600); err != nil {
 		t.Fatal(err)

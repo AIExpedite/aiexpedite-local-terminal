@@ -131,10 +131,15 @@ func sandboxTestConfigDir() func() {
 	appData := filepath.Join(dir, "AppData", "Roaming")
 	xdgConfigHome := filepath.Join(dir, ".config")
 	tempDir := filepath.Join(dir, "tmp")
-	if err := os.MkdirAll(tempDir, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "sandboxTestConfigDir: cannot create %s: %v\n", tempDir, err)
-		os.Exit(1)
+	childrenDir := filepath.Join(dir, "children")
+	mockBinDir := filepath.Join(dir, "mockbin")
+	for _, sub := range []string{tempDir, childrenDir, mockBinDir} {
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "sandboxTestConfigDir: cannot create %s: %v\n", sub, err)
+			os.Exit(1)
+		}
 	}
+	setEnvOrDie(testChildDirEnv, childrenDir)
 	setEnvOrDie("HOME", dir)
 	setEnvOrDie("USERPROFILE", dir) // os.UserHomeDir on Windows
 	setEnvOrDie("APPDATA", appData)
@@ -152,6 +157,7 @@ func sandboxTestConfigDir() func() {
 	}
 
 	return func() {
+		sweepTestChildren("")
 		worktreeParentWalkCeiling = ""
 		_ = os.RemoveAll(dir)
 	}

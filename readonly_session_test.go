@@ -1080,6 +1080,7 @@ func installReadOnlyMock(t *testing.T, dir, name string) string {
 	if err := copyTestBinary(testExe, path); err != nil {
 		t.Fatalf("copy mock binary: %v", err)
 	}
+	ownTestChildren(t)
 	return path
 }
 

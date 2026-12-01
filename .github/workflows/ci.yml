@@ -97,19 +97,30 @@ jobs:
       #     wastes CI minutes.
       #   - Race issues are platform-independent in this codebase.
       #
-      # -timeout bounds the whole package binary, not one test. The root
-      # package's serial suite runs ~530-560s under -race on ubuntu-latest
-      # (main's own run on 2026-11-01 took 532s; it was ~290s when 5m was
-      # raised to 10m), so 10m failed on suite growth alone, as 5m did before
-      # it: the test "running" at the deadline had been going for 0s, not
-      # hung. 20m, as the non-race job below.
+      # -timeout bounds the whole package binary, not one test. Set to 18m
+      # (not 20m) so Go's own `running tests:` panic and goroutine dump land
+      # inside the 20-minute validation ceiling instead of being killed from
+      # outside before Go prints what was running. The root package's serial
+      # suite runs ~530-560s under -race on ubuntu-latest, leaving ~1.8x
+      # headroom.
       - name: go test
         if: runner.os == 'Linux'
-        run: go test -race -timeout 20m ./...
+        run: go test -race -timeout 18m ./...
+
+      # Reproduce the neutral TEMP/TMP shape outside the runner profile on
+      # Windows so CI exercises the exact path layout that timed out locally.
+      - name: Prepare neutral TEMP/TMP (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $neutral = "${{ runner.temp }}\neutral"
+          New-Item -ItemType Directory -Force -Path $neutral | Out-Null
+          "TEMP=$neutral" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$neutral" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # windows-latest runs the root package's serial suite in ~560-600s
-      # (main's own run took 593s), so a 10m budget times out on suite growth
-      # with whatever test happens to be running at the deadline.
+      # (main's own run took 593s). Use -timeout 18m so Go's own dump lands
+      # inside the 20-minute validation ceiling.
       - name: go test (no race)
         if: runner.os != 'Linux'
-        run: go test -timeout 20m ./...
+        run: go test -timeout 18m ./...

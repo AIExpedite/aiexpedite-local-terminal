@@ -237,16 +237,12 @@ func newMockClaudeDir(t *testing.T) string {
 
 func installMockClaude(t *testing.T, mode string) string {
 	t.Helper()
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := newMockClaudeDir(t)
 	mockName := "claude"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	copyAndWarmTestBinary(t, testExe, filepath.Join(tmpDir, mockName))
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, mode)
 	// resolveExecutable("claude") memoizes via cachedResolveClaudePath, so

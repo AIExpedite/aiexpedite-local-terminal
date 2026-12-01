@@ -22,14 +22,8 @@ import (
 // mode, and returns every published frame once the session ends.
 func runAgyPTYSession(t *testing.T, mockMode string) []resultMsg {
 	t.Helper()
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
-	if err := copyTestBinary(testExe, filepath.Join(tmpDir, "agy")); err != nil {
-		t.Fatalf("copy test binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, "agy")
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, mockMode)
 

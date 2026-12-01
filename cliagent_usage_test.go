@@ -3615,10 +3615,6 @@ func TestGatherCLIAgentUsageOnly_GrokMetricSurvivesCLIUpdate(t *testing.T) {
 	resetVersionProbeCache()
 	t.Cleanup(resetVersionProbeCache)
 
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	install := func(mode string) string {
 		t.Helper()
 		dir := t.TempDir()
@@ -3626,7 +3622,7 @@ func TestGatherCLIAgentUsageOnly_GrokMetricSurvivesCLIUpdate(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			name += ".exe"
 		}
-		copyAndWarmTestBinary(t, testExe, filepath.Join(dir, name))
+		installMockCLI(t, dir, name)
 		return dir
 	}
 

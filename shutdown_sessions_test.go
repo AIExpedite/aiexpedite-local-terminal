@@ -37,7 +37,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -101,7 +100,7 @@ func reapedTestProcess(t *testing.T) (*exec.Cmd, <-chan struct{}) {
 	} else {
 		cmd = exec.Command("sleep", "60")
 	}
-	if err := cmd.Start(); err != nil {
+	if err := startTestChild(t, cmd); err != nil {
 		t.Fatalf("failed to start helper process: %v", err)
 	}
 	reaped := make(chan struct{})
@@ -208,18 +207,12 @@ func TestShutdownAllSessionsIsBounded(t *testing.T) {
 // directory doubles as the session's cwd.
 func mockCLIOnPath(t *testing.T, sessionCmd, mode string) string {
 	t.Helper()
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	dir := t.TempDir()
 	name := sessionCmd
 	if runtime.GOOS == "windows" && !strings.HasSuffix(name, ".exe") {
 		name += ".exe"
 	}
-	if err := copyTestBinary(testExe, filepath.Join(dir, name)); err != nil {
-		t.Fatalf("copy test binary: %v", err)
-	}
+	installMockCLI(t, dir, name)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, mode)
 	// `claude` resolves through a process-wide memo (cachedResolveClaudePath),

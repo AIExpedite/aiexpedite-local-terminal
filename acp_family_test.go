@@ -111,19 +111,12 @@ func startMockACPDriverWith(t *testing.T, p *acpAgentProfile, version string, co
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("integration test only runs on win/linux/darwin")
 	}
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
 	name := p.cliName
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	bin := filepath.Join(dir, name)
-	if err := copyTestBinary(testExe, bin); err != nil {
-		t.Fatal(err)
-	}
+	bin := installMockCLI(t, dir, name)
 	pinACPDriverBinaries(t, map[string]acpDriverBinary{p.cliAgentID: installedACPBinary(bin, version)})
 	t.Setenv(mockCLIEnvVar, mockACPDriverMode)
 	t.Setenv(openCodeConfigContentEnv, "")

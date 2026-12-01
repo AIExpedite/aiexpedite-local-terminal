@@ -49,17 +49,12 @@ func helperSeedStaleAntigravityCache(t *testing.T, cache string) {
 // executable path resolve to the mock CLI (see runMockCLI).
 func helperMockAgyOnPath(t *testing.T, mode string) (dir, executable string) {
 	t.Helper()
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	dir = t.TempDir()
 	name := "agy"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	executable = filepath.Join(dir, name)
-	copyAndWarmTestBinary(t, testExe, executable)
+	executable = installMockCLI(t, dir, name)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, mode)
 	return dir, executable

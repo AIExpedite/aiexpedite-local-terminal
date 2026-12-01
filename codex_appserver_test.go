@@ -346,19 +346,12 @@ func TestCodexAppServerLifecycle_StallingPublisherTerminatesSession(t *testing.T
 	// Build a publishFn that blocks forever after a handful of messages so
 	// the queue fills, then assert we see codex_appserver_error indicating
 	// the queue stalled.
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "codex"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "codex-appserver-burst")
 
@@ -652,19 +645,12 @@ func TestCodexAppServerLifecycle_StartSendEnd(t *testing.T) {
 	// Locate the test binary and copy it into a tempdir with the name
 	// `codex`/`codex.exe` so resolveExecutable("codex") finds the mock via
 	// exec.LookPath.
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "codex"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "codex-appserver-echo")
@@ -836,19 +822,12 @@ func TestCodexAppServerLifecycle_OversizeFrameTerminatesSession(t *testing.T) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("integration test only runs on win/linux/darwin")
 	}
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "codex"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "codex-appserver-oversize")
 
@@ -925,19 +904,12 @@ func TestCodexAppServerLifecycle_EscapeAmplifiedFrameTerminatesSession(t *testin
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("integration test only runs on win/linux/darwin")
 	}
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "codex"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "codex-appserver-oversize-escaped")
 
@@ -1008,19 +980,12 @@ func TestCodexAppServerLifecycle_EscapeAmplifiedFrameTerminatesSession(t *testin
 // frame so the orchestrator can fail the in-flight call instead of treating
 // the protocol-violating line as a legitimate JSON-RPC message.
 func TestCodexAppServerLifecycle_ForwardsBadFrameAsError(t *testing.T) {
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "codex"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	mockPath := filepath.Join(tmpDir, mockName)
-	if err := copyTestBinary(testExe, mockPath); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "codex-appserver-bad-frame")
@@ -1111,18 +1076,12 @@ func startCodexAppServerEchoMock(t *testing.T) (*CodexAppServerManager, string, 
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("integration test only runs on win/linux/darwin")
 	}
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "codex"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	if err := copyTestBinary(testExe, filepath.Join(tmpDir, mockName)); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "codex-appserver-echo")
 
@@ -1901,18 +1860,12 @@ func TestCodexAppServerLifecycle_ForwardsMarkerFramesVerbatim(t *testing.T) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("integration test only runs on win/linux/darwin")
 	}
-	testExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
 	tmpDir := t.TempDir()
 	mockName := "codex"
 	if runtime.GOOS == "windows" {
 		mockName += ".exe"
 	}
-	if err := copyTestBinary(testExe, filepath.Join(tmpDir, mockName)); err != nil {
-		t.Fatalf("copy mock binary: %v", err)
-	}
+	installMockCLI(t, tmpDir, mockName)
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, "codex-appserver-echo")
 	t.Setenv(mockCodexMarkerFramesEnv, "1")
