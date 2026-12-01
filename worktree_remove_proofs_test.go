@@ -150,6 +150,46 @@ func (sw submoduleWorktree) tagPinnedSubmodule(t *testing.T, branch string, onDe
 	return tagged
 }
 
+// bumpDefaultToAnotherRelease publishes another release of the submodule that
+// only its tag reaches, records it on the superproject's default branch from
+// the seed, and fetches the main repository, as the repository sync does. The
+// worktree's own submodule repository gets the new release only when fetched
+// is set: nothing in the desktop app fetches a worktree's submodules, so by
+// default it never sees it. Returns the new release commit.
+func (sw submoduleWorktree) bumpDefaultToAnotherRelease(t *testing.T, fetched bool) string {
+	t.Helper()
+	wtMustGit(t, sw.subSeed, "switch", "-c", "release-3", "main")
+	wtWrite(t, filepath.Join(sw.subSeed, "release3.txt"), "release 3\n")
+	wtMustGit(t, sw.subSeed, "add", "-A")
+	wtMustGit(t, sw.subSeed, "commit", "-m", "release 3")
+	release := wtMustGit(t, sw.subSeed, "rev-parse", "HEAD")
+	wtMustGit(t, sw.subSeed, "tag", "v3")
+	wtMustGit(t, sw.subSeed, "push", "origin", "v3")
+	if fetched {
+		wtMustGit(t, sw.sub, "fetch", "origin", "--tags")
+	}
+	// The seed never checked the submodule out, and an on-demand recursive
+	// fetch refuses a submodule it cannot reach.
+	seed := filepath.Join(sw.fx.Base, "seed")
+	wtMustGit(t, seed, "fetch", "--no-recurse-submodules", "origin")
+	wtMustGit(t, seed, "reset", "--hard", "origin/"+sw.fx.Default)
+	wtMustGit(t, seed, "update-index", "--cacheinfo", "160000,"+release+",sub")
+	wtMustGit(t, seed, "commit", "-m", "bump the submodule to v3")
+	wtMustGit(t, seed, "push", "origin", sw.fx.Default)
+	wtMustGit(t, sw.fx.MainRepo, "fetch", "origin")
+	if recorded := wtMustGit(t, sw.fx.MainRepo, "rev-parse", "refs/remotes/origin/"+sw.fx.Default+":sub"); recorded != release {
+		t.Fatalf("fixture: origin/%s records %s for sub, want %s", sw.fx.Default, recorded, release)
+	}
+	_, lookupErr := wtGit(context.Background(), sw.sub, "cat-file", "-e", release+"^{commit}")
+	if held := lookupErr == nil; held != fetched {
+		t.Fatalf("fixture: the worktree's submodule holds %s = %v, want %v", release, held, fetched)
+	}
+	if status := wtMustGit(t, sw.path, "status", "--porcelain", "--untracked-files=all"); status != "" {
+		t.Fatalf("fixture: the superproject should read clean, got %q", status)
+	}
+	return release
+}
+
 // nestedSubmoduleWorktree is a platform worktree whose submodule `sub` has a
 // submodule of its own, `inner`, both checked out by ensure as the desktop app
 // does it. inner's repository lives under sub's `modules/` in the admin record.
@@ -340,6 +380,71 @@ func TestRemoveWorktreeKeepsATagPinnedSubmoduleOnlyAFeatureBranchRecords(t *test
 	}
 }
 
+// The default branch moves the pin on, usually to a release this worktree's
+// submodule repository never fetched: nothing fetches a worktree's submodules.
+// The commit the untouched submodule is checked out at is still a record the
+// default branch made, the one at its merge base with the worktree's HEAD.
+// Without that second record every tag-pinned submodule's folder was kept for
+// good after the first bump, and submodule_work has no Discard.
+func TestRemoveWorktreeRemovesATagPinnedSubmoduleAfterTheDefaultBranchMovedToAnUnfetchedRelease(t *testing.T) {
+	branch := "feature/sub-tag-pinned-bumped"
+	sw := newSubmoduleWorktree(t, branch)
+	sw.tagPinnedSubmodule(t, branch, true)
+	sw.bumpDefaultToAnotherRelease(t, false)
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	if !res.Removed || res.Kept || !res.AdminDirRemoved {
+		t.Fatalf("res = %+v, want removed", res)
+	}
+}
+
+// ...and to a release it does hold, whose history does not reach the commit
+// the worktree is pinned to: the current record resolves but leaves that
+// commit, so the merge base's record is read too.
+func TestRemoveWorktreeRemovesATagPinnedSubmoduleAfterTheDefaultBranchMovedToAnotherRelease(t *testing.T) {
+	branch := "feature/sub-tag-pinned-bumped-fetched"
+	sw := newSubmoduleWorktree(t, branch)
+	sw.tagPinnedSubmodule(t, branch, true)
+	sw.bumpDefaultToAnotherRelease(t, true)
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	if !res.Removed || res.Kept || !res.AdminDirRemoved {
+		t.Fatalf("res = %+v, want removed", res)
+	}
+}
+
+// The merge base's record is the default branch's, never the feature
+// branch's: with the pin recorded only on the pushed feature branch and the
+// default branch moved on, the record read at the merge base is the one the
+// default branch held when the feature branched off, which does not reach the
+// tag-only commit, and the folder is kept.
+func TestRemoveWorktreeKeepsATagPinnedSubmoduleOnlyAFeatureBranchRecordsAfterTheDefaultBranchMovedOn(t *testing.T) {
+	branch := "feature/sub-tag-pinned-unmerged-bumped"
+	sw := newSubmoduleWorktree(t, branch)
+	forkRecord := wtMustGit(t, sw.fx.MainRepo, "rev-parse", "refs/remotes/origin/"+sw.fx.Default+":sub")
+	tagged := sw.tagPinnedSubmodule(t, branch, false)
+	release := sw.bumpDefaultToAnotherRelease(t, false)
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, sw.path)
+	if !strings.Contains(res.Detail, shortCommit(tagged)) || !strings.Contains(res.Detail, shortCommit(forkRecord)) {
+		t.Fatalf("res.Detail = %q, want it to name %s and the merge base's record %s",
+			res.Detail, shortCommit(tagged), shortCommit(forkRecord))
+	}
+	if strings.Contains(res.Detail, shortCommit(release)) {
+		t.Fatalf("res.Detail = %q names %s, a record this submodule's repository does not hold", res.Detail, shortCommit(release))
+	}
+}
+
 // A commit on a branch inside the submodule is work even when a tag made there
 // reaches it too: the tag lives in the admin record the removal deletes, so it
 // proves nothing was pushed. The first form of the proof subtracted every tag
@@ -431,14 +536,12 @@ func TestRemoveWorktreeHasNoSubmodulePinWithoutADefaultBranch(t *testing.T) {
 	}
 }
 
-// The default branch moves on all the time, usually to a submodule commit
-// this clone never fetched. That record is not something this repository can
-// walk, so it is no pin, and it must never turn into a failed proof that keeps
-// every untouched submodule's folder.
-func TestRemoveWorktreeRemovesAPristineSubmoduleAfterTheDefaultBranchMovedOn(t *testing.T) {
-	sw := newSubmoduleWorktree(t, "feature/default-moved-on")
-	// The submodule's remote gets a commit the worktree's clone never sees,
-	// and the superproject's default branch records it.
+// recordUnfetchedSubmoduleCommitOnDefault gives the submodule's remote a new
+// commit on its main branch, which the worktree's clone never fetches, and
+// records it on the superproject's default branch; the main repository then
+// fetches, as the repository sync does. Returns that commit.
+func (sw submoduleWorktree) recordUnfetchedSubmoduleCommitOnDefault(t *testing.T) string {
+	t.Helper()
 	wtWrite(t, filepath.Join(sw.subSeed, "later.txt"), "later\n")
 	wtMustGit(t, sw.subSeed, "add", "-A")
 	wtMustGit(t, sw.subSeed, "commit", "-m", "later")
@@ -452,6 +555,22 @@ func TestRemoveWorktreeRemovesAPristineSubmoduleAfterTheDefaultBranchMovedOn(t *
 	if recorded := wtMustGit(t, sw.fx.MainRepo, "rev-parse", "refs/remotes/origin/main:sub"); recorded != later {
 		t.Fatalf("fixture: origin/main records %s for sub, want %s", recorded, later)
 	}
+	if _, err := wtGit(context.Background(), sw.sub, "cat-file", "-e", later+"^{commit}"); err == nil {
+		t.Fatalf("fixture: the worktree's submodule already holds %s", later)
+	}
+	return later
+}
+
+// The default branch moves on all the time, usually to a submodule commit
+// this clone never fetched. A submodule whose every commit a remote ref
+// already reaches is removed without its pins being read at all, so such a
+// record never comes into it. What this guards is that order: a pin read
+// first, with the missing object turned into a failed proof, would keep every
+// untouched submodule's folder. The refusal of that record as a pin is the
+// next test, on a submodule that holds work.
+func TestRemoveWorktreeRemovesAPristineSubmoduleAfterTheDefaultBranchMovedOn(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/default-moved-on")
+	sw.recordUnfetchedSubmoduleCommitOnDefault(t)
 
 	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
 	if err != nil {
@@ -459,6 +578,38 @@ func TestRemoveWorktreeRemovesAPristineSubmoduleAfterTheDefaultBranchMovedOn(t *
 	}
 	if !res.Removed || res.Kept {
 		t.Fatalf("res = %+v, want removed", res)
+	}
+}
+
+// A submodule that holds work, while the default branch records a commit this
+// clone never fetched. That record cannot be walked, so it is refused as a pin
+// (the `^{commit}` check) rather than handed to rev-list, which fails on an
+// object it lacks: the proof runs, finds the work, and names it. A pin that
+// turned the missing object into a failed proof would keep this folder too,
+// but as "could not prove", which is not what holds it.
+func TestRemoveWorktreeKeepsSubmoduleWorkWhenTheDefaultBranchRecordsAnUnfetchedCommit(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/sub-work-default-moved-on")
+	pinned := wtMustGit(t, sw.sub, "rev-parse", "HEAD")
+	wtMustGit(t, sw.sub, "switch", "-c", "side")
+	work := sw.commitInSubmodule(t, "side.txt")
+	wtMustGit(t, sw.sub, "switch", "--detach", pinned)
+	later := sw.recordUnfetchedSubmoduleCommitOnDefault(t)
+
+	res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertKept(t, res, keptReasonUnpushedWork, keptCodeSubmoduleWork, sw.path)
+	if !strings.Contains(res.Detail, "has commits on no remote ("+shortCommit(work)+")") {
+		t.Fatalf("res.Detail = %q, want the proof to have run and found %s", res.Detail, shortCommit(work))
+	}
+	// The unfetched record was refused, not used: it is never named as a
+	// pin, and the commit the default branch records now is not claimed.
+	if strings.Contains(res.Detail, shortCommit(later)) || strings.Contains(res.Detail, "records for it") {
+		t.Fatalf("res.Detail = %q, want the record of %s refused as a pin", res.Detail, shortCommit(later))
+	}
+	if got := wtMustGit(t, sw.sub, "rev-parse", "refs/heads/side"); got != work {
+		t.Fatalf("the submodule's branch is at %s, want %s", got, work)
 	}
 }
 

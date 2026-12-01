@@ -35,8 +35,11 @@
 //    of both sides of the proof. What used to make a submodule pinned to a
 //    release tag removable is the superproject's own record instead: the
 //    commit its DEFAULT branch records for the submodule, and that commit's
-//    history, count as published (submodulePin). Stated limit (plan §9.2.5
-//    step 7): a commit that ONLY a tag reaches is not counted as work.
+//    history, count as published (subtractSubmodulePins). The default branch
+//    moves on, usually to a release this clone never fetched (nothing fetches
+//    a worktree's submodules), so the record it made at its merge base with
+//    the worktree's HEAD counts too. Stated limit (plan §9.2.5 step 7): a
+//    commit that ONLY a tag reaches is not counted as work.
 //
 // The kept REASON stays one the server already knows (`uncommitted_work`,
 // `unpushed_work`); the finer cause travels as `keptCode` beside it, an
@@ -253,13 +256,16 @@ type submoduleWork struct {
 }
 
 // submodulePinSource is what a submodule of the worktree itself needs to find
-// its pin: the validated main repository, and the request's remote and default
-// branch, which name `refs/remotes/<remote>/<defaultBranch>` there. A nested
-// submodule needs none of it (submodulePin).
+// its pins: the validated main repository, the request's remote and default
+// branch, which name `refs/remotes/<remote>/<defaultBranch>` there, and the
+// worktree's HEAD as the removal read it, whose merge base with that branch is
+// the second place a pin is read. A nested submodule needs none of it
+// (submoduleParentOf).
 type submodulePinSource struct {
 	MainRepo      string
 	Remote        string
 	DefaultBranch string
+	Head          string
 }
 
 // wtSubmoduleWork proves every submodule repository of the worktree at wtAbs
@@ -267,12 +273,12 @@ type submodulePinSource struct {
 //
 // Commits: nothing reachable from the repository's own refs (branches, HEAD, a
 // stash), tags left out, may be missing from every remote-tracking ref and
-// from the history of the submodule's pin, the commit its parent records for
-// it on the parent's default branch (submodulePin). So a submodule pinned to
-// a release tag is removable once the default branch records that pin, and a
-// commit fetched only by its id, on no branch, reads as unpushed and keeps the
-// worktree unless the default branch records it; that errs on the side of the
-// work.
+// from the history of the submodule's pins, the commits its parent's default
+// branch records for it (subtractSubmodulePins). So a submodule pinned to a
+// release tag is removable once the default branch records that pin, and stays
+// removable after the default branch moves on; a commit fetched only by its
+// id, on no branch, reads as unpushed and keeps the worktree unless the
+// default branch records it; that errs on the side of the work.
 //
 // Files (only when checkFiles is set): the submodule's own `git status` is
 // clean, with untracked files counted. A confirmed feature delete skips this,
@@ -291,27 +297,19 @@ func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodule
 			Detail: fmt.Sprintf("more submodule repositories than this check proves (%d) or nested past its bounds", maxSubmoduleGitDirs)}
 	}
 	for _, sub := range dirs {
-		commit, gerr := submoduleUnpublishedCommit(ctx, sub.Dir, "")
-		var pin, recordedBy string
-		if gerr == nil && commit != "" {
-			// Only now is the parent's record worth reading. A pin only takes
-			// commits OUT of the answer, so when nothing is left without it
-			// there is nothing for it to take, and a submodule whose every
-			// commit a remote ref reaches costs this one git call, not the four
-			// or five more that finding and using its pin take.
-			if pin, recordedBy = submodulePin(ctx, sub, wtAbs, pins); pin != "" {
-				commit, gerr = submoduleUnpublishedCommit(ctx, sub.Dir, pin)
-			}
-		}
+		commit, used, gerr := subtractSubmodulePins(ctx, sub, wtAbs, pins)
 		if gerr != nil {
 			return &submoduleWork{KeptReason: keptReasonUnpushedWork,
 				Detail: fmt.Sprintf("could not prove submodule %s is pushed: %v", sub.Name, gerr)}
 		}
 		if commit != "" {
 			detail := fmt.Sprintf("submodule %s has commits on no remote (%s)", sub.Name, shortCommit(commit))
-			if pin != "" {
-				detail += fmt.Sprintf(", and not in the history of %s, the commit %s records for it",
-					shortCommit(pin), recordedBy)
+			for i, pin := range used {
+				sep := ", nor of "
+				if i == 0 {
+					sep = ", and not in the history of "
+				}
+				detail += sep + shortCommit(pin.Commit) + ", " + pin.About
 			}
 			return &submoduleWork{KeptReason: keptReasonUnpushedWork, Detail: detail}
 		}
@@ -343,7 +341,7 @@ func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodule
 // submoduleUnpublishedCommit is one commit of the submodule repository at dir
 // that only this repository holds, or "" when there is none:
 //
-//	git --git-dir=<dir> rev-list -n 1 --exclude=refs/tags/* --all --not --remotes [<pin>]
+//	git --git-dir=<dir> rev-list -n 1 --exclude=refs/tags/* --all --not --remotes [<pin>...]
 //
 // `--all` is every ref and HEAD, so a branch that is not checked out, a
 // detached HEAD and a stash all count. The `--exclude` applies to that `--all`
@@ -351,13 +349,11 @@ func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodule
 // unlike the first form of this proof (`--not --remotes --tags`), out of the
 // proof: a tag made in this repository lives in the admin record the removal
 // deletes, so it shows nothing was pushed, and a commit a branch reaches still
-// counts when a local tag reaches it too. `pin`, when set, is subtracted with
-// its history.
-func submoduleUnpublishedCommit(ctx context.Context, dir, pin string) (string, error) {
+// counts when a local tag reaches it too. Each pin is subtracted with its
+// history.
+func submoduleUnpublishedCommit(ctx context.Context, dir string, pins ...string) (string, error) {
 	args := []string{"--git-dir=" + dir, "rev-list", "-n", "1", "--exclude=refs/tags/*", "--all", "--not", "--remotes"}
-	if pin != "" {
-		args = append(args, pin)
-	}
+	args = append(args, pins...)
 	out, err := wtGit(ctx, dir, args...)
 	if err != nil {
 		return "", err
@@ -365,65 +361,181 @@ func submoduleUnpublishedCommit(ctx context.Context, dir, pin string) (string, e
 	return strings.TrimSpace(out), nil
 }
 
-// submodulePin is the commit the submodule's parent records for it on the
-// parent's DEFAULT branch, or "" when that does not resolve. recordedBy names
-// the branch, for a detail line.
+// submodulePin is one commit a submodule's parent records for it on the
+// parent's default branch, with what it is, for a detail line.
+type submodulePin struct {
+	Commit string
+	About  string
+}
+
+// subtractSubmodulePins is submoduleUnpublishedCommit for sub with its pins
+// subtracted: the commits its parent's DEFAULT branch records for it, in this
+// order.
+//
+//  1. What the default branch records for it now: `<defaultRef>:<path>`.
+//  2. What the default branch recorded for it at the merge base of the parent
+//     checkout's HEAD with it. The default branch moves on, usually to a
+//     release this clone never fetched, since nothing fetches a worktree's
+//     submodules. Without this record, a submodule pinned to a release that
+//     only a tag reaches stopped being removable at the first bump, and
+//     `submodule_work` has no Discard.
+//
+// Both are records the default branch made, never one only a feature branch
+// made. The merge base is in the default branch's history, so a feature's own
+// commit is the merge base only once the default branch has merged it, and then
+// it is the default branch's history too. That is the standard the
+// superproject's own unpushed proof applies (wtUnpushedCommits: with no
+// upstream, a HEAD that `<remote>/<default>` reaches counts as pushed). A
+// record that only a feature branch holds is never read: it can name any
+// commit, including the one whose only copy this removal would delete.
+//
+// A pin only takes commits OUT of the answer, so each record is read only
+// while a commit is left: a submodule whose every commit a remote ref reaches
+// costs one git call, not the several more that finding and using its pins
+// take.
+//
+// left is the commit still left, or "", and used the pins that were
+// subtracted. A failure to find or read a pin is "no such pin", never an error
+// (pinAt).
+func subtractSubmodulePins(ctx context.Context, sub submoduleGitDir, wtAbs string, src submodulePinSource) (string, []submodulePin, error) {
+	left, err := submoduleUnpublishedCommit(ctx, sub.Dir)
+	if err != nil || left == "" {
+		return left, nil, err
+	}
+	parent, ok := submoduleParentOf(ctx, sub, wtAbs, src)
+	if !ok {
+		return left, nil, nil
+	}
+	var used []submodulePin
+	// subtract adds pin to the ones used and asks again, all of them at once.
+	subtract := func(pin submodulePin) (string, error) {
+		used = append(used, pin)
+		commits := make([]string, 0, len(used))
+		for _, p := range used {
+			commits = append(commits, p.Commit)
+		}
+		return submoduleUnpublishedCommit(ctx, sub.Dir, commits...)
+	}
+	// 1. The default branch's record now.
+	if commit := parent.pinAt(ctx, sub, parent.defaultRef); commit != "" {
+		left, err = subtract(submodulePin{Commit: commit,
+			About: "the commit " + parent.defaultName + " records for it"})
+		if err != nil || left == "" {
+			return left, used, err
+		}
+	}
+	// 2. Its record at the merge base with the parent checkout's HEAD, when that
+	// is another commit.
+	if base := parent.mergeBase(ctx); base != "" {
+		if commit := parent.pinAt(ctx, sub, base); commit != "" && (len(used) == 0 || used[0].Commit != commit) {
+			left, err = subtract(submodulePin{Commit: commit,
+				About: "the commit " + parent.defaultName + " recorded for it at its merge base with " + parent.headName})
+		}
+	}
+	return left, used, err
+}
+
+// submoduleParent is where a submodule's pins are read: the repository that
+// records it, that repository's default branch, the HEAD of the checkout the
+// submodule sits in, and the submodule's path in that checkout.
+type submoduleParent struct {
+	// dir and gitArgs run git in the parent repository.
+	dir     string
+	gitArgs []string
+	// defaultRef is the parent's default branch, defaultName its name for a
+	// detail line.
+	defaultRef, defaultName string
+	// head is the parent checkout's HEAD, headName its name for a detail line.
+	// "" when there is none to take a merge base with.
+	head, headName string
+	// path is `submodule.<name>.path` in the parent checkout's `.gitmodules`.
+	path string
+}
+
+// submoduleParentOf finds where sub's pins are read, or ok false when there is
+// nowhere, and then sub has no pin at all:
 //
 //   - A submodule of the worktree itself: the parent is the main repository,
-//     `git -C <mainRepo> rev-parse --verify -q refs/remotes/<remote>/<defaultBranch>:<path>`,
-//     with the request's remote (origin when it names none) and default
-//     branch. A request with no default branch has no pin.
+//     its default branch `refs/remotes/<remote>/<defaultBranch>`, with the
+//     request's remote (origin when it names none) and default branch, and the
+//     head the worktree's HEAD. A request with no default branch has no pin.
 //   - A submodule nested in another: the parent is the enclosing submodule's
 //     repository, whose `refs/remotes/origin/HEAD` stands for its default
-//     branch.
+//     branch, and the head its own HEAD.
 //
 // `<path>` is `submodule.<name>.path` in the parent checkout's `.gitmodules`
-// (submodulePathInParent). Only the DEFAULT branch's record is a pin: a
-// feature branch can record any commit, including the one whose only copy
-// this removal would delete.
-//
-// Every failure is "no pin", never an error. A pin only ever takes commits
-// OUT of the proof, so the one safe reading of a question that went unanswered
-// is that it took none out: the worktree is then kept exactly as it would be
-// with no pin at all. That includes a recorded commit this submodule's own
-// repository does not hold. `rev-list` cannot subtract an object it lacks
-// (measured: `fatal: bad object`), and a history it cannot walk vouches for
-// nothing.
-func submodulePin(ctx context.Context, sub submoduleGitDir, wtAbs string, src submodulePinSource) (pin, recordedBy string) {
-	var parentDir, checkout, defaultRef string
-	var parentArgs []string
+// (submodulePathInParent).
+func submoduleParentOf(ctx context.Context, sub submoduleGitDir, wtAbs string, src submodulePinSource) (submoduleParent, bool) {
+	var p submoduleParent
+	var checkout string
 	if sub.ParentDir == "" {
 		remote := remoteOrDefault(src.Remote)
 		branch := strings.TrimSpace(src.DefaultBranch)
 		if src.MainRepo == "" || branch == "" || !plainRefName(remote) || !plainRefName(branch) {
-			return "", ""
+			return p, false
 		}
-		parentDir, checkout = src.MainRepo, wtAbs
-		defaultRef, recordedBy = "refs/remotes/"+remote+"/"+branch, remote+"/"+branch
+		p.dir, checkout = src.MainRepo, wtAbs
+		p.defaultRef, p.defaultName = "refs/remotes/"+remote+"/"+branch, remote+"/"+branch
+		// The head reaches git as an argument, so it is taken only as a commit
+		// id, which never reads as an option or as revision syntax.
+		if gitShaPattern.MatchString(src.Head) {
+			p.head, p.headName = src.Head, "this worktree's HEAD"
+		}
 	} else {
 		parentCheckout, ok, err := submoduleWorkTree(ctx, submoduleGitDir{Dir: sub.ParentDir}, wtAbs)
 		if err != nil || !ok {
-			return "", ""
+			return p, false
 		}
-		parentDir, checkout = sub.ParentDir, parentCheckout
-		parentArgs = []string{"--git-dir=" + sub.ParentDir}
-		defaultRef, recordedBy = "refs/remotes/origin/HEAD", "its enclosing submodule's origin/HEAD"
+		p.dir, checkout = sub.ParentDir, parentCheckout
+		p.gitArgs = []string{"--git-dir=" + sub.ParentDir}
+		p.defaultRef, p.defaultName = "refs/remotes/origin/HEAD", "its enclosing submodule's origin/HEAD"
+		p.head, p.headName = "HEAD", "the enclosing submodule's HEAD"
 	}
 	path, ok := submodulePathInParent(ctx, wtAbs, checkout, sub.ModuleName)
 	if !ok {
-		return "", ""
+		return p, false
 	}
-	recorded, err := wtGit(ctx, parentDir, append(parentArgs, "rev-parse", "--verify", "-q", defaultRef+":"+path)...)
+	p.path = path
+	return p, true
+}
+
+// pinAt is the commit the parent records for the submodule at rev (its default
+// branch, or a commit of that branch's history), or "" when that does not
+// resolve to a commit sub's own repository holds.
+//
+// Every failure is "no pin", never an error. A pin only ever takes commits
+// OUT of the proof, so the one safe reading of a question that went unanswered
+// is that it took none out: the worktree is then kept exactly as it would be
+// without that pin. That includes a recorded commit this submodule's own
+// repository does not hold. `rev-list` cannot subtract an object it lacks
+// (measured: `fatal: bad object`), and a history it cannot walk vouches for
+// nothing.
+func (p submoduleParent) pinAt(ctx context.Context, sub submoduleGitDir, rev string) string {
+	recorded, err := wtGit(ctx, p.dir, append(append([]string(nil), p.gitArgs...), "rev-parse", "--verify", "-q", rev+":"+p.path)...)
 	if err != nil || !gitShaPattern.MatchString(recorded) {
-		return "", ""
+		return ""
 	}
 	// A commit, and one this repository holds. `^{commit}` also refuses what a
 	// path naming a file or a directory of the parent's tree resolves to.
 	commit, err := wtGit(ctx, sub.Dir, "--git-dir="+sub.Dir, "rev-parse", "--verify", "-q", recorded+"^{commit}")
 	if err != nil || commit != recorded {
-		return "", ""
+		return ""
 	}
-	return commit, recordedBy
+	return commit
+}
+
+// mergeBase is the merge base of the parent checkout's HEAD with the parent's
+// default branch, a commit of that branch's history, or "" when there is no
+// head, no common history, or the question went unanswered.
+func (p submoduleParent) mergeBase(ctx context.Context) string {
+	if p.head == "" {
+		return ""
+	}
+	base, err := wtGit(ctx, p.dir, append(append([]string(nil), p.gitArgs...), "merge-base", p.head, p.defaultRef)...)
+	if err != nil || !gitShaPattern.MatchString(base) {
+		return ""
+	}
+	return base
 }
 
 // submodulePathInParent is `submodule.<name>.path` from the `.gitmodules` of
@@ -457,24 +569,6 @@ func submodulePathInParent(ctx context.Context, wtAbs, checkout, name string) (s
 		}
 	}
 	return path, true
-}
-
-// plainRefName reports whether s can stand as written inside
-// `refs/remotes/<remote>/<branch>`: letters, digits, `.`, `_`, `-` and `/`, no
-// empty component and none that starts or ends with a dot, no `..` and no
-// `.lock` ending. Anything else
-// (`:`, `^`, `~`, `@{`) is revision syntax, which would make the name some
-// commit other than that branch's tip, so the caller reads it as no pin.
-func plainRefName(s string) bool {
-	if !safeRefNamePattern.MatchString(s) || strings.Contains(s, "..") || strings.HasSuffix(s, ".lock") {
-		return false
-	}
-	for _, part := range strings.Split(s, "/") {
-		if !safeRefComponent(part) {
-			return false
-		}
-	}
-	return true
 }
 
 // submoduleWorkTree is where a submodule repository's files are checked out,

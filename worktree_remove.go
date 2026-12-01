@@ -211,9 +211,10 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "head_and_branch_match")
 
-	// Where a submodule's pin is read (worktree_remove_proofs.go): the commit
-	// the main repository's default branch records for it.
-	pins := submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch}
+	// Where a submodule's pins are read (worktree_remove_proofs.go): the commits
+	// the main repository's default branch records for it, now and at its merge
+	// base with this worktree's HEAD.
+	pins := submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch, Head: state.Head}
 
 	if req.DiscardChanges {
 		// A confirmed feature delete: the person was told the worktree goes

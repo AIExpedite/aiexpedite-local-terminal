@@ -226,6 +226,27 @@ func safeRefComponent(part string) bool {
 	return !strings.HasPrefix(part, ".") && !strings.HasSuffix(part, ".")
 }
 
+// plainRefName is the ref-name rule that the rescue branch (validateRescueRef)
+// and the remote and default branch a submodule's pin is read from
+// (submoduleParentOf) share, so the two cannot drift apart. s passes when
+// safeRefNamePattern matches it (letters, digits, `.`, `_`, `-` and `/`), it
+// holds no `..` and has no `.lock` ending, and every component passes
+// safeRefComponent, which refuses an empty one (`//`, a trailing `/`) and one
+// that starts or ends with a dot. Anything else (`:`, `^`, `~`, `@{`, a space)
+// is refused by git or is revision syntax, which would make the name some
+// other commit than that ref's tip.
+func plainRefName(s string) bool {
+	if !safeRefNamePattern.MatchString(s) || strings.Contains(s, "..") || strings.HasSuffix(s, ".lock") {
+		return false
+	}
+	for _, part := range strings.Split(s, "/") {
+		if !safeRefComponent(part) {
+			return false
+		}
+	}
+	return true
+}
+
 // refComponentFromFolder turns a repository FOLDER name into something usable
 // as a ref component. The only case needing work is a leading dot: `.github`
 // is an ordinary repository, its worktree folder is legal, and
@@ -249,21 +270,13 @@ func validateRescueRef(ref string) (string, error) {
 		return "", policyRefusal(ruleRescueRefUnsafe,
 			fmt.Sprintf("rescue branch %q must start with aix/rescue/", ref))
 	}
-	if strings.Contains(ref, "..") || strings.HasSuffix(ref, "/") ||
-		strings.HasSuffix(ref, ".lock") || strings.Contains(ref, "//") {
-		return "", policyRefusal(ruleRescueRefUnsafe, fmt.Sprintf("rescue branch %q is not a safe ref name", ref))
-	}
-	if !safeRefNamePattern.MatchString(ref) {
-		return "", policyRefusal(ruleRescueRefUnsafe, fmt.Sprintf("rescue branch %q is not a safe ref name", ref))
-	}
-	// Per COMPONENT, because that is how git's rules work and the pattern above
-	// cannot express it: a dot-leading component is refused by `git push`, and a
-	// repository folder may legally begin with a dot (`.github`).
-	for _, part := range strings.Split(ref, "/") {
-		if !safeRefComponent(part) {
-			return "", policyRefusal(ruleRescueRefUnsafe,
-				fmt.Sprintf("rescue branch %q has the component %q, which git will not accept", ref, part))
-		}
+	// The one ref-name rule, per COMPONENT too, because that is how git's rules
+	// work and the pattern alone cannot express it: a dot-leading component is
+	// refused by `git push`, and a repository folder may legally begin with a
+	// dot (`.github`).
+	if !plainRefName(ref) {
+		return "", policyRefusal(ruleRescueRefUnsafe,
+			fmt.Sprintf("rescue branch %q is not a ref name git will accept", ref))
 	}
 	return ref, nil
 }
