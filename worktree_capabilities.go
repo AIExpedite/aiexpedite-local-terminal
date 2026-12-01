@@ -43,15 +43,15 @@ type worktreeCapabilities struct {
 	//
 	// GitVersion (`gitVersion`) is git's version as <major>.<minor>.<patch>.
 	// Nothing branches on it; it explains the other two, and terminal-service
-	// sends `enforceGitFloor` only to a computer that reports it, because that
-	// is the build that reads the field.
+	// is to send `enforceGitFloor` only to a computer that reports it, because
+	// that is the build that reads the field (Not built (T1.14)).
 	GitVersion string `json:"gitVersion,omitempty"`
 	// GitMeetsFloor (`gitMeetsFloor`) is whether git is at or above
-	// WORKTREE_MIN_GIT_VERSION. terminal-service reads it only through
-	// `deviceGitBelowWorktreeFloor`, true only for a literal `false`. omitempty
-	// on the POINTER, so a measured `false` is still sent: absent means "not
-	// known", which never turns worktrees off, and `false` means below the
-	// floor.
+	// WORKTREE_MIN_GIT_VERSION. terminal-service is to read it only through
+	// shared-constants `deviceGitBelowWorktreeFloor` (Not built (T1.14)), which
+	// is true only for a literal `false`. omitempty on the POINTER, so a
+	// measured `false` is still sent: absent means "not known", which never
+	// turns worktrees off, and `false` means below the floor.
 	GitMeetsFloor *bool `json:"gitMeetsFloor,omitempty"`
 	// GitSubmoduleSafe (`gitSubmoduleSafe`) is whether git carries every fix
 	// for the vulnerabilities a branch-controlled `.gitmodules` reaches

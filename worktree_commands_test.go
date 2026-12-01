@@ -1405,10 +1405,10 @@ func TestRemoveWorktreeDiscardChangesStillKeepsOnABranchMismatch(t *testing.T) {
 // 2.20.1).
 const wtTestGitBelowFloor = "2.20.0"
 
-// Contract pin: `enforceGitFloor` is the request field terminal-service sends
-// (T1.14). The literal IS the assertion; a rename would leave every computer
-// creating worktrees below the floor under `enforce`, because an unknown field
-// is ignored.
+// Contract pin: `enforceGitFloor` is the request field terminal-service is to
+// send (Not built (T1.14)). The literal IS the assertion; a rename would leave
+// every computer creating worktrees below the floor under `enforce`, because
+// an unknown field is ignored.
 func TestEnsureRequestDecodesEnforceGitFloor(t *testing.T) {
 	var req worktreeEnsureRequest
 	if err := decodeEnvSetupArgs([]string{`{"enforceGitFloor":true}`}, &req); err != nil || !req.EnforceGitFloor {
@@ -1471,8 +1471,9 @@ func TestEnsureRefusesANewWorktreeBelowTheGitFloorWhenAsked(t *testing.T) {
 	assertNothingCreatedAt(t, fx, req.Path, req.Branch)
 }
 
-// Without the flag nothing is refused (the server's observe position): the
-// worktree is created as before, and the ensure says why it would not be.
+// Without the flag nothing is refused (every ensure today's server sends, and
+// what T1.14's observe position is to send, Not built (T1.14)): the worktree
+// is created as before, and the ensure says why it would not be.
 func TestEnsureCreatesBelowTheGitFloorWithANoteWithoutTheFlag(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	pinWorktreeGitVersion(t, wtTestGitBelowFloor, true)

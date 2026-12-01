@@ -337,10 +337,11 @@ type worktreeEnsureRequest struct {
 	// companion, while its git is below worktreeMinGitVersion: rule
 	// git_too_old, with nothing created (worktreeGitFloorGate). Without it such
 	// a worktree is created as before, with a git_too_old note. terminal-service
-	// sends it only under TERMINAL_WORKTREE_GIT_FLOOR=enforce, and only to a
-	// computer that reports `capabilities.worktree.gitVersion` (T1.14). An
-	// older desktop app ignores it and creates the worktree, which is today's
-	// behaviour. The reuse of an existing worktree is never refused.
+	// is to send it only under TERMINAL_WORKTREE_GIT_FLOOR=enforce, and only to
+	// a computer that reports `capabilities.worktree.gitVersion` (Not built
+	// (T1.14)); nothing sends it yet. An older desktop app ignores it and
+	// creates the worktree, which is today's behaviour. The reuse of an
+	// existing worktree is never refused.
 	EnforceGitFloor bool `json:"enforceGitFloor"`
 }
 

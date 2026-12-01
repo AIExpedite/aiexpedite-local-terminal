@@ -7,10 +7,10 @@
 //
 //   - does git meet the worktree FLOOR (gitMeetsWorktreeFloor)? The floor is
 //     2.23.0, the release that brought `git switch` and `git restore`, which a
-//     root restore and a snapshot restore use. Below it terminal-service places
-//     no new worktree on this computer (T1.14), and when an ensure asks
-//     (`enforceGitFloor`) ensureWorktree refuses to create one, rule
-//     git_too_old;
+//     root restore and a snapshot restore use. Below it terminal-service is to
+//     place no new worktree on this computer (Not built (T1.14)), and when an
+//     ensure asks (`enforceGitFloor`) ensureWorktree refuses to create one,
+//     rule git_too_old;
 //   - is git patched for the vulnerabilities a branch-controlled `.gitmodules`
 //     reaches (gitSubmoduleSafe)? Nothing reads it yet: T4.7 is to skip the
 //     submodule init on a git that is not safe (reason `git_unpatched`).
@@ -21,9 +21,11 @@
 //
 // A VERSION THAT DOES NOT PARSE IS UNKNOWN, NEVER OLD. git missing, a probe
 // that timed out, or a line this file cannot read reports none of the three
-// values and refuses nothing. terminal-service reads an absent `gitMeetsFloor`
-// as not below the floor, so an unknown version never turns worktrees off; and
-// T4.7 is to read an absent `gitSubmoduleSafe` as not safe.
+// values and refuses nothing. shared-constants `deviceGitBelowWorktreeFloor`
+// (T1.1), the one reader terminal-service is to use (Not built (T1.14)), reads
+// an absent `gitMeetsFloor` as not below the floor, so an unknown version
+// never turns worktrees off; and T4.7 is to read an absent `gitSubmoduleSafe`
+// as not safe.
 //
 // A version compare cannot see a fix that a distribution backported (Ubuntu's
 // patched 2.43.0, Apple Git's own builds), so such a computer reads as not
@@ -51,8 +53,10 @@ const worktreeMinGitVersion = "2.23.0"
 // ruleGitTooOld is the policy rule of an ensure that refused to create a worktree
 // on a git below worktreeMinGitVersion. It travels to the server in the
 // refusal's text, "path policy refused (git_too_old): …", so it is persisted
-// vocabulary: shared-constants declares it with the other ensure refusals
-// (WORKTREE_ENSURE_REFUSAL_RULES.GIT_TOO_OLD, T4.1).
+// vocabulary. T4.1 is to declare it in shared-constants with the other ensure
+// refusals, as WORKTREE_ENSURE_REFUSAL_RULES.GIT_TOO_OLD (Not built (T4.1)),
+// copying this word exactly; until then this constant and
+// TestWorktreeGitFloorContract are its only definition.
 const ruleGitTooOld = "git_too_old"
 
 // gitVersionLinePattern reads the line `git --version` prints: the words
@@ -104,7 +108,11 @@ type gitSubmoduleFix struct {
 	cve string
 	// notOn lists the GOOS values the vulnerability cannot reach. Empty means
 	// every platform, and a platform this build does not know is never in it,
-	// so an unknown platform is held to every fix.
+	// so an unknown platform is held to every fix. GOOS is where the desktop
+	// app runs, not how git was built: the git on a Windows PATH can be a
+	// native Win32 program (Git for Windows) or a POSIX one with POSIX file
+	// names (Cygwin, MSYS2), so a reason that holds only for a native Win32 git
+	// never puts "windows" here (CVE-2025-48384 below). No row uses it today.
 	notOn []string
 	// fixedIn holds, per minor line, the first release of that line that
 	// carries the fix (gitHasFix says how a line that is not listed is read).
@@ -133,8 +141,15 @@ type gitSubmoduleFix struct {
 //   - CVE-2025-48384 (GHSA-vwqx-4fm8-6qc9): 2.43.7 "includes fixes for …
 //     CVE-2025-48384"; 2.44.4, 2.45.4, 2.46.4, 2.47.3, 2.48.2, 2.49.1 and
 //     2.50.1 each merge up the fixes that appear in v2.43.7. A submodule path
-//     ending in a carriage return; git's notes name no platform, and it is not
-//     held on Windows, whose file names cannot end in a carriage return.
+//     ending in a carriage return. It is held on every platform, Windows
+//     included, although the build plan's table exempted Windows: git's notes
+//     and the advisory name no platform, and Git for Windows' own
+//     v2.50.1.windows.1 notes list it as addressed. A native Win32 git (Git
+//     for Windows) cannot create a file name ending in a carriage return, but
+//     a Cygwin or MSYS2 git found first on a Windows PATH maps that character
+//     into the Unicode private-use range and can, and GOOS cannot tell the two
+//     apart. Holding it there changes no verdict: every release that carries
+//     the CVE-2026-111760 fix below carries this one.
 //   - CVE-2026-111760 (GHSA-vp2w-7xxj-jvxr), published 2026-11-10, after the
 //     build plan's table was written: 2.50.2 "addresses the security issues
 //     CVE-2026-111760, …", "Recursive clones are susceptible to Remote Code
@@ -157,7 +172,6 @@ var gitSubmoduleFixes = []gitSubmoduleFix{
 	},
 	{
 		cve:     "CVE-2025-48384",
-		notOn:   []string{"windows"},
 		fixedIn: []string{"2.43.7", "2.44.4", "2.45.4", "2.46.4", "2.47.3", "2.48.2", "2.49.1", "2.50.1"},
 	},
 	{
@@ -238,9 +252,9 @@ var worktreeGitVersion = func() (string, bool) {
 //     version is never treated as old;
 //   - at or above the floor: nothing;
 //   - below it, with enforce (the request's `enforceGitFloor`, which
-//     terminal-service sends only under TERMINAL_WORKTREE_GIT_FLOOR=enforce):
-//     policyRefusal(ruleGitTooOld, …). The caller returns it before it creates
-//     anything;
+//     terminal-service is to send only under TERMINAL_WORKTREE_GIT_FLOOR=enforce,
+//     Not built (T1.14)): policyRefusal(ruleGitTooOld, …). The caller returns
+//     it before it creates anything;
 //   - below it, without enforce: the note "git_too_old: git <v> is below
 //     2.23.0", and the caller creates the worktree as before.
 //

@@ -254,9 +254,10 @@ func TestCapabilities_ReportTheGitVerdictWhenTheVersionParses(t *testing.T) {
 	}
 }
 
-// Below the floor the verdict is SENT as false: terminal-service reads an
-// absent gitMeetsFloor as not below the floor, so omitting a false would hide
-// exactly the computer the floor is for.
+// Below the floor the verdict is SENT as false: shared-constants
+// deviceGitBelowWorktreeFloor, the reader terminal-service is to use (Not
+// built (T1.14)), reads an absent gitMeetsFloor as not below the floor, so
+// omitting a false would hide exactly the computer the floor is for.
 func TestCapabilities_SendAGitBelowTheFloorAsFalse(t *testing.T) {
 	pinWorktreeGitVersion(t, "2.20.0", true)
 	block := worktreeBlockOf(t, gatheredCapabilities(t))
@@ -289,9 +290,10 @@ func TestCapabilities_OmitTheGitVerdictWhenTheVersionDoesNotParse(t *testing.T) 
 
 // Contract pin of the wire shape: `gitVersion`, `gitMeetsFloor` and
 // `gitSubmoduleSafe` are shared-constants DEVICE_WORKTREE_GIT_FIELDS, and
-// terminal-service reads `gitMeetsFloor` at exactly this place
-// (deviceGitBelowWorktreeFloor) and sends `enforceGitFloor` only where
-// `gitVersion` is present (T1.14). The literal IS the assertion.
+// shared-constants deviceGitBelowWorktreeFloor reads `gitMeetsFloor` at
+// exactly this place. terminal-service is to read it through that function and
+// to send `enforceGitFloor` only where `gitVersion` is present (Not built
+// (T1.14)). The literal IS the assertion.
 func TestCapabilities_GitVerdictWireShape(t *testing.T) {
 	pinWorktreeGitVersion(t, "2.56.1", true)
 	raw, err := json.Marshal(gatheredCapabilities(t).Worktree)
