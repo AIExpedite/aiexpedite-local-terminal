@@ -2626,6 +2626,46 @@ func TestEnsureRefusesAPathARemovalMovedBackBeforeItsHold(t *testing.T) {
 	}
 }
 
+// A pass whose unlink of an entry's pointer keeps failing notes the entry's
+// record before each try. Only the first note sends the reaper (one more
+// pass); a pass that finds the record already noted must not send the reaper
+// back to the root from inside itself: the drain would take the root again at
+// once, and for ever, past afterTrashReapPass's retry delay and limit.
+func TestReapDoesNotRequeueARecordAlreadyNoted(t *testing.T) {
+	isolateTrashRecords(t)
+	clearTrashReaperPending(t)
+	fx, _ := busyFixture(t, "feature/pointer-requeue")
+	ctx := context.Background()
+	failTrashPointerUnlink(t)
+	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+	if err != nil || !res.Removed || !res.TrashPointerLeft || res.AdminDirRemoved {
+		t.Fatalf("removeWorktree = %+v, %v; want removed with the pointer and the record left", res, err)
+	}
+	queued := func() bool {
+		trashReaper.mu.Lock()
+		defer trashReaper.mu.Unlock()
+		_, ok := trashReaper.pending[pathIdentityKey(fx.Root)]
+		return ok
+	}
+	clearTrashReaperPending(t)
+
+	first := reapWorktreeTrash(fx.Root)
+	if first.PointersLeft != 1 || first.RecordsLeft != 1 {
+		t.Fatalf("first reap while the pointer cannot be unlinked = %+v, want its pointer pending and its record noted", first)
+	}
+	clearTrashReaperPending(t)
+	for pass := 2; pass <= 3; pass++ {
+		stats := reapWorktreeTrash(fx.Root)
+		if stats.PointersLeft != 1 || stats.RecordsLeft != 1 {
+			t.Fatalf("reap %d while the pointer cannot be unlinked = %+v, want its pointer pending and its record waiting", pass, stats)
+		}
+		if queued() {
+			clearTrashReaperPending(t)
+			t.Fatalf("reap %d sent the reaper back to its own root for a record already noted", pass)
+		}
+	}
+}
+
 // A removal that could not unlink its entry's pointer answered removed, with
 // the record kept, so the server never asks about the path again. While the
 // pointer still cannot be unlinked, the reaper leaves the entry where it is,

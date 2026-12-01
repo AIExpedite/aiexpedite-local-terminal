@@ -2282,7 +2282,8 @@ func noteTrashOrphanRecord(adminDir, oldAbs, entry string) {
 	trashOrphans.mu.Lock()
 	loadTrashOrphansLocked()
 	key := pathIdentityKey(adminDir)
-	if _, noted := trashOrphans.records[key]; !noted {
+	_, noted := trashOrphans.records[key]
+	if !noted {
 		trashOrphans.seq++
 		trashOrphans.records[key] = trashOrphanRecord{Record: adminDir, Path: oldAbs, wt: wt, seq: trashOrphans.seq}
 		if len(trashOrphans.records) > maxTrashOrphanRecords {
@@ -2301,7 +2302,14 @@ func noteTrashOrphanRecord(adminDir, oldAbs, entry string) {
 		}
 	}
 	trashOrphans.mu.Unlock()
-	enqueueTrashReap(wt.Root)
+	// Only a record noted now sends the reaper. One already noted was sent
+	// when it was noted (or by the boot reap): a sweep that notes it again is
+	// a pass whose unlink keeps failing, and sending the reaper back from
+	// inside that pass would run it again at once and for ever, past the
+	// retry delay and limit afterTrashReapPass keeps.
+	if !noted {
+		enqueueTrashReap(wt.Root)
+	}
 }
 
 // worktreePathOfRecord resolves the worktree path a record names,
