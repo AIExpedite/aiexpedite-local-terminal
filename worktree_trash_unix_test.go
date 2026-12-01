@@ -168,3 +168,43 @@ func TestReapSkipsAnEntryAProcessIsInsideThroughALinkedRoot(t *testing.T) {
 		t.Fatalf("reap after the child exited = %+v, want the entry reaped", stats)
 	}
 }
+
+// removeOne never changes the mode of what a link points at. os.Chmod follows
+// a symlink on Linux and macOS (Go has no lchmod), so the read-only retry,
+// which only Windows needs, would make the TARGET of a link it cannot unlink
+// 0666: here a sibling checkout, reached from a read-only folder inside a
+// trash entry (an in-repo module cache or a vendored tree is 0555).
+func TestRemoveOneNeverChangesTheModeOfWhatALinkPointsAt(t *testing.T) {
+	root := tempRootDir(t)
+	target := filepath.Join(root, "sibling-checkout")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	readOnly := filepath.Join(trashDirOf(root), "aabbccddeeff-7b3c91-chmod0001", "vendor")
+	if err := os.MkdirAll(readOnly, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(readOnly, "pkg")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readOnly, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o755) })
+
+	_ = removeOne(link) // refused unless the test runs as root; either way:
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("the link's target is now %o, want 0755 untouched", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "sibling-checkout")); err != nil {
+		t.Fatalf("the link's target is gone: %v", err)
+	}
+}

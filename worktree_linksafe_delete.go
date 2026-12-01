@@ -34,6 +34,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 const (
@@ -147,10 +148,23 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 // read-only bit. os.Remove on Windows maps to DeleteFile for a file and
 // RemoveDirectory for a directory, a junction or a directory symlink — in every
 // case it unlinks the entry itself and never its target.
+//
+// The retry is Windows-only, and never for a link. Only Windows refuses to
+// unlink a file for its own read-only attribute; on Linux and macOS what
+// refuses an unlink is the parent directory's permission, which a chmod of the
+// entry does not change. And os.Chmod FOLLOWS a symlink there (Go has no
+// lchmod): a link to a sibling checkout inside a read-only folder of the trash
+// would otherwise have its TARGET made 0666, a write outside the trash.
 func removeOne(path string) error {
 	err := os.Remove(path)
 	if err == nil || errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	if runtime.GOOS != "windows" {
+		return fmt.Errorf("removing %s: %w", path, err)
+	}
+	if info, lerr := os.Lstat(path); lerr != nil || isWorktreeLink(info, path) || (!info.Mode().IsRegular() && !info.IsDir()) {
+		return fmt.Errorf("removing %s: %w", path, err)
 	}
 	// A read-only file (npm and pip both leave some) refuses to unlink on
 	// Windows until the attribute goes.

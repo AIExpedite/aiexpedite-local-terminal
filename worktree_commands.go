@@ -518,22 +518,35 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		// Not while a removal holds this feature folder (worktree_trash.go),
 		// also BEFORE the stale admin record is cleared: a removal that has
 		// moved this very path into the trash still reads that record, and
-		// may put the folder back.
-		if ferr := worktreeCreationFencedError(wt); ferr != nil {
+		// may put the folder back. Held until the creation returns, so no
+		// removal takes the folder while the record is cleared and the
+		// worktree added.
+		releaseCreation, ferr := holdWorktreeCreation(wt)
+		if ferr != nil {
 			return res, ferr
 		}
+		defer releaseCreation()
 		// Pointers left in the trash (worktree_trash.go), over every root the
 		// reaper knows and this one, also BEFORE the stale admin record is
 		// cleared and before createWorktree's `git worktree add`: git gives a
 		// freed admin name to the next worktree of the same repository folder
 		// name, so while one cannot be unlinked nothing is created, and nothing
 		// of git's bookkeeping is removed either.
-		if perr := trashPointersPendingError(wt.Root); perr != nil {
+		if perr := trashPointersPendingError(ctx, wt.Root); perr != nil {
 			return res, perr
 		}
 		if registered {
 			res.Notes = append(res.Notes,
 				"git had a registered worktree at this path with no directory on disk; recreating")
+			// The record cleared below is the last that says where a write an
+			// earlier removal kept for its owner is (worktree_trash.go).
+			if held := heldTrashEntriesOf(wt); len(held) > 0 {
+				res.Notes = append(res.Notes, fmt.Sprintf(
+					"an earlier removal of this path kept a folder in this root's worktree trash for its owner, because a write landed in it while it was being removed (%s); it is never deleted automatically",
+					strings.Join(held, ", ")))
+				logLocalOnly("[worktree-trash] recreating %s; its earlier removal kept %s in %s for its owner",
+					wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
+			}
 			if adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs); aerr == nil && adminDir != "" {
 				if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
 					return res, fmt.Errorf("clearing the stale admin record %s: %w", adminDir, derr)
@@ -543,6 +556,7 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if cerr := createWorktree(ctx, mainRepo, wt, req, remote, entries, &res); cerr != nil {
 			return res, cerr
 		}
+		releaseCreation()
 		res.Created = true
 		res.Registered = true
 	}
@@ -601,8 +615,9 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 // The ahead/behind report then tells the run what to reconcile.
 //
 // Its one caller, ensureWorktree, has already refused the creation while a
-// removal holds the feature folder (worktreeCreationFencedError) or a `.git`
-// pointer in the trash could not be unlinked (trashPointersPendingError,
+// removal holds the feature folder (holdWorktreeCreation, which it holds until
+// this returns, so no removal takes the folder meanwhile) or a `.git` pointer
+// in the trash could not be unlinked (trashPointersPendingError,
 // worktree_trash.go): the `git worktree add` below would take the admin name
 // such a removal, or such a pointer, may still name.
 func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
@@ -766,12 +781,14 @@ func ensureCompanion(
 		}
 		// No new companion while a removal holds its feature folder, or while
 		// a pointer in the trash cannot be unlinked (worktree_trash.go), as for
-		// the worktree itself.
-		if ferr := worktreeCreationFencedError(wt); ferr != nil {
+		// the worktree itself; and no removal of the folder while it is added.
+		releaseCreation, ferr := holdWorktreeCreation(wt)
+		if ferr != nil {
 			out.Error = ferr.Error()
 			return out
 		}
-		if perr := trashPointersPendingError(wt.Root); perr != nil {
+		defer releaseCreation()
+		if perr := trashPointersPendingError(ctx, wt.Root); perr != nil {
 			out.Error = perr.Error()
 			return out
 		}

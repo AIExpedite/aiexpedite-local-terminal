@@ -40,12 +40,23 @@
 // folder-already-gone branch) and the next ensure both heal. A crash between
 // the rename and the pointer unlink leaves a pointer in the trash, so the
 // reaper (the boot reap included), the folder-already-gone branch and every
-// worktree creation unlink pending pointers first; one that cannot be
-// unlinked refuses the creation. Such an entry's check after the rename may
-// not have finished, so the sweep runs it first, and keeps the entry as
-// `.held` when it finds a write. The root is remembered before the rename, so
-// the boot reap finds it. While a removal runs, no worktree is created in its
-// feature folder (worktreeCreationFencedError).
+// worktree creation unlink pending pointers first, each checked-out
+// submodule's before the worktree's own; one that cannot be unlinked refuses
+// the creation. Such an entry's check after the rename may not have finished,
+// so the sweep runs it first (unless the removal recorded that it passed, or
+// that it was a discard, which has none: trashSettledMarker), and keeps the
+// entry as `.held` when it finds a write. The root is remembered before the
+// rename, so the boot reap finds it. While a removal runs, no worktree is
+// created in its feature folder, and while a creation runs, no removal takes
+// that folder (holdWorktreeCreation).
+//
+// A RECORD KEPT FOR A POINTER IS RECLAIMED. When a pointer could not be
+// unlinked, the admin record stays while it names it, and the answer is still
+// `removed`, so the server never asks about that path again. The sweep that
+// finally unlinks such a pointer notes the record, and the reaper removes it,
+// by path, once nothing in the trash names it and no folder stands at its path
+// (reclaimTrashOrphanRecords). Otherwise it would hold the feature's branch,
+// which git then refuses to check out anywhere else, for months.
 //
 // THE REAPER DELETES THE CHILDREN OF A DIRECTORY, so it is narrow by
 // construction. It deletes only a real directory whose name is its own pattern
@@ -57,10 +68,16 @@
 // with a dot and the feature-folder pattern admits none, so no worktree path
 // can ever name it.
 //
-// The trash is IN MEMORY ONLY for what a removal is doing now (trashActive);
-// what must outlive a restart is on disk: the entries themselves, a `.held`
-// entry or marker, and the list of roots the reaper returns to 60 seconds after
-// the desktop app starts (worktree-trash-roots.json).
+// The trash is IN MEMORY ONLY for what is being done to an entry now (a
+// removal working on it, trashActive; a sweep settling it or the reaper
+// deleting it, trashClaims) and for the records waiting to be reclaimed. Each
+// is keyed by the entry's NAME, never its path: one root can be reached under
+// two spellings (a junctioned or symlinked folder, /var and /private/var), and
+// the name, which embeds a nanosecond stamp, is the same under both. What must
+// outlive a restart is on disk: the entries themselves, a `.held` entry or
+// marker, the settled marker in an admin record, and the list of roots the
+// reaper returns to 60 seconds after the desktop app starts
+// (worktree-trash-roots.json).
 // -----------------------------------------------------------------------------
 
 package main
@@ -105,6 +122,17 @@ const trashHeldSuffix = ".held"
 
 // trashEntryPattern is every name the reaper deletes, and the only one.
 var trashEntryPattern = regexp.MustCompile(`^[0-9a-f]{12}-[0-9a-f]{6}-[0-9a-z]{8,14}$`)
+
+// trashSettledMarker is a file a removal writes into the worktree's admin
+// record once the entry needs no check after the rename: the check passed, or
+// the removal was a discard, which has none. It holds the entry's name. A sweep
+// that finds the entry's pointer still naming that record (the pointer unlink
+// failed, or the app stopped before it) then unlinks the pointer without
+// checking again: a discard's tree is dirty by design, and a check run again
+// would keep it as `.held` for ever. It lives exactly as long as the record,
+// which is the only time a sweep reads it. git keeps no file of that name in
+// an admin record.
+const trashSettledMarker = "aix-trash-settled"
 
 const (
 	// trashRenameTries and trashRenameRetryDelay: a rename refused because
@@ -310,54 +338,121 @@ func renameWithTries(from, to string) error {
 
 // ─── what a removal is doing now ────────────────────────────────────────────
 
+// trashEntryKey is what every in-memory set of the trash keys an entry by: its
+// name. Never its path: a root reached under two spellings (a junctioned or
+// symlinked folder, an 8.3 short name, /var and /private/var on macOS) gives
+// two paths for one entry, and a reaper kicked under the other spelling would
+// then delete an entry a removal is still checking. The name embeds the
+// feature's key, the repository's discriminator and a nanosecond stamp, so no
+// two entries share one.
+func trashEntryKey(entry string) string {
+	return filepath.Base(filepath.Clean(entry))
+}
+
+// trashEntrySet is a set of entries, by trashEntryKey.
+type trashEntrySet struct {
+	mu      sync.Mutex
+	entries map[string]bool
+}
+
+func (s *trashEntrySet) add(entry string) {
+	s.mu.Lock()
+	s.entries[trashEntryKey(entry)] = true
+	s.mu.Unlock()
+}
+
+// claim adds entry and reports true, or reports false when it is already in.
+func (s *trashEntrySet) claim(entry string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := trashEntryKey(entry)
+	if s.entries[key] {
+		return false
+	}
+	s.entries[key] = true
+	return true
+}
+
+func (s *trashEntrySet) remove(entry string) {
+	s.mu.Lock()
+	delete(s.entries, trashEntryKey(entry))
+	s.mu.Unlock()
+}
+
+func (s *trashEntrySet) has(entry string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entries[trashEntryKey(entry)]
+}
+
 // trashActive is the entries a removal has renamed into the trash and not yet
 // finished with. Neither the reaper nor a pointer unlink touches one: the
 // removal reads it for its check and may still put it back.
-var trashActive = struct {
-	mu      sync.Mutex
-	entries map[string]bool
-}{entries: map[string]bool{}}
+var trashActive = &trashEntrySet{entries: map[string]bool{}}
 
-func markTrashEntryActive(entry string) {
-	trashActive.mu.Lock()
-	trashActive.entries[pathIdentityKey(entry)] = true
-	trashActive.mu.Unlock()
-}
+func markTrashEntryActive(entry string)    { trashActive.add(entry) }
+func releaseTrashEntryActive(entry string) { trashActive.remove(entry) }
+func isTrashEntryActive(entry string) bool { return trashActive.has(entry) }
 
-func releaseTrashEntryActive(entry string) {
-	trashActive.mu.Lock()
-	delete(trashActive.entries, pathIdentityKey(entry))
-	trashActive.mu.Unlock()
-}
-
-func isTrashEntryActive(entry string) bool {
-	trashActive.mu.Lock()
-	defer trashActive.mu.Unlock()
-	return trashActive.entries[pathIdentityKey(entry)]
-}
+// trashClaims is the entries a pointer sweep is settling (its check, its hold,
+// its unlinks) or the reaper is deleting, one at a time: a second sweep never
+// checks an entry the reaper has begun to delete, whose vanishing files it
+// would read as a write and keep half deleted as `.held`, and the reaper never
+// deletes an entry a sweep is still checking. Neither waits for the other: a
+// sweep that cannot claim an entry counts it pending while its pointer is
+// still there, and the reaper leaves it for a later pass.
+var trashClaims = &trashEntrySet{entries: map[string]bool{}}
 
 // trashKept is the entries this process never deletes, whatever their name: a
 // write landed in one after the proofs and it could be neither put back nor
 // renamed to `.held` (keepTrashEntryInPlace). Its marker file says the same to
 // a later process; this covers a marker that could not be written.
-var trashKept = struct {
-	mu      sync.Mutex
-	entries map[string]bool
-}{entries: map[string]bool{}}
+var trashKept = &trashEntrySet{entries: map[string]bool{}}
 
-func isTrashEntryKept(entry string) bool {
-	trashKept.mu.Lock()
-	defer trashKept.mu.Unlock()
-	return trashKept.entries[pathIdentityKey(entry)]
+func isTrashEntryKept(entry string) bool { return trashKept.has(entry) }
+
+// trashSettled is the entries this process knows need no check after the
+// rename (markTrashEntrySettled). The admin record's marker says the same to a
+// later process; this covers a marker that could not be written.
+var trashSettled = &trashEntrySet{entries: map[string]bool{}}
+
+// markTrashEntrySettled records that entry, the worktree whose admin record is
+// adminDir, needs no check after the rename: its check passed, or it was a
+// discard. Written before its pointers are unlinked, so a removal that leaves
+// a pointer (or stops before the unlink) is not checked again by the sweep.
+func markTrashEntrySettled(entry, adminDir string) {
+	trashSettled.add(entry)
+	if err := os.WriteFile(filepath.Join(adminDir, trashSettledMarker), []byte(trashEntryKey(entry)+"\n"), 0o600); err != nil {
+		logLocalOnly("[worktree-trash] could not record in %s that %s needs no further check (%v); this process remembers it", adminDir, entry, err)
+	}
+}
+
+// isTrashEntrySettled reports whether entry needs no check after the rename:
+// this process recorded it, or the record its pointer names carries the
+// marker with its name.
+func isTrashEntrySettled(entry, adminDir string) bool {
+	if trashSettled.has(entry) {
+		return true
+	}
+	raw, err := os.ReadFile(filepath.Join(adminDir, trashSettledMarker))
+	return err == nil && strings.TrimSpace(string(raw)) == trashEntryKey(entry)
+}
+
+// clearTrashEntrySettled forgets the settled mark once entry's pointers are
+// gone: the marker is removed from adminDir only while it still names entry.
+func clearTrashEntrySettled(entry, adminDir string) {
+	trashSettled.remove(entry)
+	marker := filepath.Join(adminDir, trashSettledMarker)
+	if raw, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(raw)) == trashEntryKey(entry) {
+		_ = removeOne(marker)
+	}
 }
 
 // keepTrashEntryInPlace keeps entry from the reaper where it stands: in
 // memory for this process, and with an empty marker file `<entry>.held` beside
 // it for every later one. It returns the marker's error, if any.
 func keepTrashEntryInPlace(entry string) error {
-	trashKept.mu.Lock()
-	trashKept.entries[pathIdentityKey(entry)] = true
-	trashKept.mu.Unlock()
+	trashKept.add(entry)
 	f, err := os.OpenFile(entry+trashHeldSuffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
@@ -416,6 +511,12 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "unchanged_after_rename")
 	}
+	// From here on the entry needs no check: it passed, or a discard has none.
+	// Recorded before the pointers are unlinked, so a sweep that finds a
+	// pointer this removal left does not check it again, which for a discard
+	// would read the uncommitted changes the person chose to discard as a late
+	// write and keep the whole tree as `.held` for ever.
+	markTrashEntrySettled(entry, adminDir)
 
 	// The pointers, BEFORE the record (see the file comment): each checked-out
 	// submodule's first, because its git directory lives under the admin
@@ -423,15 +524,18 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	// own. If one cannot be unlinked the record stays, so no admin name is
 	// freed while a pointer still names it, and the reaper tries again (the
 	// worktree's own pointer is left for it, so no worktree is created in the
-	// meantime).
+	// meantime), then reclaims the record (reclaimTrashOrphanRecords).
 	perr := unlinkEntrySubmodulePointers(ctx, adminDir, wt.Abs, entry)
 	if perr == nil {
 		perr = unlinkEntryPointer(entry)
 	}
+	if perr == nil {
+		clearTrashEntrySettled(entry, adminDir)
+	}
 	if perr != nil {
 		res.Removed = true
 		res.Reclaim, res.TrashEntry, res.TrashPointerLeft = trashReclaimDeferred, name, true
-		res.Detail = fmt.Sprintf("moved into the trash, but its git pointer could not be unlinked (%v), so its admin record %s is kept; the trash reaper unlinks it",
+		res.Detail = fmt.Sprintf("moved into the trash, but its git pointer could not be unlinked (%v), so its admin record %s is kept; the trash reaper unlinks it, then removes the record",
 			perr, adminDir)
 		releaseTrashEntryActive(entry)
 		kickTrashReaper(wt.Root)
@@ -586,51 +690,160 @@ func adminRecordNotOursError(adminDir, path string) error {
 // ever. With `dirty` the superproject still reports a submodule whose commit
 // moved; each submodule's own files are checked at their new path instead
 // (trashEntryChanged).
+//
+// The flag overrides the repository's own `submodule.<name>.ignore` and
+// `diff.ignoreSubmodules`, which the removal's proof (a status with no flag)
+// honoured: a submodule configured `ignore = all` whose commit is not the one
+// the superproject records reads clean to the proof and ` M <path>` here.
+// trashStatusShowsAWrite asks the repository's own configuration about exactly
+// those lines (configHiddenGitlinks).
 func trashEntryStatusArgs(gitDir, workTree string) []string {
 	return []string{"--git-dir=" + gitDir, "--work-tree=" + workTree,
 		"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"}
 }
 
+// trashMovedSubmodule is one checked-out submodule of a renamed worktree: its
+// repository and where its files are now.
+type trashMovedSubmodule struct {
+	sub   submoduleGitDir
+	files string
+}
+
 // trashEntryChanged is the check after the rename (plan §9.2.5 step 10): `git
 // status` of the entry, the worktree that stood at oldAbs, against the
 // worktree's own admin record, and of each checked-out submodule against its
-// own git directory, must print nothing. It returns a sentence and true when
-// one printed something, or when any of it could not run (git failed, ran out
-// of time, or the command's context had ended), which counts the same. The
-// pointer sweep runs it too, on an entry a stopped removal left with its
-// pointer (settleTrashEntryPointer).
+// own git directory, must print nothing the removal's proof did not read as
+// clean (trashStatusShowsAWrite). It returns a sentence and true when one
+// shows a write, or when any of it could not run (git failed, ran out of time,
+// or the command's context had ended), which counts the same. The pointer
+// sweep runs it too, on an entry a stopped removal left with its pointer
+// (settleTrashEntryPointer).
 func trashEntryChanged(ctx context.Context, oldAbs, adminDir, entry string) (string, bool) {
 	changedWhy := func(format string, args ...any) (string, bool) {
 		return fmt.Sprintf("%s was not removed: "+format, append([]any{oldAbs}, args...)...), true
-	}
-	out, err := trashEntryStatus(ctx, entry, trashEntryStatusArgs(adminDir, entry)...)
-	if err != nil {
-		return changedWhy("its check after the move into the trash could not run: %v", err)
-	}
-	if out != "" {
-		return changedWhy("something was written into it between its checks and its move into the trash")
 	}
 	subs, overflow, err := findSubmoduleGitDirs(adminDir)
 	if err != nil || overflow {
 		return changedWhy("its submodules could not be listed for the check after the move into the trash")
 	}
+	var moved []trashMovedSubmodule
 	for _, sub := range subs {
 		files, ok, serr := movedSubmoduleWorkTree(ctx, sub, oldAbs, entry)
 		if serr != nil {
 			return changedWhy("its submodule %s could not be found after the move into the trash: %v", sub.Name, serr)
 		}
-		if !ok {
-			continue
+		if ok {
+			moved = append(moved, trashMovedSubmodule{sub: sub, files: files})
 		}
-		subOut, err := trashEntryStatus(ctx, files, trashEntryStatusArgs(sub.Dir, files)...)
+	}
+	written, err := trashStatusShowsAWrite(ctx, adminDir, entry, trashChildGitlinks("", entry, moved))
+	if err != nil {
+		return changedWhy("its check after the move into the trash could not run: %v", err)
+	}
+	if written {
+		return changedWhy("something was written into it between its checks and its move into the trash")
+	}
+	for _, m := range moved {
+		written, err := trashStatusShowsAWrite(ctx, m.sub.Dir, m.files, trashChildGitlinks(m.sub.Dir, m.files, moved))
 		if err != nil {
-			return changedWhy("the check of its submodule %s after the move into the trash could not run: %v", sub.Name, err)
+			return changedWhy("the check of its submodule %s after the move into the trash could not run: %v", m.sub.Name, err)
 		}
-		if subOut != "" {
-			return changedWhy("something was written into its submodule %s between its checks and its move into the trash", sub.Name)
+		if written {
+			return changedWhy("something was written into its submodule %s between its checks and its move into the trash", m.sub.Name)
 		}
 	}
 	return "", false
+}
+
+// trashChildGitlinks is the path, relative to workTree and slash-separated, of
+// every checked-out submodule the repository whose git directory is parentDir
+// ("" for the worktree itself) holds directly: the gitlinks its status can
+// report. A submodule whose files are not under workTree is left out, so its
+// line is never excused.
+func trashChildGitlinks(parentDir, workTree string, moved []trashMovedSubmodule) []string {
+	var paths []string
+	for _, m := range moved {
+		if parentDir == "" {
+			if m.sub.ParentDir != "" {
+				continue
+			}
+		} else if pathIdentityKey(m.sub.ParentDir) != pathIdentityKey(parentDir) {
+			continue
+		}
+		rel, err := filepath.Rel(workTree, m.files)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		paths = append(paths, filepath.ToSlash(rel))
+	}
+	return paths
+}
+
+// trashStatusShowsAWrite runs the check's status of one repository (its git
+// directory gitDir, its files at workTree) and reports whether it shows a
+// write. An empty status shows none. So does one whose every line is a
+// gitlink of gitlinks changed in the work tree only (` M <path>`) that the
+// repository's own configuration hides (configHiddenGitlinks): the removal's
+// proof read that submodule the same way. Anything else is a write.
+func trashStatusShowsAWrite(ctx context.Context, gitDir, workTree string, gitlinks []string) (bool, error) {
+	out, err := trashEntryStatus(ctx, workTree, trashEntryStatusArgs(gitDir, workTree)...)
+	if err != nil {
+		return false, err
+	}
+	if out == "" {
+		return false, nil
+	}
+	paths, ok := unstagedGitlinkLines(out, gitlinks)
+	if !ok {
+		return true, nil
+	}
+	hidden, err := configHiddenGitlinks(ctx, gitDir, workTree, paths)
+	if err != nil {
+		return false, err
+	}
+	return !hidden, nil
+}
+
+// unstagedGitlinkLines returns the paths of a `status --porcelain=v1 -z`
+// output when every entry in it is a change in the work tree only (` M`) of
+// one of gitlinks, and false otherwise. A staged gitlink change is never
+// excused: git shows one whatever the configuration says.
+func unstagedGitlinkLines(out string, gitlinks []string) ([]string, bool) {
+	known := map[string]bool{}
+	for _, p := range gitlinks {
+		known[pathIdentityKey(filepath.FromSlash(p))] = true
+	}
+	var paths []string
+	for _, rec := range strings.Split(out, "\x00") {
+		if rec == "" {
+			continue
+		}
+		if len(rec) < 4 || rec[:3] != " M " || !known[pathIdentityKey(filepath.FromSlash(rec[3:]))] {
+			return nil, false
+		}
+		paths = append(paths, rec[3:])
+	}
+	return paths, len(paths) > 0
+}
+
+// configHiddenGitlinks asks the repository whether its own configuration
+// hides paths, gitlinks the check's status showed, as the removal's proof read
+// them: a status with no --ignore-submodules flag, so `submodule.<name>.ignore`
+// (in .gitmodules or the repository's config) and `diff.ignoreSubmodules` count
+// as they did then, limited to those paths (literal pathspecs). Nothing shown
+// is true. A submodule the configuration does not hide is shown, or, where it
+// asks git to look inside the submodule, the status fails (its core.worktree
+// still names the old path), which counts as a write as every check that
+// cannot run does: the proof showed such a submodule the same way and read
+// clean, so its commit moved after the proof.
+func configHiddenGitlinks(ctx context.Context, gitDir, workTree string, paths []string) (bool, error) {
+	args := []string{"--git-dir=" + gitDir, "--work-tree=" + workTree, "--literal-pathspecs",
+		"status", "--porcelain=v1", "-z", "--untracked-files=no", "--"}
+	out, err := trashEntryStatus(ctx, workTree, append(args, paths...)...)
+	if err != nil {
+		return false, err
+	}
+	return out == "", nil
 }
 
 // movedSubmoduleWorkTree is where a submodule repository's files are now that
@@ -836,11 +1049,27 @@ func isTrashEntryName(name string) bool {
 	return trashEntryPattern.MatchString(strings.TrimSuffix(name, trashHeldSuffix))
 }
 
+// trashPendingPointer is one pointer in the trash a sweep could not prove gone.
+type trashPendingPointer struct {
+	// Root is the root whose trash holds it.
+	Root string
+	// Entry is the entry, or the trash folder itself when that cannot be
+	// listed.
+	Entry string
+	// Record is the admin record the pointer names, when it could be read and
+	// names one that exists; "" otherwise.
+	Record string
+	// Unreadable is true when the trash or the entry cannot be read, so what
+	// any pointer in it names is unknown.
+	Unreadable bool
+}
+
 // unlinkTrashPointers unlinks `<entry>/.git`, when it is a regular file, in
 // every entry of the trash of each root, and returns the entries where that
 // failed (plan §9.2.5 steps 2 and 11). It runs first in every reaper pass, in
 // the folder-already-gone branch of a removal before the admin record goes, and
-// before every worktree creation.
+// before every worktree creation (those two through sweepTrashPointers, with
+// their command's context).
 //
 // "Every entry" is every real directory whose name is the reaper's pattern,
 // and every `<entry>.held` folder too: a held folder keeps its files, never its
@@ -849,39 +1078,52 @@ func isTrashEntryName(name string) bool {
 // `.aix-trash` is a link or not a directory is not looked into, and an entry
 // that is a link is skipped. An entry a removal is still working on is
 // skipped, not pending: that removal unlinks it, or puts it back, and no
-// creation in its feature folder runs meanwhile (worktreeCreationFencedError).
+// creation in its feature folder runs meanwhile (holdWorktreeCreation). An
+// entry another sweep is settling, or the reaper is deleting (trashClaims), is
+// pending while its pointer is still there.
+//
+// Each checked-out submodule's pointer goes before the entry's own, as in the
+// removal: git writes a submodule's pointer as a relative path, which reaches
+// `<record>/modules/<name>` from the trash too, and git recreates that folder
+// when it gives the record's name to the next worktree of the same repository
+// folder name and checks the submodule out (settleTrashEntryPointer).
 //
 // A pattern entry whose pointer still names an admin record that exists was
-// left by a removal that stopped before its check after the rename finished
-// (an app killed or updated in those seconds), so that check runs here first:
-// one that finds a write, or cannot run, keeps the entry as `<entry>.held`
-// (settleTrashEntryPointer).
+// left by a removal that stopped, or could not unlink the pointer. Unless the
+// removal recorded that the entry needs no check (trashSettledMarker), it
+// stopped before its check after the rename finished, so that check runs here
+// first: one that finds a write, or cannot run, keeps the entry as
+// `<entry>.held`.
 //
 // A trash that cannot be read is reported as pending too: no pointer in it can
 // be proved gone. A trash that is gone (the reaper removed it once it was
 // empty) holds none.
 func unlinkTrashPointers(roots []string) []string {
-	pending, _ := sweepTrashPointers(roots)
+	var entries []string
+	for _, p := range sweepTrashPointers(context.Background(), roots) {
+		entries = append(entries, p.Entry)
+	}
+	return entries
+}
+
+// sweepTrashPointers is unlinkTrashPointers with the caller's context, which
+// bounds every check the sweep runs, telling what each pending pointer names.
+// A removal or a creation passes its command's context, so a slow check never
+// runs past the time the server waits for the answer: one that runs out leaves
+// its entry pending, never held.
+func sweepTrashPointers(ctx context.Context, roots []string) []trashPendingPointer {
+	var pending []trashPendingPointer
+	for _, root := range roots {
+		pending = appendPendingTrashPointers(ctx, pending, root)
+	}
 	return pending
 }
 
-// sweepTrashPointers is unlinkTrashPointers, also returning the roots that
-// hold a pending pointer, for the reaper to be sent to.
-func sweepTrashPointers(roots []string) (pending, pendingRoots []string) {
-	for _, root := range roots {
-		before := len(pending)
-		pending = appendPendingTrashPointers(pending, root)
-		if len(pending) > before {
-			pendingRoots = append(pendingRoots, root)
-		}
-	}
-	return pending, pendingRoots
-}
-
-func appendPendingTrashPointers(pending []string, root string) []string {
+func appendPendingTrashPointers(ctx context.Context, pending []trashPendingPointer, root string) []trashPendingPointer {
 	if !filepath.IsAbs(root) {
 		return pending
 	}
+	root = filepath.Clean(root)
 	trash := trashDirOf(root)
 	aixwt := filepath.Dir(trash)
 	if _, err := os.Lstat(trash); errors.Is(err, fs.ErrNotExist) {
@@ -900,7 +1142,7 @@ func appendPendingTrashPointers(pending []string, root string) []string {
 		if errors.Is(err, fs.ErrNotExist) {
 			return pending
 		}
-		return append(pending, trash)
+		return append(pending, trashPendingPointer{Root: root, Entry: trash, Unreadable: true})
 	}
 	for _, e := range entries {
 		if !isTrashEntryName(e.Name()) {
@@ -910,7 +1152,7 @@ func appendPendingTrashPointers(pending []string, root string) []string {
 		info, lerr := os.Lstat(entry)
 		if lerr != nil {
 			if !errors.Is(lerr, fs.ErrNotExist) {
-				pending = append(pending, entry)
+				pending = append(pending, trashPendingPointer{Root: root, Entry: entry, Unreadable: true})
 			}
 			continue
 		}
@@ -922,47 +1164,113 @@ func appendPendingTrashPointers(pending []string, root string) []string {
 		if realDirectoryError(aixwt) != nil || realDirectoryError(trash) != nil {
 			return pending
 		}
-		if uerr := settleTrashEntryPointer(trash, entry); uerr != nil {
-			logLocalOnly("[worktree-trash] could not unlink the git pointer of %s: %v", entry, uerr)
-			pending = append(pending, entry)
+		if !trashClaims.claim(entry) {
+			// Another sweep is settling it, or the reaper is deleting it.
+			// Never touched here; pending while its pointer is still there.
+			if trashEntryHasPointer(entry) {
+				record, _ := entryPointerRecord(entry)
+				pending = append(pending, trashPendingPointer{Root: root, Entry: entry, Record: record})
+			}
+			continue
+		}
+		record, serr := settleTrashEntryPointer(ctx, trash, entry)
+		trashClaims.remove(entry)
+		if serr != nil {
+			logLocalOnly("[worktree-trash] could not unlink the git pointer of %s: %v", entry, serr)
+			pending = append(pending, trashPendingPointer{Root: root, Entry: entry, Record: record})
 		}
 	}
 	return pending
 }
 
-// settleTrashEntryPointer unlinks the pointer of entry, a real directory in
-// trash. An entry that is kept (`.held`, by its marker, or in this process)
-// keeps its files and loses only its pointer. A pattern entry whose pointer
-// still names an admin record that exists was left by a removal that stopped
-// before its check after the rename finished, so nothing proved its files
-// unchanged since the removal's proofs: that check runs first, against the
-// record and the worktree path the record names. Clean, the pointer goes and
-// the reaper may delete the entry; a write, or a check that cannot run, keeps
-// the entry as `<entry>.held` (or in place, by a marker, when that rename
-// fails), and then its pointer goes. An entry whose pointer names no record
-// (dangling) or that has none was past its check, and is not checked again.
-func settleTrashEntryPointer(trash, entry string) error {
-	name := filepath.Base(entry)
-	if strings.HasSuffix(name, trashHeldSuffix) || isTrashEntryKept(entry) {
-		return unlinkEntryPointer(entry)
+// trashEntryHasPointer reports whether `<entry>/.git` is there and is not a
+// real directory: a pointer git would follow.
+func trashEntryHasPointer(entry string) bool {
+	ptr := filepath.Join(entry, ".git")
+	info, err := os.Lstat(ptr)
+	return err == nil && (!info.IsDir() || isWorktreeLink(info, ptr))
+}
+
+// isTrashEntryHeld reports whether entry is kept for its owner: a `.held`
+// folder, or an entry kept in place (by this process, or by its marker).
+func isTrashEntryHeld(entry string) bool {
+	if strings.HasSuffix(filepath.Base(entry), trashHeldSuffix) || isTrashEntryKept(entry) {
+		return true
 	}
-	if _, err := os.Lstat(entry + trashHeldSuffix); !errors.Is(err, fs.ErrNotExist) {
-		return unlinkEntryPointer(entry)
-	}
+	_, err := os.Lstat(entry + trashHeldSuffix)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// settleTrashEntryPointer unlinks the pointers of entry, a real directory in
+// trash that the caller has claimed (trashClaims), and returns the admin record
+// its pointer named, if one existed.
+//
+// An entry whose pointer names no record that exists, or that has none, was
+// past its check: nothing is checked, and its pointers go. A pointer that
+// names nothing may still be followed by submodules' pointers, which name
+// folders under that record's `modules/`, found from `.gitmodules` since no
+// record is left to read them from (unlinkGitmodulesPointers).
+//
+// An entry whose pointer still names a record keeps it until the check after
+// the rename has passed: a `.held` or kept entry keeps its files and is never
+// checked; a removal that recorded the entry settled (trashSettledMarker, a
+// discard included) is not checked again; any other runs the check against the
+// record and the worktree path the record names. Clean, its pointers go and
+// the reaper may delete it. A write, or a check that cannot run, keeps the
+// entry as `<entry>.held` (or in place, by a marker, when that rename fails),
+// and then its pointers go; a check cut short by the caller's context keeps
+// nothing and leaves the pointer for a later sweep. The pointers go as the
+// removal unlinks them, each checked-out submodule's before the entry's own,
+// and when the entry is the reaper's to delete, its record is noted for the
+// reaper to reclaim (noteTrashOrphanRecord).
+func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, error) {
 	adminDir, live := entryPointerRecord(entry)
 	if !live {
-		return unlinkEntryPointer(entry)
+		if trashEntryHasPointer(entry) {
+			if err := unlinkGitmodulesPointers(ctx, trash, entry); err != nil {
+				return "", fmt.Errorf("its submodules' pointers: %w", err)
+			}
+		}
+		return "", unlinkEntryPointer(entry)
 	}
-	why, changed := trashLeftoverChanged(adminDir, entry)
-	if !changed {
-		return unlinkEntryPointer(entry)
+	held := isTrashEntryHeld(entry)
+	oldAbs, backErr := trashRecordWorktree(adminDir)
+	if !held && !isTrashEntrySettled(entry, adminDir) {
+		why, changed := "", false
+		if backErr != nil {
+			why, changed = fmt.Sprintf("%s was not deleted: the admin record %s its pointer names cannot be read (%v)", entry, adminDir, backErr), true
+		} else {
+			why, changed = trashEntryChanged(ctx, oldAbs, adminDir, entry)
+		}
+		if changed {
+			if cerr := ctx.Err(); cerr != nil {
+				return adminDir, fmt.Errorf("%s; the check ran out of the command's time (%v), so the entry is left for a later sweep", why, cerr)
+			}
+			kept, herr := holdTrashLeftover(trash, entry)
+			if herr != nil {
+				return adminDir, fmt.Errorf("%s; it could not be kept (%w), so its pointer is left", why, herr)
+			}
+			logLocalOnly("[worktree-trash] %s; it is kept as %s", why, kept)
+			entry, held = kept, true
+		}
 	}
-	kept, herr := holdTrashLeftover(trash, entry)
-	if herr != nil {
-		return fmt.Errorf("%s; it could not be kept (%w), so its pointer is left", why, herr)
+	var perr error
+	if backErr == nil {
+		perr = unlinkEntrySubmodulePointers(ctx, adminDir, oldAbs, entry)
+	} else {
+		perr = unlinkGitmodulesPointers(ctx, trash, entry)
 	}
-	logLocalOnly("[worktree-trash] %s; it is kept as %s", why, kept)
-	return unlinkEntryPointer(kept)
+	if perr != nil {
+		return adminDir, fmt.Errorf("its submodules' pointers: %w", perr)
+	}
+	if err := unlinkEntryPointer(entry); err != nil {
+		return adminDir, err
+	}
+	clearTrashEntrySettled(entry, adminDir)
+	if !held && backErr == nil {
+		noteTrashOrphanRecord(adminDir, oldAbs, entry)
+	}
+	return adminDir, nil
 }
 
 // entryPointerRecord is the admin record entry's `.git` pointer names, and
@@ -985,20 +1293,111 @@ func entryPointerRecord(entry string) (string, bool) {
 	return gitDir, true
 }
 
-// trashLeftoverChanged is the check after the rename for an entry a stopped
-// removal left: trashEntryChanged against adminDir, with the worktree path the
-// record's back-pointer names. A back-pointer that cannot be read is a check
-// that cannot run.
-func trashLeftoverChanged(adminDir, entry string) (string, bool) {
+// trashRecordWorktree is the worktree path an admin record's back-pointer
+// names (`<path>/.git` in its `gitdir`), absolute and cleaned.
+func trashRecordWorktree(adminDir string) (string, error) {
 	raw, err := os.ReadFile(filepath.Join(adminDir, "gitdir"))
 	if err != nil {
-		return fmt.Sprintf("%s was not deleted: the admin record %s its pointer names cannot be read (%v)", entry, adminDir, err), true
+		return "", err
 	}
 	back := strings.TrimSpace(string(raw))
+	if back == "" {
+		return "", errors.New("its back-pointer is empty")
+	}
 	if !filepath.IsAbs(back) {
 		back = filepath.Join(adminDir, back)
 	}
-	return trashEntryChanged(context.Background(), filepath.Dir(filepath.Clean(back)), adminDir, entry)
+	return filepath.Dir(filepath.Clean(back)), nil
+}
+
+// unlinkGitmodulesPointers unlinks the `.git` pointer of every submodule the
+// `.gitmodules` file of entry lists, and of each such submodule in turn
+// (nested, to maxSubmoduleNesting levels, at most maxSubmoduleGitDirs
+// submodule folders in all), for an entry whose pointer names no admin record
+// any more, so no record can list them. A path that leaves its repository, or is reached through a link,
+// or is not a real directory, holds no pointer of the entry's: it is skipped,
+// never followed. An error, and nothing more unlinked, when a `.gitmodules`
+// cannot be read or a pointer cannot be unlinked.
+func unlinkGitmodulesPointers(ctx context.Context, trash, entry string) error {
+	type repo struct {
+		dir   string
+		depth int
+	}
+	queue := []repo{{dir: entry}}
+	listed := 0
+	for len(queue) > 0 {
+		r := queue[0]
+		queue = queue[1:]
+		paths, err := gitmodulesPaths(ctx, trash, r.dir)
+		if err != nil {
+			return err
+		}
+		for _, p := range paths {
+			rel := filepath.FromSlash(p)
+			if !filepath.IsLocal(rel) || refuseLinkedComponents(r.dir, rel) != nil {
+				continue
+			}
+			files := filepath.Join(r.dir, rel)
+			info, lerr := os.Lstat(files)
+			if lerr != nil {
+				if errors.Is(lerr, fs.ErrNotExist) {
+					continue
+				}
+				return lerr
+			}
+			if isWorktreeLink(info, files) || !info.IsDir() {
+				continue
+			}
+			// Only a folder that is there counts toward the bound: a
+			// repository may list many submodules it never checked out.
+			listed++
+			if listed > maxSubmoduleGitDirs {
+				return fmt.Errorf("%s holds more than %d submodule folders", entry, maxSubmoduleGitDirs)
+			}
+			if uerr := unlinkEntryPointer(files); uerr != nil {
+				return fmt.Errorf("its submodule %s: %w", p, uerr)
+			}
+			if r.depth+1 < maxSubmoduleNesting {
+				queue = append(queue, repo{dir: files, depth: r.depth + 1})
+			}
+		}
+	}
+	return nil
+}
+
+// gitmodulesPaths is every `submodule.<name>.path` of dir's `.gitmodules`, read
+// with `git config --file` (which sets up no repository) run in runIn. None
+// when dir has no `.gitmodules`, or it is not a regular file (git reads no
+// other).
+func gitmodulesPaths(ctx context.Context, runIn, dir string) ([]string, error) {
+	file := filepath.Join(dir, ".gitmodules")
+	info, err := os.Lstat(file)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil
+	}
+	out, err := wtGit(ctx, runIn, "config", "--file", file, "--null", "--get-regexp", `^submodule\..*\.path$`)
+	if err != nil {
+		// Exit 1 is "none". Never so for a call that ran out of time.
+		var ge *wtGitError
+		var ee *exec.ExitError
+		if !wtGitTimedOut(err) && errors.As(err, &ge) && errors.As(ge.Err, &ee) && ee.ExitCode() == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading %s: %w", file, err)
+	}
+	var paths []string
+	for _, rec := range strings.Split(out, "\x00") {
+		if _, value, ok := strings.Cut(rec, "\n"); ok && value != "" {
+			paths = append(paths, value)
+		}
+	}
+	return paths, nil
 }
 
 // holdTrashLeftover keeps entry from the reaper, under trashDirMu: renamed to
@@ -1034,33 +1433,95 @@ func holdTrashLeftover(trash, entry string) (string, error) {
 // new worktree an admin name that pointer may still name. Nothing has been
 // created when it returns an error, and the reaper is sent to each root that
 // holds one.
-func trashPointersPendingError(root string) error {
-	pending, pendingRoots := sweepTrashPointers(trashRootsWith(root))
-	if len(pending) == 0 {
-		return nil
+//
+// A trash that cannot be read refuses only a creation on its own root, where
+// it may hold an entry of the very path being created, whose stale record the
+// creation is about to clear. On any other root it is logged and passed over:
+// an entry there names a record of a worktree under that root, which no
+// creation here frees, and a trash that stays unreadable (an old root whose
+// folder lost its permissions) would otherwise stop every worktree on this
+// computer for good.
+func trashPointersPendingError(ctx context.Context, root string) error {
+	root = filepath.Clean(root)
+	var blocking []string
+	pendingRoots := map[string]string{}
+	for _, p := range sweepTrashPointers(ctx, trashRootsWith(root)) {
+		if p.Unreadable && pathIdentityKey(p.Root) != pathIdentityKey(root) {
+			logLocalOnly("[worktree-trash] %s cannot be read; it is under another root than %s, so it refuses no creation there", p.Entry, root)
+			continue
+		}
+		blocking = append(blocking, p.Entry)
+		pendingRoots[pathIdentityKey(p.Root)] = p.Root
 	}
 	for _, r := range pendingRoots {
 		enqueueTrashReap(r)
 	}
+	if len(blocking) == 0 {
+		return nil
+	}
 	return fmt.Errorf("not creating a worktree while a worktree's git pointer in the trash could not be unlinked (%s): git could give the new worktree the admin record that pointer names; the trash reaper unlinks it",
-		strings.Join(pending, ", "))
+		strings.Join(blocking, ", "))
 }
 
-// worktreeCreationFencedError refuses a new worktree (or companion) at wt while
-// a removal holds wt's feature folder (fenceFeatureFolder), with nothing
-// created and nothing of git's bookkeeping removed. A removal that has renamed
-// this very path into the trash still reads its admin record for the check
-// after the rename and may put the folder back; an ensure that cleared that
-// "stale" record and ran `git worktree add` would hand the freed admin name to
-// the new worktree, and the removal would then check, and remove, the new
-// worktree's record. The fence's own check, recording nothing
-// (registerLiveWorkDir with no key).
-func worktreeCreationFencedError(wt resolvedWorktreePath) error {
-	if err := registerLiveWorkDir("", filepath.Dir(wt.Abs)); err != nil {
-		return fmt.Errorf("not creating the worktree %s while a removal is working in its feature folder; ensure it again once the removal has answered: %w",
+// holdWorktreeCreation registers a creation at wt in its feature folder, as a
+// command (registerLiveWorkDir), until the returned release runs. It is
+// refused, with nothing created and nothing of git's bookkeeping removed,
+// while a removal holds that folder (fenceFeatureFolder): a removal that has
+// renamed this very path into the trash still reads its admin record for the
+// check after the rename and may put the folder back, and an ensure that
+// cleared that "stale" record and ran `git worktree add` would hand the freed
+// admin name to the new worktree, whose record the removal would then check,
+// and remove. Held through the creation, it refuses a removal of the folder in
+// turn: a removal's folder-already-gone branch that started while the creation
+// cleared the record and added the worktree would otherwise remove the record
+// `git worktree add` had just written.
+func holdWorktreeCreation(wt resolvedWorktreePath) (release func(), err error) {
+	key := liveWorkDirCommandKey("worktree-create")
+	if err := registerLiveWorkDir(key, filepath.Dir(wt.Abs)); err != nil {
+		return func() {}, fmt.Errorf("not creating the worktree %s while a removal is working in its feature folder; ensure it again once the removal has answered: %w",
 			wt.Abs, err)
 	}
-	return nil
+	var once sync.Once
+	return func() { once.Do(func() { releaseLiveWorkDir(key) }) }, nil
+}
+
+// trashEntryPrefix is the start every trash entry of wt's path has: its
+// feature's key and its repository's discriminator (trashEntryName).
+func trashEntryPrefix(wt resolvedWorktreePath) (string, bool) {
+	name, err := trashEntryName(wt, 1<<40)
+	if err != nil {
+		return "", false
+	}
+	return name[:12+1+worktreeRepoDiscriminatorLength+1], true
+}
+
+// heldTrashEntriesOf names the entries kept for their owner in wt's root's
+// trash that an earlier removal of wt's path left: a `.held` folder, or the
+// marker of one kept in place. A write landed in each while it was being
+// removed, so it is never deleted, and every later answer about that path
+// says where it is.
+func heldTrashEntriesOf(wt resolvedWorktreePath) []string {
+	prefix, ok := trashEntryPrefix(wt)
+	if !ok {
+		return nil
+	}
+	trash := trashDirOf(wt.Root)
+	if realDirectoryError(filepath.Dir(trash)) != nil || realDirectoryError(trash) != nil {
+		return nil
+	}
+	entries, err := os.ReadDir(trash)
+	if err != nil {
+		return nil
+	}
+	var held []string
+	for _, e := range entries {
+		n := e.Name()
+		if strings.HasSuffix(n, trashHeldSuffix) && trashEntryPattern.MatchString(strings.TrimSuffix(n, trashHeldSuffix)) &&
+			strings.HasPrefix(n, prefix) {
+			held = append(held, n)
+		}
+	}
+	return held
 }
 
 // ─── the reaper ─────────────────────────────────────────────────────────────
@@ -1082,6 +1543,12 @@ type trashReapStats struct {
 	Failed int
 	// PointersLeft is the pointers unlinkTrashPointers could not unlink.
 	PointersLeft int
+	// RecordsRemoved is the admin records kept for a pointer that this pass
+	// removed once the pointer was gone (reclaimTrashOrphanRecords), and
+	// RecordsLeft those still waiting: a pointer still names one, or a session
+	// or command is working in its feature folder.
+	RecordsRemoved int
+	RecordsLeft    int
 }
 
 // trashEntryDeletableError says why the entry at path under root's trash is not
@@ -1170,8 +1637,20 @@ func trashScanDirs(candidates []string) (dirs []string, candidateOf map[string]s
 // reapWorktreeTrash is one reaper pass over the trash of root: the pending
 // pointers first, then a delete of every entry that is the reaper's own, then
 // an empty trash folder, and one line in agent.log (local only: it names the
-// root). Synchronous; the reaper goroutine calls it per root.
+// root); then every admin record kept for a pointer that is gone now
+// (reclaimTrashOrphanRecords, whatever root it is under). Synchronous; the
+// reaper goroutine calls it per root.
 func reapWorktreeTrash(root string) trashReapStats {
+	st := reapTrashEntries(root)
+	st.RecordsRemoved, st.RecordsLeft = reclaimTrashOrphanRecords()
+	if st.RecordsRemoved+st.RecordsLeft > 0 {
+		logLocalOnly("[worktree-trash] admin records kept for a pointer: removed %d, still waiting %d", st.RecordsRemoved, st.RecordsLeft)
+	}
+	return st
+}
+
+// reapTrashEntries is reapWorktreeTrash's pass over root's own trash.
+func reapTrashEntries(root string) trashReapStats {
 	var st trashReapStats
 	root = filepath.Clean(root)
 	if !filepath.IsAbs(root) {
@@ -1283,7 +1762,15 @@ func reapWorktreeTrash(root string) trashReapStats {
 			st.Skipped += len(candidates) - i
 			break
 		}
+		// Claimed for the delete (trashClaims): a sweep never checks, holds or
+		// settles an entry while it is being deleted, and a sweep settling one
+		// now leaves it to a later pass.
+		if !trashClaims.claim(path) {
+			st.Skipped++
+			continue
+		}
 		if derr := trashEntryDeletableError(root, path); derr != nil {
+			trashClaims.remove(path)
 			if isTrashEntryActive(path) {
 				st.Skipped++
 			} else {
@@ -1292,6 +1779,8 @@ func reapWorktreeTrash(root string) trashReapStats {
 			continue
 		}
 		stats, rerr := linkSafeRemoveAllPaced(path, pace)
+		trashClaims.remove(path)
+		trashSettled.remove(path)
 		st.Deleted.add(stats)
 		if rerr != nil {
 			st.Failed++
@@ -1339,14 +1828,15 @@ func kickTrashReaper(root string) {
 }
 
 // afterTrashReapPass sends the reaper back to root after trashReapRetryDelay
-// when the pass left something it may delete later (Skipped, Failed or
-// PointersLeft), at most trashReapMaxRetries times since the root's last kick;
+// when the pass left something it may delete later (Skipped, Failed,
+// PointersLeft or RecordsLeft), at most trashReapMaxRetries times since the
+// root's last kick;
 // a pass that left nothing ends the count. What is never the reaper's (Foreign)
 // is no reason to come back.
 func afterTrashReapPass(root string, st trashReapStats) {
 	key := pathIdentityKey(root)
 	trashReaper.mu.Lock()
-	if st.Skipped+st.Failed+st.PointersLeft == 0 {
+	if st.Skipped+st.Failed+st.PointersLeft+st.RecordsLeft == 0 {
 		delete(trashReaper.retries, key)
 		trashReaper.mu.Unlock()
 		return
@@ -1411,6 +1901,167 @@ func drainTrashReaper() {
 		trashReaper.mu.Unlock()
 		afterTrashReapPass(root, reapWorktreeTrash(root))
 	}
+}
+
+// ─── admin records kept for a pointer ───────────────────────────────────────
+
+// trashOrphanRecord is an admin record that stayed while a trash entry's
+// pointer named it: the record of the worktree at Path, which is in the trash.
+type trashOrphanRecord struct {
+	Record string
+	Path   string
+	wt     resolvedWorktreePath
+}
+
+// trashOrphans is the records waiting for the reaper, by pathIdentityKey of
+// the record. In memory only: it is filled again from the trash, because the
+// sweep notes a record as it unlinks the pointer that named it.
+var trashOrphans = struct {
+	mu      sync.Mutex
+	records map[string]trashOrphanRecord
+}{records: map[string]trashOrphanRecord{}}
+
+// noteTrashOrphanRecord is called once a sweep has unlinked every pointer of
+// entry, a trash entry that is the reaper's to delete, whose pointer named
+// adminDir, whose back-pointer names oldAbs. When no folder stands at oldAbs,
+// oldAbs is a worktree path the path policy accepts under the root it is in,
+// and entry is a trash entry of that very path (its name's feature key and
+// repository discriminator), the record waits for the reaper
+// (reclaimTrashOrphanRecords), and the reaper is sent to that root.
+//
+// Such a record was kept because a pointer could not be unlinked, while the
+// removal still answered `removed` (step 11), so the server never asks about
+// that path again: the record would stay until `git gc` prunes it, months
+// later, holding the feature's branch, which git then refuses to check out in
+// any other worktree or the root checkout, and to delete.
+func noteTrashOrphanRecord(adminDir, oldAbs, entry string) {
+	if _, err := os.Lstat(oldAbs); !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	wt, ok := worktreePathOfRecord(oldAbs)
+	if !ok {
+		return
+	}
+	prefix, ok := trashEntryPrefix(wt)
+	if !ok || !strings.HasPrefix(trashEntryKey(entry), prefix) {
+		return
+	}
+	trashOrphans.mu.Lock()
+	trashOrphans.records[pathIdentityKey(adminDir)] = trashOrphanRecord{Record: adminDir, Path: oldAbs, wt: wt}
+	trashOrphans.mu.Unlock()
+	enqueueTrashReap(wt.Root)
+}
+
+// worktreePathOfRecord resolves the worktree path a record names,
+// `<root>/aixwt/<feature>/<repo>`, through the path policy under the root it
+// is in. False for any other path: a record of the person's own worktree is
+// never one of ours.
+func worktreePathOfRecord(path string) (resolvedWorktreePath, bool) {
+	aixwt := filepath.Dir(filepath.Dir(path))
+	if pathIdentityKey(filepath.Base(aixwt)) != pathIdentityKey(worktreeRootSegment) {
+		return resolvedWorktreePath{}, false
+	}
+	root := filepath.Dir(aixwt)
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return resolvedWorktreePath{}, false
+	}
+	wt, err := resolveWorktreePath(root, rel)
+	if err != nil {
+		return resolvedWorktreePath{}, false
+	}
+	return wt, true
+}
+
+// reclaimTrashOrphanRecords removes every noted record that is still the
+// record of a worktree in the trash, by path, and returns how many it removed
+// and how many still wait. Each one under the fence of its feature folder
+// (fenceFeatureFolder), so no creation, session or removal is working there,
+// and only while its back-pointer still names its path, no folder stands at
+// that path again (adminRecordNotOursError), and no pointer in the trash still
+// names it. A record that is gone, or another worktree's now, is forgotten.
+// What a removal does after the record goes follows: the dependency markers,
+// and the feature folder when it is empty. NOT `git worktree prune`.
+func reclaimTrashOrphanRecords() (removed, left int) {
+	trashOrphans.mu.Lock()
+	todo := make([]trashOrphanRecord, 0, len(trashOrphans.records))
+	for _, o := range trashOrphans.records {
+		todo = append(todo, o)
+	}
+	trashOrphans.mu.Unlock()
+	for _, o := range todo {
+		done, removedOne := reclaimTrashOrphanRecord(o)
+		if removedOne {
+			removed++
+		}
+		if !done {
+			left++
+			continue
+		}
+		trashOrphans.mu.Lock()
+		delete(trashOrphans.records, pathIdentityKey(o.Record))
+		trashOrphans.mu.Unlock()
+	}
+	return removed, left
+}
+
+// reclaimTrashOrphanRecord is reclaimTrashOrphanRecords for one record: done
+// is false while it must wait.
+func reclaimTrashOrphanRecord(o trashOrphanRecord) (done, removed bool) {
+	release, _, fenced := fenceFeatureFolder(filepath.Dir(o.Path))
+	if !fenced {
+		return false, false
+	}
+	defer release()
+	if _, err := os.Lstat(o.Record); errors.Is(err, fs.ErrNotExist) {
+		return true, false
+	}
+	if why := adminRecordNotOursError(o.Record, o.Path); why != nil {
+		logLocalOnly("[worktree-trash] the admin record %s is not removed: %v", o.Record, why)
+		return true, false
+	}
+	if trashPointerNamesRecord(o.wt.Root, o.Record) {
+		return false, false
+	}
+	if _, err := linkSafeRemoveAll(o.Record); err != nil {
+		logLocalOnly("[worktree-trash] could not remove the admin record %s: %v", o.Record, err)
+		return false, false
+	}
+	_ = removeMarkersUnder(o.Path)
+	pruneEmptyFeatureDir(o.wt)
+	logLocalOnly("[worktree-trash] removed the admin record %s of %s, kept while a git pointer in the trash named it", o.Record, o.Path)
+	return true, true
+}
+
+// trashPointerNamesRecord reports whether a pointer in root's trash still
+// names record, or whether that cannot be told (the trash cannot be listed).
+// Nothing is followed: a trash or entry that is a link holds no entry of ours.
+func trashPointerNamesRecord(root, record string) bool {
+	trash := trashDirOf(root)
+	if _, err := os.Lstat(trash); errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if realDirectoryError(filepath.Dir(trash)) != nil || realDirectoryError(trash) != nil {
+		return false
+	}
+	entries, err := os.ReadDir(trash)
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	for _, e := range entries {
+		if !isTrashEntryName(e.Name()) {
+			continue
+		}
+		entry := filepath.Join(trash, e.Name())
+		info, lerr := os.Lstat(entry)
+		if lerr != nil || isWorktreeLink(info, entry) || !info.IsDir() {
+			continue
+		}
+		if named, ok := entryPointerRecord(entry); ok && pathIdentityKey(named) == pathIdentityKey(record) {
+			return true
+		}
+	}
+	return false
 }
 
 // ─── the roots the reaper returns to ────────────────────────────────────────

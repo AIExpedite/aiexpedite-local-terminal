@@ -129,6 +129,16 @@ func clearTrashReaperPending(t *testing.T) {
 	trashReaper.mu.Unlock()
 }
 
+// clearTrashOrphans empties the records waiting for the reaper
+// (reclaimTrashOrphanRecords), which are process-wide: a test that asserts a
+// pass did nothing at all must not count another test's.
+func clearTrashOrphans(t *testing.T) {
+	t.Helper()
+	trashOrphans.mu.Lock()
+	trashOrphans.records = map[string]trashOrphanRecord{}
+	trashOrphans.mu.Unlock()
+}
+
 // assertStillRegistered checks the worktree at path passes the removal's own
 // registration proof: its pointer, its admin record and git's list agree.
 func assertStillRegistered(t *testing.T, fx wtFixture, path string) {
@@ -745,6 +755,11 @@ func TestRemoveWorktreeRetryAfterAHeldEntryFreesNoNameItsPointerNames(t *testing
 	if !pointerGoneFirst {
 		t.Fatal("the admin record was removed while the held folder's pointer still named it")
 	}
+	// The record that goes is the last thing that said where the late write
+	// is, so the answer says it.
+	if !strings.Contains(res.Detail, filepath.Base(held)) {
+		t.Fatalf("res.Detail = %q, want the held folder %s named", res.Detail, filepath.Base(held))
+	}
 	if _, err := os.Stat(filepath.Join(held, "late.txt")); err != nil {
 		t.Fatalf("the held folder lost its files: %v", err)
 	}
@@ -872,8 +887,17 @@ func TestRemoveWorktreeLeavesThePointerAndTheRecordWhenTheUnlinkFails(t *testing
 
 	restore()
 	stats := reapWorktreeTrash(fx.Root)
-	if stats.PointersLeft != 0 || stats.Reaped != 1 {
-		t.Fatalf("reap = %+v, want the pointer unlinked and the entry reaped", stats)
+	if stats.PointersLeft != 0 || stats.Reaped != 1 || stats.RecordsRemoved < 1 {
+		t.Fatalf("reap = %+v, want the pointer unlinked, the entry reaped and the kept record removed", stats)
+	}
+	// The answer was `removed`, so the server never asks about this path
+	// again: the reaper removed the record the pointer kept, and the feature's
+	// branch is no longer held by a worktree that is gone.
+	if _, serr := os.Stat(res.AdminDir); !errors.Is(serr, fs.ErrNotExist) {
+		t.Fatalf("the record kept for the pointer survived the reap: %v", serr)
+	}
+	if out, berr := wtGit(ctx, fx.MainRepo, "branch", "-D", "feature/pointer-stuck"); berr != nil {
+		t.Fatalf("the branch is still held by the removed worktree: %v (%s)", berr, out)
 	}
 	again, err := ensureWorktree(ctx, fx.ensureReq("feature/pointer-stuck-again"))
 	if err != nil || !again.Created {
@@ -1128,8 +1152,12 @@ func TestRemoveWorktreeFinishesAfterACrashBetweenTheRenameAndTheRecord(t *testin
 	}
 }
 
-// The folder is gone and a pointer in the trash cannot be unlinked: the record
-// is kept, and the answer is removed with trashPointerLeft.
+// The folder is gone and a pointer in the trash that names its record cannot
+// be unlinked: nothing has changed, so the record is kept and the answer is a
+// command error naming the entry, which the server asks about again. (A
+// `removed` here would be the last time it asked, and the record would hold the
+// feature's branch for months.) The reaper then unlinks the pointer and
+// removes the record, and the next ask finds nothing left to remove.
 func TestRemoveWorktreeGoneFolderKeepsTheRecordWhileAPointerIsPending(t *testing.T) {
 	fx, created := busyFixture(t, "feature/gone-pending")
 	adminDir, err := wtAdminDir(context.Background(), fx.MainRepo, created.Path)
@@ -1137,16 +1165,25 @@ func TestRemoveWorktreeGoneFolderKeepsTheRecordWhileAPointerIsPending(t *testing
 		t.Fatal(err)
 	}
 	entry := handRenameIntoTrash(t, fx, fx.wtPath("demo"))
-	failTrashPointerUnlink(t)
+	restore := failTrashPointerUnlink(t)
 	res, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
-	if err != nil {
-		t.Fatalf("removeWorktree: %v", err)
-	}
-	if !res.Removed || !res.TrashPointerLeft || res.AdminDirRemoved || !strings.Contains(res.Detail, entry) {
-		t.Fatalf("res = %+v, want removed with the record kept and %s named", res, entry)
+	if err == nil || !strings.Contains(err.Error(), entry) || res.Removed || res.AdminDirRemoved {
+		t.Fatalf("removeWorktree = %+v, %v; want a command error naming %s and nothing removed", res, err, entry)
 	}
 	if _, serr := os.Stat(adminDir); serr != nil {
 		t.Fatalf("the record was removed while a pointer was pending: %v", serr)
+	}
+
+	restore()
+	if stats := reapWorktreeTrash(fx.Root); stats.Reaped != 1 || stats.PointersLeft != 0 {
+		t.Fatalf("reap = %+v, want the entry reaped", stats)
+	}
+	if _, serr := os.Stat(adminDir); !errors.Is(serr, fs.ErrNotExist) {
+		t.Fatalf("the reaper left the record its pointer kept: %v", serr)
+	}
+	again, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	if err != nil || !again.Removed || again.TrashPointerLeft {
+		t.Fatalf("the next ask = %+v, %v; want removed", again, err)
 	}
 }
 
@@ -1296,6 +1333,7 @@ func TestReapLeavesWhatIsNotItsOwn(t *testing.T) {
 // A trash, or an aixwt, that is a link is never looked into: no pointer is
 // unlinked and nothing is deleted through it.
 func TestReapNeverLooksThroughALink(t *testing.T) {
+	clearTrashOrphans(t)
 	entryName := "aabbccddeeff-7b3c91-link00002"
 	plant := func(t *testing.T, dir string) (entry string) {
 		t.Helper()
@@ -1483,7 +1521,7 @@ func TestPointerSweepReadsAVanishedTrashAsHoldingNoPointer(t *testing.T) {
 	if pending := unlinkTrashPointers([]string{root}); len(pending) != 0 {
 		t.Fatalf("pending = %v for a trash that is gone", pending)
 	}
-	if err := trashPointersPendingError(root); err != nil {
+	if err := trashPointersPendingError(context.Background(), root); err != nil {
 		t.Fatalf("a trash that is gone refused a creation: %v", err)
 	}
 	listErr = &fs.PathError{Op: "open", Path: trashDirOf(root), Err: fs.ErrPermission}
@@ -1526,15 +1564,8 @@ func TestReapWritesAgainTheMarkerOfAnEntryKeptInPlace(t *testing.T) {
 	root := tempRootDir(t)
 	entry := filepath.Join(trashDirOf(root), "aabbccddeeff-7b3c91-marker001")
 	wtWrite(t, filepath.Join(entry, "late.txt"), "kept\n")
-	key := pathIdentityKey(entry)
-	trashKept.mu.Lock()
-	trashKept.entries[key] = true
-	trashKept.mu.Unlock()
-	t.Cleanup(func() {
-		trashKept.mu.Lock()
-		delete(trashKept.entries, key)
-		trashKept.mu.Unlock()
-	})
+	trashKept.add(entry)
+	t.Cleanup(func() { trashKept.remove(entry) })
 
 	if stats := reapWorktreeTrash(root); stats.Reaped != 0 {
 		t.Fatalf("reap = %+v, want the kept entry left", stats)
@@ -1656,8 +1687,9 @@ type crashStandIn struct{}
 // The first removal ever on a root, and the app stops right after the rename
 // (killed, or restarted for an update) before the removal finishes. The root
 // was remembered before the rename, so the next start's boot reap finds the
-// entry, checks it, unlinks its pointer and deletes it; the next removal of
-// the path then removes the record.
+// entry, checks it, unlinks its pointer, deletes it, and removes the record
+// that pointer kept (reclaimTrashOrphanRecords); the next removal of the path
+// then finds nothing left to remove.
 func TestRemoveWorktreeRemembersItsRootBeforeTheRename(t *testing.T) {
 	isolateTrashRoots(t)
 	clearTrashReaperPending(t)
@@ -1699,9 +1731,12 @@ func TestRemoveWorktreeRemembersItsRootBeforeTheRename(t *testing.T) {
 	if _, err := os.Lstat(entry); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the boot reap did not delete the crashed removal's entry: %v (%v)", err, trashEntryNames(t, fx.Root))
 	}
+	if adminDir, err := findAdminDirForPath(fx.MainRepo, created.Path); err != nil || adminDir != "" {
+		t.Fatalf("the boot reap left the crashed removal's admin record (%q, %v)", adminDir, err)
+	}
 	res, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
-	if err != nil || !res.Removed || !res.AdminDirRemoved {
-		t.Fatalf("the next removal = %+v, %v; want the record removed", res, err)
+	if err != nil || !res.Removed || res.AdminDirRemoved {
+		t.Fatalf("the next removal = %+v, %v; want removed, with no record left to remove", res, err)
 	}
 	if _, err := wtAdminDir(context.Background(), fx.MainRepo, created.Path); err == nil {
 		t.Fatal("the worktree is still registered")
@@ -1980,5 +2015,494 @@ func TestWorktreeTrashVocabularyContract(t *testing.T) {
 	// the trash or anything in it.
 	if _, err := resolveWorktreePath(tempRootDir(t), "aixwt/"+worktreeTrashSegment+"/demo"+wtTestRepoDiscriminator); err == nil {
 		t.Fatal("a worktree path named the trash")
+	}
+}
+
+// ─── settling an entry, the records it kept, and concurrency ────────────────
+
+// pushSubmoduleCommit commits name in the submodule's seed and pushes it, then
+// fetches it into the worktree's submodule (HEAD stays where it was), and
+// returns the commit: a commit on its remote that the superproject records
+// nowhere.
+func (sw submoduleWorktree) pushSubmoduleCommit(t *testing.T, name string) string {
+	t.Helper()
+	wtWrite(t, filepath.Join(sw.subSeed, name), "pushed to the submodule's own remote\n")
+	wtMustGit(t, sw.subSeed, "add", "-A")
+	wtMustGit(t, sw.subSeed, "commit", "-m", "submodule "+name)
+	wtMustGit(t, sw.subSeed, "push", "origin", "main")
+	wtMustGit(t, sw.sub, "fetch", "origin")
+	return wtMustGit(t, sw.subSeed, "rev-parse", "HEAD")
+}
+
+// The check after the rename reads a submodule's commit the way the removal's
+// proof did. A repository that tells git to ignore a submodule
+// (`submodule.<name>.ignore = all`) whose checkout is at a pushed commit other
+// than the one the superproject records: the proof reads it clean, as `git
+// status` does, so the check after the rename does too, and the worktree is
+// removed, where it used to answer busy `changing` on every attempt. A commit
+// that moves after the proofs, with nothing configured, is still a write.
+func TestRemoveWorktreeCheckReadsASubmoduleAsTheProofDid(t *testing.T) {
+	t.Run("configured ignore all, at another pushed commit", func(t *testing.T) {
+		sw := newSubmoduleWorktree(t, "feature/submodule-ignored")
+		moved := sw.pushSubmoduleCommit(t, "moved.txt")
+		wtMustGit(t, sw.sub, "checkout", "-q", "--detach", moved)
+		wtMustGit(t, sw.fx.MainRepo, "config", "submodule.sub.ignore", "all")
+		if status := wtMustGit(t, sw.path, "status", "--porcelain", "--untracked-files=all"); status != "" {
+			t.Fatalf("premise: git status should read the worktree clean, got %q", status)
+		}
+		res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+		if err != nil {
+			t.Fatalf("removeWorktree: %v", err)
+		}
+		assertRemoved(t, res, sw.path)
+		if !hasCheck(res, "unchanged_after_rename") {
+			t.Fatalf("res.ChecksPassed = %v, want the check after the rename", res.ChecksPassed)
+		}
+	})
+	t.Run("a commit that moves after the proofs", func(t *testing.T) {
+		sw := newSubmoduleWorktree(t, "feature/submodule-moved-late")
+		moved := sw.pushSubmoduleCommit(t, "late.txt")
+		adminDir, err := wtAdminDir(context.Background(), sw.fx.MainRepo, sw.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		onTrashRename(t, func(string) {
+			// What `git checkout` in the submodule writes: its HEAD, detached at
+			// another commit, in its git directory under the admin record.
+			wtWrite(t, filepath.Join(adminDir, "modules", "sub", "HEAD"), moved+"\n")
+		})
+		res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
+		if err != nil {
+			t.Fatalf("removeWorktree: %v", err)
+		}
+		assertRemoveBusy(t, res, worktreeBusyChanging)
+		assertStillRegistered(t, sw.fx, sw.path)
+	})
+}
+
+// A confirmed feature delete (discardChanges) of a dirty worktree whose
+// pointer cannot be unlinked: the removal answers removed with
+// trashPointerLeft, as the card says. Its tree is dirty by design, so a sweep
+// that checked it again would read the discarded changes as a late write and
+// keep the whole tree as `.held` for ever. The removal recorded that the
+// entry needs no check (trashSettledMarker), in this process and in the
+// record, so the next reap unlinks the pointer, deletes the entry and removes
+// the record, after a restart too.
+func TestRemoveWorktreeDiscardThatLeftItsPointerIsReapedNotHeld(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		name := "in the same process"
+		if restart {
+			name = "after a restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			fx, created := busyFixture(t, "feature/discard-pointer-left")
+			wtWrite(t, filepath.Join(created.Path, "uncommitted.txt"), "the person confirmed this goes\n")
+			restore := failTrashPointerUnlink(t)
+			req := fx.removeReq(fx.wtPath("demo"))
+			req.DiscardChanges = true
+			res, err := removeWorktree(context.Background(), req)
+			if err != nil || !res.Removed || !res.TrashPointerLeft {
+				t.Fatalf("removeWorktree = %+v, %v; want removed with the pointer left", res, err)
+			}
+			entry := filepath.Join(trashDirOf(fx.Root), res.TrashEntry)
+			restore()
+			if restart {
+				trashSettled.remove(entry) // the next start: only the record's marker remembers
+			}
+			stats := reapWorktreeTrash(fx.Root)
+			if stats.Reaped != 1 || stats.PointersLeft != 0 {
+				t.Fatalf("reap = %+v, want the discarded entry reaped", stats)
+			}
+			if names := trashEntryNames(t, fx.Root); len(names) != 0 {
+				t.Fatalf("the trash still holds %v, want the discarded tree gone, not held", names)
+			}
+			if _, serr := os.Stat(res.AdminDir); !errors.Is(serr, fs.ErrNotExist) {
+				t.Fatalf("the record kept for the pointer survived the reap: %v", serr)
+			}
+		})
+	}
+}
+
+// A submodule's pointer reaches `<record>/modules/<name>` from the trash, and
+// git recreates that folder when it gives the record's name to the next
+// worktree of the same repository folder name. So every sweep unlinks each
+// submodule's pointer before the entry's own, as the removal does: of a held
+// entry whose record a retried removal then frees, of an entry a stopped
+// removal left, and of an entry whose record is already gone (found from
+// `.gitmodules`, since no record is left to list them).
+func TestPointerSweepUnlinksTheSubmodulesPointersToo(t *testing.T) {
+	t.Run("a held entry, then a worktree given the freed name", func(t *testing.T) {
+		sw := newSubmoduleWorktree(t, "feature/held-submodule")
+		ctx := context.Background()
+		stubTrashRenamePause(t)
+		onTrashRename(t, func(entry string) {
+			wtWrite(t, filepath.Join(entry, "late.txt"), "written after the proofs\n")
+		})
+		stubTrashRename(t, func(from, to string) error {
+			if pathIdentityKey(to) == pathIdentityKey(sw.path) {
+				return &os.LinkError{Op: "rename", Old: from, New: to, Err: errors.New("the old path is taken")}
+			}
+			return os.Rename(from, to)
+		})
+		if _, err := removeWorktree(ctx, sw.fx.removeReq(sw.fx.wtPath("demo"))); err == nil {
+			t.Fatal("a folder that could not go back answered without an error")
+		}
+		names := trashEntryNames(t, sw.fx.Root)
+		if len(names) != 1 || !strings.HasSuffix(names[0], trashHeldSuffix) {
+			t.Fatalf("the trash holds %v, want one .held entry", names)
+		}
+		held := filepath.Join(trashDirOf(sw.fx.Root), names[0])
+		if _, err := os.Lstat(filepath.Join(held, "sub", ".git")); err != nil {
+			t.Fatalf("premise: the held entry's submodule should still have its pointer: %v", err)
+		}
+		worktreeRemoveAfterTrashRename = func(string) {}
+		res, err := removeWorktree(ctx, sw.fx.removeReq(sw.fx.wtPath("demo")))
+		if err != nil || !res.Removed || !res.AdminDirRemoved {
+			t.Fatalf("the retry = %+v, %v; want the record removed", res, err)
+		}
+		if _, err := os.Lstat(filepath.Join(held, "sub", ".git")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("the held entry's submodule kept its pointer: %v", err)
+		}
+		again, err := ensureWorktree(ctx, sw.fx.ensureReq("feature/held-submodule-again"))
+		if err != nil || !again.Created {
+			t.Fatalf("ensure of the same path = %+v, %v", again, err)
+		}
+		if out, err := wtGit(ctx, filepath.Join(held, "sub"), "rev-parse", "--git-dir"); err == nil {
+			t.Fatalf("git finds a repository in the held entry's submodule (%s): a command there would act on the new worktree's", out)
+		}
+		if _, err := os.Stat(filepath.Join(held, "sub", "sub.txt")); err != nil {
+			t.Fatalf("the held entry lost its submodule's files: %v", err)
+		}
+	})
+	t.Run("an entry a stopped removal left", func(t *testing.T) {
+		sw := newSubmoduleWorktree(t, "feature/stopped-submodule")
+		entry := handRenameIntoTrash(t, sw.fx, sw.fx.wtPath("demo"))
+		var unlinked []string
+		prev := trashPointerUnlink
+		trashPointerUnlink = func(path string) error {
+			unlinked = append(unlinked, path)
+			return prev(path)
+		}
+		t.Cleanup(func() { trashPointerUnlink = prev })
+		if pending := unlinkTrashPointers([]string{sw.fx.Root}); len(pending) != 0 {
+			t.Fatalf("pending = %v", pending)
+		}
+		want := []string{filepath.Join(entry, "sub", ".git"), filepath.Join(entry, ".git")}
+		if len(unlinked) != 2 || pathIdentityKey(unlinked[0]) != pathIdentityKey(want[0]) || pathIdentityKey(unlinked[1]) != pathIdentityKey(want[1]) {
+			t.Fatalf("unlinked %v, want the submodule's pointer, then the entry's own: %v", unlinked, want)
+		}
+	})
+	t.Run("an entry whose record is gone", func(t *testing.T) {
+		sw := newSubmoduleWorktree(t, "feature/record-gone-submodule")
+		adminDir, err := wtAdminDir(context.Background(), sw.fx.MainRepo, sw.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := handRenameIntoTrash(t, sw.fx, sw.fx.wtPath("demo"))
+		// The record goes outside the desktop app (`git worktree prune`, or
+		// `git gc` months later): every pointer in the entry now names nothing.
+		if _, err := linkSafeRemoveAll(adminDir); err != nil {
+			t.Fatal(err)
+		}
+		if pending := unlinkTrashPointers([]string{sw.fx.Root}); len(pending) != 0 {
+			t.Fatalf("pending = %v", pending)
+		}
+		for _, ptr := range []string{filepath.Join(entry, "sub", ".git"), filepath.Join(entry, ".git")} {
+			if _, err := os.Lstat(ptr); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s survived the sweep: %v", ptr, err)
+			}
+		}
+	})
+}
+
+// Two sweeps, one entry. While an ensure's sweep checks an entry a stopped
+// removal left (its pointer still names the record), the reaper starts a pass:
+// it neither checks that entry nor deletes it (the check would read its
+// vanishing files as a write and keep it half deleted as `.held`), and counts
+// its pointer pending. The first sweep finishes, and the next pass deletes the
+// entry and removes the record.
+func TestReapLeavesAnEntryAnotherSweepIsChecking(t *testing.T) {
+	fx, created := busyFixture(t, "feature/two-sweeps")
+	adminDir, err := wtAdminDir(context.Background(), fx.MainRepo, created.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := handRenameIntoTrash(t, fx, fx.wtPath("demo"))
+	var inner trashReapStats
+	ran := false
+	prev := trashEntryStatus
+	trashEntryStatus = func(ctx context.Context, dir string, args ...string) (string, error) {
+		if !ran {
+			ran = true
+			inner = reapWorktreeTrash(fx.Root)
+		}
+		return prev(ctx, dir, args...)
+	}
+	t.Cleanup(func() { trashEntryStatus = prev })
+	if pending := unlinkTrashPointers([]string{fx.Root}); len(pending) != 0 {
+		t.Fatalf("pending = %v, want the first sweep to settle the entry", pending)
+	}
+	if !ran {
+		t.Fatal("premise: the first sweep ran no check")
+	}
+	if inner.Reaped != 0 || inner.PointersLeft != 1 {
+		t.Fatalf("a reap during another sweep's check = %+v, want the entry left and its pointer pending", inner)
+	}
+	if names := trashEntryNames(t, fx.Root); len(names) != 1 || names[0] != filepath.Base(entry) {
+		t.Fatalf("the trash holds %v, want the entry, not held", names)
+	}
+	if stats := reapWorktreeTrash(fx.Root); stats.Reaped != 1 {
+		t.Fatalf("reap = %+v, want the entry reaped", stats)
+	}
+	if _, err := os.Stat(adminDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the stopped removal's record survived: %v", err)
+	}
+}
+
+// One root, two spellings (a junctioned or symlinked folder, /var and
+// /private/var): the reaper, sent to the trash under the other spelling while
+// a removal is checking its entry, leaves the entry to the removal. Entries
+// are known by their names, which do not depend on the spelling.
+func TestReapUnderAnotherSpellingOfTheRootLeavesARemovalsEntry(t *testing.T) {
+	fx, created := busyFixture(t, "feature/two-spellings")
+	alias := filepath.Join(fx.Base, "root-alias")
+	makeAbsDirLink(t, alias, fx.Root)
+	var during trashReapStats
+	onTrashRename(t, func(string) { during = reapWorktreeTrash(alias) })
+	res, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertRemoved(t, res, created.Path)
+	if during.Reaped != 0 || during.Skipped != 1 || during.PointersLeft != 0 {
+		t.Fatalf("a reap under the other spelling = %+v, want the removal's entry skipped", during)
+	}
+	if !hasCheck(res, "unchanged_after_rename") || !res.AdminDirRemoved {
+		t.Fatalf("res = %+v, want the removal to finish", res)
+	}
+	if stats := reapWorktreeTrash(fx.Root); stats.Reaped != 1 {
+		t.Fatalf("reap = %+v, want the entry reaped once the removal answered", stats)
+	}
+}
+
+// Two copies of one removal (a redelivery; the desktop app runs several
+// commands at once): the second found the folder present, but by the time it
+// holds the fence the first has moved it into the trash and removed its
+// record. It answers removed, through the folder-already-gone branch, never
+// `kept: not_registered`, which waits for a person.
+func TestRemoveWorktreeWhoseFolderAnotherCopyMovedTakesTheGoneBranch(t *testing.T) {
+	fx, created := busyFixture(t, "feature/two-copies")
+	var first worktreeRemoveResult
+	var firstErr error
+	prev := worktreeRemoveBeforeFence
+	worktreeRemoveBeforeFence = func() {
+		worktreeRemoveBeforeFence = prev
+		first, firstErr = removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	}
+	t.Cleanup(func() { worktreeRemoveBeforeFence = prev })
+	second, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	if firstErr != nil || !first.Removed || !first.AdminDirRemoved {
+		t.Fatalf("premise: the first copy = %+v, %v", first, firstErr)
+	}
+	if err != nil || !second.Removed || second.Kept {
+		t.Fatalf("the second copy = %+v, %v; want removed, not kept", second, err)
+	}
+	if _, err := os.Stat(created.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the folder is back: %v", err)
+	}
+}
+
+// The folder is gone and a pointer in the trash cannot be unlinked, but it is
+// ANOTHER worktree's, naming another record: that is no reason to keep this
+// path's record, whose name only this removal frees. It goes.
+func TestRemoveWorktreeGoneFolderRemovesItsRecordWhileAnotherPointerIsPending(t *testing.T) {
+	fx, created := busyFixture(t, "feature/gone-unrelated")
+	ctx := context.Background()
+	adminDir, err := wtAdminDir(ctx, fx.MainRepo, created.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherReq := fx.otherFeatureReq("feature/gone-unrelated-other")
+	other, err := ensureWorktree(ctx, otherReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAdmin, err := wtAdminDir(ctx, fx.MainRepo, other.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherEntry := handRenameIntoTrash(t, fx, otherReq.Path)
+	// This path's folder: gone by a person's hand, its record left behind.
+	if _, err := linkSafeRemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+	prev := trashPointerUnlink
+	trashPointerUnlink = func(path string) error {
+		if isPathWithin(otherEntry, path) {
+			return errors.New("unlink refused by the test")
+		}
+		return prev(path)
+	}
+	t.Cleanup(func() { trashPointerUnlink = prev })
+	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+	if err != nil || !res.Removed || !res.AdminDirRemoved || res.TrashPointerLeft {
+		t.Fatalf("removeWorktree = %+v, %v; want its own record removed", res, err)
+	}
+	if _, serr := os.Stat(adminDir); !errors.Is(serr, fs.ErrNotExist) {
+		t.Fatalf("the gone folder's record survived: %v", serr)
+	}
+	if _, serr := os.Stat(otherAdmin); serr != nil {
+		t.Fatalf("the other worktree's record, its pointer pending, was removed: %v", serr)
+	}
+}
+
+// The record of a gone folder is read again immediately before its removal.
+// While the sweep runs, something outside the desktop app frees the record and
+// adds a worktree at this very path, which git gives the same name: a folder
+// stands there again and owns that record, so nothing is removed, and the new
+// worktree works.
+func TestRemoveWorktreeGoneFolderLeavesARecordAFolderStandsAtAgain(t *testing.T) {
+	branch := "feature/gone-folder-back"
+	fx, created := busyFixture(t, branch)
+	ctx := context.Background()
+	adminDir, err := wtAdminDir(ctx, fx.MainRepo, created.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := handRenameIntoTrash(t, fx, fx.wtPath("demo"))
+	added := false
+	prev := trashPointerUnlink
+	trashPointerUnlink = func(path string) error {
+		if err := prev(path); err != nil {
+			return err
+		}
+		if added || pathIdentityKey(path) != pathIdentityKey(filepath.Join(entry, ".git")) {
+			return nil
+		}
+		added = true
+		if _, err := linkSafeRemoveAll(adminDir); err != nil {
+			t.Fatal(err)
+		}
+		wtMustGit(t, fx.MainRepo, "worktree", "add", created.Path, branch)
+		return nil
+	}
+	t.Cleanup(func() { trashPointerUnlink = prev })
+	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+	if !added {
+		t.Fatal("premise: the window was never reached")
+	}
+	if err != nil || !res.Busy || res.BusyReason != worktreeBusyCommand || res.AdminDirRemoved {
+		t.Fatalf("removeWorktree = %+v, %v; want busy %q with nothing removed", res, err, worktreeBusyCommand)
+	}
+	assertStillRegistered(t, fx, created.Path)
+}
+
+// An ensure holds its feature folder while it clears a stale record and adds
+// the worktree: a removal of the same path that arrives meanwhile (here,
+// during the ensure's pointer sweep) answers busy `command`, rather than take
+// the folder-already-gone branch and remove the record `git worktree add` is
+// about to write.
+func TestEnsureHoldsItsFeatureFolderWhileItCreates(t *testing.T) {
+	fx, _ := busyFixture(t, "feature/ensure-holds")
+	ctx := context.Background()
+	handRenameIntoTrash(t, fx, fx.wtPath("demo"))
+	var during worktreeRemoveResult
+	var duringErr error
+	ran := false
+	prev := trashPointerUnlink
+	trashPointerUnlink = func(path string) error {
+		if !ran {
+			ran = true
+			during, duringErr = removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+		}
+		return prev(path)
+	}
+	t.Cleanup(func() { trashPointerUnlink = prev })
+	again, err := ensureWorktree(ctx, fx.ensureReq("feature/ensure-holds-again"))
+	if !ran {
+		t.Fatal("premise: the ensure's sweep unlinked no pointer")
+	}
+	if duringErr != nil || !during.Busy || during.BusyReason != worktreeBusyCommand || during.AdminDirRemoved {
+		t.Fatalf("a removal during the creation = %+v, %v; want busy %q", during, duringErr, worktreeBusyCommand)
+	}
+	if err != nil || !again.Created {
+		t.Fatalf("ensure = %+v, %v; want it created", again, err)
+	}
+	assertStillRegistered(t, fx, again.Path)
+}
+
+// A removal's sweep runs on the removal's own context: a leftover's check is
+// cut short when the command's time runs out, rather than run on past the
+// server's wait, and an entry whose check was cut short is left for a later
+// sweep, never kept as `.held` for a check that did not finish.
+func TestRemoveWorktreeGoneFolderChecksALeftoverWithinItsCommandTime(t *testing.T) {
+	fx, created := busyFixture(t, "feature/gone-check-time")
+	adminDir, err := wtAdminDir(context.Background(), fx.MainRepo, created.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := handRenameIntoTrash(t, fx, fx.wtPath("demo"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sawEnded := false
+	prev := trashEntryStatus
+	trashEntryStatus = func(c context.Context, dir string, args ...string) (string, error) {
+		cancel()
+		sawEnded = c.Err() != nil
+		return prev(c, dir, args...)
+	}
+	t.Cleanup(func() { trashEntryStatus = prev })
+	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+	if !sawEnded {
+		t.Fatal("the leftover's check ran on a context the command's end does not reach")
+	}
+	if err == nil || res.Removed {
+		t.Fatalf("removeWorktree = %+v, %v; want a command error, nothing removed", res, err)
+	}
+	if names := trashEntryNames(t, fx.Root); len(names) != 1 || names[0] != filepath.Base(entry) {
+		t.Fatalf("the trash holds %v, want the entry left as it was, not held", names)
+	}
+	if _, serr := os.Lstat(filepath.Join(entry, ".git")); serr != nil {
+		t.Fatalf("the entry lost its pointer though its check did not finish: %v", serr)
+	}
+	if _, serr := os.Stat(adminDir); serr != nil {
+		t.Fatalf("the record was removed: %v", serr)
+	}
+}
+
+// A trash that cannot be read refuses a creation on its own root only. One
+// under another root the reaper remembers (an old default working directory
+// that lost its permissions) is logged and passed over: no entry there can
+// name a record a creation here frees, and it would otherwise stop every
+// worktree on the computer for good.
+func TestPointerSweepAnUnreadableTrashRefusesOnlyItsOwnRoot(t *testing.T) {
+	isolateTrashRoots(t)
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	elsewhere := tempRootDir(t)
+	if err := os.MkdirAll(trashDirOf(elsewhere), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rememberTrashRoot(elsewhere)
+	unreadable := map[string]bool{pathIdentityKey(trashDirOf(elsewhere)): true}
+	prev := trashListDir
+	trashListDir = func(dir string) ([]os.DirEntry, error) {
+		if unreadable[pathIdentityKey(dir)] {
+			return nil, &fs.PathError{Op: "open", Path: dir, Err: fs.ErrPermission}
+		}
+		return prev(dir)
+	}
+	t.Cleanup(func() { trashListDir = prev })
+
+	created, err := ensureWorktree(ctx, fx.ensureReq("feature/unreadable-elsewhere"))
+	if err != nil || !created.Created {
+		t.Fatalf("ensure while another root's trash cannot be read = %+v, %v; want it created", created, err)
+	}
+	if err := os.MkdirAll(trashDirOf(fx.Root), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unreadable[pathIdentityKey(trashDirOf(fx.Root))] = true
+	if err := trashPointersPendingError(ctx, fx.Root); err == nil || !strings.Contains(err.Error(), trashDirOf(fx.Root)) {
+		t.Fatalf("a creation on the root whose trash cannot be read = %v, want a refusal naming it", err)
 	}
 }
