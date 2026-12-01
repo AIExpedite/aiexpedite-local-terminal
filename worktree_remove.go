@@ -262,8 +262,9 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// A dirty file edited inside the window is work in progress, asked
 		// again later rather than kept for a person. Only the pass sends
 		// minIdleMs; without it a dirty tree is kept below, as always.
-		if edited, ok := newestDirtyEdit(wt.Abs, state.dirtyFiles); ok {
-			if age := observedAgeSince(time.Now(), edited); age < minIdle {
+		now := time.Now()
+		if edited, ok := newestDirtyEdit(wt.Abs, state.dirtyFiles, now); ok {
+			if age := observedAgeSince(now, edited); age < minIdle {
 				res.setBusy(worktreeBusyRecentEdit, age,
 					fmt.Sprintf("a changed file in %s was modified %s ago, inside the %s idle window",
 						wt.Abs, age.Round(time.Second), minIdle))
@@ -295,7 +296,13 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// unlike the superproject's (which outlive the worktree on their branch)
 		// they live only inside the admin directory this deletes, so they are
 		// still proved and still keep the worktree.
+		worktreeRemoveBeforeCheck("submodule_commits_pushed")
 		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, pins, false); work != nil {
+			if work.TimedOut {
+				// The proof did not finish: nothing was proved either way.
+				res.setBusy(worktreeBusyStatusTimeout, 0, work.Detail)
+				return res, nil
+			}
 			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
 			return res, nil
 		}
@@ -304,11 +311,11 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			res.DirtyPaths = state.DirtyPaths
 			res.ChangesDiscarded = true
 		}
+		// Only the report reads this: a confirmed delete skips the unpushed
+		// proof. So a read that failed, a timeout included, says only that
+		// commits may go with the folder, and the delete goes on.
+		worktreeRemoveBeforeCheck("changes_discarded_on_request")
 		unpushed, _, uerr := wtUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
-		if wtGitTimedOut(uerr) {
-			res.setBusy(worktreeBusyStatusTimeout, 0, uerr.Error())
-			return res, nil
-		}
 		if uerr != nil || unpushed {
 			res.ChangesDiscarded = true
 		}
@@ -318,10 +325,20 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// worktree's admin directory, which the delete removes, and a stopped
 		// `rebase --autostash` holds the person's edits there while `git status`
 		// reads clean, so the dirty proof below cannot see it.
+		//
+		// Here and in every proof below, a git call that ran out of time
+		// answers busy `status_timeout`: git was stopped, it did not say there
+		// is work, so the folder is asked about again later rather than kept
+		// for a person.
+		worktreeRemoveBeforeCheck("no_operation_in_progress")
 		operation, oerr := wtOperationInProgress(ctx, wt.Abs)
 		if oerr != nil {
-			res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeOperationInProgress
-			res.Detail = "could not check for a git operation in progress: " + oerr.Error()
+			detail := "could not check for a git operation in progress: " + oerr.Error()
+			if wtGitTimedOut(oerr) {
+				res.setBusy(worktreeBusyStatusTimeout, 0, detail)
+				return res, nil
+			}
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, detail
 			return res, nil
 		}
 		if operation != "" {
@@ -334,10 +351,15 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// stops with unmerged entries and no marker at all. The dirty proof
 		// below would keep it too, but without saying it is an operation
 		// stopped part-way, which is what decides how its owner gets it back.
+		worktreeRemoveBeforeCheck("no_unmerged_paths")
 		unmerged, merr := wtUnmergedPaths(ctx, wt.Abs)
 		if merr != nil {
-			res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeOperationInProgress
-			res.Detail = "could not check for unmerged paths: " + merr.Error()
+			detail := "could not check for unmerged paths: " + merr.Error()
+			if wtGitTimedOut(merr) {
+				res.setBusy(worktreeBusyStatusTimeout, 0, detail)
+				return res, nil
+			}
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, detail
 			return res, nil
 		}
 		if unmerged {
@@ -358,7 +380,12 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 
 		// The submodules' own repositories, which the superproject's status
 		// cannot fully see (worktree_remove_proofs.go).
+		worktreeRemoveBeforeCheck("submodules_pushed_and_clean")
 		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, pins, true); work != nil {
+			if work.TimedOut {
+				res.setBusy(worktreeBusyStatusTimeout, 0, work.Detail)
+				return res, nil
+			}
 			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
 			return res, nil
 		}
@@ -371,6 +398,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// for a detached HEAD would delete the only copy of those commits.
 		// wtUnpushedCommits answers both shapes: `@{u}..HEAD` where there is an
 		// upstream, reachability from <remote>/<default> where there is not.
+		worktreeRemoveBeforeCheck("nothing_unpushed")
 		unpushed, sample, uerr := wtUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
 		if uerr != nil {
 			if wtGitTimedOut(uerr) {
@@ -482,6 +510,13 @@ func fenceRefusalDetail(hit, featureDir string) string {
 // first busy check passed. A test seam: a test holds a removal there to start
 // sessions and commands against its fence.
 var worktreeRemoveAfterBusyCheck = func() {}
+
+// worktreeRemoveBeforeCheck runs immediately before each git check that
+// follows the state read (the proofs, and a confirmed delete's unpushed read),
+// with the ChecksPassed entry that check adds when it holds. A test seam: a
+// test ends the command's context there, so that check's own git calls run
+// out of time.
+var worktreeRemoveBeforeCheck = func(check string) {}
 
 // removeWorktreeReadState is the state read of a removal. A test seam: a test
 // makes it time out, or fail otherwise.

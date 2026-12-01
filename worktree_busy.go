@@ -267,15 +267,6 @@ func liveWorkDirCount() int {
 	return len(liveWorkDirs.dirs)
 }
 
-// liveWorkDirOf is the directory key is registered with, for tests and
-// diagnostics.
-func liveWorkDirOf(key string) (string, bool) {
-	liveWorkDirs.mu.Lock()
-	defer liveWorkDirs.mu.Unlock()
-	f, ok := liveWorkDirs.dirs[key]
-	return f.clean, ok
-}
-
 var liveWorkDirCommandSeq atomic.Uint64
 
 // liveWorkDirCommandKey is the registration key of one execution of the
@@ -331,13 +322,6 @@ func fenceFeatureFolder(featureDir string) (release func(), hit string, ok bool)
 			liveWorkDirs.mu.Unlock()
 		})
 	}, "", true
-}
-
-// fencedFeatureFolderCount is for tests and diagnostics.
-func fencedFeatureFolderCount() int {
-	liveWorkDirs.mu.Lock()
-	defer liveWorkDirs.mu.Unlock()
-	return len(liveWorkDirs.fenced)
 }
 
 // ─── the busy check ─────────────────────────────────────────────────────────
@@ -420,8 +404,9 @@ func featureFolderBusy(ctx context.Context, wt resolvedWorktreePath, minIdle tim
 }
 
 // observedAgeSince is how long before now at was. A time later than now counts
-// as now: the change cannot be in the future, and the clock that wrote it is
-// this computer's own.
+// as now: the change cannot be in the future. For the reflog the clock that
+// wrote it is this computer's own; a file's time can come from anywhere, so
+// newestDirtyEdit drops one further ahead than dirtyEditClockSkew first.
 func observedAgeSince(now, at time.Time) time.Duration {
 	if at.After(now) {
 		return 0
@@ -538,13 +523,25 @@ func isASCIIDigits(s string) bool {
 
 // ─── the recent edit ────────────────────────────────────────────────────────
 
+// dirtyEditClockSkew is how far after now a dirty file's modification time may
+// be and still count, as an edit made now. Unlike the reflog's, a file's time
+// is not necessarily this computer's: a network share's server stamps it, an
+// archive restores its stored time, a tool sets it. A little ahead is clocks
+// that disagree. Further ahead says nothing about when the file changed, so it
+// is no evidence: read as now, a stamp a month ahead would answer busy
+// `recent_edit` on every pass for that month, and the uncommitted work would
+// never be kept for its owner to see.
+const dirtyEditClockSkew = 5 * time.Minute
+
 // newestDirtyEdit returns the newest os.Lstat modification time among the
-// dirty paths (relative, slash-separated: wtWorktreeState.dirtyFiles). A path
-// that cannot be read, a deleted file among them, is skipped, and one that
-// would resolve outside the worktree is never read.
-func newestDirtyEdit(worktree string, paths []string) (time.Time, bool) {
+// dirty paths (relative, slash-separated: wtWorktreeState.dirtyFiles), not
+// counting one more than dirtyEditClockSkew after now. A path that cannot be
+// read, a deleted file among them, is skipped, and one that would resolve
+// outside the worktree is never read.
+func newestDirtyEdit(worktree string, paths []string, now time.Time) (time.Time, bool) {
 	var newest time.Time
 	found := false
+	latest := now.Add(dirtyEditClockSkew)
 	for _, p := range paths {
 		full := filepath.Join(worktree, filepath.FromSlash(p))
 		if !isPathWithin(worktree, full) {
@@ -554,7 +551,11 @@ func newestDirtyEdit(worktree string, paths []string) (time.Time, bool) {
 		if err != nil {
 			continue
 		}
-		if mt := info.ModTime(); !found || mt.After(newest) {
+		mt := info.ModTime()
+		if mt.After(latest) {
+			continue
+		}
+		if !found || mt.After(newest) {
 			newest, found = mt, true
 		}
 	}

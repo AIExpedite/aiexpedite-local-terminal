@@ -120,8 +120,9 @@ func TestStartSession_PTY_AbortsOnQuietAfterPrompt(t *testing.T) {
 
 // The feature-folder fence (worktree_busy.go): the PTY path passes no cmd to
 // beginSessionSpawn, so it passes its own directory; the session holds it
-// while it runs and releases it when it ends, and a start inside a folder
-// Computer Maintenance is removing is refused with nothing started.
+// while it runs and releases it when it ends, or when the child then fails to
+// start, and a start inside a folder Computer Maintenance is removing is
+// refused with nothing started.
 func TestStartSession_PTY_HoldsItsWorkDirInTheFence(t *testing.T) {
 	testExe, err := os.Executable()
 	if err != nil {
@@ -155,6 +156,15 @@ func TestStartSession_PTY_HoldsItsWorkDirInTheFence(t *testing.T) {
 	assertFenceRefusal(t, sm.StartSession(refused, "agy", nil, fenced, "ws", "uid", 30000, true, func(resultMsg) {}))
 	if sm.GetSession(refused) != nil {
 		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+
+	// Admitted, registered, and then pty.Start cannot run the child.
+	installUnlaunchableCLI(t, "agy")
+	unlaunchable := id + "-unlaunchable"
+	assertLaunchFailed(t, sm.StartSession(unlaunchable, "agy", nil, tmpDir, "ws", "uid", 30000, true, func(resultMsg) {}))
+	if sm.GetSession(unlaunchable) != nil {
+		t.Fatal("a start whose child never ran left a session")
 	}
 	assertNoNewLiveWorkDirs(t, before)
 }

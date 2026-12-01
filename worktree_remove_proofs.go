@@ -99,7 +99,8 @@ var worktreeOperationMarkers = []struct {
 // worktree at path, or "" when there is none.
 //
 // An error is returned when the markers cannot be resolved, and the caller
-// keeps the worktree: an unanswered question is not a "no".
+// keeps the worktree, or answers busy `status_timeout` when git ran out of
+// time (wtGitTimedOut): an unanswered question is not a "no".
 func wtOperationInProgress(ctx context.Context, path string) (string, error) {
 	args := []string{"rev-parse"}
 	for _, m := range worktreeOperationMarkers {
@@ -142,7 +143,8 @@ func wtOperationInProgress(ctx context.Context, path string) (string, error) {
 // never takes the index lock away from a person's git command.
 //
 // An error is returned when the index cannot be read, and the caller keeps the
-// worktree: an unanswered question is not a "no".
+// worktree, or answers busy `status_timeout` when git ran out of time
+// (wtGitTimedOut): an unanswered question is not a "no".
 func wtUnmergedPaths(ctx context.Context, path string) (bool, error) {
 	out, err := wtGit(ctx, path, "--no-optional-locks", "ls-files", "-u", "-z")
 	if err != nil {
@@ -253,6 +255,11 @@ type submoduleWork struct {
 	// KeptReason is keptReasonUnpushedWork or keptReasonUncommittedWork.
 	KeptReason string
 	Detail     string
+	// TimedOut is true when the proof stopped because a git call ran out of
+	// time (wtGitTimedOut): nothing was proved either way, so the removal
+	// answers busy `status_timeout`, asked again later, rather than keeping
+	// the folder for a person on a question git never answered.
+	TimedOut bool
 }
 
 // submodulePinSource is what a submodule of the worktree itself needs to find
@@ -285,7 +292,9 @@ type submodulePinSource struct {
 // because the person was told uncommitted changes go; it never skips the
 // commits.
 //
-// Anything that cannot be proved keeps the worktree.
+// Anything that cannot be proved keeps the worktree, except a proof that ran
+// out of time, which says so (submoduleWork.TimedOut): that one is answered
+// busy instead.
 func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodulePinSource, checkFiles bool) *submoduleWork {
 	dirs, overflow, err := findSubmoduleGitDirs(adminDir)
 	if err != nil {
@@ -299,7 +308,7 @@ func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodule
 	for _, sub := range dirs {
 		commit, used, gerr := subtractSubmodulePins(ctx, sub, wtAbs, pins)
 		if gerr != nil {
-			return &submoduleWork{KeptReason: keptReasonUnpushedWork,
+			return &submoduleWork{KeptReason: keptReasonUnpushedWork, TimedOut: wtGitTimedOut(gerr),
 				Detail: fmt.Sprintf("could not prove submodule %s is pushed: %v", sub.Name, gerr)}
 		}
 		if commit != "" {
@@ -318,7 +327,7 @@ func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodule
 		}
 		workTree, ok, terr := submoduleWorkTree(ctx, sub, wtAbs)
 		if terr != nil {
-			return &submoduleWork{KeptReason: keptReasonUncommittedWork,
+			return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(terr),
 				Detail: fmt.Sprintf("could not find the files of submodule %s: %v", sub.Name, terr)}
 		}
 		if !ok {
@@ -327,7 +336,7 @@ func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodule
 		}
 		status, serr := wtGit(ctx, workTree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 		if serr != nil {
-			return &submoduleWork{KeptReason: keptReasonUncommittedWork,
+			return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(serr),
 				Detail: fmt.Sprintf("could not read the status of submodule %s: %v", sub.Name, serr)}
 		}
 		if dirty := nonEmptyLines(status); len(dirty) > 0 {
@@ -396,15 +405,17 @@ type submodulePin struct {
 //
 // left is the commit still left, or "", and used the pins that were
 // subtracted. A failure to find or read a pin is "no such pin", never an error
-// (pinAt).
+// (pinAt), except a read that ran out of time: that is returned, because it
+// says nothing about a pin, and the removal answers it busy rather than
+// keeping the folder on a pin it never read (wtGitTimedOut).
 func subtractSubmodulePins(ctx context.Context, sub submoduleGitDir, wtAbs string, src submodulePinSource) (string, []submodulePin, error) {
 	left, err := submoduleUnpublishedCommit(ctx, sub.Dir)
 	if err != nil || left == "" {
 		return left, nil, err
 	}
-	parent, ok := submoduleParentOf(ctx, sub, wtAbs, src)
-	if !ok {
-		return left, nil, nil
+	parent, ok, err := submoduleParentOf(ctx, sub, wtAbs, src)
+	if err != nil || !ok {
+		return left, nil, err
 	}
 	var used []submodulePin
 	// subtract adds pin to the ones used and asks again, all of them at once.
@@ -417,7 +428,11 @@ func subtractSubmodulePins(ctx context.Context, sub submoduleGitDir, wtAbs strin
 		return submoduleUnpublishedCommit(ctx, sub.Dir, commits...)
 	}
 	// 1. The default branch's record now.
-	if commit := parent.pinAt(ctx, sub, parent.defaultRef); commit != "" {
+	commit, err := parent.pinAt(ctx, sub, parent.defaultRef)
+	if err != nil {
+		return left, used, err
+	}
+	if commit != "" {
 		left, err = subtract(submodulePin{Commit: commit,
 			About: "the commit " + parent.defaultName + " records for it"})
 		if err != nil || left == "" {
@@ -426,11 +441,17 @@ func subtractSubmodulePins(ctx context.Context, sub submoduleGitDir, wtAbs strin
 	}
 	// 2. Its record at the merge base with the parent checkout's HEAD, when that
 	// is another commit.
-	if base := parent.mergeBase(ctx); base != "" {
-		if commit := parent.pinAt(ctx, sub, base); commit != "" && (len(used) == 0 || used[0].Commit != commit) {
-			left, err = subtract(submodulePin{Commit: commit,
-				About: "the commit " + parent.defaultName + " recorded for it at its merge base with " + parent.headName})
-		}
+	base, err := parent.mergeBase(ctx)
+	if err != nil || base == "" {
+		return left, used, err
+	}
+	commit, err = parent.pinAt(ctx, sub, base)
+	if err != nil {
+		return left, used, err
+	}
+	if commit != "" && (len(used) == 0 || used[0].Commit != commit) {
+		left, err = subtract(submodulePin{Commit: commit,
+			About: "the commit " + parent.defaultName + " recorded for it at its merge base with " + parent.headName})
 	}
 	return left, used, err
 }
@@ -465,14 +486,17 @@ type submoduleParent struct {
 //
 // `<path>` is `submodule.<name>.path` in the parent checkout's `.gitmodules`
 // (submodulePathInParent).
-func submoduleParentOf(ctx context.Context, sub submoduleGitDir, wtAbs string, src submodulePinSource) (submoduleParent, bool) {
+//
+// The error is only ever a read that ran out of time (wtGitTimedOut): that is
+// not "nowhere", it is no answer.
+func submoduleParentOf(ctx context.Context, sub submoduleGitDir, wtAbs string, src submodulePinSource) (submoduleParent, bool, error) {
 	var p submoduleParent
 	var checkout string
 	if sub.ParentDir == "" {
 		remote := remoteOrDefault(src.Remote)
 		branch := strings.TrimSpace(src.DefaultBranch)
 		if src.MainRepo == "" || branch == "" || !plainRefName(remote) || !plainRefName(branch) {
-			return p, false
+			return p, false, nil
 		}
 		p.dir, checkout = src.MainRepo, wtAbs
 		p.defaultRef, p.defaultName = "refs/remotes/"+remote+"/"+branch, remote+"/"+branch
@@ -484,19 +508,29 @@ func submoduleParentOf(ctx context.Context, sub submoduleGitDir, wtAbs string, s
 	} else {
 		parentCheckout, ok, err := submoduleWorkTree(ctx, submoduleGitDir{Dir: sub.ParentDir}, wtAbs)
 		if err != nil || !ok {
-			return p, false
+			return p, false, wtTimeoutOnly(err)
 		}
 		p.dir, checkout = sub.ParentDir, parentCheckout
 		p.gitArgs = []string{"--git-dir=" + sub.ParentDir}
 		p.defaultRef, p.defaultName = "refs/remotes/origin/HEAD", "its enclosing submodule's origin/HEAD"
 		p.head, p.headName = "HEAD", "the enclosing submodule's HEAD"
 	}
-	path, ok := submodulePathInParent(ctx, wtAbs, checkout, sub.ModuleName)
-	if !ok {
-		return p, false
+	path, ok, err := submodulePathInParent(ctx, wtAbs, checkout, sub.ModuleName)
+	if err != nil || !ok {
+		return p, false, err
 	}
 	p.path = path
-	return p, true
+	return p, true, nil
+}
+
+// wtTimeoutOnly is err when it is a git call that ran out of time
+// (wtGitTimedOut), and nil otherwise: for a read whose ordinary failure is an
+// answer ("no pin"), but whose timeout is not.
+func wtTimeoutOnly(err error) error {
+	if wtGitTimedOut(err) {
+		return err
+	}
+	return nil
 }
 
 // pinAt is the commit the parent records for the submodule at rev (its default
@@ -510,32 +544,37 @@ func submoduleParentOf(ctx context.Context, sub submoduleGitDir, wtAbs string, s
 // repository does not hold. `rev-list` cannot subtract an object it lacks
 // (measured: `fatal: bad object`), and a history it cannot walk vouches for
 // nothing.
-func (p submoduleParent) pinAt(ctx context.Context, sub submoduleGitDir, rev string) string {
+//
+// The one error is a read that ran out of time (wtGitTimedOut). git was
+// stopped, so it did not say there is no pin, and a removal answers busy
+// `status_timeout` rather than keeping the folder on that silence.
+func (p submoduleParent) pinAt(ctx context.Context, sub submoduleGitDir, rev string) (string, error) {
 	recorded, err := wtGit(ctx, p.dir, append(append([]string(nil), p.gitArgs...), "rev-parse", "--verify", "-q", rev+":"+p.path)...)
 	if err != nil || !gitShaPattern.MatchString(recorded) {
-		return ""
+		return "", wtTimeoutOnly(err)
 	}
 	// A commit, and one this repository holds. `^{commit}` also refuses what a
 	// path naming a file or a directory of the parent's tree resolves to.
 	commit, err := wtGit(ctx, sub.Dir, "--git-dir="+sub.Dir, "rev-parse", "--verify", "-q", recorded+"^{commit}")
 	if err != nil || commit != recorded {
-		return ""
+		return "", wtTimeoutOnly(err)
 	}
-	return commit
+	return commit, nil
 }
 
 // mergeBase is the merge base of the parent checkout's HEAD with the parent's
 // default branch, a commit of that branch's history, or "" when there is no
-// head, no common history, or the question went unanswered.
-func (p submoduleParent) mergeBase(ctx context.Context) string {
+// head, no common history, or the question went unanswered. A question that
+// ran out of time is the error instead (pinAt says why).
+func (p submoduleParent) mergeBase(ctx context.Context) (string, error) {
 	if p.head == "" {
-		return ""
+		return "", nil
 	}
 	base, err := wtGit(ctx, p.dir, append(append([]string(nil), p.gitArgs...), "merge-base", p.head, p.defaultRef)...)
 	if err != nil || !gitShaPattern.MatchString(base) {
-		return ""
+		return "", wtTimeoutOnly(err)
 	}
-	return base
+	return base, nil
 }
 
 // submodulePathInParent is `submodule.<name>.path` from the `.gitmodules` of
@@ -544,31 +583,32 @@ func (p submoduleParent) mergeBase(ctx context.Context) string {
 // outside the worktree, is reached through a link (no link is followed, the
 // file itself included), is missing or not a regular file, holds no such
 // entry, or the path is not a plain relative path in the tree: git reads `./x`
-// against the current directory and `../x` outside the tree.
-func submodulePathInParent(ctx context.Context, wtAbs, checkout, name string) (string, bool) {
+// against the current directory and `../x` outside the tree. The error is
+// only ever the read running out of time (wtTimeoutOnly).
+func submodulePathInParent(ctx context.Context, wtAbs, checkout, name string) (string, bool, error) {
 	gitmodules := filepath.Join(checkout, ".gitmodules")
 	rel, err := filepath.Rel(wtAbs, gitmodules)
 	if err != nil || !isPathWithin(wtAbs, gitmodules) || refuseLinkedComponents(wtAbs, rel) != nil {
-		return "", false
+		return "", false, nil
 	}
 	info, err := os.Lstat(gitmodules)
 	if err != nil || !info.Mode().IsRegular() || isWorktreeLink(info, gitmodules) {
-		return "", false
+		return "", false, nil
 	}
 	out, err := wtGit(ctx, wtAbs, "config", "-f", gitmodules, "--get", "submodule."+name+".path")
 	if err != nil {
-		return "", false
+		return "", false, wtTimeoutOnly(err)
 	}
 	path := strings.TrimSpace(out)
 	if path == "" || strings.HasPrefix(path, "/") {
-		return "", false
+		return "", false, nil
 	}
 	for _, part := range strings.Split(path, "/") {
 		if part == "" || part == "." || part == ".." {
-			return "", false
+			return "", false, nil
 		}
 	}
-	return path, true
+	return path, true, nil
 }
 
 // submoduleWorkTree is where a submodule repository's files are checked out,
@@ -580,9 +620,11 @@ func submoduleWorkTree(ctx context.Context, sub submoduleGitDir, wtAbs string) (
 	if err != nil {
 		// `git config --get` exits 1 when the key is unset: no checkout. Any
 		// other failure is not an answer, and the caller keeps the worktree.
+		// Nor is a call that ran out of time, whatever it exited with: a
+		// process killed at its deadline exits 1 on Windows too.
 		var ge *wtGitError
 		var ee *exec.ExitError
-		if errors.As(err, &ge) && errors.As(ge.Err, &ee) && ee.ExitCode() == 1 {
+		if !wtGitTimedOut(err) && errors.As(err, &ge) && errors.As(ge.Err, &ee) && ee.ExitCode() == 1 {
 			return "", false, nil
 		}
 		return "", false, err

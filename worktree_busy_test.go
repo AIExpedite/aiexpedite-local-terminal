@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -562,6 +564,43 @@ func TestRemoveWorktreeIsBusyWhileADirtyFileWasEditedRecently(t *testing.T) {
 	}
 }
 
+// A dirty file stamped far ahead of now (an archive's stored time, a share
+// whose server clock runs ahead) says nothing about when it changed. It is no
+// evidence of an edit: the tree is kept for its owner, as without minIdleMs,
+// not answered busy on every pass until that date comes. A stamp a little
+// ahead is clocks that disagree, and still reads as an edit made now.
+func TestRemoveWorktreeTakesAFarFutureFileTimeAsNoEvidence(t *testing.T) {
+	fx, created := busyFixture(t, "feature/future-edit")
+	ageReflog(t, created.Path, time.Now().Add(-2*time.Hour))
+	readme := filepath.Join(created.Path, "README.md")
+	wtWrite(t, readme, "stamped a month ahead\n")
+	ahead := time.Now().Add(30 * 24 * time.Hour)
+	if err := os.Chtimes(readme, ahead, ahead); err != nil {
+		t.Fatal(err)
+	}
+
+	req := fx.removeReq(fx.wtPath("demo"))
+	req.MinIdleMs = busyTestMinIdleMs
+	res, err := removeWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	if !res.Kept || res.KeptReason != keptReasonUncommittedWork || res.Busy {
+		t.Fatalf("res = %+v, want kept %q: a time a month ahead is no edit", res, keptReasonUncommittedWork)
+	}
+
+	soon := time.Now().Add(time.Minute)
+	if err := os.Chtimes(readme, soon, soon); err != nil {
+		t.Fatal(err)
+	}
+	res, err = removeWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertRemoveBusy(t, res, worktreeBusyRecentEdit)
+	assertWorktreeIntact(t, created.Path)
+}
+
 // The first porcelain entry of an unstaged change starts with a SPACE
 // (` M a.txt`), and a path with a space is C-quoted. A trimmed read shifts the
 // first, and a read that keeps the quotes misses the second; either way the
@@ -663,6 +702,132 @@ func TestRemoveWorktreeAnswersAWorktreeListThatTimedOutAsBusy(t *testing.T) {
 		t.Fatalf("res.ChecksPassed = %v, the registration proof did not pass", res.ChecksPassed)
 	}
 	assertWorktreeIntact(t, created.Path)
+}
+
+// endContextBefore ends a removal's command context (cancel) immediately
+// before its check named check runs (worktreeRemoveBeforeCheck), so that
+// check's own git calls run out of time.
+func endContextBefore(t *testing.T, check string, cancel context.CancelFunc) {
+	t.Helper()
+	prev := worktreeRemoveBeforeCheck
+	worktreeRemoveBeforeCheck = func(c string) {
+		if c == check {
+			cancel()
+		}
+	}
+	t.Cleanup(func() { worktreeRemoveBeforeCheck = prev })
+}
+
+// A git call of the proofs that ran out of time proved nothing either way, so
+// the removal answers busy `status_timeout`, asked again later. It is never
+// kept for a person on a question git did not answer. Each proof runs on real
+// git, with the command's context ending right before it. The worktree has a
+// submodule, so the submodule proofs run git too.
+func TestRemoveWorktreeAnswersAProofThatTimedOutAsBusy(t *testing.T) {
+	cases := []struct {
+		name    string
+		check   string
+		discard bool
+	}{
+		{"the operation markers", "no_operation_in_progress", false},
+		{"the unmerged entries", "no_unmerged_paths", false},
+		{"the submodules", "submodules_pushed_and_clean", false},
+		{"the unpushed commits", "nothing_unpushed", false},
+		{"a confirmed delete's submodule commits", "submodule_commits_pushed", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sw := newSubmoduleWorktree(t, "feature/proof-timeout")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			endContextBefore(t, tc.check, cancel)
+			req := sw.fx.removeReq(sw.fx.wtPath("demo"))
+			req.DiscardChanges = tc.discard
+			res, err := removeWorktree(ctx, req)
+			if err != nil {
+				t.Fatalf("removeWorktree: %v", err)
+			}
+			assertRemoveBusy(t, res, worktreeBusyStatusTimeout)
+			if hasCheck(res, tc.check) {
+				t.Fatalf("res.ChecksPassed = %v: %s passed on a context that had ended", res.ChecksPassed, tc.check)
+			}
+			if !strings.Contains(res.Detail, "timed out") {
+				t.Fatalf("res.Detail = %q, want it to say git timed out", res.Detail)
+			}
+			assertWorktreeIntact(t, sw.path)
+		})
+	}
+}
+
+// A confirmed feature delete skips the unpushed proof; its unpushed read only
+// tells the report whether commits go with the folder. A read that ran out of
+// time reports that they may have, and the delete goes on: it is no proof, so
+// it is not answered busy.
+func TestRemoveWorktreeDiscardChangesGoesOnWhenItsUnpushedReadTimesOut(t *testing.T) {
+	// The check before the delete runs on the ended context too, where this
+	// build's process scan could not; that is not what this test is about.
+	stubProcessScan(t, noProcessInside)
+	fx, created := busyFixture(t, "feature/discard-read-timeout")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endContextBefore(t, "changes_discarded_on_request", cancel)
+	req := fx.removeReq(fx.wtPath("demo"))
+	req.DiscardChanges = true
+	res, err := removeWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertRemoved(t, res, created.Path)
+	if !res.ChangesDiscarded || !hasCheck(res, "changes_discarded_on_request") {
+		t.Fatalf("res = %+v, want the delete done, reporting what it could not read as discarded", res)
+	}
+}
+
+// A pin read that ran out of time is not "no pin". It is returned as the
+// timeout, so the removal answers busy rather than keeping the folder on a pin
+// it never read. An ordinary miss is still no pin.
+func TestSubmodulePinReadsReturnATimeoutRatherThanNoPin(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/pin-timeout")
+	ctx := context.Background()
+	adminDir, err := wtAdminDir(ctx, sw.fx.MainRepo, sw.path)
+	if err != nil {
+		t.Fatalf("wtAdminDir: %v", err)
+	}
+	dirs, _, err := findSubmoduleGitDirs(adminDir)
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("submodule repositories = %+v (%v), want one", dirs, err)
+	}
+	sub := dirs[0]
+	src := submodulePinSource{MainRepo: sw.fx.MainRepo, Remote: "origin", DefaultBranch: sw.fx.Default,
+		Head: wtMustGit(t, sw.path, "rev-parse", "HEAD")}
+	parent, ok, err := submoduleParentOf(ctx, sub, sw.path, src)
+	if err != nil || !ok {
+		t.Fatalf("submoduleParentOf = %v, %v; want the main repository", ok, err)
+	}
+	if pin, err := parent.pinAt(ctx, sub, parent.defaultRef); err != nil || pin == "" {
+		t.Fatalf("pinAt(%s) = %q, %v; want the commit the default branch records", parent.defaultRef, pin, err)
+	}
+	if pin, err := parent.pinAt(ctx, sub, "refs/remotes/origin/no-such-branch"); err != nil || pin != "" {
+		t.Fatalf("pinAt of a branch that does not exist = %q, %v; want no pin and no error", pin, err)
+	}
+	if base, err := parent.mergeBase(ctx); err != nil || base == "" {
+		t.Fatalf("mergeBase = %q, %v; want the merge base", base, err)
+	}
+
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := submoduleParentOf(ended, sub, sw.path, src); !wtGitTimedOut(err) {
+		t.Fatalf("submoduleParentOf on an ended context = %v, want the timeout", err)
+	}
+	if _, err := parent.pinAt(ended, sub, parent.defaultRef); !wtGitTimedOut(err) {
+		t.Fatalf("pinAt on an ended context = %v, want the timeout", err)
+	}
+	if _, err := parent.mergeBase(ended); !wtGitTimedOut(err) {
+		t.Fatalf("mergeBase on an ended context = %v, want the timeout", err)
+	}
+	if work := wtSubmoduleWork(ended, sw.path, adminDir, src, true); work == nil || !work.TimedOut {
+		t.Fatalf("wtSubmoduleWork on an ended context = %+v, want a proof that timed out", work)
+	}
 }
 
 func TestWtRunGitRawMarksATimedOutCall(t *testing.T) {
@@ -1252,6 +1417,21 @@ func TestWorktreeBusyReasonsMirrorSharedConstants(t *testing.T) {
 
 // ─── registry helpers for the session-family tests ─────────────────────────
 
+// liveWorkDirOf is the directory key is registered with.
+func liveWorkDirOf(key string) (string, bool) {
+	liveWorkDirs.mu.Lock()
+	defer liveWorkDirs.mu.Unlock()
+	f, ok := liveWorkDirs.dirs[key]
+	return f.clean, ok
+}
+
+// fencedFeatureFolderCount is how many feature folders a removal fences now.
+func fencedFeatureFolderCount() int {
+	liveWorkDirs.mu.Lock()
+	defer liveWorkDirs.mu.Unlock()
+	return len(liveWorkDirs.fenced)
+}
+
 // liveWorkDirKeys is the set of keys registered now.
 func liveWorkDirKeys() map[string]bool {
 	liveWorkDirs.mu.Lock()
@@ -1324,5 +1504,45 @@ func assertFenceRefusal(t *testing.T, err error) {
 	var fenced *featureFolderFencedError
 	if !errors.As(err, &fenced) {
 		t.Fatalf("start = %v, want the feature-folder fence refusal", err)
+	}
+}
+
+// installUnlaunchableCLI puts a file named name (name.exe on Windows) first on
+// PATH that resolves as an executable and cannot be run: it holds no format
+// the operating system starts ("exec format error"; on Windows, "not a valid
+// Win32 application"). A start through it is admitted by the fence, registers
+// its directory and then fails at the process start: the one failed start
+// whose release a refusal by the fence cannot show, because a refusal
+// registers nothing. Returns the file's path.
+func installUnlaunchableCLI(t *testing.T, name string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("not a program\n"), 0o755); err != nil {
+		t.Fatalf("install an unlaunchable %s: %v", name, err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return path
+}
+
+// assertLaunchFailed checks a start that got past the fence and failed at its
+// process start: an error, not the fence refusal, that carries the operating
+// system's own refusal to start the file (os.StartProcess's *fs.PathError),
+// which comes only after the start registered its directory.
+func assertLaunchFailed(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("a start whose CLI cannot run succeeded")
+	}
+	var fenced *featureFolderFencedError
+	if errors.As(err, &fenced) {
+		t.Fatalf("start = %v, want its process start to fail, not the fence to refuse it", err)
+	}
+	var started *fs.PathError
+	if !errors.As(err, &started) {
+		t.Fatalf("start = %v (%T), want the failure of its process start", err, err)
 	}
 }

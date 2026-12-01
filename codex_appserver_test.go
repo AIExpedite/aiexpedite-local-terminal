@@ -1998,9 +1998,9 @@ func TestCodexUsageClassifiers_RecognisePreAndPostUpdateShapes(t *testing.T) {
 }
 
 // The feature-folder fence (worktree_busy.go): the app-server session
-// registers its directory before the CLI starts and releases it when it ends;
-// a start inside a folder Computer Maintenance is removing is refused with
-// nothing started.
+// registers its directory before the CLI starts and releases it when it ends,
+// or when the CLI then fails to start; a start inside a folder Computer
+// Maintenance is removing is refused with nothing started.
 func TestCodexAppServerSessionHoldsItsWorkDirInTheFence(t *testing.T) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("integration test only runs on win/linux/darwin")
@@ -2039,6 +2039,15 @@ func TestCodexAppServerSessionHoldsItsWorkDirInTheFence(t *testing.T) {
 	assertFenceRefusal(t, m.Start(refused, fenced, nil, "ws", "uid", func(resultMsg) {}))
 	if m.Get(refused) != nil {
 		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+
+	// Admitted, registered, and then the CLI cannot run.
+	installUnlaunchableCLI(t, "codex")
+	unlaunchable := id + "-unlaunchable"
+	assertLaunchFailed(t, m.Start(unlaunchable, tmpDir, nil, "ws", "uid", func(resultMsg) {}))
+	if m.Get(unlaunchable) != nil {
+		t.Fatal("a start whose CLI never ran left a session")
 	}
 	assertNoNewLiveWorkDirs(t, before)
 }

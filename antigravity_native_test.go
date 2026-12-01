@@ -1644,7 +1644,8 @@ func pinAntigravityCapabilityOK(t *testing.T) {
 // The feature-folder fence (worktree_busy.go): a logical session runs one
 // process per turn, so its directory is registered when it opens, before it
 // exists, held between turns, and released when it ends; an open inside a
-// folder Computer Maintenance is removing is refused and opens nothing.
+// folder Computer Maintenance is removing is refused and opens nothing; and a
+// turn whose agy cannot start leaves it held while the session is open.
 func TestAntigravityNativeSessionHoldsItsWorkDirInTheFence(t *testing.T) {
 	pinAntigravityCapabilityOK(t)
 	before := liveWorkDirKeys()
@@ -1668,5 +1669,23 @@ func TestAntigravityNativeSessionHoldsItsWorkDirInTheFence(t *testing.T) {
 	if m.Get(refused) != nil {
 		t.Fatal("a refused start left a session")
 	}
+	assertNoNewLiveWorkDirs(t, before)
+
+	// A turn whose agy cannot run. Its process registers the directory again
+	// and fails to start; the session is still open, so it keeps the
+	// registration until it ends.
+	turned := id + "-unlaunchable"
+	if err := m.Start(turned, cwd, "ws", "uid", "", func(resultMsg) {}, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	installUnlaunchableCLI(t, "agy")
+	if err := m.Send(turned, "hello", func(resultMsg) {}, 10*time.Second); err == nil || !strings.Contains(err.Error(), "failed to start agy") {
+		t.Fatalf("a turn whose agy cannot run = %v, want its start failure", err)
+	}
+	assertLiveWorkDir(t, turned, cwd)
+	if err := m.End(turned); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	waitLiveWorkDirReleased(t, turned)
 	assertNoNewLiveWorkDirs(t, before)
 }

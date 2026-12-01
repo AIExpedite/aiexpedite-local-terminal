@@ -153,8 +153,9 @@ func TestSendInputClearsSettledTurn(t *testing.T) {
 
 // The feature-folder fence (worktree_busy.go): a pipe session registers the
 // directory it runs in before it starts, holds it while it runs, and releases
-// it when it ends; a start inside a folder Computer Maintenance is removing is
-// refused, starts nothing and registers nothing.
+// it when it ends, or when its process then fails to start; a start inside a
+// folder Computer Maintenance is removing is refused, starts nothing and
+// registers nothing.
 func TestSessionManagerHoldsItsWorkDirInTheFenceWhileItRuns(t *testing.T) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("integration test only runs on win/linux/darwin")
@@ -192,6 +193,15 @@ func TestSessionManagerHoldsItsWorkDirInTheFenceWhileItRuns(t *testing.T) {
 	assertFenceRefusal(t, sm.StartSession(refused, "shim", nil, fenced, "ws", "uid", 30000, false, func(resultMsg) {}))
 	if sm.GetSession(refused) != nil {
 		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+
+	// Admitted, registered, and then its CLI cannot run.
+	installUnlaunchableCLI(t, "shim")
+	unlaunchable := id + "-unlaunchable"
+	assertLaunchFailed(t, sm.StartSession(unlaunchable, "shim", nil, binDir, "ws", "uid", 30000, false, func(resultMsg) {}))
+	if sm.GetSession(unlaunchable) != nil {
+		t.Fatal("a start whose process never ran left a session")
 	}
 	assertNoNewLiveWorkDirs(t, before)
 }
