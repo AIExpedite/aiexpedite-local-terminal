@@ -165,8 +165,8 @@ func TestGitSubmoduleSafeOnTheCardsThreeRows(t *testing.T) {
 
 // The whole table, with CVE-2026-111760 (published 2026-11-10, after the card
 // was written): a recursive-clone code execution fixed only in 2.50.2, 2.51.3,
-// 2.52.1, 2.53.1, 2.54.1, 2.55.1 and 2.56.1, on every platform. It moves six
-// of the card's `true` cases to `false`; those are the last group below.
+// 2.52.1, 2.53.1, 2.54.1, 2.55.1 and 2.56.1, on every platform. It turns all
+// ten of the card's `true` cases `false`; they are the second group below.
 func TestGitSubmoduleSafeOnTheWholeTable(t *testing.T) {
 	for _, tc := range []struct {
 		v    string
@@ -195,6 +195,10 @@ func TestGitSubmoduleSafeOnTheWholeTable(t *testing.T) {
 		{"2.39.4", []string{"windows"}, false},
 		{"2.43.7", []string{"linux"}, false},
 		{"2.44.4", []string{"darwin"}, false},
+		{"2.45.4", []string{"darwin"}, false},
+		{"2.46.4", []string{"darwin"}, false},
+		{"2.47.3", []string{"darwin"}, false},
+		{"2.48.2", []string{"darwin"}, false},
 		{"2.49.1", []string{"darwin"}, false},
 		{"2.50.1", []string{"linux"}, false},
 		{"2.45.1", []string{"windows"}, false},
