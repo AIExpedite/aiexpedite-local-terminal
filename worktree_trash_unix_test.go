@@ -53,6 +53,58 @@ func TestRemoveWorktreeAnswersEBUSYAsRenameDenied(t *testing.T) {
 	}
 }
 
+// A worktree whose `.git` is a symlink to a file holding its `gitdir:` (git
+// follows one, and so does the removal's registration proof): the removal
+// unlinks the link itself before the record goes, never the file it points
+// at, and the entry is then the reaper's to delete. (Windows grants no file
+// symlink without a privilege; there TestPointerSweepUnlinksALinkAtGit covers
+// a junction at `.git`.)
+func TestRemoveWorktreeUnlinksAGitPointerThatIsASymlink(t *testing.T) {
+	fx, created := busyFixture(t, "feature/symlinked-pointer")
+	ptr := filepath.Join(created.Path, ".git")
+	raw, err := os.ReadFile(ptr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := filepath.Join(fx.Base, "pointer-file")
+	if err := os.WriteFile(elsewhere, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ptr); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, ptr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wtAdminDir(context.Background(), fx.MainRepo, created.Path); err != nil {
+		t.Fatalf("premise: the registration proof should accept a symlinked pointer: %v", err)
+	}
+	var entry string
+	onTrashRename(t, func(e string) { entry = e })
+	pointerGoneFirst := false
+	prevHook := worktreeRemoveBeforeRecordRemoval
+	worktreeRemoveBeforeRecordRemoval = func(string) {
+		_, err := os.Lstat(filepath.Join(entry, ".git"))
+		pointerGoneFirst = errors.Is(err, fs.ErrNotExist)
+	}
+	t.Cleanup(func() { worktreeRemoveBeforeRecordRemoval = prevHook })
+
+	res, err := removeWorktree(context.Background(), fx.removeReq(fx.wtPath("demo")))
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertRemoved(t, res, created.Path)
+	if !res.AdminDirRemoved || res.TrashPointerLeft || !pointerGoneFirst {
+		t.Fatalf("res = %+v, pointer gone before the record: %v; want the link unlinked first", res, pointerGoneFirst)
+	}
+	if _, err := os.Stat(elsewhere); err != nil {
+		t.Fatalf("the file the link pointed at was removed: %v", err)
+	}
+	if stats := reapWorktreeTrash(fx.Root); stats.Reaped != 1 {
+		t.Fatalf("reap = %+v, want the entry reaped", stats)
+	}
+}
+
 // A real `sleep 30` whose current directory is in a trash entry the app
 // crashed in the middle of (renamed, pointer still there): the reap unlinks
 // the pointer and leaves the entry; once the child has exited, the next reap

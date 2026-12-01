@@ -218,6 +218,8 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	res.RescueBranch = rescueRef
 
 	// The tree is already gone: remove the one stale admin record, by path.
+	// This read only answers "nothing to do" without the fence; the record
+	// removed is read again under it (removeRecordOfGoneFolder).
 	if !wt.Exists {
 		adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs)
 		if aerr != nil {
@@ -228,7 +230,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			res.Detail = "no directory and no admin record for this path"
 			return res, nil
 		}
-		return removeRecordOfGoneFolder(wt, adminDir, res)
+		return removeRecordOfGoneFolder(wt, mainRepo, res)
 	}
 
 	// The fence, then the busy check (plan §9.2.5 step 3; worktree_busy.go).
@@ -518,8 +520,13 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 // freed name to the next worktree of the same repository folder name, under
 // any root. One that cannot be unlinked keeps the record, as step 11 does, and
 // the answer is `removed` with trashPointerLeft.
-func removeRecordOfGoneFolder(wt resolvedWorktreePath, adminDir string, res worktreeRemoveResult) (worktreeRemoveResult, error) {
-	res.AdminDir = adminDir
+//
+// The record is read from mainRepo only now, under the fence and after that
+// sweep, immediately before its removal: a record read before the fence may
+// be one a removal still running has since removed, and whose name git has
+// since given to another worktree of the same repository folder name. When no
+// record names this path any more, nothing is removed.
+func removeRecordOfGoneFolder(wt resolvedWorktreePath, mainRepo string, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	featureDir := filepath.Dir(wt.Abs)
 	release, hit, fenced := fenceFeatureFolder(featureDir)
 	if !fenced {
@@ -532,16 +539,29 @@ func removeRecordOfGoneFolder(wt resolvedWorktreePath, adminDir string, res work
 			"%s is back on disk: another removal of it moved it back while this one looked, so it is asked about again later", wt.Abs))
 		return res, nil
 	}
-	res.Removed = true
 	if pending, pendingRoots := sweepTrashPointers(trashRootsWith(wt.Root)); len(pending) > 0 {
+		res.Removed = true
 		res.TrashPointerLeft = true
-		res.Detail = fmt.Sprintf("no directory at this path; its admin record %s is kept while a git pointer in the trash could not be unlinked (%s); the trash reaper unlinks it",
-			adminDir, strings.Join(pending, ", "))
+		res.Detail = fmt.Sprintf("no directory at this path; its admin record is kept while a git pointer in the trash could not be unlinked (%s); the trash reaper unlinks it",
+			strings.Join(pending, ", "))
 		for _, r := range pendingRoots {
 			kickTrashReaper(r)
 		}
 		return res, nil
 	}
+	adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs)
+	if aerr != nil {
+		return res, aerr
+	}
+	res.Removed = true
+	if adminDir == "" {
+		res.Detail = "no directory at this path, and no admin record names it any more"
+		if _, err := os.Lstat(trashDirOf(wt.Root)); err == nil {
+			kickTrashReaper(wt.Root)
+		}
+		return res, nil
+	}
+	res.AdminDir = adminDir
 	worktreeRemoveBeforeRecordRemoval(adminDir)
 	if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
 		return res, fmt.Errorf("removing the admin record %s: %w", adminDir, derr)

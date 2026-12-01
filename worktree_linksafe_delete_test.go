@@ -152,9 +152,24 @@ func TestLinkSafeRemoveAllPacedCallsThePaceAfterEveryUnlink(t *testing.T) {
 	if _, err := os.Stat(keep); err != nil {
 		t.Fatalf("the link's target was deleted: %v", err)
 	}
-	// A nil pace is no pace.
-	if _, err := linkSafeRemoveAllPaced(filepath.Join(base, "never-existed"), nil); err != nil {
+	// A nil pace is no pace: a real tree, a file and a directory, is deleted
+	// with nothing called after its unlinks.
+	plain := filepath.Join(base, "plain")
+	if err := os.MkdirAll(filepath.Join(plain, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plain, "dir", "f.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = linkSafeRemoveAllPaced(plain, nil)
+	if err != nil {
 		t.Fatalf("nil pace: %v", err)
+	}
+	if stats.Files != 1 || stats.Dirs != 2 {
+		t.Fatalf("nil pace stats = %+v, want 1 file and 2 directories", stats)
+	}
+	if _, err := os.Lstat(plain); !os.IsNotExist(err) {
+		t.Fatalf("nil pace left the tree: %v", err)
 	}
 }
 

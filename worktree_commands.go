@@ -515,6 +515,13 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if gitNote != "" {
 			res.Notes = append(res.Notes, gitNote)
 		}
+		// Not while a removal holds this feature folder (worktree_trash.go),
+		// also BEFORE the stale admin record is cleared: a removal that has
+		// moved this very path into the trash still reads that record, and
+		// may put the folder back.
+		if ferr := worktreeCreationFencedError(wt); ferr != nil {
+			return res, ferr
+		}
 		// Pointers left in the trash (worktree_trash.go), over every root the
 		// reaper knows and this one, also BEFORE the stale admin record is
 		// cleared and before createWorktree's `git worktree add`: git gives a
@@ -594,9 +601,10 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 // The ahead/behind report then tells the run what to reconcile.
 //
 // Its one caller, ensureWorktree, has already refused the creation while a
-// `.git` pointer in the trash could not be unlinked (trashPointersPendingError,
+// removal holds the feature folder (worktreeCreationFencedError) or a `.git`
+// pointer in the trash could not be unlinked (trashPointersPendingError,
 // worktree_trash.go): the `git worktree add` below would take the admin name
-// such a pointer may still name.
+// such a removal, or such a pointer, may still name.
 func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
 	req worktreeEnsureRequest, remote string, entries []gitWorktreeEntry, res *worktreeEnsureResult) error {
 	defaultBranch := strings.TrimSpace(req.DefaultBranch)
@@ -756,8 +764,13 @@ func ensureCompanion(
 			out.Reason = worktreePolicyRuleOf(gerr)
 			return out
 		}
-		// No new companion while a pointer in the trash cannot be unlinked
-		// (worktree_trash.go), as for the worktree itself.
+		// No new companion while a removal holds its feature folder, or while
+		// a pointer in the trash cannot be unlinked (worktree_trash.go), as for
+		// the worktree itself.
+		if ferr := worktreeCreationFencedError(wt); ferr != nil {
+			out.Error = ferr.Error()
+			return out
+		}
 		if perr := trashPointersPendingError(wt.Root); perr != nil {
 			out.Error = perr.Error()
 			return out
