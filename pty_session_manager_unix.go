@@ -50,7 +50,11 @@ func (sm *SessionManager) startPTYSession(id, command string, cliArgs []string,
 	// The spawn is still recorded in the ledger, and the child still carries
 	// the session's owner marker, so what it leaves behind can be ended.
 	stampSessionSpawnOwner(id, proc)
-	beginSessionSpawn(id, nil)
+	if err := beginSessionSpawn(id, nil, proc.Dir); err != nil {
+		// The feature-folder fence refused it: nothing ran.
+		abortSessionSpawn(id)
+		return err
+	}
 	ptmx, err := pty.Start(proc)
 	if err != nil {
 		abortSessionSpawn(id)

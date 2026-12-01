@@ -650,8 +650,9 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 	if launch.armSpawn != nil {
 		undoArm, bindArm = launch.armSpawn()
 	}
-	beginSessionSpawn(id, proc)
-	if err := proc.Start(); err != nil {
+	// What a start that never ran undoes: the feature-folder fence refused it
+	// (beginSessionSpawn), or Start failed.
+	undoFailedSpawn := func() {
 		abortSessionSpawn(id)
 		if undoArm != nil {
 			undoArm()
@@ -660,6 +661,13 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 		stdout.Close()
 		stderr.Close()
 		cleanupFailedStart()
+	}
+	if err := beginSessionSpawn(id, proc, proc.Dir); err != nil {
+		undoFailedSpawn()
+		return err
+	}
+	if err := proc.Start(); err != nil {
+		undoFailedSpawn()
 		return p.spawnFailed(err)
 	}
 	trackSessionProcess(id, proc)

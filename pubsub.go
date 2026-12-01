@@ -590,6 +590,43 @@ func getTrackedCwdExact(scope cwdScope) string {
 	return ""
 }
 
+// trackedCwdsWithin reports whether any tracked cwd, of any scope, is inside
+// one of dirs: the busy check a removal runs (worktree_busy.go, busy reason
+// `recent_cwd`).
+//
+// It NEVER writes lastAccess. getTrackedCwd refreshes an entry on every read,
+// so a check that read through it on every maintenance pass would keep a dead
+// entry alive for ever, and its folder busy for ever with it. An entry this
+// check sees still ages out on its TTL.
+//
+// The comparison is string work only (pathIdentityKey, isPathWithin), so
+// nothing slow runs under trackedCwdLock.
+func trackedCwdsWithin(dirs ...string) bool {
+	keys := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d != "" {
+			keys = append(keys, pathIdentityKey(d))
+		}
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	trackedCwdLock.Lock()
+	defer trackedCwdLock.Unlock()
+	for _, entry := range trackedCwds {
+		if entry == nil || entry.cwd == "" {
+			continue
+		}
+		cwd := pathIdentityKey(entry.cwd)
+		for _, k := range keys {
+			if isPathWithin(k, cwd) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // setTrackedCwd records cwd against the most specific key scope carries, so a
 // `cd` only ever moves its own sender's later commands.
 func setTrackedCwd(scope cwdScope, cwd string) {
@@ -2979,9 +3016,13 @@ func runPubSubConnection(cfg *Config) error {
 			// its signed cwd put it, whoever chose the scope.
 			// Roots are never scanned together — walking the default home
 			// tree on top of the real exec dir would sweep up unrelated fresh
-			// media and make detection expensive.
-			effectiveDir := commandUploadScanRoot(cfg, cwdScopeFor(cmd), ranIn)
-			files := scanCommandArtifacts(cmd.ID, effectiveDir, cmdStartedAt, sessionArtifactCollectTimeout)
+			// media and make detection expensive. A command the
+			// feature-folder fence refused walks nothing at all
+			// (commandArtifactScanRoot).
+			var files []string
+			if effectiveDir, scan := commandArtifactScanRoot(cfg, cmd, ranIn, execErr); scan {
+				files = scanCommandArtifacts(cmd.ID, effectiveDir, cmdStartedAt, sessionArtifactCollectTimeout)
+			}
 			if len(files) > 0 {
 				// Security: Block file upload if workspaceID is missing
 				workspaceID := extractWorkspaceID(cmd)
@@ -3551,6 +3592,15 @@ func executeTerminalCommand(cfg *Config, cmd commandMsg) (string, string, error)
 	refreshCommandPath()
 	scope := cwdScopeFor(cmd)
 	workDir := resolveWorkDir(cfg, cmd.Cwd, scope)
+	// The feature-folder fence (worktree_busy.go): the directory is registered
+	// BEFORE anything runs, so a removal of the feature folder it is in
+	// answers busy `command` while it runs, and a command inside a folder a
+	// removal holds is refused here, having run nothing.
+	liveKey := liveWorkDirCommandKey(cmd.ID)
+	if err := registerLiveWorkDir(liveKey, workDir); err != nil {
+		return "", workDir, err
+	}
+	defer releaseLiveWorkDir(liveKey)
 	// PTY is an allowlist: only a recognized resident TUI agent may run under a
 	// PTY. Everything else (git, test runners, bash/sh/PowerShell, ssh, …) stays
 	// on the hardened pipe path even with tty=true, so unsigned tty can't flip a
@@ -3603,6 +3653,31 @@ func commandUploadScanRoot(cfg *Config, scope cwdScope, resolved string) string 
 		return cfg.WorkingDirectory
 	}
 	return ""
+}
+
+// commandArtifactScanRoot is the directory the post-command upload scan walks
+// for the execute command cmd, which executeTerminalCommand answered with
+// ranIn and execErr (commandUploadScanRoot), or false when the scan walks
+// nothing.
+//
+// A command the feature-folder fence refused (featureFolderFencedError,
+// worktree_busy.go) ran nothing, so it made nothing to collect, and the
+// directory it was refused in is inside a feature folder Computer Maintenance
+// is deleting at that moment: the one folder the fence exists to keep the
+// desktop app out of. A walk there opens its directories while the delete
+// removes them, and on Windows, until the removal renames the folder away
+// (T1.12, not built), the in-place delete can fail part-way on a directory
+// the walk holds open, leaving the remains that neither a removal nor an
+// ensure will touch. So no root at all: not ranIn, and not the tracked or
+// configured directory commandUploadScanRoot falls back to either. Any other
+// failure still scans, because a failing command is often the one whose
+// screenshot matters most.
+func commandArtifactScanRoot(cfg *Config, cmd commandMsg, ranIn string, execErr error) (string, bool) {
+	var fenced *featureFolderFencedError
+	if errors.As(execErr, &fenced) {
+		return "", false
+	}
+	return commandUploadScanRoot(cfg, cwdScopeFor(cmd), ranIn), true
 }
 
 // scanOutputFilesSinceFn is the walk scanCommandArtifacts runs. It is a

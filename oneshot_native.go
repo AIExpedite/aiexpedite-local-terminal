@@ -537,6 +537,12 @@ func (m *oneShotNativeManager) StartWithArgs(id, cwd, workspaceID, uid, resumeSe
 		nativeConfirmed: confirmed,
 		LaunchArgs:      launchArgs,
 	}
+	// The session's directory joins the feature-folder fence before the
+	// session exists (worktree_busy.go): its turns run there, one process at
+	// a time, and between them nothing else would say so.
+	if err := registerLiveWorkDir(id, resolvedCwd); err != nil {
+		return err
+	}
 	m.sessions[id] = session
 	// The session lives here between its per-turn processes, so the ledger
 	// keeps it: a restart must be able to certify it ended (session_ledger.go).
@@ -1037,7 +1043,11 @@ func (m *oneShotNativeManager) runOneShot(
 	// Recorded in the spawn ledger for this turn only, so the next boot can
 	// reap a surviving child (and its tools) instead of leaving an orphan
 	// holding the cloud reservation (session_ledger.go).
-	beginSessionSpawn(session.ID, cmd)
+	if err := beginSessionSpawn(session.ID, cmd, cmd.Dir); err != nil {
+		// The feature-folder fence refused the turn: nothing ran.
+		abortSessionSpawn(session.ID)
+		return oneShotRunResult{err: err}
+	}
 	if err := cmd.Start(); err != nil {
 		abortSessionSpawn(session.ID)
 		return oneShotRunResult{

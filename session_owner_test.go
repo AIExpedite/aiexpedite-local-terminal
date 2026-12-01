@@ -50,7 +50,9 @@ func TestStampSessionOwner_NilEnvInheritsTheAgents(t *testing.T) {
 func TestBeginSessionSpawn_StampsTheSessionOwner(t *testing.T) {
 	cmd := exec.Command("x")
 	cmd.Env = []string{"A=1"}
-	beginSessionSpawn("stamp-test", cmd)
+	if err := beginSessionSpawn("stamp-test", cmd, cmd.Dir); err != nil {
+		t.Fatalf("beginSessionSpawn: %v", err)
+	}
 	t.Cleanup(func() { abortSessionSpawn("stamp-test") })
 	if !envHasSessionOwner(cmd.Env, sessionOwnerValue(globalSpawnLedger.bootID, "stamp-test")) {
 		t.Fatalf("beginSessionSpawn did not stamp the owner: %v", cmd.Env)

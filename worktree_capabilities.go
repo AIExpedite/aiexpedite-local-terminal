@@ -37,6 +37,19 @@ type worktreeCapabilities struct {
 	// in Phase 1; it shows which computers run the proofs.
 	SubmoduleProof bool `json:"submoduleProof"`
 
+	// ScopedBusy (DEVICE_WORKTREE_FEATURES.SCOPED_BUSY): `__worktree_remove__`
+	// holds the feature-folder fence and checks that nothing is using the
+	// folder before it deletes it, otherwise it answers `busy`
+	// (worktree_busy.go). terminal-service sends `minIdleMs` only to a
+	// computer that reports it (T1.8, not built), because an older build
+	// would ignore the field and drop the idle proof.
+	//
+	// True only on a build whose probe works: Linux and macOS, whose process
+	// scan this is (processCwdScanSupported). Windows has no scan, and reports
+	// it from T1.12, whose rename to trash is its probe. A build that answered
+	// `probe_failed` on every removal would never be cleaned.
+	ScopedBusy bool `json:"scopedBusy"`
+
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they
 	// come from a probe, and the flags above do not.

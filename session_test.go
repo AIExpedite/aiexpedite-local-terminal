@@ -1,8 +1,13 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
+	"time"
 )
 
 // Codex's prompt now flows through stdin via the `-` positional placeholder
@@ -144,4 +149,59 @@ func TestSendInputClearsSettledTurn(t *testing.T) {
 		t.Fatal("turnSettled must be cleared when a follow-up turn is accepted, " +
 			"otherwise an abnormal exit before the next frame skips the utilization probe")
 	}
+}
+
+// The feature-folder fence (worktree_busy.go): a pipe session registers the
+// directory it runs in before it starts, holds it while it runs, and releases
+// it when it ends, or when its process then fails to start; a start inside a
+// folder Computer Maintenance is removing is refused, starts nothing and
+// registers nothing.
+func TestSessionManagerHoldsItsWorkDirInTheFenceWhileItRuns(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("integration test only runs on win/linux/darwin")
+	}
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	binDir := t.TempDir()
+	name := "shim"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	copyAndWarmTestBinary(t, testExe, filepath.Join(binDir, name))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// A CLI that runs until it is ended.
+	t.Setenv(mockCLIEnvVar, "stdin-deaf-hang")
+
+	before := liveWorkDirKeys()
+	sm := NewSessionManager(nil)
+	id := fmt.Sprintf("fence-session-%d", time.Now().UnixNano())
+	if err := sm.StartSession(id, "shim", nil, binDir, "ws", "uid", 30000, false, func(resultMsg) {}); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	assertLiveWorkDir(t, id, binDir)
+	if err := sm.EndSession(id); err != nil {
+		t.Fatalf("EndSession: %v", err)
+	}
+	waitLiveWorkDirReleased(t, id)
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	refused := id + "-fenced"
+	assertFenceRefusal(t, sm.StartSession(refused, "shim", nil, fenced, "ws", "uid", 30000, false, func(resultMsg) {}))
+	if sm.GetSession(refused) != nil {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+
+	// Admitted, registered, and then its CLI cannot run.
+	installUnlaunchableCLI(t, "shim")
+	unlaunchable := id + "-unlaunchable"
+	assertLaunchFailed(t, sm.StartSession(unlaunchable, "shim", nil, binDir, "ws", "uid", 30000, false, func(resultMsg) {}))
+	if sm.GetSession(unlaunchable) != nil {
+		t.Fatal("a start whose process never ran left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
 }

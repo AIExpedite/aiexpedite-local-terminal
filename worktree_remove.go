@@ -21,10 +21,14 @@
 // both shared repositories on 2026-09-17.
 //
 // Before any of that, the DEVICE (never the server) checks that the path
-// matches the pattern and sits under its recorded root, that HEAD and branch
-// are what the server expects, that nothing is uncommitted, and that nothing is
-// unpushed. Uncommitted work is never deleted: the worktree is KEPT and
-// reported. Commits that exist only here are given a name that outlives the
+// matches the pattern and sits under its recorded root, that nothing is using
+// the feature folder (the fence and the busy check, worktree_busy.go: run
+// first and again immediately before the delete), that HEAD and branch are
+// what the server expects, that nothing is uncommitted, and that nothing is
+// unpushed. What is in use, or a proof that ran out of time, answers BUSY:
+// nothing removed, nothing spent, asked again later. Uncommitted work is never
+// deleted: the worktree is KEPT and reported. Commits that exist only here are
+// given a name that outlives the
 // directory — usually the worktree's own branch, which already holds them;
 // otherwise a LOCAL aix/rescue/… ref in the main repository
 // (worktree_rescue.go). Nothing is pushed to anybody's remote unless the
@@ -54,6 +58,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Kept reasons. Persisted vocabulary: they reach the registry's `keptReason`
@@ -95,14 +100,39 @@ type worktreeRemoveRequest struct {
 	// DiscardChanges skips the uncommitted / unpushed proofs (a confirmed
 	// feature delete). Absent = false, so an older server never sends it.
 	DiscardChanges bool `json:"discardChanges"`
+	// MinIdleMs is the idle time the pass's retention rule applied (plan
+	// §9.2.3), at least an hour. With it the busy check also answers busy for
+	// a git command (`recent_git_activity`) or an edit to a dirty file
+	// (`recent_edit`) inside that window (worktree_busy.go). Zero or less
+	// means none; above 30 days reads as 30 days (worktreeMinIdle). Only the
+	// pass sends it, and only to a computer that reports `scopedBusy` (T1.8,
+	// not built): an owner who has just committed must not be told their
+	// folder is busy, so a feature delete and the owner's routes never do.
+	MinIdleMs int64 `json:"minIdleMs"`
 }
 
 type worktreeRemoveResult struct {
-	Path       string `json:"path"`
-	Rel        string `json:"rel"`
-	Removed    bool   `json:"removed"`
-	Kept       bool   `json:"kept"`
-	KeptReason string `json:"keptReason,omitempty"`
+	Path    string `json:"path"`
+	Rel     string `json:"rel"`
+	Removed bool   `json:"removed"`
+	Kept    bool   `json:"kept"`
+	// Busy says something was using the folder, so NOTHING was removed and
+	// nothing waits for a person: the server spends no attempt and asks again
+	// later (T1.5, which reads the answer only through shared-constants
+	// classifyWorktreeRemoveAnswer). Exactly one of Removed, Kept and Busy is
+	// true. Additive: all three busy fields are omitted on any other answer.
+	Busy bool `json:"busy,omitempty"`
+	// BusyReason is one of worktree_busy.go's busy reasons
+	// (WORKTREE_REMOVE_BUSY_REASONS).
+	BusyReason string `json:"busyReason,omitempty"`
+	// BusyObservedAgeMs is how long before this answer the observed change
+	// happened, for `recent_git_activity` and `recent_edit` only
+	// (worktreeBusyObservedReasons). The server records the row busy at its
+	// OWN time minus this age, so a computer clock that is off moves nothing.
+	// An age of zero is omitted, which the server reads the same way: busy
+	// now.
+	BusyObservedAgeMs int64  `json:"busyObservedAgeMs,omitempty"`
+	KeptReason        string `json:"keptReason,omitempty"`
 	// KeptCode is the finer cause beside a kept reason
 	// (worktree_remove_proofs.go): `operation_in_progress` or `submodule_work`.
 	// Additive: an older server stores the reason and the detail and ignores it.
@@ -185,19 +215,62 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		return res, nil
 	}
 
+	// The fence, then the busy check (plan §9.2.5 step 3; worktree_busy.go).
+	// Held to the very end: a start in this feature folder is refused until
+	// the removal returns, by whichever path. Nothing below this point that
+	// finds the folder in use, or cannot tell, deletes anything: it answers
+	// busy, which spends nothing.
+	minIdle := worktreeMinIdle(req.MinIdleMs)
+	featureDir := filepath.Dir(wt.Abs)
+	release, hit, fenced := fenceFeatureFolder(featureDir)
+	if !fenced {
+		res.setBusy(hit, 0, fenceRefusalDetail(hit, featureDir))
+		return res, nil
+	}
+	defer release()
+	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
+		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
+		return res, nil
+	}
+	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use")
+	worktreeRemoveAfterBusyCheck()
+
 	// Step 0: the admin directory name, read WHILE the worktree exists.
 	adminDir, err := wtAdminDir(ctx, mainRepo, wt.Abs)
 	if err != nil {
+		if wtGitTimedOut(err) {
+			// git said nothing: a timeout is not "not registered".
+			res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
+			return res, nil
+		}
 		res.Kept, res.KeptReason, res.Detail = true, keptReasonNotRegistered, err.Error()
 		return res, nil
 	}
 	res.AdminDir = adminDir
 	res.ChecksPassed = append(res.ChecksPassed, "registered_admin_dir")
 
-	state, err := wtReadState(ctx, wt.Abs)
+	state, err := removeWorktreeReadState(ctx, wt.Abs)
 	if err != nil {
+		if wtGitTimedOut(err) {
+			res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
+			return res, nil
+		}
 		res.Kept, res.KeptReason, res.Detail = true, keptReasonStateUnreadable, err.Error()
 		return res, nil
+	}
+	if minIdle > 0 && state.Dirty {
+		// A dirty file edited inside the window is work in progress, asked
+		// again later rather than kept for a person. Only the pass sends
+		// minIdleMs; without it a dirty tree is kept below, as always.
+		now := time.Now()
+		if edited, ok := newestDirtyEdit(wt.Abs, state.dirtyFiles, now); ok {
+			if age := observedAgeSince(now, edited); age < minIdle {
+				res.setBusy(worktreeBusyRecentEdit, age,
+					fmt.Sprintf("a changed file in %s was modified %s ago, inside the %s idle window",
+						wt.Abs, age.Round(time.Second), minIdle))
+				return res, nil
+			}
+		}
 	}
 	if req.Branch != "" && state.Branch != req.Branch {
 		res.Kept, res.KeptReason = true, keptReasonBranchMismatch
@@ -223,7 +296,13 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// unlike the superproject's (which outlive the worktree on their branch)
 		// they live only inside the admin directory this deletes, so they are
 		// still proved and still keep the worktree.
+		worktreeRemoveBeforeCheck("submodule_commits_pushed")
 		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, pins, false); work != nil {
+			if work.TimedOut {
+				// The proof did not finish: nothing was proved either way.
+				res.setBusy(worktreeBusyStatusTimeout, 0, work.Detail)
+				return res, nil
+			}
 			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
 			return res, nil
 		}
@@ -232,7 +311,12 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			res.DirtyPaths = state.DirtyPaths
 			res.ChangesDiscarded = true
 		}
-		if unpushed, _, uerr := wtUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch); uerr != nil || unpushed {
+		// Only the report reads this: a confirmed delete skips the unpushed
+		// proof. So a read that failed, a timeout included, says only that
+		// commits may go with the folder, and the delete goes on.
+		worktreeRemoveBeforeCheck("changes_discarded_on_request")
+		unpushed, _, uerr := removeWorktreeUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
+		if uerr != nil || unpushed {
 			res.ChangesDiscarded = true
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "changes_discarded_on_request")
@@ -241,10 +325,20 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// worktree's admin directory, which the delete removes, and a stopped
 		// `rebase --autostash` holds the person's edits there while `git status`
 		// reads clean, so the dirty proof below cannot see it.
+		//
+		// Here and in every proof below, a git call that ran out of time
+		// answers busy `status_timeout`: git was stopped, it did not say there
+		// is work, so the folder is asked about again later rather than kept
+		// for a person.
+		worktreeRemoveBeforeCheck("no_operation_in_progress")
 		operation, oerr := wtOperationInProgress(ctx, wt.Abs)
 		if oerr != nil {
-			res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeOperationInProgress
-			res.Detail = "could not check for a git operation in progress: " + oerr.Error()
+			detail := "could not check for a git operation in progress: " + oerr.Error()
+			if wtGitTimedOut(oerr) {
+				res.setBusy(worktreeBusyStatusTimeout, 0, detail)
+				return res, nil
+			}
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, detail
 			return res, nil
 		}
 		if operation != "" {
@@ -257,10 +351,15 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// stops with unmerged entries and no marker at all. The dirty proof
 		// below would keep it too, but without saying it is an operation
 		// stopped part-way, which is what decides how its owner gets it back.
+		worktreeRemoveBeforeCheck("no_unmerged_paths")
 		unmerged, merr := wtUnmergedPaths(ctx, wt.Abs)
 		if merr != nil {
-			res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeOperationInProgress
-			res.Detail = "could not check for unmerged paths: " + merr.Error()
+			detail := "could not check for unmerged paths: " + merr.Error()
+			if wtGitTimedOut(merr) {
+				res.setBusy(worktreeBusyStatusTimeout, 0, detail)
+				return res, nil
+			}
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, detail
 			return res, nil
 		}
 		if unmerged {
@@ -281,7 +380,12 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 
 		// The submodules' own repositories, which the superproject's status
 		// cannot fully see (worktree_remove_proofs.go).
+		worktreeRemoveBeforeCheck("submodules_pushed_and_clean")
 		if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, pins, true); work != nil {
+			if work.TimedOut {
+				res.setBusy(worktreeBusyStatusTimeout, 0, work.Detail)
+				return res, nil
+			}
 			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
 			return res, nil
 		}
@@ -294,8 +398,14 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		// for a detached HEAD would delete the only copy of those commits.
 		// wtUnpushedCommits answers both shapes: `@{u}..HEAD` where there is an
 		// upstream, reachability from <remote>/<default> where there is not.
-		unpushed, sample, uerr := wtUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
+		worktreeRemoveBeforeCheck("nothing_unpushed")
+		unpushed, sample, uerr := removeWorktreeUnpushedCommits(ctx, wt.Abs, remoteOrDefault(req.Remote), req.DefaultBranch)
 		if uerr != nil {
+			if wtGitTimedOut(uerr) {
+				// The proof did not finish: nothing was proved either way.
+				res.setBusy(worktreeBusyStatusTimeout, 0, uerr.Error())
+				return res, nil
+			}
 			// Could not PROVE it is pushed. Keep it.
 			res.Kept, res.KeptReason, res.Detail = true, keptReasonUnpushedWork, uerr.Error()
 			return res, nil
@@ -307,9 +417,23 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			// caller explicitly asked for one.
 			res.RescueCommits = len(sample)
 			if rerr := rescueUnpushedCommits(ctx, mainRepo, wt, state, req, rescueRef, &res); rerr != nil {
-				res.Kept, res.Detail = true, rerr.Error()
 				var pushErr *rescuePushError
-				if errors.As(rerr, &pushErr) {
+				isPush := errors.As(rerr, &pushErr)
+				if !isPush && wtGitTimedOut(rerr) {
+					// The local rescue's git ran out of time. git said nothing,
+					// so that is no evidence the commits cannot be saved: the
+					// folder is answered busy `status_timeout` and asked about
+					// again later, never kept for a person as rescue_failed.
+					// Nothing is deleted. A rescue branch the call may already
+					// have made holds the commits, and the retry finds it at
+					// this HEAD and keeps it (createLocalRescueBranch). The
+					// opt-in push is not the local rescue: any failure of it
+					// stays rescue_push_failed.
+					res.setBusy(worktreeBusyStatusTimeout, 0, rerr.Error())
+					return res, nil
+				}
+				res.Kept, res.Detail = true, rerr.Error()
+				if isPush {
 					res.KeptReason = keptReasonRescuePushFailed
 				} else {
 					res.KeptReason = keptReasonRescueFailed
@@ -325,6 +449,30 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			res.ChecksPassed = append(res.ChecksPassed, "nothing_unpushed")
 		}
 	}
+
+	// The busy check again, immediately before the delete and with the fence
+	// still held (plan §9.2.5 step 10): the proofs above took time, and a
+	// person's terminal or a git command could have arrived in it.
+	//
+	// It runs only inside the removal's time. Once the command's context has
+	// ended, the server has stopped waiting for this answer, and the check can
+	// no longer stand for the folder on every build: on Linux and macOS its
+	// process scan runs on that context and fails, but on Windows it scans no
+	// process and reads nothing the context bounds, so it would pass and the
+	// delete would start unseen. So an ended context is a failed check on every
+	// build, answered busy `status_timeout`, the reason a git call of the
+	// proofs gets when the same time runs out; nothing is deleted.
+	worktreeRemoveBeforeCheck("folder_not_in_use_before_delete")
+	if cerr := ctx.Err(); cerr != nil {
+		res.setBusy(worktreeBusyStatusTimeout, 0,
+			fmt.Sprintf("the removal's time ran out before its last check of %s, so nothing was removed: %v", featureDir, cerr))
+		return res, nil
+	}
+	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
+		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
+		return res, nil
+	}
+	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use_before_delete")
 
 	// Step 1: the link-safe delete. NOT `git worktree remove`.
 	stats, derr := linkSafeRemoveAll(wt.Abs)
@@ -361,6 +509,51 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	}
 	return res, nil
 }
+
+// setBusy turns res into a busy answer: something was using the folder, so
+// nothing was removed and nothing is kept for a person. observedAge travels
+// as busyObservedAgeMs for the two observed reasons only.
+func (res *worktreeRemoveResult) setBusy(reason string, observedAge time.Duration, detail string) {
+	res.Removed, res.Kept = false, false
+	res.KeptReason, res.KeptCode = "", ""
+	// Nothing was discarded: the folder is exactly as it was.
+	res.ChangesDiscarded = false
+	res.Busy, res.BusyReason, res.Detail = true, reason, detail
+	res.BusyObservedAgeMs = 0
+	if isWorktreeBusyObservedReason(reason) && observedAge > 0 {
+		res.BusyObservedAgeMs = observedAge.Milliseconds()
+	}
+}
+
+// fenceRefusalDetail is the sentence of a busy answer whose fence was refused.
+func fenceRefusalDetail(hit, featureDir string) string {
+	if hit == worktreeBusySession {
+		return fmt.Sprintf("a session this computer started is working in %s", featureDir)
+	}
+	return fmt.Sprintf("a command this computer is running is working in %s, or another removal of it is in progress", featureDir)
+}
+
+// worktreeRemoveAfterBusyCheck runs right after the fence is taken and the
+// first busy check passed. A test seam: a test holds a removal there to start
+// sessions and commands against its fence.
+var worktreeRemoveAfterBusyCheck = func() {}
+
+// worktreeRemoveBeforeCheck runs immediately before each check that follows
+// the state read (the proofs, a confirmed delete's unpushed read, and the busy
+// check before the delete), with the ChecksPassed entry that check adds when
+// it holds. A test seam: a test ends the command's context there, so that
+// check runs out of time.
+var worktreeRemoveBeforeCheck = func(check string) {}
+
+// removeWorktreeReadState is the state read of a removal: the strict one,
+// because a removal decides from HEAD and the branch (wtReadStateStrict). A
+// test seam: a test makes it time out, or fail otherwise.
+var removeWorktreeReadState = wtReadStateStrict
+
+// removeWorktreeUnpushedCommits is the unpushed read of a removal: the proof,
+// and a confirmed delete's report. A test seam: a test makes it time out while
+// the command's context still runs, or ends that context once it has answered.
+var removeWorktreeUnpushedCommits = wtUnpushedCommits
 
 // pruneEmptyFeatureDir removes `<root>/aixwt/<featureFolder>` when this
 // worktree was the last thing inside it. Best effort, and deliberately narrow:

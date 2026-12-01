@@ -5,8 +5,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -747,4 +749,87 @@ func TestReleaseEndsLeftoversBeforeDecidingWhatToKeep(t *testing.T) {
 	if len(got) != 1 || len(got[0].PIDs) != 1 || got[0].PIDs[0].PID != 3 {
 		t.Fatalf("kept = %+v, want only PID 3", got)
 	}
+}
+
+// The spawn helpers hold each session's place in the feature-folder fence
+// (worktree_busy.go). beginSessionSpawn registers the directory FIRST, and a
+// refusal does nothing else: no owner stamp, no ledger spawn, no keep-awake
+// hold. abortSessionSpawn releases only a session that is not running
+// otherwise, the condition it already uses for the keep-awake hold, and
+// releaseLedgerSession always releases.
+func TestSpawnHelpersHoldTheFeatureFolderRegistration(t *testing.T) {
+	keepAwake := helperFakeKeepAwake(t)
+	dir := t.TempDir()
+	prev := globalSpawnLedger
+	globalSpawnLedger = newTestLedger(t, dir, "boot-1")
+	t.Cleanup(func() { globalSpawnLedger = prev })
+	work := tempRootDir(t)
+	before := liveWorkDirKeys()
+
+	// A session that started and ended.
+	if err := beginSessionSpawn("t111-reg-1", nil, work); err != nil {
+		t.Fatalf("beginSessionSpawn: %v", err)
+	}
+	assertLiveWorkDir(t, "t111-reg-1", work)
+	releaseLedgerSession("t111-reg-1")
+	if _, ok := liveWorkDirOf("t111-reg-1"); ok {
+		t.Fatal("releaseLedgerSession kept the registration")
+	}
+
+	// A start that failed, for a session that never ran.
+	if err := beginSessionSpawn("t111-reg-2", nil, work); err != nil {
+		t.Fatalf("beginSessionSpawn: %v", err)
+	}
+	abortSessionSpawn("t111-reg-2")
+	if _, ok := liveWorkDirOf("t111-reg-2"); ok {
+		t.Fatal("an aborted spawn of a session that never ran kept its registration")
+	}
+
+	// A logical session keeps it across a failed turn; its end releases it.
+	openLedgerLogicalSession("t111-reg-3")
+	if err := registerLiveWorkDir("t111-reg-3", work); err != nil {
+		t.Fatal(err)
+	}
+	if err := beginSessionSpawn("t111-reg-3", nil, work); err != nil {
+		t.Fatalf("beginSessionSpawn: %v", err)
+	}
+	abortSessionSpawn("t111-reg-3")
+	assertLiveWorkDir(t, "t111-reg-3", work)
+	releaseLedgerSession("t111-reg-3")
+	if _, ok := liveWorkDirOf("t111-reg-3"); ok {
+		t.Fatal("the logical session's end kept its registration")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+	if keepAwake.holding() {
+		t.Fatal("the computer is still held awake with no session")
+	}
+
+	// Refused by the fence: nothing else happens.
+	release, hit, ok := fenceFeatureFolder(work)
+	if !ok {
+		t.Fatalf("fence refused: %s", hit)
+	}
+	t.Cleanup(release)
+	cmd := exec.Command("x")
+	cmd.Env = []string{"A=1"}
+	var fenced *featureFolderFencedError
+	if err := beginSessionSpawn("t111-reg-4", cmd, filepath.Join(work, "repo")); !errors.As(err, &fenced) {
+		t.Fatalf("beginSessionSpawn inside a fenced folder = %v", err)
+	}
+	if envHasSessionOwner(cmd.Env, sessionOwnerValue(globalSpawnLedger.bootID, "t111-reg-4")) {
+		t.Fatal("a refused spawn stamped its owner")
+	}
+	if globalSpawnLedger.HasLiveSession("t111-reg-4") {
+		t.Fatal("a refused spawn reached the ledger")
+	}
+	for _, e := range readLedgerFile(t, dir).Entries {
+		if e.SessionID == "t111-reg-4" {
+			t.Fatalf("a refused spawn left a ledger entry: %+v", e)
+		}
+	}
+	if keepAwake.holding() {
+		t.Fatal("a refused spawn held the computer awake")
+	}
+	abortSessionSpawn("t111-reg-4") // the caller's failed-start cleanup
+	assertNoNewLiveWorkDirs(t, before)
 }

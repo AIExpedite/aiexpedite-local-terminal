@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1658,5 +1659,73 @@ func TestEnsureBelowTheGitFloorCarriesItsNoteOnceForAWorktreeAndACompanion(t *te
 	}
 	if count != 1 {
 		t.Fatalf("notes = %q, want %q exactly once", res.Notes, wtGitFloorNote())
+	}
+}
+
+// ─── the busy answer on the wire ────────────────────────────────────────────
+
+// Through the device command, as terminal-service sends it: `minIdleMs` in the
+// request reaches the idle proof, and the busy answer is the JSON
+// shared-constants classifyWorktreeRemoveAnswer reads (`busy` a literal true,
+// `removed` and `kept` false, `busyReason`, and `busyObservedAgeMs` a number
+// when the age is not zero). Without `minIdleMs` the same folder is removed.
+func TestWorktreeRemoveCommandCarriesMinIdleAndTheBusyAnswer(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	created, err := ensureWorktree(ctx, fx.ensureReq("feature/on-the-wire"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtWrite(t, filepath.Join(created.Path, "work.txt"), "committed just now\n")
+	wtMustGit(t, created.Path, "add", "-A")
+	wtMustGit(t, created.Path, "commit", "-m", "just now")
+
+	run := func(minIdleMs int64) map[string]any {
+		t.Helper()
+		req := map[string]any{
+			"root": fx.Root, "mainRepo": fx.MainRepo, "path": fx.wtPath("demo"),
+			"remote": "origin", "defaultBranch": fx.Default,
+		}
+		if minIdleMs != 0 {
+			req["minIdleMs"] = minIdleMs
+		}
+		args, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runWorktreeDeviceCommand(ctx, commandMsg{Command: worktreeRemoveCommand, Args: []string{string(args)}})
+		if err != nil {
+			t.Fatalf("%s: %v", worktreeRemoveCommand, err)
+		}
+		var answer map[string]any
+		if err := json.Unmarshal([]byte(out), &answer); err != nil {
+			t.Fatalf("answer %q: %v", out, err)
+		}
+		return answer
+	}
+
+	busy := run(3600000)
+	if busy["busy"] != true || busy["removed"] != false || busy["kept"] != false ||
+		busy["busyReason"] != worktreeBusyRecentGitActivity {
+		t.Fatalf("answer = %v, want busy %q", busy, worktreeBusyRecentGitActivity)
+	}
+	if age, present := busy["busyObservedAgeMs"]; present {
+		if n, ok := age.(float64); !ok || n <= 0 || n >= 60000 {
+			t.Fatalf("busyObservedAgeMs = %v, want a number of milliseconds under a minute", age)
+		}
+	}
+	if detail, _ := busy["detail"].(string); detail == "" {
+		t.Fatalf("answer = %v, want a detail sentence", busy)
+	}
+	if _, err := os.Stat(created.Path); err != nil {
+		t.Fatalf("a busy answer removed the folder: %v", err)
+	}
+
+	removed := run(0)
+	if removed["removed"] != true || removed["kept"] != false {
+		t.Fatalf("answer = %v, want removed", removed)
+	}
+	if _, present := removed["busy"]; present {
+		t.Fatalf("a removed answer carried busy: %v", removed)
 	}
 }

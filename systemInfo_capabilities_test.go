@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -116,8 +117,11 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// app answers a chat turn's Claude prompts itself, a voice turn's
 			// wait for a person); the `worktree` block, with its first flag
 			// `submoduleProof`, with the removal's submodule and operation
-			// proofs (worktree_remove_proofs.go).
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+`,"browserControl":`+string(bcRaw)+`}` {
+			// proofs (worktree_remove_proofs.go), and `scopedBusy` with the
+			// feature-folder fence and busy check (worktree_busy.go): true
+			// only on a build with a process scan, Linux and macOS.
+			scopedBusy := scopedBusyOnThisBuild()
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+`,"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})
@@ -152,8 +156,47 @@ func TestCapabilities_ReportSubmoduleProofInTheWorktreeBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(off) != `{"submoduleProof":false}` {
-		t.Fatalf("worktreeCapabilities{} = %s, want the false flag sent", off)
+	if string(off) != `{"submoduleProof":false,"scopedBusy":false}` {
+		t.Fatalf("worktreeCapabilities{} = %s, want the false flags sent", off)
+	}
+}
+
+// scopedBusyOnThisBuild is `scopedBusy` as this build must send it, spelled
+// for a JSON literal: true exactly on darwin and linux.
+func scopedBusyOnThisBuild() string {
+	return strconv.FormatBool(runtime.GOOS == "darwin" || runtime.GOOS == "linux")
+}
+
+// Contract pin: `scopedBusy` is shared-constants
+// DEVICE_WORKTREE_FEATURES.SCOPED_BUSY, inside the `worktree` block, and it is
+// true exactly on the builds whose probe works: darwin and linux, which scan
+// processes (worktree_busy_proc_*.go). Windows reports it from T1.12, whose
+// rename to trash is its probe; reporting it earlier would let the pass send
+// minIdleMs to a computer that cannot see a person's terminal, and a build
+// that answered probe_failed on every removal would never be cleaned.
+func TestCapabilities_ReportScopedBusyExactlyWhereTheProcessScanRuns(t *testing.T) {
+	raw, err := json.Marshal(newMachineCapabilities())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	block, ok := got["worktree"].(map[string]any)
+	if !ok {
+		t.Fatalf("capabilities JSON = %s, want a worktree block", raw)
+	}
+	flag, present := block["scopedBusy"]
+	if !present {
+		t.Fatalf("capabilities JSON = %s, want worktree.scopedBusy sent, true or false", raw)
+	}
+	want := runtime.GOOS == "darwin" || runtime.GOOS == "linux"
+	if flag != want {
+		t.Fatalf("worktree.scopedBusy = %v on %s, want %v", flag, runtime.GOOS, want)
+	}
+	if processCwdScanSupported != want {
+		t.Fatalf("processCwdScanSupported = %v on %s, want %v", processCwdScanSupported, runtime.GOOS, want)
 	}
 }
 
@@ -283,7 +326,7 @@ func TestCapabilities_OmitTheGitVerdictWhenTheVersionDoesNotParse(t *testing.T) 
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`}` {
 		t.Fatalf("worktree block = %s, want no git field at all", raw)
 	}
 }
@@ -300,7 +343,7 @@ func TestCapabilities_GitVerdictWireShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
 		t.Fatalf("worktree block = %s", raw)
 	}
 }

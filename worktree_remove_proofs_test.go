@@ -967,13 +967,13 @@ func TestSubmodulePathInParentReadsOnlyAPlainEntry(t *testing.T) {
 		"[submodule \"double\"]\n\tpath = libs//double\n"+
 		"[submodule \"empty\"]\n\tpath =\n")
 	for name, want := range map[string]string{"plain": "libs/plain", "libs/slashed.name": "libs/slashed"} {
-		if got, ok := submodulePathInParent(ctx, wt, wt, name); !ok || got != want {
-			t.Errorf("submodulePathInParent(%q) = %q, %v; want %q", name, got, ok, want)
+		if got, ok, err := submodulePathInParent(ctx, wt, wt, name); err != nil || !ok || got != want {
+			t.Errorf("submodulePathInParent(%q) = %q, %v, %v; want %q", name, got, ok, err, want)
 		}
 	}
 	for _, name := range []string{"dot", "up", "abs", "double", "empty", "missing"} {
-		if got, ok := submodulePathInParent(ctx, wt, wt, name); ok {
-			t.Errorf("submodulePathInParent(%q) = %q, want no path", name, got)
+		if got, ok, err := submodulePathInParent(ctx, wt, wt, name); ok || err != nil {
+			t.Errorf("submodulePathInParent(%q) = %q, %v; want no path and no error", name, got, err)
 		}
 	}
 
@@ -981,17 +981,17 @@ func TestSubmodulePathInParentReadsOnlyAPlainEntry(t *testing.T) {
 	// it, and never outside the worktree.
 	real := filepath.Join(wt, "real")
 	wtWrite(t, filepath.Join(real, ".gitmodules"), "[submodule \"inner\"]\n\tpath = inner\n")
-	if got, ok := submodulePathInParent(ctx, wt, real, "inner"); !ok || got != "inner" {
-		t.Fatalf("submodulePathInParent(real) = %q, %v; want inner", got, ok)
+	if got, ok, err := submodulePathInParent(ctx, wt, real, "inner"); err != nil || !ok || got != "inner" {
+		t.Fatalf("submodulePathInParent(real) = %q, %v, %v; want inner", got, ok, err)
 	}
 	outside := tempRootDir(t)
 	wtWrite(t, filepath.Join(outside, ".gitmodules"), "[submodule \"inner\"]\n\tpath = inner\n")
-	if got, ok := submodulePathInParent(ctx, wt, outside, "inner"); ok {
+	if got, ok, _ := submodulePathInParent(ctx, wt, outside, "inner"); ok {
 		t.Fatalf("a checkout outside the worktree was read: %q", got)
 	}
 	linked := filepath.Join(wt, "linked")
 	makeAbsDirLink(t, linked, real)
-	if got, ok := submodulePathInParent(ctx, wt, linked, "inner"); ok {
+	if got, ok, _ := submodulePathInParent(ctx, wt, linked, "inner"); ok {
 		t.Fatalf("a checkout reached through a link was read: %q", got)
 	}
 }

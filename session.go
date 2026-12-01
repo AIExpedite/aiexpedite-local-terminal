@@ -1084,8 +1084,9 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 	// Start the process. It is owned (its own process group on Unix, a
 	// kill-on-close Job Object on Windows) and recorded in the spawn ledger so
 	// a later boot can prove it gone (session_ledger.go).
-	beginSessionSpawn(id, proc)
-	if err := proc.Start(); err != nil {
+	// What a start that never ran undoes: the feature-folder fence refused it
+	// (beginSessionSpawn), or Start failed.
+	undoFailedSpawn := func() {
 		abortSessionSpawn(id)
 		disarmOpenCodeUsageRun(openCodeUsage)
 		if finishGrokAttribution != nil {
@@ -1099,6 +1100,13 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 		stdoutW.Close()
 		stderrR.Close()
 		stderrW.Close()
+	}
+	if err := beginSessionSpawn(id, proc, proc.Dir); err != nil {
+		undoFailedSpawn()
+		return err
+	}
+	if err := proc.Start(); err != nil {
+		undoFailedSpawn()
 		return fmt.Errorf("failed to start %s: %w", command, err)
 	}
 	trackSessionProcess(id, proc)

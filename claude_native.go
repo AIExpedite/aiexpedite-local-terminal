@@ -338,7 +338,14 @@ func (m *ClaudeNativeManager) StartForAgentWithApproval(commandAgentID, id, cwd 
 		return fmt.Errorf("failed to create stderr pipe: %w", err)
 	}
 
-	beginSessionSpawn(id, proc)
+	if err := beginSessionSpawn(id, proc, proc.Dir); err != nil {
+		// The feature-folder fence refused it: nothing ran.
+		abortSessionSpawn(id)
+		stdin.Close()
+		stdout.Close()
+		stderr.Close()
+		return err
+	}
 	if err := proc.Start(); err != nil {
 		abortSessionSpawn(id)
 		stdin.Close()

@@ -843,3 +843,45 @@ func TestClaudeNativeReadStream_ConsumesOnlyDeviceSettingsResponses(t *testing.T
 		}
 	}
 }
+
+// The feature-folder fence (worktree_busy.go): the Claude session registers its
+// directory before the CLI starts and releases it when it ends, or when the CLI
+// then fails to start; a start inside a folder Computer Maintenance is
+// removing is refused with nothing started.
+func TestClaudeNativeSessionHoldsItsWorkDirInTheFence(t *testing.T) {
+	skipIfUnsupportedOS(t)
+	tmpDir := installMockClaude(t, "claude-native-echo")
+	before := liveWorkDirKeys()
+
+	m := NewClaudeNativeManager(nil)
+	id := fmt.Sprintf("claude-fence-%d", time.Now().UnixNano())
+	if err := m.Start(id, tmpDir, nil, "", "ws", "uid", func(resultMsg) {}, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	assertLiveWorkDir(t, id, tmpDir)
+	if err := m.End(id); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	waitLiveWorkDirReleased(t, id)
+	assertNoNewLiveWorkDirs(t, before)
+
+	fenced := t.TempDir()
+	fenceDirForTest(t, fenced)
+	refused := id + "-fenced"
+	assertFenceRefusal(t, m.Start(refused, fenced, nil, "", "ws", "uid", func(resultMsg) {}, nil))
+	if m.Get(refused) != nil {
+		t.Fatal("a refused start left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+
+	// Admitted, registered, and then the CLI cannot run. The resolved path is
+	// memoized, so it is read again from the PATH that now finds this one.
+	installUnlaunchableCLI(t, "claude")
+	resetCachedClaudePath()
+	unlaunchable := id + "-unlaunchable"
+	assertLaunchFailed(t, m.Start(unlaunchable, tmpDir, nil, "", "ws", "uid", func(resultMsg) {}, nil))
+	if m.Get(unlaunchable) != nil {
+		t.Fatal("a start whose CLI never ran left a session")
+	}
+	assertNoNewLiveWorkDirs(t, before)
+}

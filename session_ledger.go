@@ -1140,28 +1140,51 @@ func (l *spawnLedger) AckReaped(sessionIDs []string) {
 //
 // Every CLI session spawn path calls, in order:
 //
-//	beginSessionSpawn(id, cmd)     // immediately before cmd.Start()
-//	abortSessionSpawn(id)          // when Start failed
-//	trackSessionProcess(id, cmd)   // IMMEDIATELY after Start succeeded
+//	beginSessionSpawn(id, cmd, dir) // immediately before cmd.Start(); an
+//	                                // error means do not start
+//	abortSessionSpawn(id)           // when beginSessionSpawn or Start failed
+//	trackSessionProcess(id, cmd)    // IMMEDIATELY after Start succeeded
 //
 // and releaseLedgerSession(id) where the manager removes the session.
 // The same points hold the computer awake while the session runs
 // (keep_awake.go): beginSessionSpawn / openLedgerLogicalSession hold,
 // releaseLedgerSession releases, and an aborted spawn of a session that never
 // started releases too.
+//
+// They also hold the session's place in the feature-folder fence
+// (worktree_busy.go): beginSessionSpawn registers the directory the process
+// will run in BEFORE anything else, so a removal of that feature folder
+// answers busy `session`, and a start inside a folder a removal holds is
+// refused with nothing done. releaseLedgerSession always releases the
+// registration; abortSessionSpawn releases it only when the session is not
+// running otherwise (a logical session between turns, an earlier process of
+// the same id), the condition it already uses for the keep-awake hold.
+// trackSessionProcess cannot be that hook: it runs after Start, and returns
+// early for a nil cmd. The three logical sessions register their directory
+// when they are opened (registerLiveWorkDir in their Start).
+//
 // beginSessionSpawn prepares cmd for ownership (prepareOwnedStart): on Unix
 // its own process group (Setpgid, unless Setsid already makes it a leader);
 // on Windows it is created SUSPENDED, so trackSessionProcess can put it in its
 // kill-on-close job before it runs and then resume it. A nil cmd (PTY, whose
 // pty.Start sets Setsid itself) only records the spawn.
 
-func beginSessionSpawn(sessionID string, cmd *exec.Cmd) {
+// beginSessionSpawn is called immediately before a session's process starts,
+// with the directory that process will run in (cmd.Dir; the PTY path, which
+// passes a nil cmd, passes its own). It registers that directory first and
+// returns that error with nothing else done: the caller then runs the cleanup
+// it runs after a failed Start, and starts nothing.
+func beginSessionSpawn(sessionID string, cmd *exec.Cmd, workDir string) error {
+	if err := registerLiveWorkDir(sessionID, workDir); err != nil {
+		return err
+	}
 	if cmd != nil {
 		stampSessionSpawnOwner(sessionID, cmd)
 		prepareOwnedStart(cmd)
 	}
 	globalSpawnLedger.BeginSpawn(sessionID)
 	keepAwakeHold(sessionID)
+	return nil
 }
 
 // stampSessionSpawnOwner puts this session's owner marker on a CLI about to
@@ -1173,13 +1196,14 @@ func stampSessionSpawnOwner(sessionID string, cmd *exec.Cmd) {
 	stampSessionOwner(cmd, sessionOwnerValue(globalSpawnLedger.bootID, sessionID))
 }
 
-// abortSessionSpawn undoes a failed start. The keep-awake hold goes only when
-// the session is not running otherwise (a logical session, an earlier
-// process of the same id).
+// abortSessionSpawn undoes a failed start. The keep-awake hold and the
+// feature-folder registration go only when the session is not running
+// otherwise (a logical session, an earlier process of the same id).
 func abortSessionSpawn(sessionID string) {
 	globalSpawnLedger.AbortSpawn(sessionID)
 	if !globalSpawnLedger.HasLiveSession(sessionID) {
 		keepAwakeRelease(sessionID)
+		releaseLiveWorkDir(sessionID)
 	}
 }
 
@@ -1202,10 +1226,13 @@ func openLedgerLogicalSession(sessionID string) {
 // releaseLedgerSession is the one point every manager passes when it removes
 // a session, so it also tears down the session's relay turn inbox rows
 // (relay_turn_inbox.go): a turn for a session that is gone cannot run again.
+// And it always releases the session's feature-folder registration
+// (worktree_busy.go): one left behind would make its folder busy for ever.
 func releaseLedgerSession(sessionID string) {
 	globalSpawnLedger.ReleaseSession(sessionID)
 	releaseRelayTurnInboxSession(sessionID)
 	keepAwakeRelease(sessionID)
+	releaseLiveWorkDir(sessionID)
 }
 
 // releaseRelayTurnInboxSession is a seam so tests can observe teardown.

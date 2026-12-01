@@ -456,7 +456,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		ReadOnlySessions:         true,
 		CliSessionDiscovery:      newCliSessionDiscoveryCapability(),
 		WorktreeBuiltIns:         true,
-		Worktree:                 &worktreeCapabilities{SubmoduleProof: true},
+		Worktree:                 &worktreeCapabilities{SubmoduleProof: true, ScopedBusy: processCwdScanSupported},
 		SignedExecutionID:        true,
 		SignedCommandExpiry:      true,
 		WhatsApp:                 currentWhatsAppCapability(),
