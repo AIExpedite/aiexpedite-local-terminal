@@ -34,6 +34,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 const (
@@ -66,6 +67,13 @@ func (s *linkSafeDeleteStats) add(o linkSafeDeleteStats) {
 // descending a symlink or a Windows junction. An absent path is success with
 // zero stats, so a retry after a partial failure is safe.
 func linkSafeRemoveAll(path string) (linkSafeDeleteStats, error) {
+	return linkSafeRemoveAllPaced(path, nil)
+}
+
+// linkSafeRemoveAllPaced is linkSafeRemoveAll calling pace after every unlink,
+// so a long delete can give way to other work: the trash reaper sleeps in it
+// while sessions run (worktree_trash.go). A nil pace is no pace.
+func linkSafeRemoveAllPaced(path string, pace func()) (linkSafeDeleteStats, error) {
 	var stats linkSafeDeleteStats
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -74,15 +82,18 @@ func linkSafeRemoveAll(path string) (linkSafeDeleteStats, error) {
 		}
 		return stats, err
 	}
-	err = linkSafeRemoveEntry(path, info, 0, &stats)
+	if pace == nil {
+		pace = func() {}
+	}
+	err = linkSafeRemoveEntry(path, info, 0, &stats, pace)
 	return stats, err
 }
 
 // linkSafeRemoveEntry removes one lstat'd entry. info MUST come from os.Lstat
 // (or os.DirEntry.Info of a ReadDir entry, which is also lstat-based): a
 // Stat-derived mode describes the link TARGET and would send the walk through
-// it.
-func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSafeDeleteStats) error {
+// it. pace runs after every unlink.
+func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSafeDeleteStats, pace func()) error {
 	if depth > linkSafeDeleteMaxDepth {
 		return fmt.Errorf("refusing to delete below %d levels at %s: the layout is cyclic or pathological", linkSafeDeleteMaxDepth, path)
 	}
@@ -94,6 +105,7 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 			return err
 		}
 		stats.Links++
+		pace()
 		return nil
 	}
 	if !info.IsDir() {
@@ -104,7 +116,21 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 		if sz := info.Size(); sz > 0 {
 			stats.Bytes += sz
 		}
+		pace()
 		return nil
+	}
+	// A real directory its owner cannot write or enter, on Linux and macOS (an
+	// in-repo Go module cache is 0555, so is a vendored read-only tree): none
+	// of its children can be unlinked until it can, because there an unlink is
+	// decided by the parent's permission. It is made owner-writable first,
+	// through no link: makeDirOwnerWritable opens it with O_NOFOLLOW, so a
+	// folder swapped for a link since the lstat above is never changed, and
+	// never a link's target. Failing that, the child's unlink fails and is
+	// reported as before. Windows reads no such bit on a folder (a no-op).
+	if info.Mode().Perm()&0o700 != 0o700 {
+		if cerr := makeDirOwnerWritable(path); cerr != nil {
+			logLocalOnly("[worktree] could not make %s writable before deleting what is in it: %v", path, cerr)
+		}
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -119,7 +145,7 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 			}
 			return fmt.Errorf("lstat %s: %w", filepath.Join(path, e.Name()), infoErr)
 		}
-		if err := linkSafeRemoveEntry(filepath.Join(path, e.Name()), childInfo, depth+1, stats); err != nil {
+		if err := linkSafeRemoveEntry(filepath.Join(path, e.Name()), childInfo, depth+1, stats, pace); err != nil {
 			return err
 		}
 	}
@@ -127,6 +153,7 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 		return err
 	}
 	stats.Dirs++
+	pace()
 	return nil
 }
 
@@ -134,10 +161,23 @@ func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSa
 // read-only bit. os.Remove on Windows maps to DeleteFile for a file and
 // RemoveDirectory for a directory, a junction or a directory symlink — in every
 // case it unlinks the entry itself and never its target.
+//
+// The retry is Windows-only, and never for a link. Only Windows refuses to
+// unlink a file for its own read-only attribute; on Linux and macOS what
+// refuses an unlink is the parent directory's permission, which a chmod of the
+// entry does not change. And os.Chmod FOLLOWS a symlink there (Go has no
+// lchmod): a link to a sibling checkout inside a read-only folder of the trash
+// would otherwise have its TARGET made 0666, a write outside the trash.
 func removeOne(path string) error {
 	err := os.Remove(path)
 	if err == nil || errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	if runtime.GOOS != "windows" {
+		return fmt.Errorf("removing %s: %w", path, err)
+	}
+	if info, lerr := os.Lstat(path); lerr != nil || isWorktreeLink(info, path) || (!info.Mode().IsRegular() && !info.IsDir()) {
+		return fmt.Errorf("removing %s: %w", path, err)
 	}
 	// A read-only file (npm and pip both leave some) refuses to unlink on
 	// Windows until the attribute goes.

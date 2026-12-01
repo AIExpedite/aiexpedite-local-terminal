@@ -7,23 +7,30 @@
 //
 //	0. read the worktree's ONE administrative directory name while the worktree
 //	   still exists;
-//	1. the link-safe walk deletes the directory, unlinking reparse points and
-//	   never descending them;
+//	1. RENAME the directory into `<root>/aixwt/.aix-trash/<entry>`, check that
+//	   nothing was written into it after the proofs, and unlink its `.git`
+//	   pointer (worktree_trash.go). The bytes are freed after the answer, by the
+//	   reaper's link-safe walk, which unlinks reparse points and never descends
+//	   them;
 //	2. exactly that ONE admin directory is removed under the main repository's
 //	   .git/worktrees/ — never `git worktree prune`, which takes no target
 //	   operand and would drop the record of EVERY worktree whose tree is
 //	   missing, including a person's own on an unmounted drive or a disconnected
 //	   share.
 //
+// Never the record before the rename: that leaves an unregistered folder,
+// which wedges. Never the record before the pointer unlink: git gives a freed
+// admin name to the next worktree with the same repository folder name.
+//
 // `git worktree remove` is not used and must not be: it deletes the working
-// tree recursively itself, so it would traverse the very junctions step 1
+// tree recursively itself, so it would traverse the very junctions the walk
 // exists to avoid — exactly the sequence that emptied `local/node_modules` and
 // both shared repositories on 2026-09-17.
 //
 // Before any of that, the DEVICE (never the server) checks that the path
 // matches the pattern and sits under its recorded root, that nothing is using
 // the feature folder (the fence and the busy check, worktree_busy.go: run
-// first and again immediately before the delete), that HEAD and branch are
+// first and again immediately before the rename), that HEAD and branch are
 // what the server expects, that nothing is uncommitted, and that nothing is
 // unpushed. What is in use, or a proof that ran out of time, answers BUSY:
 // nothing removed, nothing spent, asked again later. Uncommitted work is never
@@ -40,11 +47,12 @@
 // changes". It skips the two work proofs (uncommitted, unpushed — and with
 // them the rescue push) and the operation-in-progress checks (the markers and
 // the index's unmerged entries, worktree_remove_proofs.go), whose state is
-// uncommitted changes too. The path policy, the registration check, the
-// branch / head checks, the submodules' commit proof and the link-safe walk
-// all still run, so it can never remove a path outside the registered
-// worktree, nor a submodule commit that no remote ref and no default-branch
-// pin reach.
+// uncommitted changes too, and the check after the rename, which has nothing
+// to compare with a tree that may be dirty. The path policy, the registration
+// check, the branch / head checks, the submodules' commit proof, the rename to
+// trash and the reaper's link-safe walk all still run, so it can never remove
+// a path outside the registered worktree, nor a submodule commit that no
+// remote ref and no default-branch pin reach.
 // -----------------------------------------------------------------------------
 
 package main
@@ -152,8 +160,22 @@ type worktreeRemoveResult struct {
 	// by the unpushed proof (which samples up to its own bound, so it is a
 	// floor). Reported so a retirement says how much work it preserved rather
 	// than only that it preserved some.
-	RescueCommits int                 `json:"rescueCommits,omitempty"`
-	Deleted       linkSafeDeleteStats `json:"deleted"`
+	RescueCommits int `json:"rescueCommits,omitempty"`
+	// Deleted stays on the answer with zero counts: a removal renames the
+	// folder into the trash, and the reaper deletes it after the answer
+	// (worktree_trash.go).
+	Deleted linkSafeDeleteStats `json:"deleted"`
+	// Reclaim is how the folder's bytes are freed: "deferred", by the trash
+	// reaper after this answer. TrashEntry is the folder's entry under
+	// `<root>/aixwt/.aix-trash`, its name only. TrashPointerLeft is true when
+	// the entry's `.git` pointer could not be unlinked: the admin record is
+	// kept, no worktree is created on this computer until the reaper unlinks
+	// it, and the answer is still `removed`; the reaper then removes the
+	// record (reclaimTrashOrphanRecords). All three additive; no server reads
+	// them (build plan card T1.12 step 9).
+	Reclaim          string `json:"reclaim,omitempty"`
+	TrashEntry       string `json:"trashEntry,omitempty"`
+	TrashPointerLeft bool   `json:"trashPointerLeft,omitempty"`
 	// ChecksPassed names the device-side proofs that held, in order, so a
 	// removal is reported rather than merely claimed.
 	ChecksPassed []string `json:"checksPassed,omitempty"`
@@ -197,22 +219,19 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	res.RescueBranch = rescueRef
 
 	// The tree is already gone: remove the one stale admin record, by path.
+	// This read only answers "nothing to do" without the fence; the record
+	// removed is read again under it (removeRecordOfGoneFolder).
 	if !wt.Exists {
 		adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs)
 		if aerr != nil {
 			return res, aerr
 		}
-		res.Removed = true
 		if adminDir == "" {
+			res.Removed = true
 			res.Detail = "no directory and no admin record for this path"
 			return res, nil
 		}
-		res.AdminDir = adminDir
-		if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
-			return res, fmt.Errorf("removing the admin record %s: %w", adminDir, derr)
-		}
-		res.AdminDirRemoved = true
-		return res, nil
+		return removeRecordOfGoneFolder(ctx, wt, mainRepo, res)
 	}
 
 	// The fence, then the busy check (plan §9.2.5 step 3; worktree_busy.go).
@@ -222,12 +241,23 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	// busy, which spends nothing.
 	minIdle := worktreeMinIdle(req.MinIdleMs)
 	featureDir := filepath.Dir(wt.Abs)
+	worktreeRemoveBeforeFence()
 	release, hit, fenced := fenceFeatureFolder(featureDir)
 	if !fenced {
 		res.setBusy(hit, 0, fenceRefusalDetail(hit, featureDir))
 		return res, nil
 	}
 	defer release()
+	// The folder was there when the path was resolved, before the fence. A
+	// second copy of this removal (a redelivery; the desktop app runs several
+	// commands at once) that held the fence meanwhile may have moved it into
+	// the trash and removed its record: read as a folder that is present, it
+	// would answer `kept: not_registered`, for a person, about a folder that
+	// is gone. It takes the folder-already-gone branch instead, under the
+	// fence already held.
+	if _, lerr := os.Lstat(wt.Abs); errors.Is(lerr, fs.ErrNotExist) {
+		return removeRecordOfGoneFolderFenced(ctx, wt, mainRepo, res)
+	}
 	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
 		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
 		return res, nil
@@ -450,18 +480,19 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		}
 	}
 
-	// The busy check again, immediately before the delete and with the fence
-	// still held (plan §9.2.5 step 10): the proofs above took time, and a
-	// person's terminal or a git command could have arrived in it.
+	// The busy check again, immediately before the rename to trash and with
+	// the fence still held (plan §9.2.5 step 10): the proofs above took time,
+	// and a person's terminal or a git command could have arrived in it. (The
+	// check's name, `folder_not_in_use_before_delete`, predates the rename.)
 	//
 	// It runs only inside the removal's time. Once the command's context has
 	// ended, the server has stopped waiting for this answer, and the check can
 	// no longer stand for the folder on every build: on Linux and macOS its
 	// process scan runs on that context and fails, but on Windows it scans no
 	// process and reads nothing the context bounds, so it would pass and the
-	// delete would start unseen. So an ended context is a failed check on every
+	// rename would start unseen. So an ended context is a failed check on every
 	// build, answered busy `status_timeout`, the reason a git call of the
-	// proofs gets when the same time runs out; nothing is deleted.
+	// proofs gets when the same time runs out; nothing is moved.
 	worktreeRemoveBeforeCheck("folder_not_in_use_before_delete")
 	if cerr := ctx.Err(); cerr != nil {
 		res.setBusy(worktreeBusyStatusTimeout, 0,
@@ -474,38 +505,140 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use_before_delete")
 
-	// Step 1: the link-safe delete. NOT `git worktree remove`.
-	stats, derr := linkSafeRemoveAll(wt.Abs)
-	res.Deleted = stats
-	if derr != nil {
-		return res, fmt.Errorf("link-safe delete of %s: %w", wt.Abs, derr)
+	// Steps 1 and 2: the rename to trash, the check after it, the pointer, the
+	// ONE admin record by path, the markers and the emptied feature folder,
+	// then the answer; the reaper frees the bytes after it (worktree_trash.go).
+	// NOT `git worktree remove`, NOT `git worktree prune`, and no in-place
+	// delete as a fallback: a rename that something refuses answers busy. The
+	// check after the rename runs for every removal that proved the tree clean,
+	// which is every one without discardChanges.
+	return removeThroughTrash(ctx, wt, adminDir, !req.DiscardChanges, res)
+}
+
+// removeRecordOfGoneFolder is the folder-already-gone branch of a removal: the
+// answer to an earlier removal was lost after its rename, a crash stopped one
+// between its rename and its record, or a person deleted the folder. It
+// removes exactly the one admin record whose back-pointer names this path.
+//
+// The feature-folder fence is taken here too, because the rename to trash is
+// why a folder can be gone while another removal of it is still running: that
+// removal still reads this record for its check after the rename, and may put
+// the folder back. A second removal finding the fence held answers busy, as
+// it does for a folder that exists, and one finding the folder back once the
+// fence is free answers busy `command` (asked again, it takes the full path).
+func removeRecordOfGoneFolder(ctx context.Context, wt resolvedWorktreePath, mainRepo string, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	featureDir := filepath.Dir(wt.Abs)
+	release, hit, fenced := fenceFeatureFolder(featureDir)
+	if !fenced {
+		res.setBusy(hit, 0, fenceRefusalDetail(hit, featureDir))
+		return res, nil
+	}
+	defer release()
+	return removeRecordOfGoneFolderFenced(ctx, wt, mainRepo, res)
+}
+
+// removeRecordOfGoneFolderFenced is the folder-already-gone branch with the
+// fence of wt's feature folder held by the caller.
+//
+// Pointers left in the trash are unlinked before the record goes (plan
+// §9.2.5 step 2), over every root the reaper knows and this one, with the
+// command's context: git gives the freed name to the next worktree of the same
+// repository folder name, under any root. Nothing has changed yet at this
+// point, so the record is kept only when it must be, and then the answer is a
+// command error, which the server asks about again, never `removed`, after
+// which it would never ask about this path again and the record would hold the
+// feature's branch for months:
+//
+//   - a pointer that could not be unlinked names THIS record. By the time the
+//     server asks again the reaper has settled that entry: its pointer is
+//     unlinked, and the record reclaimed (reclaimTrashOrphanRecords) or, for
+//     an entry kept as `.held`, removed by that next removal. A pending
+//     pointer that names another record is no reason to keep this one: only a
+//     freed name can be reached, and this record's name is freed only here;
+//   - this root's trash, or an entry in it, cannot be read, so whether a
+//     pointer there names this record is unknown. Only this root's trash can
+//     hold an entry of this path;
+//   - otherwise the record goes.
+//
+// The record is read from mainRepo only now, under the fence and after that
+// sweep, and read again (adminRecordNotOursError) immediately before its
+// removal: a record read before the fence may be one a removal still running
+// has since removed, and whose name git has since given to another worktree
+// of the same repository folder name, and a folder standing at this path
+// again owns the record that names it. When no record names this path any
+// more, nothing is removed.
+//
+// A folder an earlier removal of this path kept in the trash for its owner,
+// because a write landed in it (`.held`), is named in every answer, and in
+// agent.log: the record that goes here is the last thing that said where that
+// write is.
+func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath, mainRepo string, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	if _, err := os.Lstat(wt.Abs); !errors.Is(err, fs.ErrNotExist) {
+		res.setBusy(worktreeBusyCommand, 0, fmt.Sprintf(
+			"%s is back on disk: another removal of it moved it back while this one looked, so it is asked about again later", wt.Abs))
+		return res, nil
+	}
+	pending := sweepTrashPointers(ctx, trashRootsWith(wt.Root))
+	kicked := map[string]bool{}
+	for _, p := range pending {
+		if key := pathIdentityKey(p.Root); !kicked[key] {
+			kicked[key] = true
+			kickTrashReaper(p.Root)
+		}
+	}
+	held := heldTrashEntriesOf(wt)
+	heldNote := ""
+	if len(held) > 0 {
+		heldNote = fmt.Sprintf("; an earlier removal of this path kept a folder in the trash for its owner, because a write landed in it while it was being removed: %s (in %s); it is never deleted automatically",
+			strings.Join(held, ", "), trashDirOf(wt.Root))
+		logLocalOnly("[worktree-trash] %s is gone, and its earlier removal kept %s in %s for its owner", wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
+	}
+	adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs)
+	if aerr != nil {
+		return res, aerr
+	}
+	if adminDir == "" {
+		res.Removed = true
+		res.Detail = "no directory at this path, and no admin record names it any more" + heldNote
+		if _, err := os.Lstat(trashDirOf(wt.Root)); err == nil {
+			kickTrashReaper(wt.Root)
+		}
+		return res, nil
+	}
+	res.AdminDir = adminDir
+	var naming, unreadable []string
+	for _, p := range pending {
+		switch {
+		case p.Unreadable && pathIdentityKey(p.Root) == pathIdentityKey(wt.Root):
+			unreadable = append(unreadable, p.Entry)
+		case p.Record != "" && pathIdentityKey(p.Record) == pathIdentityKey(adminDir):
+			naming = append(naming, p.Entry)
+		}
+	}
+	if len(unreadable) > 0 {
+		return res, fmt.Errorf("%s was not removed: %s cannot be read, so whether a git pointer there still names its admin record %s is unknown; nothing was removed%s",
+			wt.Abs, strings.Join(unreadable, ", "), adminDir, heldNote)
+	}
+	if len(naming) > 0 {
+		return res, fmt.Errorf("%s was not removed: a git pointer in the trash that names its admin record %s could not be unlinked yet (%s); nothing was removed, and the trash reaper unlinks it%s",
+			wt.Abs, adminDir, strings.Join(naming, ", "), heldNote)
+	}
+	if why := adminRecordNotOursError(adminDir, wt.Abs); why != nil {
+		res.setBusy(worktreeBusyCommand, 0, fmt.Sprintf(
+			"%s: its admin record %s was not removed: %v; it is asked about again later", wt.Abs, adminDir, why))
+		return res, nil
 	}
 	res.Removed = true
-	res.ChecksPassed = append(res.ChecksPassed, "link_safe_delete")
-
-	// Step 2: exactly ONE admin record, by path. NOT `git worktree prune`.
-	if _, aerr := linkSafeRemoveAll(adminDir); aerr != nil {
-		return res, fmt.Errorf("removing the admin record %s: %w", adminDir, aerr)
+	worktreeRemoveBeforeRecordRemoval(adminDir)
+	if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
+		return res, fmt.Errorf("removing the admin record %s: %w", adminDir, derr)
 	}
 	res.AdminDirRemoved = true
-	res.ChecksPassed = append(res.ChecksPassed, "one_admin_record_removed")
-	// Drop the dependency markers whose directories have just gone.
-	_ = removeMarkersUnder(wt.Abs)
-	// Step 3: the FEATURE directory, if this was the last thing in it.
-	//
-	// Nothing used to remove it. The delete above takes
-	// `<root>/aixwt/<feature>/<repo>` and left `<feature>` standing, so even a
-	// PERFECT retirement grew `aixwt/` by one dead directory — per retired
-	// feature, per computer, for ever.
-	//
-	// The emptiness proof is the removal itself: `removeOne` maps to
-	// RemoveDirectory, which refuses a directory that still has entries, so a
-	// sibling repository's worktree in the same feature folder — or anything a
-	// person left there — keeps it. The directory is read first so the common
-	// "not empty" case is a quiet false rather than an error.
-	res.FeatureDirRemoved = pruneEmptyFeatureDir(wt)
-	if res.FeatureDirRemoved {
-		res.ChecksPassed = append(res.ChecksPassed, "feature_dir_removed")
+	res.Detail = strings.TrimPrefix(heldNote, "; ")
+	// An entry an earlier attempt left in the trash goes now rather than at
+	// the next restart.
+	if _, err := os.Lstat(trashDirOf(wt.Root)); err == nil {
+		kickTrashReaper(wt.Root)
 	}
 	return res, nil
 }
@@ -538,11 +671,16 @@ func fenceRefusalDetail(hit, featureDir string) string {
 // sessions and commands against its fence.
 var worktreeRemoveAfterBusyCheck = func() {}
 
+// worktreeRemoveBeforeFence runs when a removal that found its folder present
+// is about to take the fence. A test seam: a test finishes another removal of
+// the same path there.
+var worktreeRemoveBeforeFence = func() {}
+
 // worktreeRemoveBeforeCheck runs immediately before each check that follows
 // the state read (the proofs, a confirmed delete's unpushed read, and the busy
-// check before the delete), with the ChecksPassed entry that check adds when
-// it holds. A test seam: a test ends the command's context there, so that
-// check runs out of time.
+// check before the rename to trash), with the ChecksPassed entry that check
+// adds when it holds. A test seam: a test ends the command's context there, so
+// that check runs out of time.
 var worktreeRemoveBeforeCheck = func(check string) {}
 
 // removeWorktreeReadState is the state read of a removal: the strict one,
@@ -584,7 +722,8 @@ func pruneEmptyFeatureDir(wt resolvedWorktreePath) bool {
 // It scans the admin directories and matches BY PATH. That is the opposite of
 // `git worktree prune`, which has no target at all: this touches one record,
 // the one that names the path the server asked about, and returns "" when no
-// record names it.
+// record names it. The back-pointer is read by adminRecordBackPointer, as
+// every other reader of one in the trash reads it.
 func findAdminDirForPath(mainRepo, path string) (string, error) {
 	_, commonDir, ok := resolveGitDirs(mainRepo)
 	if !ok {
@@ -604,15 +743,37 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 			continue
 		}
 		admin := filepath.Join(worktreesDir, e.Name())
-		raw, rerr := os.ReadFile(filepath.Join(admin, "gitdir"))
+		back, rerr := adminRecordBackPointer(admin)
 		if rerr != nil {
 			continue
 		}
-		if pathIdentityKey(filepath.Clean(strings.TrimSpace(string(raw)))) == want {
+		if pathIdentityKey(back) == want {
 			return admin, nil
 		}
 	}
 	return "", nil
+}
+
+// adminRecordBackPointer is the `<path>/.git` an admin record's `gitdir` file
+// names, absolute and cleaned: the one reading of that back-pointer, shared by
+// findAdminDirForPath, adminRecordNotOursError and trashRecordWorktree
+// (worktree_trash.go), so none of them can read a record differently from
+// another. git writes it absolute, or, under `worktree.useRelativePaths` (git
+// 2.48), relative to the admin record itself, which is resolved against
+// adminDir. An empty one is an error.
+func adminRecordBackPointer(adminDir string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(adminDir, "gitdir"))
+	if err != nil {
+		return "", err
+	}
+	back := strings.TrimSpace(string(raw))
+	if back == "" {
+		return "", errors.New("its back-pointer is empty")
+	}
+	if !filepath.IsAbs(back) {
+		back = filepath.Join(adminDir, back)
+	}
+	return filepath.Clean(back), nil
 }
 
 // removeMarkersUnder forgets the dependency markers of a worktree that no

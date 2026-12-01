@@ -114,6 +114,65 @@ func TestLinkSafeRemoveAllDeletesAnOrdinaryTree(t *testing.T) {
 	}
 }
 
+// The paced walk is the same walk, calling pace once after every unlink: each
+// file, each directory and each link, never descending the link. The trash
+// reaper sleeps in it while sessions run (worktree_trash.go).
+func TestLinkSafeRemoveAllPacedCallsThePaceAfterEveryUnlink(t *testing.T) {
+	base := tempRootDir(t)
+	tree := filepath.Join(base, "entry")
+	for _, f := range []string{"a.txt", filepath.Join("src", "b.txt"), filepath.Join("src", "deep", "c.txt")} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(tree, f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tree, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sibling := filepath.Join(base, "sibling")
+	keep := filepath.Join(sibling, "keep.txt")
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keep, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	makeAbsDirLink(t, filepath.Join(tree, "src", "linked"), sibling)
+
+	paced := 0
+	stats, err := linkSafeRemoveAllPaced(tree, func() { paced++ })
+	if err != nil {
+		t.Fatalf("paced delete failed: %v", err)
+	}
+	if stats.Files != 3 || stats.Dirs != 3 || stats.Links != 1 {
+		t.Fatalf("stats = %+v, want 3 files, 3 directories and 1 link", stats)
+	}
+	if paced != stats.Files+stats.Dirs+stats.Links {
+		t.Fatalf("pace ran %d time(s), want once per unlink (%d)", paced, stats.Files+stats.Dirs+stats.Links)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("the link's target was deleted: %v", err)
+	}
+	// A nil pace is no pace: a real tree, a file and a directory, is deleted
+	// with nothing called after its unlinks.
+	plain := filepath.Join(base, "plain")
+	if err := os.MkdirAll(filepath.Join(plain, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plain, "dir", "f.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = linkSafeRemoveAllPaced(plain, nil)
+	if err != nil {
+		t.Fatalf("nil pace: %v", err)
+	}
+	if stats.Files != 1 || stats.Dirs != 2 {
+		t.Fatalf("nil pace stats = %+v, want 1 file and 2 directories", stats)
+	}
+	if _, err := os.Lstat(plain); !os.IsNotExist(err) {
+		t.Fatalf("nil pace left the tree: %v", err)
+	}
+}
+
 func TestLinkSafeRemoveAllOnAnAbsentPathIsSuccess(t *testing.T) {
 	stats, err := linkSafeRemoveAll(filepath.Join(tempRootDir(t), "never-existed"))
 	if err != nil {

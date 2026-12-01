@@ -435,6 +435,11 @@ type worktreeEnsureResult struct {
 	Notes       []string                  `json:"notes,omitempty"`
 }
 
+// worktreeEnsureBeforeCreationHold runs when an ensure that found its path
+// absent is about to take the creation hold (holdWorktreeCreation). A test
+// seam: a test lets a removal of the same path move the folder back there.
+var worktreeEnsureBeforeCreationHold = func() {}
+
 // ensureWorktree is §4.4 steps 1–5.
 func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEnsureResult, error) {
 	var res worktreeEnsureResult
@@ -515,10 +520,62 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if gitNote != "" {
 			res.Notes = append(res.Notes, gitNote)
 		}
+		// Not while a removal holds this feature folder (worktree_trash.go),
+		// also BEFORE the stale admin record is cleared: a removal that has
+		// moved this very path into the trash still reads that record, and
+		// may put the folder back. Held until the creation returns, so no
+		// removal takes the folder while the record is cleared and the
+		// worktree added.
+		worktreeEnsureBeforeCreationHold()
+		releaseCreation, ferr := holdWorktreeCreation(wt)
+		if ferr != nil {
+			return res, ferr
+		}
+		defer releaseCreation()
+		// What was read before the hold may be stale by now: a removal of this
+		// path that had it in the trash (so it read as absent, and git still
+		// listed it) may have found a write there and moved it back, then let
+		// go of the folder, just before the hold. With the hold taken no
+		// removal can move it again, so the path is read once more here, and
+		// a folder standing there now refuses the creation with nothing
+		// changed: clearing the "stale" record would take the record of a
+		// worktree that is back on disk, with a write in it, and
+		// `git worktree add` would then fail on the path that exists.
+		if _, lerr := os.Lstat(wt.Abs); !errors.Is(lerr, fs.ErrNotExist) {
+			releaseCreation()
+			if lerr != nil {
+				return res, fmt.Errorf("not creating the worktree %s: whether something stands at its path cannot be read (%v); nothing was changed", wt.Abs, lerr)
+			}
+			return res, fmt.Errorf("not creating the worktree %s: it is on disk again (a removal of it moved it back while this ensure started); nothing was changed, so ensure it again", wt.Abs)
+		}
+		// Pointers left in the trash (worktree_trash.go), over every root the
+		// reaper knows and this one, also BEFORE the stale admin record is
+		// cleared and before createWorktree's `git worktree add`: git gives a
+		// freed admin name to the next worktree of the same repository folder
+		// name, so while one cannot be unlinked nothing is created, and nothing
+		// of git's bookkeeping is removed either.
+		if perr := trashPointersPendingError(ctx, wt.Root); perr != nil {
+			return res, perr
+		}
 		if registered {
 			res.Notes = append(res.Notes,
 				"git had a registered worktree at this path with no directory on disk; recreating")
+			// The record cleared below is the last that says where a write an
+			// earlier removal kept for its owner is (worktree_trash.go).
+			if held := heldTrashEntriesOf(wt); len(held) > 0 {
+				res.Notes = append(res.Notes, fmt.Sprintf(
+					"an earlier removal of this path kept a folder in this root's worktree trash for its owner, because a write landed in it while it was being removed (%s); it is never deleted automatically",
+					strings.Join(held, ", ")))
+				logLocalOnly("[worktree-trash] recreating %s; its earlier removal kept %s in %s for its owner",
+					wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
+			}
 			if adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs); aerr == nil && adminDir != "" {
+				// Read again at the moment of its removal: still the record
+				// of this path, with no folder standing there
+				// (adminRecordNotOursError).
+				if why := adminRecordNotOursError(adminDir, wt.Abs); why != nil {
+					return res, fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, wt.Abs, why)
+				}
 				if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
 					return res, fmt.Errorf("clearing the stale admin record %s: %w", adminDir, derr)
 				}
@@ -527,6 +584,7 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if cerr := createWorktree(ctx, mainRepo, wt, req, remote, entries, &res); cerr != nil {
 			return res, cerr
 		}
+		releaseCreation()
 		res.Created = true
 		res.Registered = true
 	}
@@ -583,6 +641,13 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 // state. So the three cases are: attach an existing local branch unchanged,
 // track a remote-only one into a new local branch, or branch from the default.
 // The ahead/behind report then tells the run what to reconcile.
+//
+// Its one caller, ensureWorktree, has already refused the creation while a
+// removal holds the feature folder (holdWorktreeCreation, which it holds until
+// this returns, so no removal takes the folder meanwhile) or a `.git` pointer
+// in the trash could not be unlinked (trashPointersPendingError,
+// worktree_trash.go): the `git worktree add` below would take the admin name
+// such a removal, or such a pointer, may still name.
 func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
 	req worktreeEnsureRequest, remote string, entries []gitWorktreeEntry, res *worktreeEnsureResult) error {
 	defaultBranch := strings.TrimSpace(req.DefaultBranch)
@@ -740,6 +805,19 @@ func ensureCompanion(
 		if gerr != nil {
 			out.Error = gerr.Error()
 			out.Reason = worktreePolicyRuleOf(gerr)
+			return out
+		}
+		// No new companion while a removal holds its feature folder, or while
+		// a pointer in the trash cannot be unlinked (worktree_trash.go), as for
+		// the worktree itself; and no removal of the folder while it is added.
+		releaseCreation, ferr := holdWorktreeCreation(wt)
+		if ferr != nil {
+			out.Error = ferr.Error()
+			return out
+		}
+		defer releaseCreation()
+		if perr := trashPointersPendingError(ctx, wt.Root); perr != nil {
+			out.Error = perr.Error()
 			return out
 		}
 		if err := os.MkdirAll(filepath.Dir(wt.Abs), 0o755); err != nil {

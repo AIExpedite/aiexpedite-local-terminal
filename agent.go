@@ -150,6 +150,11 @@ func StartAgent(cfg *Config) {
 	// Keep the open sessions' OS boot stamps current, so that after a reboot
 	// the next boot can prove them gone (os_boot.go).
 	startOSBootStampRefresher(globalSpawnLedger, osBootStampRefreshInterval, shutdownChan)
+	// The worktree trash's boot reap (worktree_trash.go): 60 s after start, or
+	// never if the agent stops first, the reaper returns to every root it has
+	// used, unlinks any `.git` pointer a removal stopped before, and frees what
+	// removals left there.
+	startTrashBootReap(shutdownChan)
 
 	// Restore persisted offline state so the cloud connection respects the
 	// user's last "Disconnect from cloud" toggle across restarts.
