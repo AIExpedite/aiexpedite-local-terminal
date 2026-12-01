@@ -111,11 +111,46 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// in the person's own Chrome (browser_*.go); `relayOriginApprovals`
 			// with shared voice/chat sessions (claude_native_approval.go: the
 			// app answers a chat turn's Claude prompts itself, a voice turn's
-			// wait for a person).
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+`,"browserControl":`+string(bcRaw)+`}` {
+			// wait for a person); the `worktree` block, with its first flag
+			// `submoduleProof`, with the removal's submodule and operation
+			// proofs (worktree_remove_proofs.go).
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+`,"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})
+	}
+}
+
+// Contract pin: `worktree` is shared-constants DEVICE_WORKTREE_CAPABILITY_BLOCK
+// and `submoduleProof` its DEVICE_WORKTREE_FEATURES.SUBMODULE_PROOF.
+// terminal-service reads the flag only through deviceWorktreeFeature, which
+// wants a literal true at exactly that place, so renaming either key makes
+// every computer read as one without the proofs. The literal IS the assertion
+// here, as for worktreeBuiltIns (worktree_hardening_test.go).
+func TestCapabilities_ReportSubmoduleProofInTheWorktreeBlock(t *testing.T) {
+	raw, err := json.Marshal(newMachineCapabilities())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	block, ok := got["worktree"].(map[string]any)
+	if !ok {
+		t.Fatalf("capabilities JSON = %s, want a worktree block", raw)
+	}
+	if block["submoduleProof"] != true {
+		t.Fatalf("capabilities JSON = %s, want worktree.submoduleProof true", raw)
+	}
+	// A flag inside the block is never omitempty: a build that reports false
+	// must say so rather than read as an older desktop app.
+	off, err := json.Marshal(&worktreeCapabilities{})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(off) != `{"submoduleProof":false}` {
+		t.Fatalf("worktreeCapabilities{} = %s, want the false flag sent", off)
 	}
 }
 
@@ -156,5 +191,11 @@ func TestCapabilities_RegistrationCarriesRelayFlags(t *testing.T) {
 	// only on a device that writes the sanitized record there.
 	if caps["openCodeAuthRefusalFrame"] != true {
 		t.Fatalf("registration capabilities = %v, want openCodeAuthRefusalFrame true", caps)
+	}
+	// The worktree block reaches the agent doc the same way, as a nested
+	// object: `capabilities.worktree.submoduleProof` there is how a computer
+	// shows it runs the removal's submodule proofs.
+	if block, ok := caps["worktree"].(map[string]any); !ok || block["submoduleProof"] != true {
+		t.Fatalf("registration capabilities = %v, want worktree.submoduleProof true", caps)
 	}
 }
