@@ -61,6 +61,32 @@ func TestSuiteWatchdog_FormatAndRedaction(t *testing.T) {
 	}
 }
 
+// Paths outside the sandbox and captured home are not removed by the root
+// replacements, so the generic path patterns must catch them: single
+// backslash Windows separators, and Unix paths containing the letter "s".
+func TestSuiteWatchdog_RedactsPathsOutsideKnownRoots(t *testing.T) {
+	cases := []struct {
+		in, leak string
+	}{
+		{`copy failed: open C:\work\agent.test.exe: denied`, `C:\work\agent.test.exe`},
+		{`copy failed: open D:\scratch\sessions\mock.exe`, `scratch`},
+		{`copy failed: open /srv/sessions/users/agent.test: denied`, `/srv/sessions/users/agent.test`},
+		{`copy failed: open /tmp/ssss/mock`, `ssss`},
+	}
+	for _, tc := range cases {
+		got := redactWatchdogField(tc.in, false)
+		if strings.Contains(got, tc.leak) {
+			t.Errorf("redactWatchdogField(%q) = %q; leaked %q", tc.in, got, tc.leak)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("redactWatchdogField(%q) = %q; want [REDACTED] marker", tc.in, got)
+		}
+		if !strings.HasPrefix(got, "copy failed: open ") {
+			t.Errorf("redactWatchdogField(%q) = %q; non-path text was altered", tc.in, got)
+		}
+	}
+}
+
 func TestSuiteWatchdog_ZeroAndShortTimeoutsAndStop(t *testing.T) {
 	var buf bytes.Buffer
 	stopZero := armSuiteWatchdogWithTimeout(0, &buf)
