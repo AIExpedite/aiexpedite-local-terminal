@@ -734,7 +734,7 @@ func refreshACPDriversCapability() bool {
 	effortCaps := newSessionEffortChangeCapability()
 	machineInfoMu.Lock()
 	// The chat path's built-in level follows the drivers (permission_modes.go).
-	permCaps := newPermissionModesCapability(shutdownConfig, caps, mspCaps)
+	permCaps := newPermissionModesCapability(shutdownConfig)
 	if machineInfoCache == nil || machineInfoCache.Capabilities == nil ||
 		(sameACPDrivers(machineInfoCache.Capabilities.ACPDrivers, caps) &&
 			sameACPDrivers(machineInfoCache.Capabilities.MSPDrivers, mspCaps) &&
