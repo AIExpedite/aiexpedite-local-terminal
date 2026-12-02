@@ -23,14 +23,17 @@
 //                                `clientInfo` and `capabilities.userInputDialogs`
 //                                false: no requested capability grants
 //       session/start            `workspaceRoot` inside the session's own start
-//                                folder; `approvalMode` exactly promptUnmatched;
+//                                folder; `approvalMode` promptUnmatched, or the
+//                                one mode the START's signed level allows
+//                                (allowAll at full auto, permission_modes.go);
 //                                never a `sessionId` (only the host mints one),
 //                                `permissionProfile`, `workspaceRoots` or `config`
 //       session/resume           a UUID `sessionId`; never `permissionProfile` or
 //                                `config`. The answer's `session.workspaceRoot`
 //                                must be inside the start folder, else the host
 //                                is ended (msp inbound) and the answer never sent
-//       session/setApprovalMode  only to promptUnmatched (never allowAll)
+//       session/setApprovalMode  only to promptUnmatched, or allowAll when the
+//                                START's signed level is full auto
 //       turn/start               `ifBusy` absent or "queue"; never `userShell`
 //                                or `workspaceRoots`
 //       approval/decide          an approval the host asked for and has not
@@ -223,8 +226,8 @@ func (f *acpClientFence) checkMSP(frame, root string) (acpFenceCheck, error) {
 				return acpFenceCheck{}, f.refuse("%v", err)
 			}
 		}
-		if mode, _ := str("approvalMode"); mode != museMSPChatApprovalMode {
-			return acpFenceCheck{}, f.refuse("session/start must select approval mode %s", museMSPChatApprovalMode)
+		if mode, _ := str("approvalMode"); !f.mspApprovalModeAllowed(mode) {
+			return acpFenceCheck{}, f.refuse("session/start must select approval mode %s", f.mspApprovalModesText())
 		}
 		return f.checkMSPSetupLocked(rpc, canon)
 	case mspMethodSessionResume:
@@ -234,8 +237,8 @@ func (f *acpClientFence) checkMSP(frame, root string) (acpFenceCheck, error) {
 		}
 		return f.checkMSPSetupLocked(rpc, canon)
 	case mspMethodSessionSetApprovalMode:
-		if mode, _ := str("mode"); mode != museMSPChatApprovalMode {
-			return acpFenceCheck{}, f.refuse("session/setApprovalMode may only select %s", museMSPChatApprovalMode)
+		if mode, _ := str("mode"); !f.mspApprovalModeAllowed(mode) {
+			return acpFenceCheck{}, f.refuse("session/setApprovalMode may only select %s", f.mspApprovalModesText())
 		}
 	case mspMethodTurnStart:
 		if _, present := params["ifBusy"]; present {
@@ -574,4 +577,18 @@ func (f *acpClientFence) mspHostSession() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.msp.sessionID
+}
+
+// mspApprovalModeAllowed reports whether a frame may select approval mode
+// mode: promptUnmatched always (the floor), and the one mode this host's
+// signed level allows (permissionSessionMode, permission_modes.go).
+func (f *acpClientFence) mspApprovalModeAllowed(mode string) bool {
+	return mode == museMSPChatApprovalMode || (f.permissionSessionMode != "" && mode == f.permissionSessionMode)
+}
+
+func (f *acpClientFence) mspApprovalModesText() string {
+	if f.permissionSessionMode == "" {
+		return museMSPChatApprovalMode
+	}
+	return museMSPChatApprovalMode + " or " + f.permissionSessionMode
 }

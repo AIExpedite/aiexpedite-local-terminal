@@ -317,6 +317,12 @@ func onTrayReady(cfg *Config) func() {
 		mAllowAll := systray.AddMenuItemCheckbox("Allow All Commands",
 			"Bypass the allow list and never prompt for command approval",
 			cfg.IsAllowAllCommands())
+		// The local OK for coding agent permission modes (permission_modes.go):
+		// until it is on, the level chosen on the web can only LOWER what a
+		// coding agent here may do without asking.
+		mPermissionModes := systray.AddMenuItemCheckbox(remotePermissionModesTrayLabel,
+			"Let AI Expedite's web Settings choose how much coding agents on this computer may do without asking",
+			cfg.IsRemotePermissionModesAllowed())
 		systray.AddSeparator()
 
 		// "Automatically update" sits directly above "Check for Updates" and is
@@ -489,6 +495,11 @@ func onTrayReady(cfg *Config) func() {
 						LogSecurityEvent(SecEvtAllowAllEnabled,
 							"Allow All Commands enabled by user — allow list bypassed")
 					}
+
+				case <-mPermissionModes.ClickedCh:
+					toggleRemotePermissionModes(cfg, ConfigPath(), mPermissionModes.Checked(), trayCheckbox{
+						check: mPermissionModes.Check, uncheck: mPermissionModes.Uncheck,
+					})
 
 				case <-mAutoUpdate.ClickedCh:
 					// Toggle the "Automatically update" preference. Save-then-

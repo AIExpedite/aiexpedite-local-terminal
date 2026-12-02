@@ -118,11 +118,16 @@ type claudeApprovalState struct {
 	mu sync.Mutex
 	// promptTool: the child was launched with `--permission-prompt-tool stdio`
 	// and without the auto-approve flag. Never true → nothing is ever answered.
-	promptTool  bool
-	defaultDisp string
-	turnOpen    bool
-	disposition string
-	instruction string
+	promptTool bool
+	// permissionLevel is the START's signed coding-agent level as a cap
+	// (claudeDeviceAutoAllowCap; "" = none carried). At ask or autoEdits nothing
+	// is ever answered by this device, whatever a turn's disposition says:
+	// the level is the ceiling every turn of the session runs under.
+	permissionLevel string
+	defaultDisp     string
+	turnOpen        bool
+	disposition     string
+	instruction     string
 	// lastAttributed is the most recent turn whose command named a
 	// disposition; a SEND naming none inherits it.
 	lastAttributed *claudeTurnApproval
@@ -138,6 +143,15 @@ type claudeApprovalState struct {
 func newClaudeApprovalState(promptTool bool, approvalDefault string) *claudeApprovalState {
 	def := normalizeClaudeApprovalDisposition(approvalDefault)
 	return &claudeApprovalState{promptTool: promptTool, defaultDisp: def, disposition: def}
+}
+
+// withPermissionLevel caps the session's local auto-approval at the START's
+// effective coding-agent level for its whole life (every later turn too).
+func (a *claudeApprovalState) withPermissionLevel(level string) *claudeApprovalState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.permissionLevel = level
+	return a
 }
 
 // claudeApprovalSnapshot restores a state whose turn write failed.
@@ -268,6 +282,11 @@ func (a *claudeApprovalState) decide() *claudeAutoApprovalMark {
 	// prompt before the session's first SEND, or one after a turn whose
 	// instruction asked. Both must reach a person.
 	if !a.promptTool || a.disposition != claudeApprovalAutoAllow || a.instruction == "" {
+		return nil
+	}
+	// The signed level is a ceiling no turn raises: below full auto every
+	// prompt goes to a person.
+	if !permissionModeAllowsDeviceAutoAllow(a.permissionLevel) {
 		return nil
 	}
 	return &claudeAutoApprovalMark{InstructionID: a.instruction, Disposition: claudeApprovalAutoAllow}

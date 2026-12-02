@@ -150,6 +150,20 @@ type Config struct {
 	// chosen to skip per-tool permission prompts.
 	EnableGrokAlwaysApprove bool `json:"enable_grok_always_approve,omitempty"`
 
+	/* ─── Coding agent permission modes — the local OK ─ */
+	// AllowRemotePermissionModes is the person's "Allow AI Expedite to set
+	// permission modes" tray setting (permission_modes.go). When false (the
+	// default), a signed `permissionMode` on a start may only LOWER a coding
+	// agent below this app's own behaviour (min(signed, built-in)); when true,
+	// the web Settings' level applies as signed, so agents may run without
+	// asking. A compromised server alone therefore cannot raise a computer to
+	// full auto.
+	//
+	// Runtime reads on the Pub/Sub goroutines MUST go through
+	// IsRemotePermissionModesAllowed(): the tray goroutine writes it.
+	AllowRemotePermissionModes bool        `json:"allow_remote_permission_modes,omitempty"`
+	remotePermissionModes      atomic.Bool // synchronised mirror of AllowRemotePermissionModes
+
 	/* ─── Claude Code status-line hook ───────────────── */
 	// DisableClaudeStatusLineHook opts out of wiring Claude Code's `statusLine`
 	// setting to our hook (the side channel that keeps the CLI Agents tab's
@@ -246,6 +260,7 @@ func LoadConfig(path string) (*Config, error) {
 	// first Pub/Sub Receive callback (which reads via IsAllowAllCommands)
 	// sees the same value the user toggled in a previous session.
 	cfg.allowAllRuntime.Store(cfg.AllowAllCommands)
+	cfg.remotePermissionModes.Store(cfg.AllowRemotePermissionModes)
 
 	// Auto-update preference: a nil pointer means the field was absent — a
 	// config written by a version that predates this feature. We cannot tell
@@ -319,6 +334,25 @@ func (cfg *Config) IsAllowAllCommands() bool {
 func (cfg *Config) SetAllowAllCommands(v bool) {
 	cfg.AllowAllCommands = v
 	cfg.allowAllRuntime.Store(v)
+}
+
+// IsRemotePermissionModesAllowed returns the live "Allow AI Expedite to set
+// permission modes" setting (an atomic load: the tray goroutine writes it).
+// LoadConfig and SetRemotePermissionModesAllowed keep it in step with the
+// persisted field, mirroring IsAllowAllCommands.
+func (cfg *Config) IsRemotePermissionModesAllowed() bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.remotePermissionModes.Load()
+}
+
+// SetRemotePermissionModesAllowed publishes a new value to concurrent readers
+// and keeps the persisted field in sync for the next Save(). Call inside the
+// MutateAndSave that persists it.
+func (cfg *Config) SetRemotePermissionModesAllowed(v bool) {
+	cfg.AllowRemotePermissionModes = v
+	cfg.remotePermissionModes.Store(v)
 }
 
 // IsAutoUpdate returns the live "Automatically update" preference using an

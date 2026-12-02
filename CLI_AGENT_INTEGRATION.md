@@ -932,6 +932,11 @@ the orchestrator should route a JSON-RPC `permission/request` back through
 the existing per-workspace approval gate and answer with
 `permission/response`; the desktop never auto-allows.
 
+A signed `permissionMode` on the START now decides it too (see "Coding agent
+permission modes" at the end of this file): `fullAuto` adds `--always-approve`,
+`ask` strips every spelling of it. `enable_grok_always_approve` stays as a
+local way to make Grok's built-in level full auto.
+
 ## Workspace containment
 
 Containment is **session-rooted**: [`GrokACPManager.Start`](grok_acp.go)
@@ -2706,3 +2711,53 @@ the parser publishes and reserves, the rotation gate, the receipt
 confirmation, startup recovery) and
 [cliagent_usage_musecode_run_test.go](cliagent_usage_musecode_run_test.go)
 (the run record, account pinning, newer-wins).
+
+## Coding agent permission modes
+
+Plan: `local/documents/features/terminal/CODING_AGENT_PERMISSION_MODES.md`.
+Code: [permission_modes.go](permission_modes.go).
+
+Every coding agent START may carry a SIGNED `permissionMode` (`ask` |
+`autoEdits` | `fullAuto`, already resolved per agent by terminal-service). It
+sits in the HMAC canonical after `instructionId` and before `readOnly`, and
+terminal-service sends it only to a computer reporting
+`capabilities.permissionModes`. Absent, every launch is exactly what it was.
+
+**Trust.** The level applies as signed only when the person turned on the tray
+item "Allow AI Expedite to set permission modes" (`allow_remote_permission_modes`
+in `config.json`, default off) on a computer that verifies signatures.
+Otherwise the level is `min(signed, built-in)`, where built-in is what this app
+did before: Claude full auto (ask on a launch naming the stdio prompt tool),
+Grok ask unless `enable_grok_always_approve`, Codex legacy exec full auto,
+the one-shot Antigravity / OpenCode / Muse Code drivers full auto, their ACP /
+MSP drivers ask. Codex's app-server has no built-in level of ours, so without
+the local OK only `ask` applies there. A lowering always applies.
+
+`capabilities.permissionModes = { version: 1, remoteAllowed, builtIn }` reports
+the setting and the built-in level per agent on its CHAT path (the ACP / MSP
+driver when this computer can run it). Codex is omitted. The tray toggle
+re-sends it at once.
+
+| Agent | `ask` | `autoEdits` | `fullAuto` |
+|---|---|---|---|
+| Claude Code | no skip flag, `--permission-mode default` (overrides a settings-file `defaultMode`); needs `--permission-prompt-tool stdio` | `--permission-mode acceptEdits` + the prompt tool | `--dangerously-skip-permissions`, except a start naming the prompt tool, which keeps asking |
+| Codex (app-server and exec) | `-c approval_policy="on-request" -c sandbox_mode="workspace-write"` | `-c approval_policy="never" -c sandbox_mode="workspace-write"` | app-server: `never` + `danger-full-access`; exec: `--dangerously-bypass-approvals-and-sandbox` |
+| Grok Build | no `--always-approve` | (steps down to ask) | `--always-approve` |
+| Antigravity | ACP default mode; one-shot refused | fence admits only `session/set_mode` / `mode` = `accept-edits`; one-shot refused | ACP: `agy acp --dangerously-skip-permissions` (added by the device only, no mode switch admitted; agy's `auto` mode still asks before irreversible actions); one-shot `--dangerously-skip-permissions` |
+| OpenCode | ACP ask rules; one-shot refused | `edit: allow` before the person's rules, every other ask rule after; one-shot refused | an `allow` per action before the person's rules, no ask rule; one-shot as today |
+| Muse Code | MSP `promptUnmatched`; one-shot refused | (steps down to ask) | fence admits `allowAll`; one-shot `--disable-approval` (sandbox on, never `--yolo`) |
+
+A level that asks on a launch with no approval channel (Claude without the
+stdio prompt tool, every one-shot driver) is refused with
+`CODING_AGENT_PERMISSION_NO_APPROVAL_CHANNEL`, never run unasked. Caller
+flags that set the posture (`--dangerously-skip-permissions`,
+`--permission-mode`, Codex's `-c approval_policy|sandbox_mode`, the bypass and
+sandbox flags) are dropped whenever a level is present: only the signed level
+raises. A read-only start ignores the level (its fixed shape is stricter).
+
+Claude's chat auto-allow (this device answering a chat turn's tool prompts
+itself, `claude_native_approval.go`) is capped by the signed level for the
+whole session: at `ask` or `autoEdits` no turn's `autoAllow` makes the device
+answer a prompt, so every prompt that reaches it goes to a person. A signed
+`fullAuto`, or no level, keeps today's chat auto-allow (it is what the app
+already does with no level, so it needs no local OK).

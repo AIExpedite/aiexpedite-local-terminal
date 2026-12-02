@@ -252,6 +252,9 @@ func (m *ClaudeNativeManager) StartForAgent(commandAgentID, id, cwd string, extr
 type claudeStartApproval struct {
 	Default       string
 	InstructionID string
+	// PermissionMode is the START's SIGNED coding-agent level
+	// (permission_modes.go); "" keeps today's argv exactly.
+	PermissionMode string
 }
 
 // StartForAgentWithApproval is StartForAgent with the START's signed approval
@@ -302,9 +305,14 @@ func (m *ClaudeNativeManager) StartForAgentWithApproval(commandAgentID, id, cwd 
 		return fmt.Errorf("claude native session %s already exists", id)
 	}
 
+	// The signed level decides the permission flags (permission_modes.go); a
+	// level that asks with no stdio prompt tool is refused before any spawn.
+	args, extractedPrompt, permErr := claudePermissionArgsFor(m.Config, extraArgs, approval.PermissionMode)
+	if permErr != nil {
+		return permErr
+	}
 	executable := resolveExecutable("claude")
 	launchedVersion, launchedKey := cliLaunchVersion(claudeCodeCliAgentID, executable)
-	args, extractedPrompt := buildClaudeInteractiveArgs(extraArgs)
 	prompt := initialPrompt
 	if prompt == "" {
 		prompt = extractedPrompt
@@ -366,11 +374,12 @@ func (m *ClaudeNativeManager) StartForAgentWithApproval(commandAgentID, id, cwd 
 		WorkspaceID:     workspaceID,
 		UID:             uid,
 		launchedVersion: launchedVersion,
-		approvals:       newClaudeApprovalState(claudeLaunchAsksEachAction(args), approval.Default),
-		status:          "running",
-		done:            make(chan struct{}),
-		processExited:   make(chan struct{}),
-		streamDone:      make(chan struct{}),
+		approvals: newClaudeApprovalState(claudeLaunchAsksEachAction(args), approval.Default).
+			withPermissionLevel(claudeDeviceAutoAllowCap(approval.PermissionMode)),
+		status:        "running",
+		done:          make(chan struct{}),
+		processExited: make(chan struct{}),
+		streamDone:    make(chan struct{}),
 	}
 
 	m.sessions[id] = session

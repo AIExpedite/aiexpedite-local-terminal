@@ -18,7 +18,13 @@
 //   - argv: exactly `acp`. A START's args are refused, never forwarded: the
 //     model and effort travel in the protocol (`session/set_config_option`),
 //     and nothing a caller sends may add a flag. agy's
-//     `--dangerously-skip-permissions` is refused by name.
+//     `--dangerously-skip-permissions` is refused by name when a caller sends
+//     it. The DEVICE adds it itself (`agy acp --dangerously-skip-permissions`)
+//     only for a START whose signed level is full auto AFTER the local-OK
+//     check (permission_modes.go): agy's `auto` session mode still asks
+//     before irreversible actions, so it is not full auto (verified on agy
+//     1.5.21, which lists the flag under `agy acp --help` and initializes
+//     with it).
 //   - the binary: the installed version is re-read at every START; below the
 //     minimum the START is refused ACP_CLI_TOO_OLD and the capability is
 //     republished. OpenCode's Windows npm launcher (`opencode.cmd`) is the 1.x
@@ -213,8 +219,8 @@ var antigravityACPProfile = &acpAgentProfile{
 		Error:   "antigravity_acp_error",
 		Ended:   "antigravity_acp_ended",
 	},
-	buildArgs: func(extraArgs []string, _ ACPStartOptions) ([]string, error) {
-		return acpDriverArgs("agy acp", extraArgs)
+	buildArgs: func(extraArgs []string, opts ACPStartOptions) ([]string, error) {
+		return antigravityACPArgs(extraArgs, opts.PermissionMode)
 	},
 	redactArgs:  redactArgs,
 	spawnFailed: acpDriverSpawnFailed("agy acp", "agy"),
@@ -339,6 +345,25 @@ func acpDriverArgs(startNoun string, extraArgs []string) ([]string, error) {
 	return []string{"acp"}, nil
 }
 
+// antigravityACPSkipPermissionsFlag is agy's own "auto-approve all tool
+// permission requests" flag, which `agy acp` accepts (agy 1.5.21).
+const antigravityACPSkipPermissionsFlag = "--dangerously-skip-permissions"
+
+// antigravityACPArgs is `agy acp`'s argv for a launch's decided level (the
+// dispatcher's acpStartPermissionMode, already past the local-OK check): the
+// caller's args are refused exactly as for every selected driver, and only a
+// full-auto level adds the skip flag. Every other level is today's `acp`.
+func antigravityACPArgs(extraArgs []string, level string) ([]string, error) {
+	args, err := acpDriverArgs("agy acp", extraArgs)
+	if err != nil {
+		return nil, err
+	}
+	if level == permissionModeFullAuto {
+		args = append(args, antigravityACPSkipPermissionsFlag)
+	}
+	return args, nil
+}
+
 func acpDriverSpawnFailed(startNoun, command string) func(error) error {
 	return func(err error) error {
 		return fmt.Errorf("failed to start %s (is `%s` on PATH?): %w", startNoun, command, err)
@@ -451,7 +476,7 @@ func prepareOpenCodeACPLaunch(req acpLaunchRequest) (acpLaunch, error) {
 	if err != nil {
 		return acpLaunch{}, err
 	}
-	env, err := openCodeACPEnv(os.Environ())
+	env, err := openCodeACPEnvFor(os.Environ(), req.Opts.PermissionMode)
 	if err != nil {
 		return acpLaunch{}, err
 	}
@@ -516,8 +541,14 @@ func stripEnvNames(env []string, names ...string) []string {
 // driver's sanitiser, self-update off for this child, and
 // OPENCODE_CONFIG_CONTENT carrying the ask rules.
 func openCodeACPEnv(env []string) ([]string, error) {
+	return openCodeACPEnvFor(env, "")
+}
+
+// openCodeACPEnvFor is openCodeACPEnv for a launch's signed coding-agent
+// level (openCodeACPConfigOverlayFor); "" is today's ask rules.
+func openCodeACPEnvFor(env []string, level string) ([]string, error) {
 	env = sanitizeOpenCodeEnv(env)
-	overlay, err := openCodeACPConfigOverlay(lookupEnv(env, openCodeConfigContentEnv))
+	overlay, err := openCodeACPConfigOverlayFor(lookupEnv(env, openCodeConfigContentEnv), level)
 	if err != nil {
 		return nil, err
 	}
@@ -533,6 +564,40 @@ func openCodeACPEnv(env []string) ([]string, error) {
 // A value that cannot take them — not JSONC, not an object, `permissions` not
 // a list — is refused ACP_CONFIG_OVERLAY_INVALID; it is never replaced.
 func openCodeACPConfigOverlay(existing string) (string, error) {
+	return openCodeACPConfigOverlayFor(existing, "")
+}
+
+// openCodeACPPermissionRules are the rules a level puts around the person's
+// own (permission_modes.go). OpenCode applies the LAST matching rule, so:
+//
+//	ask ("" too)  the ask rules after the person's: today's overlay
+//	autoEdits     `edit: allow` BEFORE the person's rules (a rule of theirs
+//	              still wins), and every other ask rule after them
+//	fullAuto      an `allow` for each action BEFORE the person's rules, and no
+//	              ask rule: what the person configured themselves still applies
+func openCodeACPPermissionRules(level string) (before, after []openCodePermissionRule) {
+	switch level {
+	case permissionModeFullAuto:
+		for _, r := range openCodeACPAskRules {
+			before = append(before, openCodePermissionRule{Action: r.Action, Resource: r.Resource, Effect: "allow"})
+		}
+		return before, nil
+	case permissionModeAutoEdits:
+		for _, r := range openCodeACPAskRules {
+			if r.Action == "edit" {
+				before = append(before, openCodePermissionRule{Action: r.Action, Resource: r.Resource, Effect: "allow"})
+				continue
+			}
+			after = append(after, r)
+		}
+		return before, after
+	}
+	return nil, openCodeACPAskRules
+}
+
+// openCodeACPConfigOverlayFor is openCodeACPConfigOverlay for a launch's
+// signed level (openCodeACPPermissionRules).
+func openCodeACPConfigOverlayFor(existing, level string) (string, error) {
 	config := map[string]json.RawMessage{}
 	if strings.TrimSpace(existing) != "" {
 		// OpenCode reads its config as JSONC, so the person's value may carry
@@ -553,7 +618,17 @@ func openCodeACPConfigOverlay(existing string) (string, error) {
 			}
 		}
 	}
-	for _, rule := range openCodeACPAskRules {
+	before, after := openCodeACPPermissionRules(level)
+	var leading []json.RawMessage
+	for _, rule := range before {
+		b, err := json.Marshal(rule)
+		if err != nil {
+			return "", err
+		}
+		leading = append(leading, b)
+	}
+	rules = append(leading, rules...)
+	for _, rule := range after {
 		b, err := json.Marshal(rule)
 		if err != nil {
 			return "", err
@@ -658,10 +733,13 @@ func refreshACPDriversCapability() bool {
 	// re-read here with the drivers' CLIs.
 	effortCaps := newSessionEffortChangeCapability()
 	machineInfoMu.Lock()
+	// The chat path's built-in level follows the drivers (permission_modes.go).
+	permCaps := newPermissionModesCapability(shutdownConfig, caps, mspCaps)
 	if machineInfoCache == nil || machineInfoCache.Capabilities == nil ||
 		(sameACPDrivers(machineInfoCache.Capabilities.ACPDrivers, caps) &&
 			sameACPDrivers(machineInfoCache.Capabilities.MSPDrivers, mspCaps) &&
-			sameACPDrivers(machineInfoCache.Capabilities.SessionEffortChange, effortCaps)) {
+			sameACPDrivers(machineInfoCache.Capabilities.SessionEffortChange, effortCaps) &&
+			samePermissionModesCapability(machineInfoCache.Capabilities.PermissionModes, permCaps)) {
 		machineInfoMu.Unlock()
 		return false
 	}
@@ -670,6 +748,7 @@ func refreshACPDriversCapability() bool {
 	updatedCaps.ACPDrivers = caps
 	updatedCaps.MSPDrivers = mspCaps
 	updatedCaps.SessionEffortChange = effortCaps
+	updatedCaps.PermissionModes = permCaps
 	updated.Capabilities = &updatedCaps
 	machineInfoCache = &updated
 	machineInfoMu.Unlock()

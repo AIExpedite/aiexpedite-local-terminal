@@ -76,6 +76,9 @@ const (
 	// ACP methods the fence reads beyond the tracker's.
 	acpMethodSessionResume = "session/resume"
 	acpMethodSetConfig     = "session/set_config_option"
+	acpMethodSetMode       = "session/set_mode"
+	// acpConfigOptionMode is the config option that carries a session mode.
+	acpConfigOptionMode = "mode"
 
 	// ACP permission option kinds an answer may select.
 	acpPermissionKindAllowOnce  = "allow_once"
@@ -92,6 +95,11 @@ const (
 // fence.
 type acpClientFence struct {
 	noun string
+	// permissionSessionMode is the one session mode a frame may switch this
+	// child to: the mode its START's signed level maps to
+	// (acpPermissionSessionMode — Antigravity `accept-edits` at autoEdits,
+	// Muse Code `allowAll` at full auto), or "" for none. Set once at Start, never by a frame.
+	permissionSessionMode string
 	// msp is the MSP fence's own state (msp_fence.go); nil on an ACP child.
 	msp *mspFenceState
 
@@ -141,6 +149,9 @@ type acpFenceParams struct {
 	AdditionalDirectories json.RawMessage `json:"additionalDirectories"`
 	MCPServers            json.RawMessage `json:"mcpServers"`
 	ConfigID              *string         `json:"configId"`
+	// ModeID is `session/set_mode`'s mode; Value a set_config_option's value.
+	ModeID *string         `json:"modeId"`
+	Value  json.RawMessage `json:"value"`
 }
 
 // check decides whether frame may be written to the child. root is the
@@ -167,6 +178,12 @@ func (f *acpClientFence) check(frame, root string) (acpFenceCheck, error) {
 	if rpc.hasID() {
 		allowed, kind = acpFamilyClientRequests, "request"
 	}
+	// `session/set_mode` is admitted only as a request to the one mode this
+	// child's signed level allows (permission_modes.go); every other mode,
+	// and every mode on a child without one, stays refused.
+	if rpc.Method == acpMethodSetMode && rpc.hasID() && f.permissionSessionMode != "" {
+		return f.checkSetMode(rpc)
+	}
 	if !containsString(allowed, rpc.Method) {
 		return acpFenceCheck{}, f.refuse("%s %q is not one a client may send", kind, rpc.Method)
 	}
@@ -190,6 +207,13 @@ func (f *acpClientFence) check(frame, root string) (acpFenceCheck, error) {
 			}
 		}
 	case acpMethodSetConfig:
+		if params.ConfigID != nil && *params.ConfigID == acpConfigOptionMode && f.permissionSessionMode != "" {
+			var value string
+			if json.Unmarshal(params.Value, &value) != nil || value != f.permissionSessionMode {
+				return acpFenceCheck{}, f.refuse("%s may set %q only to %q", rpc.Method, acpConfigOptionMode, f.permissionSessionMode)
+			}
+			break
+		}
 		if params.ConfigID == nil || !containsString(acpFamilyClientConfigOptionIDs, *params.ConfigID) {
 			id := ""
 			if params.ConfigID != nil {
@@ -372,4 +396,25 @@ func jsonArrayNonEmpty(raw json.RawMessage) bool {
 		return len(arr) > 0
 	}
 	return true
+}
+
+// checkSetMode admits a `session/set_mode` request only to the one mode this
+// child's signed level allows (permissionSessionMode), with no other widening
+// param.
+func (f *acpClientFence) checkSetMode(rpc jsonRPCFrame) (acpFenceCheck, error) {
+	var params acpFenceParams
+	if len(rpc.Params) == 0 || string(rpc.Params) == "null" || json.Unmarshal(rpc.Params, &params) != nil {
+		return acpFenceCheck{}, f.refuse("%s params are not an object", rpc.Method)
+	}
+	if jsonArrayNonEmpty(params.AdditionalDirectories) || jsonArrayNonEmpty(params.MCPServers) {
+		return acpFenceCheck{}, f.refuse("%s may not widen the session", rpc.Method)
+	}
+	if params.ModeID == nil || *params.ModeID != f.permissionSessionMode {
+		id := ""
+		if params.ModeID != nil {
+			id = *params.ModeID
+		}
+		return acpFenceCheck{}, f.refuse("%s may select only %q, not %q", rpc.Method, f.permissionSessionMode, id)
+	}
+	return acpFenceCheck{}, nil
 }
