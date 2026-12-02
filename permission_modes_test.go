@@ -969,6 +969,11 @@ func TestRemotePermissionModes_DefaultOnAndExplicitOffKept(t *testing.T) {
 		}
 		return path
 	}
+	// A fresh install keeps DefaultConfig() without a LoadConfig.
+	fresh := DefaultConfig()
+	if !fresh.IsRemotePermissionModesAllowed() || fresh.AllowRemotePermissionModes == nil || !*fresh.AllowRemotePermissionModes {
+		t.Fatal("a fresh install must start with the setting ON")
+	}
 	cfg, err := LoadConfig(write(`{"command_secret":"s"}`))
 	if err != nil {
 		t.Fatal(err)

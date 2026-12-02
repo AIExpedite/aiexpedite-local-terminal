@@ -537,6 +537,9 @@ func DefaultConfig() *Config {
 	// DefaultConfig() used without a subsequent LoadConfig (fresh install,
 	// tests) still reports auto-update enabled via IsAutoUpdate().
 	cfg.autoUpdateRuntime.Store(cfg.AutoUpdate != nil && *cfg.AutoUpdate)
+	// Same for "Allow AI Expedite to set permission modes" (on by default):
+	// sets the persisted value and its runtime mirror.
+	cfg.SetRemotePermissionModesAllowed(true)
 	return cfg
 }
 
