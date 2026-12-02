@@ -80,9 +80,13 @@ const (
 	antigravityKeyringUser    = "antigravity"
 
 	// antigravityCodeAssistUserAgentFallbackVersion is the build named in the
-	// User-Agent when the detected agy version is unknown — the build the
-	// rule below was verified on.
-	antigravityCodeAssistUserAgentFallbackVersion = "1.2.3"
+	// User-Agent when the detected agy version is unknown. Keep it a CURRENT
+	// build: Google shapes the reply by the version the header names. Naming
+	// 1.2.3 (or no version) gets only the "Claude and GPT models" group back,
+	// and the Gemini group, the one every Gemini model spends from, is left
+	// out, so the card loses its Gemini rows. 1.4.0 and later get both groups
+	// (verified 2026-12-02 against daily-cloudcode-pa with agy 1.5.22's login).
+	antigravityCodeAssistUserAgentFallbackVersion = "1.5.22"
 )
 
 // antigravityCodeAssistUserAgent is the User-Agent the quota request MUST
