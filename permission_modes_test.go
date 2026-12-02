@@ -245,12 +245,39 @@ func TestClaudePermission_Ask(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, a := range got {
-		if strings.Contains(a, "skip-permissions") || strings.HasPrefix(a, "--permission-mode") {
+		if strings.Contains(a, "skip-permissions") || strings.Contains(a, "bypassPermissions") {
 			t.Fatalf("ask kept a bypass flag: %v", got)
 		}
 	}
 	if !claudeLaunchAsksEachAction(got) {
 		t.Fatalf("ask argv must ask each action: %v", got)
+	}
+	// ask names the default mode explicitly, so a settings-file defaultMode
+	// (acceptEdits / bypassPermissions) cannot carry over; exactly one mode.
+	assertClaudeAskMode := func(got []string) {
+		t.Helper()
+		n := 0
+		for _, a := range got {
+			if strings.HasPrefix(a, "--permission-mode") {
+				n++
+			}
+		}
+		if n != 1 || !argsContainPair(got, "--permission-mode", "default") {
+			t.Fatalf("ask argv must name --permission-mode default once: %v", got)
+		}
+	}
+	assertClaudeAskMode(got)
+	// Signed ask with the local OK, and a signed autoEdits / fullAuto that
+	// the missing local OK lowers to ask on a prompt-tool launch: the same.
+	for _, tc := range []struct {
+		remote bool
+		signed string
+	}{{true, permissionModeAsk}, {false, permissionModeAutoEdits}, {false, permissionModeFullAuto}} {
+		got, _, err := claudePermissionArgsFor(permCfg(tc.remote), []string{"--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits"}, tc.signed)
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		assertClaudeAskMode(got)
 	}
 	_, _, err = claudePermissionArgsFor(permCfg(false), []string{"fix it"}, permissionModeAsk)
 	typed := permissionModeErrorFrom(err)

@@ -271,7 +271,8 @@ func isClaudePermissionPostureFlag(arg string) (drop bool, takesValue bool) {
 //	fullAuto   --dangerously-skip-permissions (unless the start names the
 //	           stdio prompt tool, which wins and keeps every action asked)
 //	autoEdits  --permission-mode acceptEdits, and the stdio prompt tool for the rest
-//	ask        the stdio prompt tool for everything
+//	ask        --permission-mode default (overriding a settings-file
+//	           defaultMode), and the stdio prompt tool for everything
 //
 // ask and autoEdits need `--permission-prompt-tool stdio` from the server (the
 // approval channel); without it the start is refused, never run unasked.
@@ -301,6 +302,12 @@ func applyClaudePermissionMode(built []string, level string) ([]string, error) {
 		return append(out, "--dangerously-skip-permissions"), nil
 	case permissionModeAutoEdits:
 		out = append(out, "--permission-mode", "acceptEdits")
+	default:
+		// ask names Claude's default mode explicitly: `--permission-mode`
+		// overrides `permissions.defaultMode` from the person's settings
+		// files, which may say acceptEdits or bypassPermissions and would
+		// otherwise let edits or commands run without reaching the prompt.
+		out = append(out, "--permission-mode", "default")
 	}
 	if !claudeLaunchAsksEachAction(out) {
 		return nil, newNoApprovalChannelError("Claude Code", level, "this launch (it names no stdio permission-prompt tool)")
