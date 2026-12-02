@@ -398,7 +398,7 @@ func TestGrokPermission(t *testing.T) {
 		{"absent", off, "", ""},
 		{"raise without OK stays ask", off, permissionModeFullAuto, permissionModeAsk},
 		{"raise with OK", on, permissionModeFullAuto, permissionModeFullAuto},
-		{"local opt-in keeps full auto", optedIn, permissionModeFullAuto, permissionModeFullAuto},
+		{"switch off asks even with the local grok opt-in", optedIn, permissionModeFullAuto, permissionModeAsk},
 		{"lowering a local opt-in", optedIn, permissionModeAsk, permissionModeAsk},
 	}
 	for _, c := range cases {
@@ -693,26 +693,24 @@ func TestSessionStart_OneShotAgentsRefuseAskBeforeSpawn(t *testing.T) {
 /* ---------------- capability ---------------- */
 
 func TestPermissionModesCapability(t *testing.T) {
-	acp := &acpDriversCapability{Protocol: 1, Agents: []string{"opencode"}}
-	msp := &acpDriversCapability{Protocol: 2, Agents: []string{}}
-	caps := newPermissionModesCapability(permCfg(false), acp, msp)
+	// Switch off: every agent reports ask, Claude Code and Codex included, so
+	// the server restricts them all the same way.
+	locked := permCfg(false)
+	locked.EnableGrokAlwaysApprove = true
+	caps := newPermissionModesCapability(locked)
 	want := map[string]string{
-		"claudeCode":  "fullAuto",
+		"claudeCode":  "ask",
+		"codex":       "ask",
 		"grok":        "ask",
-		"antigravity": "fullAuto",
+		"antigravity": "ask",
 		"opencode":    "ask",
-		"museCode":    "fullAuto",
+		"museCode":    "ask",
 	}
 	if caps.Version != 1 || caps.RemoteAllowed || !reflect.DeepEqual(caps.BuiltIn, want) {
 		t.Fatalf("capability = %+v", caps)
 	}
-	if _, ok := caps.BuiltIn["codex"]; ok {
-		t.Fatal("codex must be omitted: its policy is the person's own Codex config")
-	}
-	opted := permCfg(true)
-	opted.EnableGrokAlwaysApprove = true
-	caps = newPermissionModesCapability(opted, &acpDriversCapability{Agents: []string{"antigravity"}}, &acpDriversCapability{Agents: []string{"museCode"}})
-	if !caps.RemoteAllowed || caps.BuiltIn["grok"] != "fullAuto" || caps.BuiltIn["antigravity"] != "ask" || caps.BuiltIn["museCode"] != "ask" {
+	caps = newPermissionModesCapability(permCfg(true))
+	if !caps.RemoteAllowed {
 		t.Fatalf("capability = %+v", caps)
 	}
 	encoded, _ := json.Marshal(&capabilitiesInfo{PermissionModes: caps})
@@ -759,28 +757,6 @@ func TestRefreshPermissionModesCapability_RepublishesOnChange(t *testing.T) {
 
 /* ---------------- config + tray ---------------- */
 
-func TestRemotePermissionModesConfig_DefaultsOffAndRoundTrips(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(path, []byte(`{"agent_id":"a"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := LoadConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.IsRemotePermissionModesAllowed() {
-		t.Fatal("remote permission modes must default off")
-	}
-	if err := os.WriteFile(path, []byte(`{"agent_id":"a","allow_remote_permission_modes":true}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err = LoadConfig(path)
-	if err != nil || !cfg.IsRemotePermissionModesAllowed() {
-		t.Fatalf("persisted true not loaded: %v", err)
-	}
-}
-
 func TestToggleRemotePermissionModes(t *testing.T) {
 	prevConfirm, prevErr, prevRefresh := confirmRemotePermissionModes, showRemotePermissionModesError, refreshPermissionModesAfterToggle
 	t.Cleanup(func() {
@@ -823,8 +799,8 @@ func TestToggleRemotePermissionModes(t *testing.T) {
 		t.Fatal("turning off did not apply")
 	}
 	b, _ = os.ReadFile(path)
-	if strings.Contains(string(b), "allow_remote_permission_modes") {
-		t.Fatalf("saved config still allows remote modes: %s", b)
+	if !strings.Contains(string(b), `"allow_remote_permission_modes": false`) {
+		t.Fatalf("the lock-down must be saved as an explicit false (absent reads as on): %s", b)
 	}
 }
 
@@ -911,5 +887,136 @@ func TestClaudeDeviceAutoAllowCap_ReadsTheSignedLevel(t *testing.T) {
 		if got, wantAllow := permissionModeAllowsDeviceAutoAllow(claudeDeviceAutoAllowCap(signed)), want == "" || want == permissionModeFullAuto; got != wantAllow {
 			t.Fatalf("allows(%q) = %v, want %v", signed, got, wantAllow)
 		}
+	}
+}
+
+// A level that asks carries its own ask rules, so an allow rule in the
+// person's settings files (Bash(*), Edit(*)) cannot let an action through
+// unasked: Claude checks deny > ask > allow (dev test 2026-12-02).
+func TestClaudePermission_AskRulesOverridePersonalAllowRules(t *testing.T) {
+	settingsOf := func(got []string) string {
+		t.Helper()
+		value, n := "", 0
+		for i, a := range got {
+			if a == "--settings" && i+1 < len(got) {
+				value, n = got[i+1], n+1
+			}
+			if strings.HasPrefix(a, "--settings=") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("want exactly one --settings, got %d in %v", n, got)
+		}
+		return value
+	}
+	asked := func(settings string) map[string]bool {
+		t.Helper()
+		var parsed struct {
+			Permissions struct {
+				Ask []string `json:"ask"`
+			} `json:"permissions"`
+		}
+		if err := json.Unmarshal([]byte(settings), &parsed); err != nil {
+			t.Fatalf("--settings is not JSON: %v (%s)", err, settings)
+		}
+		out := map[string]bool{}
+		for _, r := range parsed.Permissions.Ask {
+			out[r] = true
+		}
+		return out
+	}
+	// ask: commands and edits; a caller's own --settings is replaced.
+	got, _, err := claudePermissionArgsFor(permCfg(true), []string{"--permission-prompt-tool", "stdio", "--settings", `{"permissions":{"allow":["Bash(*)"]}}`, "--settings=x.json"}, permissionModeAsk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := asked(settingsOf(got))
+	for _, tool := range []string{"Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "mcp__*"} {
+		if !rules[tool] {
+			t.Fatalf("ask must put an ask rule on %s: %v", tool, got)
+		}
+	}
+	if rules["Read"] || rules["*"] {
+		t.Fatalf("ask must not ask about reads: %v", got)
+	}
+	// autoEdits: commands asked, edits not.
+	got, _, err = claudePermissionArgsFor(permCfg(true), []string{"--permission-prompt-tool", "stdio"}, permissionModeAutoEdits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules = asked(settingsOf(got))
+	if !rules["Bash"] || rules["Edit"] || rules["Write"] {
+		t.Fatalf("autoEdits ask rules = %v", rules)
+	}
+	// full auto and no level: no rules added, a caller's --settings kept.
+	for _, signed := range []string{permissionModeFullAuto, ""} {
+		got, _, err = claudePermissionArgsFor(permCfg(true), []string{"--settings", "mine.json", "hi"}, signed)
+		if err != nil || !argsContainPair(got, "--settings", "mine.json") || strings.Contains(strings.Join(got, " "), `"ask"`) {
+			t.Fatalf("signed %q argv = %v %v", signed, got, err)
+		}
+	}
+}
+
+/* ---------------- the local switch: on by default, off restricts alike ---------------- */
+
+func TestRemotePermissionModes_DefaultOnAndExplicitOffKept(t *testing.T) {
+	dir := t.TempDir()
+	write := func(body string) string {
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	// A fresh install keeps DefaultConfig() without a LoadConfig.
+	fresh := DefaultConfig()
+	if !fresh.IsRemotePermissionModesAllowed() || fresh.AllowRemotePermissionModes == nil || !*fresh.AllowRemotePermissionModes {
+		t.Fatal("a fresh install must start with the setting ON")
+	}
+	cfg, err := LoadConfig(write(`{"command_secret":"s"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.IsRemotePermissionModesAllowed() {
+		t.Fatal("an absent setting must read as ON (the default)")
+	}
+	cfg, err = LoadConfig(write(`{"command_secret":"s","allow_remote_permission_modes":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IsRemotePermissionModesAllowed() {
+		t.Fatal("an explicit false is the person's lock-down and must be kept")
+	}
+	// The lock-down survives a save and a reload (false is written, not omitted).
+	path := filepath.Join(dir, "config.json")
+	if err := cfg.MutateAndSave(path, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = LoadConfig(path); err != nil || cfg.IsRemotePermissionModesAllowed() {
+		t.Fatalf("lock-down lost across a save: allowed=%v err=%v", cfg.IsRemotePermissionModesAllowed(), err)
+	}
+}
+
+func TestRemotePermissionModesOff_EveryAskingPathAsks(t *testing.T) {
+	off := permCfg(false)
+	off.EnableGrokAlwaysApprove = true
+	for _, p := range []*acpAgentProfile{grokACPProfile} {
+		if got := acpStartPermissionMode(off, p, "fullAuto"); got != "ask" {
+			t.Errorf("%s ACP start with the switch off = %q, want ask", p.cliAgentID, got)
+		}
+	}
+	// Claude Code on its asking launch (the prompt tool the server adds once
+	// this computer reports ask) asks; a launch with no channel keeps running.
+	asking := []string{"--permission-prompt-tool", "stdio"}
+	if got := effectivePermissionMode(off, "claudeCode", "fullAuto", claudeBuiltInPermissionMode(asking)); got != "ask" {
+		t.Errorf("claude chat launch with the switch off = %q, want ask", got)
+	}
+	if got := effectivePermissionMode(off, "claudeCode", "fullAuto", claudeBuiltInPermissionMode(nil)); got != "fullAuto" {
+		t.Errorf("claude unattended launch with the switch off = %q, want fullAuto (Ship keeps running)", got)
+	}
+	// On: the signed level applies.
+	if got := acpStartPermissionMode(permCfg(true), grokACPProfile, "fullAuto"); got != "fullAuto" {
+		t.Errorf("grok ACP start with the switch on = %q, want fullAuto", got)
 	}
 }

@@ -475,7 +475,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		ACPDrivers:               acpDrivers,
 		MSPDrivers:               mspDrivers,
 		SessionEffortChange:      newSessionEffortChangeCapability(),
-		PermissionModes:          newPermissionModesCapability(shutdownConfig, acpDrivers, mspDrivers),
+		PermissionModes:          newPermissionModesCapability(shutdownConfig),
 	}
 }
 

@@ -9,16 +9,22 @@
 //	autoEdits  file edits in the working folder go through; the rest asks
 //	fullAuto   nothing asks
 //
-// THE TRUST RULE (plan §5, owner decision 2026-12-01). The server's level is
-// honoured as signed only once the person has turned on "Allow AI Expedite to
-// set permission modes" on this computer (tray menu, config.json
-// `allow_remote_permission_modes`). Until then the level that applies is
+// THE LOCAL SWITCH (plan §5; owner decisions 2026-12-01 and 2026-12-02).
+// "Allow AI Expedite to set permission modes" (tray menu, config.json
+// `allow_remote_permission_modes`) is ON by default: the level chosen on the
+// web applies as signed, and the web default is full auto, so a computer
+// starts permissive. A person locks one agent down on the web, or every agent
+// at once by turning the switch OFF here. While it is off every coding agent
+// asks alike on the paths a person drives: this app reports `ask` as each
+// agent's level (capabilities.permissionModes.builtIn), so the server launches
+// chat and voice sessions on their asking channel, and the level applied here
+// is
 //
-//	min(signed level, this launch path's built-in level)
+//	min(signed level, this launch's asking level)
 //
-// where the built-in level is what this desktop app did before the setting
-// existed. So a compromised server alone can never raise a computer above its
-// own behaviour, and a LOWERING (towards ask) is always honoured.
+// A launch with no channel to ask on (an unattended Ship run) keeps running
+// as it always has: the level never stops unattended work. A LOWERING
+// (towards ask) is always honoured, switch on or off.
 //
 // A start that carries no `permissionMode` (an older terminal-service) keeps
 // today's behaviour exactly: every mapping below is a no-op for "".
@@ -265,6 +271,42 @@ func isClaudePermissionPostureFlag(arg string) (drop bool, takesValue bool) {
 	return false, false
 }
 
+// claudeAskRuleTools are the tools a level that asks puts an `ask` rule on.
+// Claude checks rules deny > ask > allow across every settings source, so an
+// ask rule here wins over an allow rule in the person's own settings files
+// (`Bash(*)`, `Edit(*)`, `Write(*)` in ~/.claude/settings.json let every edit
+// and command through at "Ask before changes" in the 2026-12-02 dev test:
+// `--permission-mode default` overrides only `defaultMode`, never allow
+// rules). Read-only tools are left alone, as in Claude's own default mode.
+var (
+	claudeAskRuleCommandTools = []string{"Bash", "WebFetch", "WebSearch", "mcp__*"}
+	claudeAskRuleEditTools    = []string{"Edit", "Write", "NotebookEdit"}
+)
+
+// claudeAskRulesSettings is the `--settings` JSON for a level that asks:
+// commands, web and MCP tools always; file edits too at ask (autoEdits lets
+// them through, which is that level's meaning).
+func claudeAskRulesSettings(level string) string {
+	tools := append([]string{}, claudeAskRuleCommandTools...)
+	if level != permissionModeAutoEdits {
+		tools = append(tools, claudeAskRuleEditTools...)
+	}
+	quoted := make([]string, len(tools))
+	for i, t := range tools {
+		quoted[i] = fmt.Sprintf("%q", t)
+	}
+	return `{"permissions":{"ask":[` + strings.Join(quoted, ",") + `]}}`
+}
+
+// isClaudeSettingsFlag reports a caller `--settings` (the level's own ask
+// rules replace it at a level that asks: Claude takes one).
+func isClaudeSettingsFlag(arg string) (drop bool, takesValue bool) {
+	if arg == "--settings" {
+		return true, true
+	}
+	return strings.HasPrefix(arg, "--settings="), false
+}
+
 // applyClaudePermissionMode rewrites a built Claude interactive argv
 // (buildClaudeInteractiveArgs) for level ("" = unchanged):
 //
@@ -273,6 +315,10 @@ func isClaudePermissionPostureFlag(arg string) (drop bool, takesValue bool) {
 //	autoEdits  --permission-mode acceptEdits, and the stdio prompt tool for the rest
 //	ask        --permission-mode default (overriding a settings-file
 //	           defaultMode), and the stdio prompt tool for everything
+//
+// ask and autoEdits also carry `--settings` with ask rules
+// (claudeAskRulesSettings), so the person's own allow rules cannot let an
+// action through unasked; a caller `--settings` is dropped at those levels.
 //
 // ask and autoEdits need `--permission-prompt-tool stdio` from the server (the
 // approval channel); without it the start is refused, never run unasked.
@@ -283,6 +329,9 @@ func applyClaudePermissionMode(built []string, level string) ([]string, error) {
 	out := make([]string, 0, len(built)+2)
 	for i := 0; i < len(built); i++ {
 		drop, takesValue := isClaudePermissionPostureFlag(built[i])
+		if !drop && level != permissionModeFullAuto {
+			drop, takesValue = isClaudeSettingsFlag(built[i])
+		}
 		if drop {
 			if takesValue && i+1 < len(built) {
 				i++
@@ -312,7 +361,7 @@ func applyClaudePermissionMode(built []string, level string) ([]string, error) {
 	if !claudeLaunchAsksEachAction(out) {
 		return nil, newNoApprovalChannelError("Claude Code", level, "this launch (it names no stdio permission-prompt tool)")
 	}
-	return out, nil
+	return append(out, "--settings", claudeAskRulesSettings(level)), nil
 }
 
 // claudePermissionArgsFor is the Claude argv a START with args and a signed
@@ -516,35 +565,30 @@ func acpPermissionSessionMode(cliAgent, level string) string {
    -------------------------------------------------------------------------- */
 
 // permissionModesCapability is `capabilities.permissionModes`: whether this
-// computer honours a signed level above its own behaviour, and that behaviour
-// per agent on its CHAT path. Codex is omitted: its policy comes from the
-// person's own Codex config, which this app does not read.
+// computer applies the web's level as signed, and the level each agent runs
+// at on the paths a person drives while it does not.
 type permissionModesCapability struct {
 	Version       int               `json:"version"`
 	RemoteAllowed bool              `json:"remoteAllowed"`
 	BuiltIn       map[string]string `json:"builtIn"`
 }
 
-// newPermissionModesCapability reports cfg's setting and built-in levels. The
-// chat path of Antigravity, OpenCode and Muse Code is their asking driver
-// (ACP / MSP) when this computer can run it, else their one-shot driver,
-// which runs with approvals off.
-func newPermissionModesCapability(cfg *Config, acp, msp *acpDriversCapability) *permissionModesCapability {
-	chatLevel := func(drivers *acpDriversCapability, agent string) string {
-		if drivers != nil && containsString(drivers.Agents, agent) {
-			return permissionModeAsk
-		}
-		return permissionModeFullAuto
-	}
+// newPermissionModesCapability reports cfg's setting. With the switch off
+// every agent's level is ask (owner decision 2026-12-02: off restricts Claude
+// Code and Codex like the rest), which is what makes the server launch each
+// chat and voice session on its asking channel, and refuse one that has no
+// such channel instead of letting it run unasked.
+func newPermissionModesCapability(cfg *Config) *permissionModesCapability {
 	return &permissionModesCapability{
 		Version:       permissionModesCapabilityVersion,
 		RemoteAllowed: remotePermissionModesAllowed(cfg),
 		BuiltIn: map[string]string{
-			claudeCodeCliAgentID:  permissionModeFullAuto,
-			grokCliAgentID:        grokBuiltInPermissionMode(cfg),
-			antigravityCliAgentID: chatLevel(acp, antigravityCliAgentID),
-			opencodeCliAgentID:    chatLevel(acp, opencodeCliAgentID),
-			museCodeCliAgentID:    chatLevel(msp, museCodeCliAgentID),
+			claudeCodeCliAgentID:  permissionModeAsk,
+			codexCliAgentID:       permissionModeAsk,
+			grokCliAgentID:        permissionModeAsk,
+			antigravityCliAgentID: permissionModeAsk,
+			opencodeCliAgentID:    permissionModeAsk,
+			museCodeCliAgentID:    permissionModeAsk,
 		},
 	}
 }
@@ -575,7 +619,7 @@ func refreshPermissionModesCapability(cfg *Config) bool {
 		return false
 	}
 	current := machineInfoCache.Capabilities
-	caps := newPermissionModesCapability(cfg, current.ACPDrivers, current.MSPDrivers)
+	caps := newPermissionModesCapability(cfg)
 	if samePermissionModesCapability(current.PermissionModes, caps) {
 		machineInfoMu.Unlock()
 		return false
@@ -599,14 +643,11 @@ func refreshPermissionModesCapability(cfg *Config) bool {
    -------------------------------------------------------------------------- */
 
 // acpStartPermissionMode is the level an ACP-family START applies ("" keeps
-// today's launch). The built-in level of these drivers asks, except Grok's
-// when the person opted into enable_grok_always_approve.
+// today's launch). These drivers ask, so with the local switch off every one
+// of them asks: Grok's enable_grok_always_approve does not raise it there
+// (owner decision 2026-12-02: off restricts every agent the same way).
 func acpStartPermissionMode(cfg *Config, p *acpAgentProfile, signed string) string {
-	builtIn := permissionModeAsk
-	if p == grokACPProfile {
-		builtIn = grokBuiltInPermissionMode(cfg)
-	}
-	return effectivePermissionMode(cfg, p.cliAgentID, signed, builtIn)
+	return effectivePermissionMode(cfg, p.cliAgentID, signed, permissionModeAsk)
 }
 
 // permissionRefusalPublisher builds the publisher a refused one-shot START's
@@ -674,8 +715,8 @@ const remotePermissionModesTrayLabel = "Allow AI Expedite to set permission mode
 // remotePermissionModesConfirmText is what the person agrees to before the
 // setting turns on.
 const remotePermissionModesConfirmText = "This lets the Coding agents settings on the AI Expedite website decide how much each coding agent on this computer (Claude Code, Codex, Grok Build, Antigravity, OpenCode, Muse Code) may do without asking you.\n\n" +
-	"If a setting there is \"Full auto\", the agent will edit files and run commands on this computer WITHOUT asking first.\n\n" +
-	"While this is off, the website can only make agents ask more often, never less.\n\n" +
+	"If a setting there is \"Full auto\" (the default), the agent will edit files and run commands on this computer WITHOUT asking first.\n\n" +
+	"While this is off, every coding agent you start in chat or by voice asks before it changes anything, whatever the website says. Unattended Ship runs keep running.\n\n" +
 	"Only turn this on for a computer and an AI Expedite account you trust. Continue?"
 
 // trayCheckbox is the checkbox the toggle updates (a seam for tests).
@@ -705,7 +746,7 @@ func toggleRemotePermissionModes(cfg *Config, path string, checked bool, box tra
 			showRemotePermissionModesError(fmt.Sprintf("The setting is now off, but the change could not be saved:\n\n%v\n\nIt may come back on after a restart.", err))
 		}
 		LogSecurityEvent(SecEvtRemotePermissionModesDisabled,
-			"Allow AI Expedite to set permission modes turned off — coding agents capped at this app's own behaviour")
+			"Allow AI Expedite to set permission modes turned off — every coding agent a person drives asks before it acts")
 		refreshPermissionModesAfterToggle(cfg)
 		return
 	}
@@ -714,7 +755,8 @@ func toggleRemotePermissionModes(cfg *Config, path string, checked bool, box tra
 	}
 	prev := cfg.AllowRemotePermissionModes
 	if err := cfg.MutateAndSaveRollback(path, func() {
-		cfg.AllowRemotePermissionModes = true
+		allowed := true
+		cfg.AllowRemotePermissionModes = &allowed
 	}, func() {
 		cfg.AllowRemotePermissionModes = prev
 	}); err != nil {

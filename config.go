@@ -152,16 +152,20 @@ type Config struct {
 
 	/* ─── Coding agent permission modes — the local OK ─ */
 	// AllowRemotePermissionModes is the person's "Allow AI Expedite to set
-	// permission modes" tray setting (permission_modes.go). When false (the
-	// default), a signed `permissionMode` on a start may only LOWER a coding
-	// agent below this app's own behaviour (min(signed, built-in)); when true,
-	// the web Settings' level applies as signed, so agents may run without
-	// asking. A compromised server alone therefore cannot raise a computer to
-	// full auto.
+	// permission modes" tray setting (permission_modes.go). ON by default
+	// (owner decision 2026-12-02: every computer starts permissive and the
+	// person locks down per agent on the web, or all at once here). When on,
+	// the web Settings' level applies as signed. When the person turns it
+	// off, every coding agent a person drives (chat, voice) asks before it
+	// acts, whatever the web says; unattended runs keep running.
+	//
+	// A pointer so an absent field (a config written before the default
+	// changed, which omitted `false`) reads as the default, ON; LoadConfig
+	// fills it. An explicit `false` is the person's lock-down and is kept.
 	//
 	// Runtime reads on the Pub/Sub goroutines MUST go through
 	// IsRemotePermissionModesAllowed(): the tray goroutine writes it.
-	AllowRemotePermissionModes bool        `json:"allow_remote_permission_modes,omitempty"`
+	AllowRemotePermissionModes *bool       `json:"allow_remote_permission_modes"`
 	remotePermissionModes      atomic.Bool // synchronised mirror of AllowRemotePermissionModes
 
 	/* ─── Claude Code status-line hook ───────────────── */
@@ -260,7 +264,11 @@ func LoadConfig(path string) (*Config, error) {
 	// first Pub/Sub Receive callback (which reads via IsAllowAllCommands)
 	// sees the same value the user toggled in a previous session.
 	cfg.allowAllRuntime.Store(cfg.AllowAllCommands)
-	cfg.remotePermissionModes.Store(cfg.AllowRemotePermissionModes)
+	if cfg.AllowRemotePermissionModes == nil {
+		allowed := true
+		cfg.AllowRemotePermissionModes = &allowed
+	}
+	cfg.remotePermissionModes.Store(*cfg.AllowRemotePermissionModes)
 
 	// Auto-update preference: a nil pointer means the field was absent — a
 	// config written by a version that predates this feature. We cannot tell
@@ -351,7 +359,7 @@ func (cfg *Config) IsRemotePermissionModesAllowed() bool {
 // and keeps the persisted field in sync for the next Save(). Call inside the
 // MutateAndSave that persists it.
 func (cfg *Config) SetRemotePermissionModesAllowed(v bool) {
-	cfg.AllowRemotePermissionModes = v
+	cfg.AllowRemotePermissionModes = &v
 	cfg.remotePermissionModes.Store(v)
 }
 
@@ -529,6 +537,9 @@ func DefaultConfig() *Config {
 	// DefaultConfig() used without a subsequent LoadConfig (fresh install,
 	// tests) still reports auto-update enabled via IsAutoUpdate().
 	cfg.autoUpdateRuntime.Store(cfg.AutoUpdate != nil && *cfg.AutoUpdate)
+	// Same for "Allow AI Expedite to set permission modes" (on by default):
+	// sets the persisted value and its runtime mirror.
+	cfg.SetRemotePermissionModesAllowed(true)
 	return cfg
 }
 
