@@ -2754,3 +2754,10 @@ flags that set the posture (`--dangerously-skip-permissions`,
 `--permission-mode`, Codex's `-c approval_policy|sandbox_mode`, the bypass and
 sandbox flags) are dropped whenever a level is present: only the signed level
 raises. A read-only start ignores the level (its fixed shape is stricter).
+
+Claude's chat auto-allow (this device answering a chat turn's tool prompts
+itself, `claude_native_approval.go`) is capped by the signed level for the
+whole session: at `ask` or `autoEdits` no turn's `autoAllow` makes the device
+answer a prompt, so every prompt that reaches it goes to a person. A signed
+`fullAuto`, or no level, keeps today's chat auto-allow (it is what the app
+already does with no level, so it needs no local OK).

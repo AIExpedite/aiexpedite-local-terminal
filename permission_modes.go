@@ -317,6 +317,29 @@ func claudePermissionArgsFor(cfg *Config, args []string, signed string) ([]strin
 	return out, prompt, err
 }
 
+// claudeDeviceAutoAllowCap is the ceiling the START's signed level puts on this
+// device's own answers to Claude's tool prompts (claude_native_approval.go): the
+// signed level stepped down to what Claude offers, "" when none was carried.
+// It reads the SIGNED level, not its min with the built-in: answering a chat
+// turn's prompts as allow is what this app already does with no level at all,
+// so a signed full auto keeps exactly that with or without the local OK, while
+// a signed ask or autoEdits is a lowering, and a lowering always applies.
+func claudeDeviceAutoAllowCap(signed string) string {
+	if signed == "" {
+		return ""
+	}
+	return resolvePermissionModeForAgent(claudeCodeCliAgentID, signed)
+}
+
+// permissionModeAllowsDeviceAutoAllow reports whether a session capped at
+// level may have this device answer its tool prompts as allow itself (an
+// autoAllow chat turn). Only full auto, or no level at all (today's
+// behaviour): at ask and autoEdits every prompt that reaches the device is one
+// the level says a person must answer, whatever any turn's disposition says.
+func permissionModeAllowsDeviceAutoAllow(level string) bool {
+	return level == "" || level == permissionModeFullAuto
+}
+
 /* --------------------------------------------------------------------------
    Codex
    -------------------------------------------------------------------------- */

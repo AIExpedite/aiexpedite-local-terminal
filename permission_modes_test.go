@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/pubsub/v2"
 )
@@ -796,5 +798,91 @@ func TestToggleRemotePermissionModes(t *testing.T) {
 	b, _ = os.ReadFile(path)
 	if strings.Contains(string(b), "allow_remote_permission_modes") {
 		t.Fatalf("saved config still allows remote modes: %s", b)
+	}
+}
+
+// A level below full auto is a ceiling on the device's own answers: no turn's
+// autoAllow (the START's default, a SEND, a later SEND) makes this device answer
+// a prompt itself. Full auto and an absent level keep today's chat auto-allow.
+func TestClaudeApproval_PermissionLevelCapsDeviceAutoAllow(t *testing.T) {
+	for _, tc := range []struct {
+		level  string
+		answer bool
+	}{
+		{"", true},
+		{permissionModeFullAuto, true},
+		{permissionModeAutoEdits, false},
+		{permissionModeAsk, false},
+	} {
+		a := newClaudeApprovalState(true, claudeApprovalAutoAllow).withPermissionLevel(tc.level)
+		a.beginTurn(claudeTurnApproval{Disposition: claudeApprovalAutoAllow, InstructionID: "chat-1"})
+		if got := a.decide() != nil; got != tc.answer {
+			t.Fatalf("level %q, first turn: answered=%v, want %v", tc.level, got, tc.answer)
+		}
+		a.settle()
+		a.beginTurn(claudeTurnApproval{Disposition: claudeApprovalAutoAllow, InstructionID: "chat-2"})
+		if got := a.decide() != nil; got != tc.answer {
+			t.Fatalf("level %q, later turn: answered=%v, want %v", tc.level, got, tc.answer)
+		}
+		a.settle()
+		if got := a.decide() != nil; got != tc.answer {
+			t.Fatalf("level %q, idle: answered=%v, want %v", tc.level, got, tc.answer)
+		}
+	}
+}
+
+// End to end: a chat START (approvalDefault autoAllow) whose signed level is ask
+// or autoEdits launches with the stdio prompt tool and leaves its prompts for a
+// person, with or without the local OK (a lowering always applies).
+func TestClaudeNativeLifecycle_SignedAskLevelNeverAnsweredByDevice(t *testing.T) {
+	skipIfUnsupportedOS(t)
+	for _, level := range []string{permissionModeAsk, permissionModeAutoEdits} {
+		for _, remote := range []bool{true, false} {
+			tmpDir := installMockClaude(t, "claude-native-ask")
+			m := NewClaudeNativeManager(permCfg(remote))
+			id := fmt.Sprintf("claude-perm-%s-%v-%d", level, remote, time.Now().UnixNano())
+			var c capturedFrames
+			err := m.StartForAgentWithApproval("", id, tmpDir, []string{"--permission-prompt-tool", "stdio"}, "list files", "ws", "uid",
+				claudeStartApproval{Default: claudeApprovalAutoAllow, InstructionID: "chat-1", PermissionMode: level}, c.publish, nil)
+			if err != nil {
+				t.Fatalf("%s/%v Start: %v", level, remote, err)
+			}
+			prompt := c.waitFor(t, "the chat turn's prompt", outputHas(`"req_1"`))
+			if prompt.AutoApproval != nil {
+				t.Fatalf("%s/%v: the device answered a prompt the level says a person answers: %+v", level, remote, prompt.AutoApproval)
+			}
+			session := m.Get(id)
+			deadline := time.Now().Add(5 * time.Second)
+			for session.pendingApprovals.Load() != 1 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if session.pendingApprovals.Load() != 1 {
+				t.Fatalf("%s/%v: the prompt is not waiting on a person", level, remote)
+			}
+			if d := session.approvals.decide(); d != nil {
+				t.Fatalf("%s/%v: state would answer: %+v", level, remote, d)
+			}
+			_ = m.End(id)
+		}
+	}
+}
+
+// A signed full auto keeps today's chat auto-allow on a prompt-tool launch even
+// without the local OK: the device already answers those prompts with no level,
+// so the cap is the signed level, never its min with the built-in.
+func TestClaudeDeviceAutoAllowCap_ReadsTheSignedLevel(t *testing.T) {
+	for signed, want := range map[string]string{
+		"":                      "",
+		permissionModeFullAuto:  permissionModeFullAuto,
+		permissionModeAutoEdits: permissionModeAutoEdits,
+		permissionModeAsk:       permissionModeAsk,
+		"bogus":                 permissionModeAsk,
+	} {
+		if got := claudeDeviceAutoAllowCap(signed); got != want {
+			t.Fatalf("cap(%q) = %q, want %q", signed, got, want)
+		}
+		if got, wantAllow := permissionModeAllowsDeviceAutoAllow(claudeDeviceAutoAllowCap(signed)), want == "" || want == permissionModeFullAuto; got != wantAllow {
+			t.Fatalf("allows(%q) = %v, want %v", signed, got, wantAllow)
+		}
 	}
 }

@@ -374,11 +374,12 @@ func (m *ClaudeNativeManager) StartForAgentWithApproval(commandAgentID, id, cwd 
 		WorkspaceID:     workspaceID,
 		UID:             uid,
 		launchedVersion: launchedVersion,
-		approvals:       newClaudeApprovalState(claudeLaunchAsksEachAction(args), approval.Default),
-		status:          "running",
-		done:            make(chan struct{}),
-		processExited:   make(chan struct{}),
-		streamDone:      make(chan struct{}),
+		approvals: newClaudeApprovalState(claudeLaunchAsksEachAction(args), approval.Default).
+			withPermissionLevel(claudeDeviceAutoAllowCap(approval.PermissionMode)),
+		status:        "running",
+		done:          make(chan struct{}),
+		processExited: make(chan struct{}),
+		streamDone:    make(chan struct{}),
 	}
 
 	m.sessions[id] = session
