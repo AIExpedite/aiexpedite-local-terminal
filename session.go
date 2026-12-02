@@ -376,7 +376,16 @@ func (sm *SessionManager) StartSession(id, command string, args []string, cwd, w
 // a one-shot CLI start reattach to that conversation instead of opening a new
 // one. Empty is an ordinary start. See cli_conversation_resume.go.
 func (sm *SessionManager) StartSessionResuming(id, command string, args []string, cwd, workspaceID, uid string, timeoutMs int64, tty bool, resumeConversationID string, publishFn PublishFunc) error {
-	return sm.startSession(id, command, args, cwd, workspaceID, uid, timeoutMs, tty, resumeConversationID, false, publishFn)
+	return sm.startSession(id, command, args, cwd, workspaceID, uid, timeoutMs, tty, resumeConversationID, false, "", publishFn)
+}
+
+// StartSessionResumingWithPermission is StartSessionResuming with the START's
+// SIGNED `permissionMode` (permission_modes.go). Empty keeps today's argv
+// exactly; a coding agent's level is applied to its argv, and a level that
+// asks on a launch that cannot ask is refused
+// (CODING_AGENT_PERMISSION_NO_APPROVAL_CHANNEL).
+func (sm *SessionManager) StartSessionResumingWithPermission(id, command string, args []string, cwd, workspaceID, uid string, timeoutMs int64, tty bool, resumeConversationID, permissionMode string, publishFn PublishFunc) error {
+	return sm.startSession(id, command, args, cwd, workspaceID, uid, timeoutMs, tty, resumeConversationID, false, permissionMode, publishFn)
 }
 
 // StartSessionReadOnly starts `claude` or `codex` in its ENFORCED read-only
@@ -386,7 +395,7 @@ func (sm *SessionManager) StartSessionResuming(id, command string, args []string
 // environment. Never under a TTY and never a resume. A refusal is a
 // *readOnlySessionError (TERMINAL_READ_ONLY_UNSUPPORTED on the wire).
 func (sm *SessionManager) StartSessionReadOnly(id, command string, args []string, cwd, workspaceID, uid string, timeoutMs int64, publishFn PublishFunc) error {
-	return sm.startSession(id, command, args, cwd, workspaceID, uid, timeoutMs, false, "", true, publishFn)
+	return sm.startSession(id, command, args, cwd, workspaceID, uid, timeoutMs, false, "", true, "", publishFn)
 }
 
 // startSession is the one spawn path behind StartSessionResuming and
@@ -399,10 +408,36 @@ func (sm *SessionManager) StartSessionReadOnly(id, command string, args []string
 // never does).
 var reconcileSessionStatusLineHook = reconcileClaudeStatusLineHookBounded
 
-func (sm *SessionManager) startSession(id, command string, args []string, cwd, workspaceID, uid string, timeoutMs int64, tty bool, resumeConversationID string, readOnly bool, publishFn PublishFunc) error {
+func (sm *SessionManager) startSession(id, command string, args []string, cwd, workspaceID, uid string, timeoutMs int64, tty bool, resumeConversationID string, readOnly bool, permissionMode string, publishFn PublishFunc) error {
 	if readOnly {
 		if reason := readOnlySessionStartRefusal(command, tty, resumeConversationID); reason != "" {
 			return &readOnlySessionError{reason: reason}
+		}
+		// A read-only session's fixed shape is stricter than any level: the
+		// signed level never changes it.
+		permissionMode = ""
+	}
+
+	// The coding agent's level on this launch (permission_modes.go), decided
+	// before anything is spawned. "" keeps today's argv exactly.
+	permissionAgent, permissionAgentName := sessionStartPermissionAgent(command)
+	if permissionAgent == "" {
+		permissionMode = ""
+	}
+	var permissionLevel string
+	switch permissionAgent {
+	case "":
+	case claudeCodeCliAgentID:
+		permissionLevel = effectivePermissionMode(sm.Config, permissionAgent, permissionMode, claudeBuiltInPermissionMode(args))
+	case grokCliAgentID:
+		permissionLevel = effectivePermissionMode(sm.Config, permissionAgent, permissionMode, grokBuiltInPermissionMode(sm.Config))
+	case codexCliAgentID:
+		permissionLevel = effectivePermissionMode(sm.Config, permissionAgent, permissionMode, permissionModeFullAuto)
+	default:
+		// Antigravity, OpenCode and Muse Code run one-shot here with their
+		// approvals off: only full auto can be honoured.
+		if err := oneShotPermissionRefusal(sm.Config, permissionAgent, permissionAgentName, permissionMode); err != nil {
+			return err
 		}
 	}
 
@@ -535,6 +570,11 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 	// ordinary Grok approval preference. This also prevents the builder from
 	// injecting --always-approve before the strict child-argv validation below.
 	enableGrokAlwaysApprove := !grokMaintenanceSmoke && sm.Config != nil && sm.Config.EnableGrokAlwaysApprove
+	if permissionLevel != "" && isGrokCommand(command) {
+		// The signed level decides (permission_modes.go): full auto adds
+		// --always-approve, ask strips every caller spelling of it.
+		enableGrokAlwaysApprove = !grokMaintenanceSmoke && permissionLevel == permissionModeFullAuto
+	}
 	var cliArgs []string
 	var stdinPrompt *string
 	if readOnly {
@@ -551,6 +591,17 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 		}
 	} else {
 		cliArgs, stdinPrompt = buildInteractiveCLIArgs(command, args, enableGrokAlwaysApprove)
+		switch {
+		case permissionLevel == "":
+		case isClaudeCommand(command):
+			permitted, permErr := applyClaudePermissionMode(cliArgs, permissionLevel)
+			if permErr != nil {
+				return permErr
+			}
+			cliArgs = permitted
+		case isCodexCommand(command):
+			cliArgs = applyCodexExecPermissionMode(cliArgs, permissionLevel)
+		}
 	}
 	if openCodeMaintenanceSmoke {
 		// The child argv is the LADDER's, never the wire's — the same split

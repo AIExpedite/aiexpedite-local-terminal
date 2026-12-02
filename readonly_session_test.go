@@ -512,10 +512,10 @@ func TestStartSessionReadOnly_ManagerRefusesWhatHasNoEnforcedMode(t *testing.T) 
 	}
 	// TTY and resume are not even expressible through StartSessionReadOnly;
 	// the shared spawn path still refuses them.
-	if err := sm.startSession("ro-tty", "claude", nil, cwd, "ws", "uid", 1000, true, "", true, func(resultMsg) {}); readOnlySessionErrorFrom(err) == nil {
+	if err := sm.startSession("ro-tty", "claude", nil, cwd, "ws", "uid", 1000, true, "", true, "", func(resultMsg) {}); readOnlySessionErrorFrom(err) == nil {
 		t.Fatalf("read-only start under a TTY = %v, want a refusal", err)
 	}
-	if err := sm.startSession("ro-resume", "claude", nil, cwd, "ws", "uid", 1000, false, "conv-1", true, func(resultMsg) {}); readOnlySessionErrorFrom(err) == nil {
+	if err := sm.startSession("ro-resume", "claude", nil, cwd, "ws", "uid", 1000, false, "conv-1", true, "", func(resultMsg) {}); readOnlySessionErrorFrom(err) == nil {
 		t.Fatalf("read-only resume = %v, want a refusal", err)
 	}
 

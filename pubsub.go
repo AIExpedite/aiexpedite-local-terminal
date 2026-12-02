@@ -914,7 +914,7 @@ func isSigFailRateLimited() bool {
 // Field order must match: id, command, args, ts, type, sessionID, input, signal,
 // refreshId, riskLevel, executionId, cwd, conversationId, ackedTurnIds,
 // cliAgentCatalog, deliveryExpiresAt, cwdFence, approvalDefault,
-// approvalDisposition, instructionId, readOnly
+// approvalDisposition, instructionId, permissionMode, readOnly
 //
 // That list is a contract, not a description. Go marshals struct fields in
 // DECLARATION order, so moving any line below changes the canonical bytes and
@@ -1057,6 +1057,18 @@ type signaturePayload struct {
 	ApprovalDefault     string `json:"approvalDefault,omitempty"`
 	ApprovalDisposition string `json:"approvalDisposition,omitempty"`
 	InstructionID       string `json:"instructionId,omitempty"`
+	// permissionMode is a coding agent START's level ("ask" | "autoEdits" |
+	// "fullAuto"), resolved per agent by terminal-service (permission_modes.go).
+	// Signed, because it decides whether the agent asks a person before it
+	// edits files or runs commands: an injected `fullAuto` would run a session
+	// unasked, a stripped one would quietly drop a lowering. Node's signCommand
+	// appends it after instructionId and before readOnly, only when a non-empty
+	// string; omitempty keeps every other command's canonical byte-identical.
+	// terminal-service sends it only to a device reporting
+	// capabilities.permissionModes — an older agent computes a canonical
+	// without it and rejects the command. Pinned by
+	// TestSignedPermissionMode_SitsBetweenInstructionIdAndReadOnly.
+	PermissionMode string `json:"permissionMode,omitempty"`
 	// readOnly asks for an ENFORCED read-only session (readonly_session.go).
 	// Signed so it can be neither stripped (a read-only review would run
 	// writable) nor injected. Node's signCommand appends `canonical.readOnly =
@@ -1120,6 +1132,7 @@ func signatureCanonical(cmd commandMsg) ([]byte, error) {
 		ApprovalDefault:     cmd.ApprovalDefault,
 		ApprovalDisposition: cmd.ApprovalDisposition,
 		InstructionID:       cmd.InstructionID,
+		PermissionMode:      cmd.PermissionMode,
 		ReadOnly:            cmd.ReadOnly,
 	}
 
@@ -1351,6 +1364,14 @@ type commandMsg struct {
 	ApprovalDefault     string `json:"approvalDefault,omitempty"`
 	ApprovalDisposition string `json:"approvalDisposition,omitempty"`
 	InstructionID       string `json:"instructionId,omitempty"`
+
+	// PermissionMode is a coding agent START's signed level (permission_modes.go,
+	// CODING_AGENT_PERMISSION_MODES): "ask" | "autoEdits" | "fullAuto", already
+	// resolved per agent by terminal-service. Empty (an older server) keeps
+	// today's behaviour exactly. Honoured above this app's own behaviour only
+	// once the person allowed remote permission modes here; a lowering always
+	// applies. SIGNED (see signaturePayload.PermissionMode).
+	PermissionMode string `json:"permissionMode,omitempty"`
 
 	// ReadOnly asks for an ENFORCED read-only coding-agent session
 	// (readonly_session.go): only a generic session_start of the bare `claude`
@@ -7280,7 +7301,7 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		// app-server access without operators having to maintain a parallel
 		// allowlist for the new entry kind.
 		allowCommand = "codex"
-		allowArgs = buildCodexAppServerArgs(cmd.Args)
+		allowArgs = buildCodexAppServerArgs(codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode))
 		dialogArgs = allowArgs
 		denyOutput = "codex app-server denied by user: not in allow list"
 	case "claude_native_start":
@@ -7290,7 +7311,14 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		// kind. buildClaudeInteractiveArgs also strips -p/--print, matching the
 		// launch shape (its extracted prompt is delivered on stdin, not argv).
 		allowCommand = "claude"
-		allowArgs, _ = buildClaudeInteractiveArgs(cmd.Args)
+		// The argv the manager will exec, the signed permission level applied
+		// (permission_modes.go). A level the launch cannot honour is refused by
+		// the manager before any spawn, so there is nothing to approve here.
+		var permErr error
+		allowArgs, _, permErr = claudePermissionArgsFor(cfg, cmd.Args, cmd.PermissionMode)
+		if permErr != nil {
+			return true
+		}
 		dialogArgs = allowArgs
 		denyOutput = "claude native session denied by user: not in allow list"
 	case "antigravity_native_start":
@@ -7370,7 +7398,11 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		}
 		allowCommand = "grok"
 		var buildErr error
-		allowArgs, buildErr = buildGrokACPArgs(cmd.Args, cfg.EnableGrokAlwaysApprove)
+		alwaysApprove := cfg.EnableGrokAlwaysApprove
+		if level := acpStartPermissionMode(cfg, grokACPProfile, cmd.PermissionMode); level != "" {
+			alwaysApprove = level == permissionModeFullAuto
+		}
+		allowArgs, buildErr = buildGrokACPArgs(cmd.Args, alwaysApprove)
 		if buildErr != nil {
 			// The manager will publish the authoritative start refusal before
 			// spawn. Do not render the rejected raw argv in an approval dialog:
@@ -7582,8 +7614,14 @@ func dispatchSessionCommand(ctx context.Context, topic *pubsub.Publisher, cmd co
 		handleSessionSettingsCommand(ctx, topic, cmd, cfg)
 		return
 	}
+	// A one-shot coding agent's START whose signed level asks: refused before
+	// its manager (permission_modes.go). Those launches run with approvals
+	// off, so they can honour only full auto.
+	if refuseOneShotStartForPermission(ctx, topic, cmd, cfg) {
+		return
+	}
 	if isCodexAppServerCommand(cmd.Type) {
-		handleCodexAppServerCommand(ctx, topic, cmd)
+		handleCodexAppServerCommand(ctx, topic, cmd, cfg)
 		return
 	}
 	if isClaudeNativeCommand(cmd.Type) {
@@ -7679,7 +7717,9 @@ func dispatchSessionCommand(ctx context.Context, topic *pubsub.Publisher, cmd co
 			startedIn = startDir
 			// cmd.ConversationID is the SIGNED exact-resume seed (empty on an
 			// ordinary start) — see cli_conversation_resume.go.
-			err = globalSessionManager.StartSessionResuming(
+			// cmd.PermissionMode is the SIGNED coding-agent level
+			// (permission_modes.go); empty keeps today's argv.
+			err = globalSessionManager.StartSessionResumingWithPermission(
 				cmd.SessionID,
 				cmd.Command,
 				sessionStartArgsForCommand(cmd),
@@ -7689,6 +7729,7 @@ func dispatchSessionCommand(ctx context.Context, topic *pubsub.Publisher, cmd co
 				cmd.TimeoutMs,
 				cmd.Tty,
 				cmd.ConversationID,
+				cmd.PermissionMode,
 				publishFn,
 			)
 		}
@@ -7709,6 +7750,11 @@ func dispatchSessionCommand(ctx context.Context, topic *pubsub.Publisher, cmd co
 				return
 			}
 			if typed := grokAuthErrorFrom(err); typed != nil {
+				publishSessionErrorWithCode(ctx, topic, cmd, msg, typed.Code)
+				globalSessionManager.MarkSessionStartAcknowledged(cmd.SessionID)
+				return
+			}
+			if typed := permissionModeErrorFrom(err); typed != nil {
 				publishSessionErrorWithCode(ctx, topic, cmd, msg, typed.Code)
 				globalSessionManager.MarkSessionStartAcknowledged(cmd.SessionID)
 				return
@@ -7881,7 +7927,7 @@ func isCodexAppServerCommand(cmdType string) bool {
 // publishFn is shared with the manager so it can stream JSON-RPC frames
 // (responses, notifications, server-initiated approval requests) back via
 // Pub/Sub for the duration of the session.
-func handleCodexAppServerCommand(ctx context.Context, topic *pubsub.Publisher, cmd commandMsg) {
+func handleCodexAppServerCommand(ctx context.Context, topic *pubsub.Publisher, cmd commandMsg, cfg *Config) {
 	if globalCodexAppServerManager == nil {
 		publishCodexAppServerError(ctx, topic, cmd, "codex app-server manager not initialized")
 		return
@@ -7899,10 +7945,12 @@ func handleCodexAppServerCommand(ctx context.Context, topic *pubsub.Publisher, c
 		fmt.Printf("%s[codex-appserver] Starting session %s (workspace=%s)%s\n",
 			colorCyan, cmd.SessionID, cmd.WorkspaceID, colorReset)
 
+		// The signed coding-agent level becomes the launch's approval and
+		// sandbox defaults (permission_modes.go); empty keeps today's argv.
 		err := globalCodexAppServerManager.Start(
 			cmd.SessionID,
 			cmd.Cwd,
-			cmd.Args,
+			codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode),
 			cmd.WorkspaceID,
 			cmd.UID,
 			publishFn,
@@ -8051,12 +8099,17 @@ func handleClaudeNativeCommand(ctx context.Context, topic *pubsub.Publisher, cmd
 			cmd.UID,
 			// Signed: the session's default approval disposition, and the
 			// initial prompt's instruction (claude_native_approval.go).
-			claudeStartApproval{Default: cmd.ApprovalDefault, InstructionID: cmd.InstructionID},
+			// permissionMode: the signed coding-agent level (permission_modes.go).
+			claudeStartApproval{Default: cmd.ApprovalDefault, InstructionID: cmd.InstructionID, PermissionMode: cmd.PermissionMode},
 			publishFn,
 			onStarted,
 		)
 		if err != nil {
-			publishClaudeNativeError(ctx, topic, cmd, fmt.Sprintf("failed to start claude native: %v", err))
+			code := ""
+			if typed := permissionModeErrorFrom(err); typed != nil {
+				code = typed.Code
+			}
+			publishClaudeNativeErrorWithCode(ctx, topic, cmd, fmt.Sprintf("failed to start claude native: %v", err), code)
 			return
 		}
 
@@ -8111,6 +8164,13 @@ func handleClaudeNativeCommand(ctx context.Context, topic *pubsub.Publisher, cmd
 // publishClaudeNativeError surfaces a synchronous failure back to the
 // orchestrator as a `claude_native_error` frame.
 func publishClaudeNativeError(ctx context.Context, topic *pubsub.Publisher, cmd commandMsg, errMsg string) {
+	publishClaudeNativeErrorWithCode(ctx, topic, cmd, errMsg, "")
+}
+
+// publishClaudeNativeErrorWithCode is publishClaudeNativeError with a typed
+// errorCode (CODING_AGENT_PERMISSION_NO_APPROVAL_CHANNEL), so consumers never
+// infer it from the text.
+func publishClaudeNativeErrorWithCode(ctx context.Context, topic *pubsub.Publisher, cmd commandMsg, errMsg, errorCode string) {
 	fmt.Printf("%s[claude-native] Error: %s%s\n", colorRed, errMsg, colorReset)
 
 	res := resultMsg{
@@ -8124,6 +8184,7 @@ func publishClaudeNativeError(ctx context.Context, topic *pubsub.Publisher, cmd 
 		BootID:      agentBootID,
 		Type:        "claude_native_error",
 		SessionID:   cmd.SessionID,
+		ErrorCode:   errorCode,
 	}
 	if err := publishMsg(ctx, topic, res); err != nil {
 		fmt.Printf("%s[claude-native] Failed to publish error: %v%s\n", colorRed, err, colorReset)
@@ -8443,6 +8504,13 @@ func handleACPCommand(ctx context.Context, topic *pubsub.Publisher, cmd commandM
 		if p == grokACPProfile {
 			opts.AllowAPIKeyFallback = cfg != nil && cfg.EnableGrokAPIKeyFallback
 			opts.AllowAlwaysApprove = cfg != nil && cfg.EnableGrokAlwaysApprove
+		}
+		// The signed coding-agent level (permission_modes.go): Grok's
+		// --always-approve, OpenCode's rules, the one session mode the fence
+		// lets Antigravity / Muse Code switch to. Empty keeps today's launch.
+		opts.PermissionMode = acpStartPermissionMode(cfg, p, cmd.PermissionMode)
+		if p == grokACPProfile && opts.PermissionMode != "" {
+			opts.AllowAlwaysApprove = opts.PermissionMode == permissionModeFullAuto
 		}
 
 		err := m.Start(

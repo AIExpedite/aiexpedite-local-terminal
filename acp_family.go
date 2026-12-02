@@ -204,6 +204,13 @@ type ACPStartOptions struct {
 	// `grok_acp_start` can flip via extra args. Sourced from
 	// Config.EnableGrokAlwaysApprove.
 	AllowAlwaysApprove bool
+
+	// PermissionMode is the coding-agent level this launch applies, already
+	// decided by the dispatcher (acpStartPermissionMode, permission_modes.go);
+	// "" keeps today's launch. OpenCode turns it into its rules, and the
+	// fence lets Antigravity / Muse Code switch to the one session mode it
+	// maps to. Grok's arrives as AllowAlwaysApprove.
+	PermissionMode string
 }
 
 // acpLaunchRequest is what a profile's prepare receives: the session id, the
@@ -712,6 +719,9 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 	}
 	if p.fenceFrames {
 		session.fence = newACPClientFence(p)
+		// The ONE session mode this launch's signed level allows switching to
+		// (permission_modes.go); "" keeps every mode switch refused.
+		session.fence.permissionSessionMode = acpPermissionSessionMode(p.cliAgentID, opts.PermissionMode)
 	}
 	if bindArm != nil {
 		bindArm(session)

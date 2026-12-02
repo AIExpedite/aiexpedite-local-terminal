@@ -299,6 +299,15 @@ type capabilitiesInfo struct {
 	// meets sessionEffortChangeMinClaudeVersion, the one-shot kinds always.
 	// Re-read with the drivers after every CLI usage refresh.
 	SessionEffortChange *sessionEffortChangeCapability `json:"sessionEffortChange,omitempty"`
+	// PermissionModes (`capabilities.permissionModes`, shared-constants
+	// CODING_AGENT_PERMISSION_CAPABILITY_VERSION, permission_modes.go): this
+	// build verifies a SIGNED `permissionMode` on a coding agent's START and
+	// applies it, honouring a level above its own behaviour only when
+	// `remoteAllowed` (the person's tray setting); `builtIn` is that own
+	// behaviour per agent on its chat path. terminal-service signs the field
+	// only to a computer reporting this block: an older agent computes a
+	// canonical without it and would reject the start as a bad signature.
+	PermissionModes *permissionModesCapability `json:"permissionModes,omitempty"`
 	// BrowserControl (shared-constants BROWSER_CONTROL_CAPABILITY_KEY,
 	// isBrowserControlCapable): this build runs the `__browser__` built-in
 	// (browser_*.go) at `protocol`, over the listed routes (devtools
@@ -443,6 +452,8 @@ const (
 // newMachineCapabilities returns the capabilities every build of this agent
 // reports regardless of hardware probes: the protocol flags.
 func newMachineCapabilities() *capabilitiesInfo {
+	acpDrivers := newACPDriversCapability()
+	mspDrivers := newMSPDriversCapability()
 	return &capabilitiesInfo{
 		RelayTurnInbox:           true,
 		LoadReport:               true,
@@ -461,9 +472,10 @@ func newMachineCapabilities() *capabilitiesInfo {
 		SignedCommandExpiry:      true,
 		WhatsApp:                 currentWhatsAppCapability(),
 		BrowserControl:           currentBrowserControlCapability(),
-		ACPDrivers:               newACPDriversCapability(),
-		MSPDrivers:               newMSPDriversCapability(),
+		ACPDrivers:               acpDrivers,
+		MSPDrivers:               mspDrivers,
 		SessionEffortChange:      newSessionEffortChangeCapability(),
+		PermissionModes:          newPermissionModesCapability(shutdownConfig, acpDrivers, mspDrivers),
 	}
 }
 

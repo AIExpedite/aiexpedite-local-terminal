@@ -59,6 +59,13 @@ const (
 	SecEvtAllowAllEnabled  SecurityEvent = "allow_all_commands_enabled"
 	SecEvtAllowAllDisabled SecurityEvent = "allow_all_commands_disabled"
 
+	// SecEvtRemotePermissionModesEnabled / ...Disabled: the person toggled
+	// "Allow AI Expedite to set permission modes" (permission_modes.go).
+	// Enabling lets the web Settings make coding agents here run without
+	// asking; disabling caps them back at this app's own behaviour.
+	SecEvtRemotePermissionModesEnabled  SecurityEvent = "remote_permission_modes_enabled"
+	SecEvtRemotePermissionModesDisabled SecurityEvent = "remote_permission_modes_disabled"
+
 	// SecEvtInstall* record the workstation-setup dependency install flow
 	// (e.g. installing Git via WinGet). These aren't security decisions per
 	// se, but the audit log is the one durable support artifact, so install
