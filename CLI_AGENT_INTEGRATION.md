@@ -1327,8 +1327,11 @@ prefix-driven so the Windows / Linux paths are untouched). So a gated build is r
 probes read theirs — the CLI's own stored credential against the vendor's
 endpoint ([`cliagent_usage_antigravity_codeassist.go`](cliagent_usage_antigravity_codeassist.go),
 keyring readers in `antigravity_keyring_*.go`):
-`POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
-with `Authorization: Bearer` **and agy's own `User-Agent`**
+`POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
+(**the `daily-` host `agy` itself uses**: the production host `cloudcode-pa`
+answers the same request with an unspent pool, every bucket at 1.0 with
+`resetTime` = now + window, which showed "0 % used" on every Antigravity row
+until the host was corrected on 2026-12-02) with `Authorization: Bearer` **and agy's own `User-Agent`**
 (`antigravity/cli/<version> (aidev_client; os_type=…; arch=…; auth_method=consumer)`,
 `antigravityCodeAssistUserAgent`): Google licenses the endpoint per client and
 identifies the client by that header — the same token with Go's default
