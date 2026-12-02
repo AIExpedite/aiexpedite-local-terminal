@@ -207,9 +207,10 @@ type ACPStartOptions struct {
 
 	// PermissionMode is the coding-agent level this launch applies, already
 	// decided by the dispatcher (acpStartPermissionMode, permission_modes.go);
-	// "" keeps today's launch. OpenCode turns it into its rules, and the
-	// fence lets Antigravity / Muse Code switch to the one session mode it
-	// maps to. Grok's arrives as AllowAlwaysApprove.
+	// "" keeps today's launch. OpenCode turns it into its rules, Antigravity's
+	// full auto into `--dangerously-skip-permissions` (antigravityACPArgs), and
+	// the fence lets Antigravity (autoEdits) / Muse Code (full auto) switch to
+	// the one session mode it maps to. Grok's arrives as AllowAlwaysApprove.
 	PermissionMode string
 }
 

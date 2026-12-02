@@ -18,7 +18,13 @@
 //   - argv: exactly `acp`. A START's args are refused, never forwarded: the
 //     model and effort travel in the protocol (`session/set_config_option`),
 //     and nothing a caller sends may add a flag. agy's
-//     `--dangerously-skip-permissions` is refused by name.
+//     `--dangerously-skip-permissions` is refused by name when a caller sends
+//     it. The DEVICE adds it itself (`agy acp --dangerously-skip-permissions`)
+//     only for a START whose signed level is full auto AFTER the local-OK
+//     check (permission_modes.go): agy's `auto` session mode still asks
+//     before irreversible actions, so it is not full auto (verified on agy
+//     1.5.21, which lists the flag under `agy acp --help` and initializes
+//     with it).
 //   - the binary: the installed version is re-read at every START; below the
 //     minimum the START is refused ACP_CLI_TOO_OLD and the capability is
 //     republished. OpenCode's Windows npm launcher (`opencode.cmd`) is the 1.x
@@ -213,8 +219,8 @@ var antigravityACPProfile = &acpAgentProfile{
 		Error:   "antigravity_acp_error",
 		Ended:   "antigravity_acp_ended",
 	},
-	buildArgs: func(extraArgs []string, _ ACPStartOptions) ([]string, error) {
-		return acpDriverArgs("agy acp", extraArgs)
+	buildArgs: func(extraArgs []string, opts ACPStartOptions) ([]string, error) {
+		return antigravityACPArgs(extraArgs, opts.PermissionMode)
 	},
 	redactArgs:  redactArgs,
 	spawnFailed: acpDriverSpawnFailed("agy acp", "agy"),
@@ -337,6 +343,25 @@ func acpDriverArgs(startNoun string, extraArgs []string) ([]string, error) {
 		return nil, fmt.Errorf("%s takes no start arguments (got %d): the model and effort are set in the protocol", startNoun, len(extraArgs))
 	}
 	return []string{"acp"}, nil
+}
+
+// antigravityACPSkipPermissionsFlag is agy's own "auto-approve all tool
+// permission requests" flag, which `agy acp` accepts (agy 1.5.21).
+const antigravityACPSkipPermissionsFlag = "--dangerously-skip-permissions"
+
+// antigravityACPArgs is `agy acp`'s argv for a launch's decided level (the
+// dispatcher's acpStartPermissionMode, already past the local-OK check): the
+// caller's args are refused exactly as for every selected driver, and only a
+// full-auto level adds the skip flag. Every other level is today's `acp`.
+func antigravityACPArgs(extraArgs []string, level string) ([]string, error) {
+	args, err := acpDriverArgs("agy acp", extraArgs)
+	if err != nil {
+		return nil, err
+	}
+	if level == permissionModeFullAuto {
+		args = append(args, antigravityACPSkipPermissionsFlag)
+	}
+	return args, nil
 }
 
 func acpDriverSpawnFailed(startNoun, command string) func(error) error {

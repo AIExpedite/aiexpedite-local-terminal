@@ -450,26 +450,28 @@ func codexAppServerPermissionArgs(cfg *Config, extraArgs []string, signed string
    ACP / MSP session modes
    -------------------------------------------------------------------------- */
 
-// Antigravity's ACP session modes (shared-constants ANTIGRAVITY_ACP_FORBIDDEN_MODES
-// until a level allows one) and Muse Code's MSP approval mode for full auto.
+// Antigravity's ACP session mode for autoEdits (agy 1.5.21 advertises
+// default / accept-edits / auto / plan; `auto` still asks before
+// irreversible actions, so full auto is the launch flag instead) and Muse
+// Code's MSP approval mode for full auto.
 const (
 	antigravityACPModeAcceptEdits = "accept-edits"
-	antigravityACPModeAuto        = "auto"
 	museMSPAllowAllApprovalMode   = "allowAll"
 )
 
 // acpPermissionSessionMode is the ONE session mode a selected driver's fence
 // lets terminal-service switch to for level, or "" when none: Antigravity's
-// `accept-edits` / `auto`, Muse Code's `allowAll`. OpenCode's level is in its
-// rules (openCodeACPConfigOverlayFor), not a mode; Grok's is in its argv.
+// `accept-edits` (autoEdits only), Muse Code's `allowAll`. OpenCode's level is
+// in its rules (openCodeACPConfigOverlayFor), not a mode; Grok's and
+// Antigravity's full auto are in their argv.
 func acpPermissionSessionMode(cliAgent, level string) string {
 	switch cliAgent {
 	case antigravityCliAgentID:
-		switch level {
-		case permissionModeAutoEdits:
+		// Full auto is a launch flag, not a mode (antigravityACPArgs): agy's
+		// `auto` mode still asks before irreversible actions, so no mode is
+		// admitted at full auto.
+		if level == permissionModeAutoEdits {
 			return antigravityACPModeAcceptEdits
-		case permissionModeFullAuto:
-			return antigravityACPModeAuto
 		}
 	case museCodeCliAgentID:
 		if level == permissionModeFullAuto {

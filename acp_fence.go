@@ -97,8 +97,8 @@ type acpClientFence struct {
 	noun string
 	// permissionSessionMode is the one session mode a frame may switch this
 	// child to: the mode its START's signed level maps to
-	// (acpPermissionSessionMode — Antigravity `accept-edits` / `auto`, Muse
-	// Code `allowAll`), or "" for none. Set once at Start, never by a frame.
+	// (acpPermissionSessionMode — Antigravity `accept-edits` at autoEdits,
+	// Muse Code `allowAll` at full auto), or "" for none. Set once at Start, never by a frame.
 	permissionSessionMode string
 	// msp is the MSP fence's own state (msp_fence.go); nil on an ACP child.
 	msp *mspFenceState

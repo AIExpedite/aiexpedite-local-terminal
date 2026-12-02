@@ -397,7 +397,7 @@ func TestGrokPermission(t *testing.T) {
 func TestAntigravityPermission_ACPFence(t *testing.T) {
 	if acpPermissionSessionMode(antigravityCliAgentID, permissionModeAsk) != "" ||
 		acpPermissionSessionMode(antigravityCliAgentID, permissionModeAutoEdits) != "accept-edits" ||
-		acpPermissionSessionMode(antigravityCliAgentID, permissionModeFullAuto) != "auto" ||
+		acpPermissionSessionMode(antigravityCliAgentID, permissionModeFullAuto) != "" ||
 		acpPermissionSessionMode(antigravityCliAgentID, "") != "" ||
 		acpPermissionSessionMode(opencodeCliAgentID, permissionModeFullAuto) != "" {
 		t.Fatal("Antigravity / OpenCode session-mode mapping drifted")
@@ -433,13 +433,45 @@ func TestAntigravityPermission_ACPFence(t *testing.T) {
 	wantRefused(t, edits, root, `{"jsonrpc":"2.0","method":"session/set_mode","params":{"sessionId":"s","modeId":"accept-edits"}}`)
 	wantRefused(t, edits, root, `{"jsonrpc":"2.0","id":7,"method":"session/set_mode","params":{"sessionId":"s","modeId":"accept-edits","additionalDirectories":["/"]}}`)
 
-	// fullAuto: exactly auto.
+	// fullAuto is the launch flag, not a mode: agy's `auto` still asks before
+	// irreversible actions. No mode switch is admitted.
 	full := newACPClientFence(antigravityACPProfile)
 	full.permissionSessionMode = acpPermissionSessionMode(antigravityCliAgentID, permissionModeFullAuto)
-	if _, err := full.check(setMode("auto"), root); err != nil {
-		t.Fatalf("fullAuto set_mode auto refused: %v", err)
+	for _, frame := range []string{setMode("auto"), setMode("accept-edits"), setConfigMode("auto")} {
+		wantRefused(t, full, root, frame)
 	}
-	wantRefused(t, full, root, setMode("accept-edits"))
+}
+
+func TestAntigravityPermission_ACPArgv(t *testing.T) {
+	build := func(level string, extra ...string) ([]string, error) {
+		return antigravityACPProfile.buildArgs(extra, ACPStartOptions{PermissionMode: level})
+	}
+	for _, level := range []string{"", permissionModeAsk, permissionModeAutoEdits} {
+		if got, err := build(level); err != nil || !reflect.DeepEqual(got, []string{"acp"}) {
+			t.Errorf("level %q argv = %v %v, want today's [acp]", level, got, err)
+		}
+	}
+	if got, err := build(permissionModeFullAuto); err != nil || !reflect.DeepEqual(got, []string{"acp", "--dangerously-skip-permissions"}) {
+		t.Fatalf("fullAuto argv = %v %v", got, err)
+	}
+	// A caller's own flag stays refused, whatever the level.
+	for _, level := range []string{"", permissionModeFullAuto} {
+		if _, err := build(level, "--dangerously-skip-permissions"); err == nil {
+			t.Errorf("caller skip flag accepted at level %q", level)
+		}
+	}
+	// Only the decided level adds it: without the local OK a signed fullAuto
+	// is capped at the ACP driver's built-in ask, so no flag.
+	if acpStartPermissionMode(permCfg(false), antigravityACPProfile, permissionModeFullAuto) != permissionModeAsk {
+		t.Fatal("fullAuto without the local OK must cap at ask on agy acp")
+	}
+	if acpStartPermissionMode(permCfg(true), antigravityACPProfile, permissionModeFullAuto) != permissionModeFullAuto {
+		t.Fatal("fullAuto with the local OK must apply on agy acp")
+	}
+	// OpenCode's driver never takes the flag.
+	if got, _ := openCodeACPProfile.buildArgs(nil, ACPStartOptions{PermissionMode: permissionModeFullAuto}); !reflect.DeepEqual(got, []string{"acp"}) {
+		t.Fatalf("opencode fullAuto argv = %v", got)
+	}
 }
 
 func TestOneShotPermissionRefusal(t *testing.T) {

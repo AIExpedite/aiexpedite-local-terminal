@@ -2743,7 +2743,7 @@ re-sends it at once.
 | Claude Code | no skip flag; needs `--permission-prompt-tool stdio` | `--permission-mode acceptEdits` + the prompt tool | `--dangerously-skip-permissions`, except a start naming the prompt tool, which keeps asking |
 | Codex (app-server and exec) | `-c approval_policy="on-request" -c sandbox_mode="workspace-write"` | `-c approval_policy="never" -c sandbox_mode="workspace-write"` | app-server: `never` + `danger-full-access`; exec: `--dangerously-bypass-approvals-and-sandbox` |
 | Grok Build | no `--always-approve` | (steps down to ask) | `--always-approve` |
-| Antigravity | ACP default mode; one-shot refused | fence admits only `session/set_mode` / `mode` = `accept-edits`; one-shot refused | fence admits only `auto`; one-shot `--dangerously-skip-permissions` |
+| Antigravity | ACP default mode; one-shot refused | fence admits only `session/set_mode` / `mode` = `accept-edits`; one-shot refused | ACP: `agy acp --dangerously-skip-permissions` (added by the device only, no mode switch admitted; agy's `auto` mode still asks before irreversible actions); one-shot `--dangerously-skip-permissions` |
 | OpenCode | ACP ask rules; one-shot refused | `edit: allow` before the person's rules, every other ask rule after; one-shot refused | an `allow` per action before the person's rules, no ask rule; one-shot as today |
 | Muse Code | MSP `promptUnmatched`; one-shot refused | (steps down to ask) | fence admits `allowAll`; one-shot `--disable-approval` (sandbox on, never `--yolo`) |
 

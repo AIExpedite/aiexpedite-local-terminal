@@ -7435,7 +7435,9 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		}
 		p := acpDriverProfileForCommand(cmd.Type)
 		allowCommand = p.cliName
-		allowArgs, _ = p.buildArgs(nil, ACPStartOptions{})
+		// The argv that will run, the decided permission level included
+		// (agy's full-auto skip flag, permission_modes.go).
+		allowArgs, _ = p.buildArgs(nil, ACPStartOptions{PermissionMode: acpStartPermissionMode(cfg, p, cmd.PermissionMode)})
 		dialogArgs = allowArgs
 		denyOutput = p.noun + " session denied by user: not in allow list"
 		persistOnAlways = false
