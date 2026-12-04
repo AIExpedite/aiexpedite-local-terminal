@@ -301,6 +301,72 @@ func readJSONLHead(path string, maxBytes int64, maxLines int, visit func(line []
 	return nil
 }
 
+// cliSessionEffortPattern is the one shape an effort level may have on a row
+// or a frame (shared-constants CLI_EFFORT_LEVEL_REGEX).
+var cliSessionEffortPattern = regexp.MustCompile(`^[a-z]{1,16}$`)
+
+// cliSessionModelValue is a model id as a session's own record names it, the
+// way a row or a completion frame reports it: trimmed, and only when it is one
+// token of the shape a model id has everywhere else (nativeLaunchValuePattern,
+// shared-constants CLI_MODEL_ID_PATTERN: at most 200 characters, no space,
+// quote or bracket). Anything else — a placeholder such as Claude Code's
+// "<synthetic>", a value that is not an id — is "", never cut to fit.
+func cliSessionModelValue(raw string) string {
+	v := strings.TrimSpace(raw)
+	if !nativeLaunchValuePattern.MatchString(v) {
+		return ""
+	}
+	return v
+}
+
+// cliSessionEffortValue is an effort level as a session's own record names it
+// (lower-cased), "" for anything that is not one short word.
+func cliSessionEffortValue(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if !cliSessionEffortPattern.MatchString(v) {
+		return ""
+	}
+	return v
+}
+
+// readJSONLTail calls visit with each complete line of path's last maxBytes,
+// oldest first. A file longer than that starts mid-line, and that cut line is
+// dropped, so it never parses as a record.
+func readJSONLTail(path string, maxBytes int64, visit func(line []byte)) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	start := fi.Size() - maxBytes
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, fi.Size()-start)
+	n, err := f.ReadAt(buf, start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	buf = buf[:n]
+	if start > 0 {
+		cut := bytes.IndexByte(buf, '\n')
+		if cut < 0 {
+			return nil
+		}
+		buf = buf[cut+1:]
+	}
+	for _, line := range bytes.Split(buf, []byte("\n")) {
+		if line = bytes.TrimSpace(line); len(line) > 0 {
+			visit(line)
+		}
+	}
+	return nil
+}
+
 // cliSessionDirNames is the names in dir, read the way filepath.Glob reads a
 // folder (through a symlink; no such folder, or a file, holds none) but with
 // the error Glob drops: a folder that is there and could not be listed (its

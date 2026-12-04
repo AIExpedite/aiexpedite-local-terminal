@@ -22,8 +22,14 @@
 // person gave a thread is in session_index.jsonl ({"id", "thread_name",
 // "updated_at"}, the newest line for an id winning).
 //
+// The model and effort a turn ran with are that turn's `turn_context` record
+// ({"type":"turn_context","payload":{"model", "effort"?, "collaboration_mode":
+// {"settings":{"reasoning_effort"}}, …}}, checked against Codex 0.17x), small
+// and written beside the turn's prompt: a row reports the newest one in the
+// rollout's tail (bounded), else the first turn's from the head.
+//
 // Only a rollout's head (the header and the records up to the first prompt,
-// bounded) is read; one whose first record is no session header is
+// bounded) and that tail are read; one whose first record is no session header is
 // `unrecognised`. The probe of a thread whose rollout could not be read, or
 // that a store it could not search in full does not show, is an error, never
 // "gone". Read-only. Resuming a thread a terminal or IDE started is
@@ -32,6 +38,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -102,6 +109,9 @@ type codexRolloutHead struct {
 	originator string
 	subagent   bool
 	prompt     string
+	// The model and effort of the first turn the head holds (its
+	// `turn_context`), "" when it holds none.
+	model, effort string
 }
 
 // listCodexRollouts lists every rollout under root (newest file per thread),
@@ -239,7 +249,61 @@ type codexRolloutRecord struct {
 		Role         string          `json:"role"`
 		Message      string          `json:"message"`
 		Content      json.RawMessage `json:"content"`
+		// A `turn_context` record: the settings one turn ran with. `effort`
+		// is the turn's reasoning effort; newer rollouts also (or only) carry
+		// it under collaboration_mode.settings.
+		Model             string `json:"model"`
+		Effort            string `json:"effort"`
+		CollaborationMode struct {
+			Settings struct {
+				ReasoningEffort string `json:"reasoning_effort"`
+			} `json:"settings"`
+		} `json:"collaboration_mode"`
 	} `json:"payload"`
+}
+
+const (
+	codexRolloutTurnContextType = "turn_context"
+	// codexRolloutTailBytes: a rollout's tail is read up to this much for the
+	// latest turn's settings.
+	codexRolloutTailBytes = 64 * 1024
+	// codexTurnContextAfterPrompt: the head is read this many records past
+	// the first prompt for the first turn's settings (Codex writes a turn's
+	// `turn_context` beside its prompt, before or after it).
+	codexTurnContextAfterPrompt = 16
+)
+
+// codexTurnSettings is the model and effort a `turn_context` record names
+// ("" for either it does not, or for any other record).
+func codexTurnSettings(rec codexRolloutRecord) (model, effort string) {
+	if rec.Type == nil || *rec.Type != codexRolloutTurnContextType {
+		return "", ""
+	}
+	return cliSessionModelValue(rec.Payload.Model),
+		cliSessionEffortValue(firstNonEmpty(rec.Payload.Effort, rec.Payload.CollaborationMode.Settings.ReasoningEffort))
+}
+
+// codexRolloutModel is the model and effort a thread last ran: its newest
+// `turn_context` in the rollout's tail, else the first turn's from the head
+// (a last turn longer than the tail holds no `turn_context` there). A person
+// can change both between turns, so the newest read wins; the effort is the
+// one of the record that names the model.
+func codexRolloutModel(path string, head codexRolloutHead) (model, effort string) {
+	model, effort = head.model, head.effort
+	marker := []byte(`"` + codexRolloutTurnContextType + `"`)
+	_ = readJSONLTail(path, codexRolloutTailBytes, func(line []byte) {
+		if !bytes.Contains(line, marker) {
+			return
+		}
+		var rec codexRolloutRecord
+		if json.Unmarshal(line, &rec) != nil {
+			return
+		}
+		if m, e := codexTurnSettings(rec); m != "" {
+			model, effort = m, e
+		}
+	})
+	return model, effort
 }
 
 // readCodexRolloutHead reads a rollout's header and first prompt.
@@ -247,6 +311,7 @@ func readCodexRolloutHead(path string) (codexRolloutHead, error) {
 	var head codexRolloutHead
 	first, sawHeader := true, false
 	fallbackPrompt := ""
+	afterPrompt := 0
 	err := readJSONLHead(path, codexRolloutHeadMaxBytes, codexRolloutHeadMaxLines, func(line []byte) bool {
 		var rec codexRolloutRecord
 		if json.Unmarshal(line, &rec) != nil {
@@ -276,11 +341,19 @@ func readCodexRolloutHead(path string) (codexRolloutHead, error) {
 			}
 			return true
 		}
+		if m, e := codexTurnSettings(rec); m != "" && head.model == "" {
+			head.model, head.effort = m, e
+		}
+		if head.prompt != "" {
+			// Only the first turn's settings are still looked for.
+			afterPrompt++
+			return head.model == "" && afterPrompt < codexTurnContextAfterPrompt
+		}
 		switch {
 		case rec.Type != nil && *rec.Type == "event_msg" && rec.Payload.Type == "user_message":
 			if t := strings.TrimSpace(rec.Payload.Message); t != "" && !cliSessionSyntheticPrompt(t) {
 				head.prompt = t
-				return false
+				return head.model == ""
 			}
 		case rec.Type != nil && *rec.Type == "response_item" && rec.Payload.Type == "message" && rec.Payload.Role == "user":
 			if fallbackPrompt == "" {
@@ -447,6 +520,7 @@ func discoverCodexSessions(ctx context.Context, home string, req cliSessionDisco
 			Running:             cliSessionRowRunning(running[head.threadID], f.modified, req.now),
 		}
 		row.Title, row.TitleSource, row.TitleSavedAt = codexRowTitle(head, names)
+		row.Model, row.Effort = codexRolloutModel(f.path, head)
 		res.Rows = append(res.Rows, row)
 	}
 	switch {

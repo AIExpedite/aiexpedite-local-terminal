@@ -1451,6 +1451,15 @@ type resultMsg struct {
 	// that turn's completion message frame (empty when it carried none).
 	// terminal-service promotes a pending effort change to applied from it.
 	LaunchEffort string `json:"launchEffort,omitempty"`
+	// ObservedModel / ObservedEffort are the model a one-shot turn ran and
+	// its effort, as the CLI's own session store names them after the turn,
+	// on that turn's completion message frame. Set only where the CLI's
+	// output names no model and its store does (OpenCode:
+	// openCodeObservedModel); absent otherwise. terminal-service shows them
+	// on the session's rows. Display only; a reader that does not know the
+	// fields ignores them.
+	ObservedModel  string `json:"observedModel,omitempty"`
+	ObservedEffort string `json:"observedEffort,omitempty"`
 
 	// __cli_usage_refresh_result__ payload — populated only when
 	// Type == "__cli_usage_refresh_result__". The backend's results

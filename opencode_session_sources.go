@@ -22,6 +22,13 @@
 // format. Both tables and the legacy store are read and merged by id (the
 // newest time_updated wins), so neither family can hide the other's
 // sessions. A child session (parent_id) or an archived one is not listed.
+// The model a session last ran is its row's `model` ({"id","providerID",
+// "variant"?}; the variant is its effort, "default" being none), else — most
+// OpenCode 2 rows leave it empty — the model of its newest assistant message
+// ({"model":{"id","providerID"}} in `session_message`, {"modelID",
+// "providerID"} in 1.x's `message`), taken out of the message by SQLite's
+// json_extract so nothing else of it is read. The legacy JSON store's session
+// record names no model, and none is reported for it.
 // OpenCode's own placeholder title ("New session - <date>") is no title.
 // The probe of a session a store it could not read in full does not show (a
 // database that would not stat, open or parse, or of neither family, or a
@@ -32,6 +39,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -101,6 +110,105 @@ type openCodeSession struct {
 	id, title, directory string
 	created, updated     int64
 	child, archived      bool
+	// The model the session last ran ("<provider>/<model>", as `--model`
+	// takes it) and its effort (OpenCode's variant), "" when the store names
+	// none (openCodeSessionModel; the legacy JSON store's session record
+	// names neither).
+	model, effort string
+}
+
+// openCodeModelRecordMaxBytes bounds a session row's `model` value (about 70
+// bytes in practice).
+const openCodeModelRecordMaxBytes = 4096
+
+// openCodeDefaultVariant is the variant OpenCode records for a session that
+// set no effort: its model's own default, which is no level.
+const openCodeDefaultVariant = "default"
+
+// openCodeModelID joins a provider and a model the way OpenCode's `--model`
+// names one. "" unless both are there and the result is a model id.
+func openCodeModelID(provider, model string) string {
+	provider, model = strings.TrimSpace(provider), strings.TrimSpace(model)
+	if provider == "" || model == "" {
+		return ""
+	}
+	return cliSessionModelValue(provider + "/" + model)
+}
+
+// openCodeSessionModel reads a session row's `model` column
+// ({"id","providerID","variant"?}, OpenCode 1.x and some OpenCode 2 rows).
+func openCodeSessionModel(raw string) (model, effort string) {
+	if raw == "" || len(raw) > openCodeModelRecordMaxBytes {
+		return "", ""
+	}
+	var rec struct {
+		ID         string `json:"id"`
+		ProviderID string `json:"providerID"`
+		Variant    string `json:"variant"`
+	}
+	if json.Unmarshal([]byte(raw), &rec) != nil {
+		return "", ""
+	}
+	if model = openCodeModelID(rec.ProviderID, rec.ID); model == "" {
+		return "", ""
+	}
+	if v := cliSessionEffortValue(rec.Variant); v != openCodeDefaultVariant {
+		effort = v
+	}
+	return model, effort
+}
+
+// openCodeMessageModelQueries name the model of a session's newest assistant
+// message, per message table: OpenCode 2's `session_message` (type, seq, data
+// {"model":{"id","providerID"}}) and OpenCode 1.x's `message` (data
+// {"role","modelID","providerID"}). SQLite's json_extract takes the two ids
+// out of `data`; the message itself never leaves the database.
+var openCodeMessageModelQueries = []struct {
+	table string
+	cols  []string
+	query string
+}{
+	{"session_message", []string{"session_id", "type", "seq", "data"},
+		`SELECT COALESCE(json_extract(data, '$.model.providerID'), ''), COALESCE(json_extract(data, '$.model.id'), '')
+			FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 1`},
+	{"message", []string{"session_id", "time_created", "data"},
+		`SELECT COALESCE(json_extract(data, '$.providerID'), ''), COALESCE(json_extract(data, '$.modelID'), '')
+			FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant'
+			ORDER BY time_created DESC LIMIT 1`},
+}
+
+// openCodeFillMessageModels names the model of each session in ids that its
+// row did not (OpenCode 2 leaves the row's `model` empty for most sessions):
+// the one its newest assistant message ran. Best effort and bounded by ctx: a
+// table of another shape, a message that is not JSON, or ctx ending leaves the
+// session without a model, never the listing without the session.
+func openCodeFillMessageModels(ctx context.Context, db *sql.DB, sessions map[string]openCodeSession, ids []string) {
+	for _, q := range openCodeMessageModelQueries {
+		if !hasAll(sqliteColumns(ctx, db, q.table), q.cols...) {
+			continue
+		}
+		stmt, err := db.PrepareContext(ctx, q.query)
+		if err != nil {
+			continue
+		}
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				break
+			}
+			s := sessions[id]
+			if s.model != "" {
+				continue
+			}
+			var provider, model sql.NullString
+			if stmt.QueryRowContext(ctx, id).Scan(&provider, &model) != nil {
+				continue
+			}
+			if s.model = openCodeModelID(provider.String, model.String); s.model != "" {
+				sessions[id] = s
+			}
+		}
+		_ = stmt.Close()
+	}
 }
 
 // openCodeSQLiteSessions reads the session tables of opencode.db, merged by
@@ -130,6 +238,14 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 			unread = e
 		}
 	}
+	// The sessions discovery lists, in the order read: the ones whose model is
+	// then looked up where their row names none.
+	var listedIDs []string
+	defer func() {
+		if ctx.Err() == nil {
+			openCodeFillMessageModels(ctx, db, sessions, listedIDs)
+		}
+	}()
 	for _, table := range openCodeSessionTables {
 		// An absent table reads as no columns and no error; an error is a
 		// table that may be there but could not be read.
@@ -151,9 +267,10 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 			return fallback
 		}
 		query := fmt.Sprintf(`SELECT id, COALESCE(title, ''), COALESCE(directory, ''), COALESCE(%s, 0), COALESCE(time_updated, 0),
-			%s, %s FROM %q`,
+			%s, %s, %s FROM %q`,
 			col("time_created", "0"),
-			openCodeNotEmpty(cols, "parent_id"), openCodeNotEmpty(cols, "time_archived"), table)
+			openCodeNotEmpty(cols, "parent_id"), openCodeNotEmpty(cols, "time_archived"),
+			openCodeTextColumn(cols, "model"), table)
 		args := []any{}
 		if onlyID != "" {
 			query += ` WHERE id = ?`
@@ -174,20 +291,28 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 		for rows.Next() {
 			read++
 			var s openCodeSession
-			if serr := rows.Scan(&s.id, &s.title, &s.directory, &s.created, &s.updated, &s.child, &s.archived); serr != nil {
+			var modelRecord string
+			if serr := rows.Scan(&s.id, &s.title, &s.directory, &s.created, &s.updated, &s.child, &s.archived, &modelRecord); serr != nil {
 				noteUnread(serr)
 				continue
 			}
 			if !isOpenCodeSessionID(s.id) {
 				continue
 			}
+			s.model, s.effort = openCodeSessionModel(modelRecord)
 			if prev, seen := sessions[s.id]; !seen || s.updated > prev.updated {
 				sessions[s.id] = s
+			} else if prev.model == "" && s.model != "" {
+				// The same session in the other table (OpenCode 2 migrated
+				// every 1.x row): the copy that names the model lends it.
+				prev.model, prev.effort = s.model, s.effort
+				sessions[s.id] = prev
 			}
 			if s.child || s.archived {
 				continue
 			}
 			listed++
+			listedIDs = append(listedIDs, s.id)
 			if listable > 0 && listed >= listable {
 				cut = true
 				break
@@ -206,6 +331,15 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 		}
 	}
 	return sessions, recognised, cut, unread
+}
+
+// openCodeTextColumn is a column read as text (” for NULL, or when the table
+// has no such column).
+func openCodeTextColumn(cols map[string]bool, name string) string {
+	if !cols[name] {
+		return "''"
+	}
+	return fmt.Sprintf("COALESCE(CAST(%s AS TEXT), '')", name)
 }
 
 // openCodeNotEmpty is an SQL truth value for "column holds a value", or 0
@@ -457,6 +591,7 @@ func discoverOpenCodeSessions(ctx context.Context, root string, req cliSessionDi
 			Running:      cliSessionRowRunning(running[s.id], s.updated, req.now),
 		}
 		row.Title, row.TitleSource, row.TitleSavedAt = openCodeRowTitle(s)
+		row.Model, row.Effort = s.model, s.effort
 		res.Rows = append(res.Rows, row)
 	}
 	if timedOut {

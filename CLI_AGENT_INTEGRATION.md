@@ -2764,3 +2764,48 @@ whole session: at `ask` or `autoEdits` no turn's `autoAllow` makes the device
 answer a prompt, so every prompt that reaches it goes to a person. A signed
 `fullAuto`, or no level, keeps today's chat auto-allow (it is what the app
 already does with no level, so it needs no local OK).
+
+## The model a session ran (session rows)
+
+Session rows in the web app and on the phone show the model and effort a
+session ran with. A resident protocol driver names its model in a frame
+terminal-service already reads (Claude Code's init frame, the ACP setup
+answer, MSP's `session/start` answer). Two cases need this app to say it,
+both display only, additive on the wire, and reported only where the agent's
+own record names the value.
+
+**One-shot turns.** A one-shot turn's stdout names no model
+(`opencode run --format json` events carry `type`, `sessionID` and a `part`
+with no model, checked against OpenCode 2.4's stored parts; the `agy`
+stream-json `init` frames and the `muse exec --json` records captured in this
+repo's tests carry none either, though neither was re-checked against a live
+run for this change). For OpenCode the turn's
+completion frame (`opencode_native_message`, the one that carries
+`launchEffort`) also carries:
+
+| Field | Value |
+|---|---|
+| `observedModel` | `<providerID>/<model id>` from OpenCode's own record of the session the turn ran in (`openCodeObservedModel`) |
+| `observedEffort` | that record's variant, unless it is `default` |
+
+Antigravity and Muse Code one-shot turns report neither: Antigravity keeps a
+conversation's steps as protobuf, which is never read, and Muse Code keeps no
+store this app reads.
+
+**Sessions found on the computer** (`__cli_sessions_discover__` rows). Each
+row may carry `model` and `effort`:
+
+| Agent | `model` | `effort` |
+|---|---|---|
+| Claude Code | the latest assistant record's `message.model` in the transcript's head or tail (`"<synthetic>"` is none) | not recorded |
+| Codex | the newest `turn_context` in the rollout's last 64 KB, else the first turn's from the head | that record's `effort`, else `collaboration_mode.settings.reasoning_effort` |
+| Grok Build | `summary.json` `current_model_id` | `summary.json` `reasoning_effort` |
+| OpenCode | the session row's `model` (`providerID/id`), else its newest assistant message's model, taken out by SQLite's `json_extract` | the row's `variant`, unless `default` |
+| Muse Code | the listed session's `modelId`, when `session/list` carries one (not verified on a real install) | not listed |
+| Antigravity | none (protobuf) | none |
+
+A value is reported only when it is one model-id token of at most 200
+characters (`cliSessionModelValue`, the shape of shared-constants
+`CLI_MODEL_ID_PATTERN`) or one lower-case word of at most 16 letters
+(`cliSessionEffortValue`); anything else is left out, never cut to fit. No
+message text is decoded for it, and nothing about it is logged.

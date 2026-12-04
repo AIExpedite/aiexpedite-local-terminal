@@ -22,7 +22,10 @@
 // session shape MSP's own answers use (`session/start` / `session/resume`
 // answer {"session":{"sessionId","workspaceRoot",…}}, which msp_fence.go
 // reads): {"sessions":[{"sessionId", "workspaceRoot", "name"|"title",
-// "updatedAt"|"lastActivityAt"|"createdAt"}], "nextCursor"?}. Anything else
+// "updatedAt"|"lastActivityAt"|"createdAt", "modelId"?}], "nextCursor"?}
+// (`modelId` is where those answers name the session's model; a listing that
+// carries it puts it on the row, one that does not reports no model).
+// Anything else
 // is `unrecognised`, never guessed at; a host without the method (JSON-RPC
 // -32601) is providerUnsupported; a list that says it has more (a cursor) is
 // truncated, because its paging param is not known either, and the probe of a
@@ -106,6 +109,9 @@ var museCodeWriterEvidence = cliSessionWriterEvidence{
 type museCodeListedSession struct {
 	id, cwd, title string
 	updated        int64
+	// model: the session's `modelId`, when the listing carries one (the field
+	// MSP's `session/start` / `session/resume` answers name the model in).
+	model string
 }
 
 // museCodeListing is one `session/list` answer.
@@ -157,6 +163,7 @@ func parseMuseCodeSessionList(raw json.RawMessage) (museCodeListing, error) {
 			WorkspaceRoot  string          `json:"workspaceRoot"`
 			Name           string          `json:"name"`
 			Title          string          `json:"title"`
+			ModelID        string          `json:"modelId"`
 			UpdatedAt      json.RawMessage `json:"updatedAt"`
 			LastActivityAt json.RawMessage `json:"lastActivityAt"`
 			CreatedAt      json.RawMessage `json:"createdAt"`
@@ -174,6 +181,7 @@ func parseMuseCodeSessionList(raw json.RawMessage) (museCodeListing, error) {
 		out.sessions = append(out.sessions, museCodeListedSession{
 			id: s.SessionID, cwd: localExtendedLengthPath(s.WorkspaceRoot),
 			title: firstNonEmpty(strings.TrimSpace(s.Name), strings.TrimSpace(s.Title)), updated: updated,
+			model: cliSessionModelValue(s.ModelID),
 		})
 	}
 	if len(out.sessions) == 0 && len(*result.Sessions) > 0 {
@@ -237,6 +245,7 @@ func discoverMuseCodeSessions(ctx context.Context, req cliSessionDiscoverRequest
 			Running:      running[s.id],
 		}
 		row.Title, row.TitleSource, row.TitleSavedAt = cliSessionTitleOf(s.title, s.updated, "", "")
+		row.Model = s.model
 		res.Rows = append(res.Rows, row)
 	}
 	return res

@@ -214,6 +214,14 @@ type cliSessionRow struct {
 	// CLI_SESSION_ENTRYPOINTS). Protocol 2.
 	StartedVia string `json:"startedVia,omitempty"`
 	LastVia    string `json:"lastVia,omitempty"`
+	// The model the session last ran and its effort level, as the session's
+	// own record names them (cliSessionModelValue / cliSessionEffortValue);
+	// absent when the record names none, which is every Antigravity
+	// conversation (its steps are protobuf, never read here) and every effort
+	// Claude Code ran at (its transcript records none). Display only. Additive:
+	// a reader that does not know the fields ignores them.
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
 }
 
 type cliSessionSkip struct {
@@ -665,6 +673,7 @@ func buildClaudeSessionRow(id string, info *claudeTranscriptInfo, tabs []claudeE
 		row.Cwd = info.Cwd
 		row.LastActiveAt = info.ModifiedAt
 		row.StartedVia, row.LastVia = info.FirstEntrypoint, info.LastEntrypoint
+		row.Model = info.Model
 	}
 	if len(live) > 0 {
 		r := newestRegistryEntry(live)

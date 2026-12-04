@@ -608,6 +608,9 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 	// carries the coalesced assistant text so a client that missed a delta (or
 	// reconnected mid-turn) still renders a complete turn, and the final answer
 	// within it (openCodeFinalAnswer). Output is set by withOpenCodeCompletion.
+	// `opencode run --format json` names no model in any event, so the model
+	// this turn ran is read back from OpenCode's own record of the session.
+	observedModel, observedEffort := openCodeObservedModelFn(session.NativeSessionID)
 	seq := int(atomic.AddInt64(&session.seq, 1))
 	msg := resultMsg{
 		ID:          session.ID,
@@ -631,7 +634,9 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 		// installed OpenCode, not the stored request: OpenCode 2 drops a
 		// level its model cannot take, and reporting it would promote a
 		// pending change the run never used.
-		LaunchEffort: result.launchEffort,
+		LaunchEffort:   result.launchEffort,
+		ObservedModel:  observedModel,
+		ObservedEffort: observedEffort,
 	}
 	// Preflight marshaled size: JSON escaping can push an under-cap payload over
 	// Pub/Sub's 10 MB limit, and newSessionPublishFn only LOGS publish failures.
@@ -650,6 +655,32 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 	fmt.Printf("%s[opencode-native] Turn complete on %s (chars=%d final=%d replay=%v)%s\n",
 		colorGreen, id, len(result.text), len(result.finalText), usedReplay, colorReset)
 	return nil
+}
+
+// openCodeObservedModelBudget bounds the read of OpenCode's store for the
+// model a finished turn ran: it is display only, and never worth holding the
+// turn's completion for.
+const openCodeObservedModelBudget = 2 * time.Second
+
+// openCodeObservedModelFn is openCodeObservedModel, swappable by a test.
+var openCodeObservedModelFn = openCodeObservedModel
+
+// openCodeObservedModel is the model ("<provider>/<model>") and effort
+// OpenCode's own store records for the session a turn just ran in: the
+// reader session discovery uses (readOpenCodeSession), read-only and bounded.
+// "" for either the store does not name, for a session whose id was not
+// captured, or when the store could not be read in time.
+func openCodeObservedModel(nativeSessionID string) (model, effort string) {
+	if !isOpenCodeSessionID(nativeSessionID) {
+		return "", ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), openCodeObservedModelBudget)
+	defer cancel()
+	s, found, _ := readOpenCodeSession(ctx, openCodeStorageDir(), nativeSessionID)
+	if !found {
+		return "", ""
+	}
+	return s.model, s.effort
 }
 
 // openCodeCompletionFrame wraps the coalesced assistant text in the terminal

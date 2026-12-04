@@ -11,7 +11,9 @@
 //   - Session store: <configDir>/projects/<slug>/<sessionId>.jsonl, one
 //     transcript per session. Only its head and tail (≤64 KB each) are read,
 //     and only allowlisted records: custom-title, ai-title, summary,
-//     last-prompt, plus the first `user` record as the last fallback label.
+//     last-prompt, plus the first `user` record as the last fallback label,
+//     and the `message.model` of the latest `assistant` record (the model
+//     the session last ran; nothing else of that message is decoded).
 //     Every record's top-level `entrypoint` string is read too (where the CLI
 //     was driven from), passed on raw and capped, never interpreted here.
 //
@@ -272,6 +274,10 @@ type claudeTranscriptInfo struct {
 	// first prompt fills the head (a pasted file) is dated by its tail.
 	FirstEntrypoint string
 	LastEntrypoint  string
+	// The `message.model` of the latest assistant record read
+	// (cliSessionModelValue), "" when none names one. Claude Code records no
+	// effort level in a transcript.
+	Model string
 }
 
 type claudeTranscriptRecord struct {
@@ -301,6 +307,22 @@ func claudeRecordEntrypoint(raw json.RawMessage) string {
 		return ""
 	}
 	return cliSessionViaValue(s)
+}
+
+// claudeRecordModel is the model an assistant record's message names, "" when
+// it names none or the value is no model id (Claude Code writes "<synthetic>"
+// on a message no model produced). Only `model` is decoded.
+func claudeRecordModel(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var msg struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(raw, &msg) != nil {
+		return ""
+	}
+	return cliSessionModelValue(msg.Model)
 }
 
 // claudeRecordText returns a user/assistant record's plain text ("" for tool
@@ -469,6 +491,13 @@ func parseClaudeTranscript(sessionID, path string) (*claudeTranscriptInfo, error
 			if rec.Type == "user" && out.FirstPrompt == "" && !rec.IsMeta {
 				if _, text := claudeRecordText(rec.Message); !isClaudeSyntheticPrompt(text) {
 					out.FirstPrompt = text
+				}
+			}
+			// Head lines come before tail lines: the last one seen is the
+			// latest read.
+			if rec.Type == "assistant" {
+				if model := claudeRecordModel(rec.Message); model != "" {
+					out.Model = model
 				}
 			}
 		}

@@ -12,7 +12,8 @@
 // GROK_CONVERSATION_STORE_AND_RESUME.md): a session folder holds
 // summary.json ({"info":{"id","cwd"}, "session_summary" — the title Grok
 // shows, the same text as session_docs.title — "created_at", "updated_at",
-// "last_active_at"}) and updates.jsonl, one ACP `session/update` per line
+// "last_active_at", "current_model_id", "reasoning_effort" — the model the
+// session last ran and its effort, reported on its row}) and updates.jsonl, one ACP `session/update` per line
 // ({"method", "params":{"sessionId", "update":{"sessionUpdate":
 // "user_message_chunk", "content":{"type":"text","text"}}}, "timestamp"}).
 // A title Grok made from the start of the first prompt reads as that prompt
@@ -187,6 +188,9 @@ type grokSessionInfo struct {
 	title       string
 	firstPrompt string
 	resumable   bool
+	// summary.json's `current_model_id` and `reasoning_effort`: the model the
+	// session last ran and its effort, "" when it names none.
+	model, effort string
 }
 
 // readGrokSessionFolder reads a folder's summary.json and its first prompt.
@@ -201,11 +205,14 @@ func readGrokSessionFolder(folder, sessionID string) (grokSessionInfo, error) {
 			ID  string `json:"id"`
 			Cwd string `json:"cwd"`
 		} `json:"info"`
-		SessionSummary string `json:"session_summary"`
+		SessionSummary  string `json:"session_summary"`
+		CurrentModelID  string `json:"current_model_id"`
+		ReasoningEffort string `json:"reasoning_effort"`
 	}
 	summaryOK := readJSONFileWithin(filepath.Join(folder, "summary.json"), grokSummaryMaxBytes, &summary) && summary.Info.ID == sessionID
 	if summaryOK {
 		info.cwd, info.title = summary.Info.Cwd, strings.TrimSpace(summary.SessionSummary)
+		info.model, info.effort = cliSessionModelValue(summary.CurrentModelID), cliSessionEffortValue(summary.ReasoningEffort)
 	}
 	updates := filepath.Join(folder, "updates.jsonl")
 	updatesOK := false
@@ -337,6 +344,7 @@ func discoverGrokSessions(ctx context.Context, home string, req cliSessionDiscov
 			Running:      cliSessionRowRunning(running[f.sessionID], f.modified, req.now),
 		}
 		row.Title, row.TitleSource, row.TitleSavedAt = grokRowTitle(info, doc)
+		row.Model, row.Effort = info.model, info.effort
 		res.Rows = append(res.Rows, row)
 	}
 	switch {
