@@ -115,6 +115,9 @@ type openCodeSession struct {
 	// none (openCodeSessionModel; the legacy JSON store's session record
 	// names neither).
 	model, effort string
+	// modelLent: the model is not this row's own but an older copy's of the
+	// same session (the other table's). A newer assistant message outranks it.
+	modelLent bool
 }
 
 // openCodeModelRecordMaxBytes bounds a session row's `model` value (about 70
@@ -178,8 +181,9 @@ var openCodeMessageModelQueries = []struct {
 }
 
 // openCodeFillMessageModels names the model of each session in ids that its
-// row did not (OpenCode 2 leaves the row's `model` empty for most sessions):
-// the one its newest assistant message ran. Best effort and bounded by ctx: a
+// row did not (OpenCode 2 leaves the row's `model` empty for most sessions),
+// or names only through an older copy of the session (modelLent): the one its
+// newest assistant message ran. Best effort and bounded by ctx: a
 // table of another shape, a message that is not JSON, or ctx ending leaves the
 // session without a model, never the listing without the session.
 func openCodeFillMessageModels(ctx context.Context, db *sql.DB, sessions map[string]openCodeSession, ids []string) {
@@ -196,16 +200,23 @@ func openCodeFillMessageModels(ctx context.Context, db *sql.DB, sessions map[str
 				break
 			}
 			s := sessions[id]
-			if s.model != "" {
+			if s.model != "" && !s.modelLent {
 				continue
 			}
 			var provider, model sql.NullString
 			if stmt.QueryRowContext(ctx, id).Scan(&provider, &model) != nil {
 				continue
 			}
-			if s.model = openCodeModelID(provider.String, model.String); s.model != "" {
-				sessions[id] = s
+			named := openCodeModelID(provider.String, model.String)
+			if named == "" {
+				continue
 			}
+			if named != s.model {
+				// The lent effort was the other model's.
+				s.effort = ""
+			}
+			s.model, s.modelLent = named, false
+			sessions[id] = s
 		}
 		_ = stmt.Close()
 	}
@@ -304,8 +315,9 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 				sessions[s.id] = s
 			} else if prev.model == "" && s.model != "" {
 				// The same session in the other table (OpenCode 2 migrated
-				// every 1.x row): the copy that names the model lends it.
-				prev.model, prev.effort = s.model, s.effort
+				// every 1.x row): the copy that names the model lends it,
+				// until a message of the session names the one it ran since.
+				prev.model, prev.effort, prev.modelLent = s.model, s.effort, true
 				sessions[s.id] = prev
 			}
 			if s.child || s.archived {

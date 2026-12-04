@@ -235,6 +235,14 @@ func TestOpenCodeDiscoveryReportsTheStoresModel(t *testing.T) {
 	execOpenCodeTestSQL(t, root, `INSERT INTO session VALUES (?, NULL, '/w/both', 'Both', ?, ?, ?, NULL)`,
 		ocBoth, `{"id":"claude-fable-5","providerID":"anthropic","variant":"default"}`, at(9), at(2))
 	execOpenCodeTestSQL(t, root, `INSERT INTO session_v2 VALUES (?, NULL, '/w/both', 'Both', NULL, ?, ?, NULL)`, ocBoth, at(9), at(2))
+	// ocArch (not archived here): migrated, then run again on another model
+	// under OpenCode 2. The 1.x copy's model is stale; the newest message's wins,
+	// and the stale copy's effort does not ride along.
+	execOpenCodeTestSQL(t, root, `INSERT INTO session VALUES (?, NULL, '/w/sw', 'Switched', ?, ?, ?, NULL)`,
+		ocArch, `{"id":"claude-fable-5","providerID":"anthropic","variant":"high"}`, at(9), at(8))
+	execOpenCodeTestSQL(t, root, `INSERT INTO session_v2 VALUES (?, NULL, '/w/sw', 'Switched', NULL, ?, ?, NULL)`, ocArch, at(9), at(6))
+	execOpenCodeTestSQL(t, root, `INSERT INTO session_message VALUES ('sw', ?, 'assistant', 0, ?, ?)`, ocArch, at(6),
+		`{"model":{"id":"gpt-6.2-sol","providerID":"openai"},"content":"ASSISTANT TEXT NEVER LEAVES"}`)
 	// ocV2: an OpenCode 2 row with no model; its newest assistant message names it.
 	execOpenCodeTestSQL(t, root, `INSERT INTO session_v2 VALUES (?, NULL, '/w/two', 'Two', NULL, ?, ?, NULL)`, ocV2, at(9), at(3))
 	for seq, data := range []string{
@@ -260,10 +268,11 @@ func TestOpenCodeDiscoveryReportsTheStoresModel(t *testing.T) {
 	for _, r := range res.Rows {
 		byID[r.SessionID] = r
 	}
-	if len(res.Rows) != 5 {
+	if len(res.Rows) != 6 {
 		t.Fatalf("rows = %+v", res.Rows)
 	}
 	for id, want := range map[string][2]string{
+		ocArch: {"openai/gpt-6.2-sol", ""},
 		ocV1:   {"ollama/qwen3.8:27b-mlx", "high"},
 		ocBoth: {"anthropic/claude-fable-5", ""},
 		ocV2:   {"openai/gpt-6.2-sol", ""},
@@ -282,6 +291,9 @@ func TestOpenCodeDiscoveryReportsTheStoresModel(t *testing.T) {
 	// The one-shot turn's read of the same store, by the session's id.
 	if model, effort := openCodeObservedModel(ocV1); model != "ollama/qwen3.8:27b-mlx" || effort != "high" {
 		t.Fatalf("observed = %q %q", model, effort)
+	}
+	if model, effort := openCodeObservedModel(ocArch); model != "openai/gpt-6.2-sol" || effort != "" {
+		t.Fatalf("observed (switched after migration) = %q %q", model, effort)
 	}
 	if model, _ := openCodeObservedModel(ocV2); model != "openai/gpt-6.2-sol" {
 		t.Fatalf("observed (message) = %q", model)
