@@ -1743,10 +1743,13 @@ func TestWorktreeRemoveCommandCarriesMinIdleAndTheBusyAnswer(t *testing.T) {
 // ─── a branch git still records in another worktree ─────────────────────────
 
 // The other feature folders of the same root the holder tests place a worktree
-// in: an earlier placement of the feature, and the one being prepared now.
+// in: an earlier placement of the feature, and the one being prepared now. The
+// two share the feature's key (a1b2c3d4e5f6) under different slugs, as when a
+// feature's title changed; wtTestAnotherFeatureFolder is a different feature.
 const (
-	wtTestOldFeatureFolder = "old-a1b2c3d4e5f6"
-	wtTestNewFeatureFolder = "new-0f1e2d3c4b5a"
+	wtTestOldFeatureFolder     = "old-a1b2c3d4e5f6"
+	wtTestNewFeatureFolder     = "new-a1b2c3d4e5f6"
+	wtTestAnotherFeatureFolder = "another-0f1e2d3c4b5a"
 )
 
 func (fx wtFixture) featureReq(featureFolder, branch string) worktreeEnsureRequest {
@@ -1969,6 +1972,9 @@ func TestEnsureRefusesAVanishedHolderWhoseRecordCannotBeMatched(t *testing.T) {
 		t.Fatal(err)
 	}
 	if e, ok := wtFindWorktree(entries, oldPath); !ok || e.Branch != "feature/unmatched" {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("this git does not list a record whose gitdir lacks /.git at its path (%+v); CI must run this test", entries)
+		}
 		t.Skipf("this git does not list a record whose gitdir lacks /.git at its path (%+v)", entries)
 	}
 	if found, _ := findAdminDirForPath(fx.MainRepo, oldPath); found != "" {
@@ -2116,7 +2122,9 @@ func TestEnsureRecreationKeepsARecordWithSubmoduleRepositories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := ensureWorktree(ctx, req); err == nil || !strings.Contains(err.Error(), "submodule repositories") {
+	_, err = ensureWorktree(ctx, req)
+	assertStaleRecordKeepsWorkRefusal(t, err, admin)
+	if !strings.Contains(err.Error(), "submodule repositories") {
 		t.Fatalf("recreating = %v, want a refusal naming the submodule repositories", err)
 	}
 	if _, serr := os.Stat(head); serr != nil {
@@ -2192,7 +2200,9 @@ func TestEnsureRecreationKeepsARecordWithAStoppedOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := ensureWorktree(ctx, req); err == nil || !strings.Contains(err.Error(), "stopped git operation") {
+	_, err = ensureWorktree(ctx, req)
+	assertStaleRecordKeepsWorkRefusal(t, err, admin)
+	if !strings.Contains(err.Error(), "stopped git operation") {
 		t.Fatalf("recreating = %v, want a refusal naming the stopped operation", err)
 	}
 	if _, serr := os.Stat(marker); serr != nil {
@@ -2263,10 +2273,120 @@ func TestEnsureRecreationKeepsARecordWithStagedChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := ensureWorktree(ctx, req); err == nil || !strings.Contains(err.Error(), "staged changes") {
+	_, err = ensureWorktree(ctx, req)
+	assertStaleRecordKeepsWorkRefusal(t, err, admin)
+	if !strings.Contains(err.Error(), "staged changes") {
 		t.Fatalf("recreating = %v, want a refusal naming the staged changes", err)
 	}
 	if _, serr := os.Stat(filepath.Join(admin, "index")); serr != nil {
 		t.Fatalf("the index was removed: %v", serr)
+	}
+}
+
+// assertStaleRecordKeepsWorkRefusal checks a recreation's refusal names the
+// rule and the admin record it left, and that the record is still there.
+func assertStaleRecordKeepsWorkRefusal(t *testing.T, err error, admin string) {
+	t.Helper()
+	if rule := worktreePolicyRuleOf(err); rule != ruleStaleRecordKeepsWork {
+		t.Fatalf("rule = %q, want %q (err: %v)", rule, ruleStaleRecordKeepsWork, err)
+	}
+	if !strings.Contains(err.Error(), admin) || !strings.Contains(err.Error(), "git worktree prune") {
+		t.Fatalf("the refusal should name the record %s and the remedy: %v", admin, err)
+	}
+	if _, serr := os.Stat(admin); serr != nil {
+		t.Fatalf("the admin record %s was touched by a refusal: %v", admin, serr)
+	}
+}
+
+// Two DIFFERENT features hold the same branch, and the holder's folder is
+// gone: nothing is cleared. Its record still names the branch, the branch ref
+// is where it was, and the refusal says the branch is another feature's and
+// leaves git worktree prune to a person.
+func TestEnsureRefusesAVanishedHolderOfAnotherFeature(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	const branch = "feature/shared-title"
+	oldPath, admin := fx.vanishedHolder(t, branch)
+	tip := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/"+branch)
+
+	req := fx.featureReq(wtTestAnotherFeatureFolder, branch)
+	_, err := ensureWorktree(ctx, req)
+	assertBranchHeldRefusal(t, err, admin)
+	for _, want := range []string{"another feature's worktree", oldPath, "git worktree prune", "a person may decide"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal should say %q: %v", want, err)
+		}
+	}
+	if found, ferr := findAdminDirForPath(fx.MainRepo, oldPath); ferr != nil || found != admin {
+		t.Fatalf("the holder's record = %q (%v), want it left at %s", found, ferr, admin)
+	}
+	entries, lerr := wtListWorktrees(ctx, fx.MainRepo)
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if e, ok := wtFindWorktree(entries, oldPath); !ok || e.Branch != branch {
+		t.Fatalf("git no longer records %s on %s: %+v", oldPath, branch, entries)
+	}
+	if now := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/"+branch); now != tip {
+		t.Fatalf("the branch moved from %s to %s", tip, now)
+	}
+	assertNothingCreatedAt(t, fx, req.Path, "")
+}
+
+// The same feature whose repository folder moved (another repository folder
+// name in the same feature folder): the vanished record is that feature's own,
+// so it is cleared and the branch attached at the new path.
+func TestEnsureClearsAVanishedHolderOfTheSameFeatureWhoseRepositoryFolderMoved(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	const branch = "feature/repo-moved"
+	oldReq := fx.featureReq(wtTestOldFeatureFolder, branch)
+	oldReq.Path = filepath.Join("aixwt", wtTestOldFeatureFolder, "olddemo"+wtTestRepoDiscriminator)
+	created, err := ensureWorktree(ctx, oldReq)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if err := os.RemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ensureWorktree(ctx, fx.featureReq(wtTestOldFeatureFolder, branch))
+	if err != nil || !res.Created || res.Branch != branch {
+		t.Fatalf("ensure at the moved repository folder = %+v, %v; want it created on %s", res, err, branch)
+	}
+	if admin, ferr := findAdminDirForPath(fx.MainRepo, created.Path); ferr != nil || admin != "" {
+		t.Fatalf("the old record is still there: %q (%v)", admin, ferr)
+	}
+}
+
+// A write an earlier removal of the vanished holder's path kept in the trash
+// is still reported when that holder's record is cleared: the record was the
+// last thing that pointed at it.
+func TestEnsureClearingAVanishedHolderNotesItsHeldTrashEntry(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	const branch = "feature/held-trash"
+	oldPath, _ := fx.vanishedHolder(t, branch)
+	holderWt, err := resolveWorktreePath(fx.Root, oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, err := trashEntryName(holderWt, 1<<40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := name + trashHeldSuffix
+	if err := os.MkdirAll(filepath.Join(trashDirOf(fx.Root), held), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ensureWorktree(ctx, fx.featureReq(wtTestNewFeatureFolder, branch))
+	if err != nil || !res.Created {
+		t.Fatalf("ensure = %+v, %v; want it created", res, err)
+	}
+	if !slices.ContainsFunc(res.Notes, func(n string) bool {
+		return strings.Contains(n, oldPath) && strings.Contains(n, held)
+	}) {
+		t.Fatalf("notes = %v, want one naming %s kept for %s", res.Notes, held, oldPath)
 	}
 }

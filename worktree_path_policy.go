@@ -90,11 +90,17 @@ const (
 	// that already exists — see assertWorktreeParentOutsideRepository.
 	ruleParentInsideRepository = "parent_inside_repository"
 	// An ensure whose branch git records in ANOTHER worktree that it may not
-	// clear: one on disk, one that is not a platform path, a locked one, or one
-	// whose admin record cannot be matched (clearVanishedBranchHolder). The
+	// clear: one on disk, one that is not a platform path, a locked one, one of
+	// ANOTHER feature (a different feature key), or one whose admin record
+	// cannot be matched or keeps work (clearVanishedBranchHolder). The
 	// name T4.7 reserves, built early for the worktree case; the root
 	// checkout's own refusal is unchanged.
 	ruleBranchHeldByWorktree = "branch_held_by_worktree"
+	// An ensure recreating a worktree whose folder is gone, while that path's
+	// own stale admin record keeps work found nowhere else: submodule
+	// repositories, a stopped operation's state, or staged changes
+	// (adminRecordKeepsWorkError). The record is left for a person.
+	ruleStaleRecordKeepsWork = "stale_record_keeps_work"
 )
 
 // worktreePolicyError is a refusal naming the rule that failed. Every

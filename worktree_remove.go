@@ -764,13 +764,16 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 // record and for a vanished holder of its branch alike. A record that keeps
 // submodule repositories (adminRecordSubmoduleReposError), a stopped
 // operation's state (adminRecordOperationStateError) or staged changes
-// (adminRecordStagedChangesError) is never cleared.
-func clearStaleAdminRecord(ctx context.Context, adminDir, path string) error {
+// (adminRecordStagedChangesError) is never cleared: that is refused with
+// ruleStaleRecordKeepsWork, naming the record and what it holds.
+func clearStaleAdminRecord(ctx context.Context, mainRepo, adminDir, path string) error {
 	if why := adminRecordNotOursError(adminDir, path); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
 	}
 	if why := adminRecordKeepsWorkError(ctx, adminDir); why != nil {
-		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
+		return policyRefusal(ruleStaleRecordKeepsWork, fmt.Sprintf(
+			"the worktree at %s is gone from disk, but git's admin record of it at %s was left alone because %v; recover or push that work from the record, then run git worktree prune in %s and prepare again; nothing was changed",
+			path, adminDir, why, mainRepo))
 	}
 	if _, err := linkSafeRemoveAll(adminDir); err != nil {
 		return fmt.Errorf("clearing the stale admin record %s of %s: %w", adminDir, path, err)
@@ -896,6 +899,18 @@ func branchHeldByLiveWorktreeError(branch, holder string) error {
 		branch, holder))
 }
 
+// worktreeFeatureKeyOf is the feature's key in wt's feature folder
+// (`aixwt/<slug>-<key>`): its last 12 characters, the key trashEntryName
+// names a trash entry by. The slug may change between placements of one
+// feature; the key does not. "" when the folder is too short to carry one.
+func worktreeFeatureKeyOf(wt resolvedWorktreePath) string {
+	const keyLength = 12
+	if len(wt.FeatureFolder) < keyLength+1 {
+		return ""
+	}
+	return wt.FeatureFolder[len(wt.FeatureFolder)-keyLength:]
+}
+
 // clearVanishedBranchHolder frees branch from the records git keeps of
 // worktrees whose folders are gone, so ensureWorktree can attach it. git
 // refuses to check a branch out in a second worktree while ANY record names it,
@@ -916,6 +931,13 @@ func branchHeldByLiveWorktreeError(branch, holder string) error {
 //   - its path is a platform worktree path under its own root
 //     (resolveWorktreePath on the root three levels up), so a person's own
 //     worktree, or another tool's, is never cleared;
+//   - it is the SAME feature's worktree: its feature folder carries the same
+//     key as wt's (worktreeFeatureKeyOf), as when the feature folder was
+//     recreated under a new slug or another Default working directory. A
+//     branch recorded in ANOTHER feature's worktree is never freed here, even
+//     with that folder gone: two features sharing one branch is a naming
+//     fault upstream, and taking the branch would hand one feature's commits
+//     to the other;
 //   - no removal holds its feature folder (holdWorktreeCreation) and no trash
 //     pointer of its root could be freed onto its admin name
 //     (trashPointersPendingError);
@@ -967,6 +989,11 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 				"git still records %q in a worktree at %s that is gone from disk; it is not a platform worktree (or it is locked), so it was left alone: run git worktree prune in %s (or unlock it) and prepare again",
 				branch, e.Path, mainRepo))
 		}
+		if key := worktreeFeatureKeyOf(holderWt); key == "" || key != worktreeFeatureKeyOf(wt) {
+			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+				"%q belongs to another feature's worktree at %s, which is gone from disk; it was left alone, because only that feature's own worktree may take its branch: prepare this feature on its own branch, and if that worktree is no longer wanted, a person may decide to run git worktree prune in %s",
+				branch, e.Path, mainRepo))
+		}
 		holders = append(holders, vanishedHolder{path: e.Path, wt: holderWt})
 	}
 	if len(holders) == 0 {
@@ -1008,7 +1035,17 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 	}
 
 	for _, h := range holders {
-		if cerr := clearStaleAdminRecord(ctx, h.adminDir, h.path); cerr != nil {
+		// The record cleared below is the last that says where a write an
+		// earlier removal of the holder's path kept for its owner is
+		// (worktree_trash.go), as for the ensure's own path.
+		if held := heldTrashEntriesOf(h.wt); len(held) > 0 {
+			notes = append(notes, fmt.Sprintf(
+				"an earlier removal of %s kept a folder in its root's worktree trash for its owner, because a write landed in it while it was being removed (%s); it is never deleted automatically",
+				h.path, strings.Join(held, ", ")))
+			logLocalOnly("[worktree-trash] clearing the record of %s; its earlier removal kept %s in %s for its owner",
+				h.path, strings.Join(held, ", "), trashDirOf(h.wt.Root))
+		}
+		if cerr := clearStaleAdminRecord(ctx, mainRepo, h.adminDir, h.path); cerr != nil {
 			return cleared, notes, fmt.Errorf("%w (it holds %q)", cerr, branch)
 		}
 		cleared = true
