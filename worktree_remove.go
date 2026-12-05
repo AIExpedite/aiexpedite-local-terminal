@@ -761,12 +761,13 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 // of the same repository folder name, so a record read earlier may be another
 // worktree's by now. The one clear an ensure runs, for its own path's stale
 // record and for a vanished holder of its branch alike. A record that keeps
-// submodule repositories is never cleared (adminRecordSubmoduleReposError).
+// submodule repositories (adminRecordSubmoduleReposError) or a stopped
+// operation's state (adminRecordOperationStateError) is never cleared.
 func clearStaleAdminRecord(adminDir, path string) error {
 	if why := adminRecordNotOursError(adminDir, path); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
 	}
-	if why := adminRecordSubmoduleReposError(adminDir); why != nil {
+	if why := adminRecordKeepsWorkError(adminDir); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
 	}
 	if _, err := linkSafeRemoveAll(adminDir); err != nil {
@@ -797,6 +798,53 @@ func adminRecordSubmoduleReposError(adminDir string) error {
 		return nil
 	}
 	return fmt.Errorf("it keeps submodule repositories under %s, which may hold commits found nowhere else", modules)
+}
+
+// adminRecordOperationMarkers are the files and directories a worktree's admin
+// record keeps while a git operation is stopped part-way there: the removal's
+// worktreeOperationMarkers, plus MERGE_AUTOSTASH, the only reference to the
+// edits a `git merge --autostash` stashed until that merge ends (a rebase's
+// autostash lives inside rebase-merge/ or rebase-apply/).
+var adminRecordOperationMarkers = func() []string {
+	names := []string{"MERGE_AUTOSTASH"}
+	for _, m := range worktreeOperationMarkers {
+		names = append(names, m.name)
+	}
+	return names
+}()
+
+// adminRecordOperationStateError says why adminDir is not just stale
+// bookkeeping: an operation stopped part-way in that worktree keeps its state
+// in the record (adminRecordOperationMarkers), and some of it, such as a merge's
+// or rebase's autostash, is the only reference to uncommitted edits. Clearing
+// the record would leave them unreachable and free for git's garbage
+// collection; the removal refuses the same state through wtOperationInProgress.
+// The worktree's folder is gone, so git cannot be asked for the paths
+// (`git rev-parse --git-path` needs the worktree); they are the record's own
+// files. nil when none is there; a marker that cannot be read counts as there.
+func adminRecordOperationStateError(adminDir string) error {
+	for _, name := range adminRecordOperationMarkers {
+		marker := filepath.Join(adminDir, name)
+		_, err := os.Lstat(marker)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("whether it keeps the state of a stopped git operation at %s cannot be read (%v)", marker, err)
+		}
+		return fmt.Errorf("it keeps the state of a stopped git operation at %s, which may be the only reference to uncommitted work", marker)
+	}
+	return nil
+}
+
+// adminRecordKeepsWorkError is the first reason adminDir may hold work found
+// nowhere else (adminRecordSubmoduleReposError, adminRecordOperationStateError),
+// or nil when clearing it loses nothing but bookkeeping.
+func adminRecordKeepsWorkError(adminDir string) error {
+	if why := adminRecordSubmoduleReposError(adminDir); why != nil {
+		return why
+	}
+	return adminRecordOperationStateError(adminDir)
 }
 
 // branchHeldByLiveWorktreeError is the refusal for a branch checked out in a
@@ -836,7 +884,8 @@ func branchHeldByLiveWorktreeError(branch, holder string) error {
 //     (findAdminDirForPath, adminRecordNotOursError);
 //   - that record keeps no submodule repositories under its `modules/`
 //     (adminRecordSubmoduleReposError), whose unpushed commits clearing it
-//     would lose.
+//     would lose, and no state of a stopped operation, such as a merge's
+//     autostash (adminRecordOperationStateError).
 //
 // Otherwise it refuses with ruleBranchHeldByWorktree and changes nothing. The
 // root checkout holding branch is left to createWorktree's own refusal. The
@@ -910,7 +959,7 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 				"git still records %q in a worktree at %s that is gone from disk, and its record could not be found to clear: run git worktree prune in %s and prepare again",
 				branch, h.path, mainRepo))
 		}
-		if why := adminRecordSubmoduleReposError(adminDir); why != nil {
+		if why := adminRecordKeepsWorkError(adminDir); why != nil {
 			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
 				"git still records %q in a worktree at %s that is gone from disk, but its record %s was left alone because %v: recover or push that work, then run git worktree prune in %s and prepare again",
 				branch, h.path, adminDir, why, mainRepo))

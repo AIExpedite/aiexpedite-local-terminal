@@ -2123,3 +2123,79 @@ func TestEnsureRecreationKeepsARecordWithSubmoduleRepositories(t *testing.T) {
 		t.Fatalf("the submodule repository was removed: %v", serr)
 	}
 }
+
+// A vanished holder stopped in a conflicted `git merge --autostash` keeps the
+// stashed edits only through MERGE_AUTOSTASH in its admin record: the record is
+// refused with nothing removed, so that reference survives.
+func TestEnsureRefusesAVanishedHolderStoppedInAMergeWithAnAutostash(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	created, err := ensureWorktree(ctx, fx.featureReq(wtTestOldFeatureFolder, "feature/autostash"))
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wt := created.Path
+	wtMustGit(t, wt, "switch", "-q", "-c", "side")
+	wtWrite(t, filepath.Join(wt, "conflict.txt"), "side\n")
+	wtMustGit(t, wt, "add", "conflict.txt")
+	wtMustGit(t, wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "side")
+	wtMustGit(t, wt, "switch", "-q", "feature/autostash")
+	wtWrite(t, filepath.Join(wt, "conflict.txt"), "ours\n")
+	wtMustGit(t, wt, "add", "conflict.txt")
+	wtMustGit(t, wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "ours")
+	wtWrite(t, filepath.Join(wt, "dirty.txt"), "uncommitted\n")
+	wtMustGit(t, wt, "add", "dirty.txt")
+	if _, merr := wtGit(ctx, wt, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--autostash", "side"); merr == nil {
+		t.Fatal("premise: the merge should stop on its conflict")
+	}
+	admin, err := findAdminDirForPath(fx.MainRepo, wt)
+	if err != nil || admin == "" {
+		t.Fatalf("premise: no admin record (%v)", err)
+	}
+	autostash := filepath.Join(admin, "MERGE_AUTOSTASH")
+	if _, serr := os.Stat(autostash); serr != nil {
+		t.Fatalf("premise: no MERGE_AUTOSTASH: %v", serr)
+	}
+	if err := os.RemoveAll(filepath.Dir(wt)); err != nil {
+		t.Fatal(err)
+	}
+
+	req := fx.featureReq(wtTestNewFeatureFolder, "feature/autostash")
+	_, err = ensureWorktree(ctx, req)
+	assertBranchHeldRefusal(t, err, admin)
+	if !strings.Contains(err.Error(), "stopped git operation") {
+		t.Fatalf("the refusal should name the stopped operation: %v", err)
+	}
+	if _, serr := os.Stat(autostash); serr != nil {
+		t.Fatalf("the autostash reference was removed: %v", serr)
+	}
+	assertNothingCreatedAt(t, fx, req.Path, "")
+}
+
+// The same holds for the ensure's own path: a stale record of the worktree
+// being recreated is not cleared while it keeps a stopped operation's state.
+func TestEnsureRecreationKeepsARecordWithAStoppedOperation(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/own-operation")
+	created, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	admin, err := findAdminDirForPath(fx.MainRepo, created.Path)
+	if err != nil || admin == "" {
+		t.Fatalf("premise: no admin record (%v)", err)
+	}
+	marker := filepath.Join(admin, "rebase-merge", "autostash")
+	wtWrite(t, marker, created.Head+"\n")
+	if err := os.RemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ensureWorktree(ctx, req); err == nil || !strings.Contains(err.Error(), "stopped git operation") {
+		t.Fatalf("recreating = %v, want a refusal naming the stopped operation", err)
+	}
+	if _, serr := os.Stat(marker); serr != nil {
+		t.Fatalf("the operation state was removed: %v", serr)
+	}
+}
