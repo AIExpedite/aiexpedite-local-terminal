@@ -124,10 +124,6 @@ func main() {
 	// Clean up leftover update temp files from previous updates
 	go cleanupUpdateTempFiles()
 
-	// The `aiexpedite` command coding agents run for web pull (web_pull_shim.go).
-	// Before anything reports capabilities or starts a CLI.
-	ensureWebPullShim()
-
 	// Load or create configuration
 	cfg, err := LoadConfig(ConfigPath())
 	if err != nil {
@@ -190,6 +186,12 @@ func main() {
 		_ = ensureAutoStart()
 		_ = ensureAppRegistration()
 	}
+
+	// The `aiexpedite` command coding agents run for web pull (web_pull_shim.go).
+	// Like the registrations above, only after relocation and the singleton
+	// gate: a stale duplicate that is about to exit must never point the
+	// launcher at itself. Before anything reports capabilities or starts a CLI.
+	ensureWebPullShim()
 
 	// Initialize command allow list for security
 	if cfg.EnableAllowList {
