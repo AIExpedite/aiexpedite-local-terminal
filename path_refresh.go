@@ -244,6 +244,11 @@ func refreshCommandPath() {
 		prefix := npmGlobalPrefix(os.Getenv, home, os.ReadFile)
 		next = unixRefreshedPath(current, unixPathCandidates(runtime.GOOS, home, prefix), isExistingDir)
 	}
+	// The `aiexpedite` launcher's folder goes first, so the command a brief
+	// names always resolves to this app (web_pull_shim.go).
+	if next != "" && webPullShimReady() {
+		next = withWebPullShimFirst(next, string(os.PathListSeparator), webPullShimDir(), runtime.GOOS == "windows")
+	}
 	if next != "" && next != current {
 		_ = os.Setenv("PATH", next)
 	}

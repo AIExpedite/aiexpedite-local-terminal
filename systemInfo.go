@@ -315,6 +315,11 @@ type capabilitiesInfo struct {
 	// command only to a computer that reports it; an older agent would look
 	// the unknown built-in up on PATH and show an approval prompt.
 	BrowserControl *browserControlCapability `json:"browserControl,omitempty"`
+	// WebPull (shared-constants WEB_PULL_CAPABILITY_KEY, isWebPullCapable):
+	// this build has the `pull` subcommand (web_pull.go) and an `aiexpedite`
+	// command on the PATH of the CLI processes it starts. A job that hands a
+	// coding agent a grant routes only to a computer that reports it.
+	WebPull *webPullCapability `json:"webPull,omitempty"`
 }
 
 type relayFollowUpsCapability struct {
@@ -472,6 +477,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		SignedCommandExpiry:      true,
 		WhatsApp:                 currentWhatsAppCapability(),
 		BrowserControl:           currentBrowserControlCapability(),
+		WebPull:                  currentWebPullCapability(),
 		ACPDrivers:               acpDrivers,
 		MSPDrivers:               mspDrivers,
 		SessionEffortChange:      newSessionEffortChangeCapability(),
