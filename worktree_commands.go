@@ -570,7 +570,7 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 					wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
 			}
 			if adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs); aerr == nil && adminDir != "" {
-				if cerr := clearStaleAdminRecord(adminDir, wt.Abs); cerr != nil {
+				if cerr := clearStaleAdminRecord(ctx, adminDir, wt.Abs); cerr != nil {
 					return res, cerr
 				}
 			}

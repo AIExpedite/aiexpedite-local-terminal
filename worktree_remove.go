@@ -64,6 +64,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -761,13 +762,14 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 // of the same repository folder name, so a record read earlier may be another
 // worktree's by now. The one clear an ensure runs, for its own path's stale
 // record and for a vanished holder of its branch alike. A record that keeps
-// submodule repositories (adminRecordSubmoduleReposError) or a stopped
-// operation's state (adminRecordOperationStateError) is never cleared.
-func clearStaleAdminRecord(adminDir, path string) error {
+// submodule repositories (adminRecordSubmoduleReposError), a stopped
+// operation's state (adminRecordOperationStateError) or staged changes
+// (adminRecordStagedChangesError) is never cleared.
+func clearStaleAdminRecord(ctx context.Context, adminDir, path string) error {
 	if why := adminRecordNotOursError(adminDir, path); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
 	}
-	if why := adminRecordKeepsWorkError(adminDir); why != nil {
+	if why := adminRecordKeepsWorkError(ctx, adminDir); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
 	}
 	if _, err := linkSafeRemoveAll(adminDir); err != nil {
@@ -837,14 +839,51 @@ func adminRecordOperationStateError(adminDir string) error {
 	return nil
 }
 
+// adminRecordStagedChangesError says why adminDir is not just stale
+// bookkeeping: the worktree's index lives in the record (`<adminDir>/index`),
+// and changes staged there before the folder went away are still recoverable
+// from it (a staged new file's blob is reachable only through that index).
+// Clearing the record would drop their names and leave their blobs free for
+// git's garbage collection. The index is compared with the record's HEAD
+// without a work tree (`diff-index --cached`, which reads neither the folder
+// nor file stat data):
+//
+//	git --git-dir=<adminDir> diff-index --cached --quiet HEAD --
+//
+// nil when the record keeps no index (nothing was ever checked out) or its
+// index matches HEAD; an index that differs, or a comparison that fails, counts
+// as staged changes.
+func adminRecordStagedChangesError(ctx context.Context, adminDir string) error {
+	index := filepath.Join(adminDir, "index")
+	if _, err := os.Lstat(index); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("whether its index %s keeps staged changes cannot be read (%v)", index, err)
+	}
+	_, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "diff-index", "--cached", "--quiet", "HEAD", "--")
+	if err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return fmt.Errorf("its index %s keeps staged changes that differ from its HEAD, which may be found nowhere else", index)
+	}
+	return fmt.Errorf("whether its index %s keeps staged changes cannot be read (%v)", index, err)
+}
+
 // adminRecordKeepsWorkError is the first reason adminDir may hold work found
-// nowhere else (adminRecordSubmoduleReposError, adminRecordOperationStateError),
-// or nil when clearing it loses nothing but bookkeeping.
-func adminRecordKeepsWorkError(adminDir string) error {
+// nowhere else (adminRecordSubmoduleReposError, adminRecordOperationStateError,
+// adminRecordStagedChangesError), or nil when clearing it loses nothing but
+// bookkeeping. The file checks run first, so a record already refused never
+// starts git.
+func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
 	if why := adminRecordSubmoduleReposError(adminDir); why != nil {
 		return why
 	}
-	return adminRecordOperationStateError(adminDir)
+	if why := adminRecordOperationStateError(adminDir); why != nil {
+		return why
+	}
+	return adminRecordStagedChangesError(ctx, adminDir)
 }
 
 // branchHeldByLiveWorktreeError is the refusal for a branch checked out in a
@@ -884,8 +923,9 @@ func branchHeldByLiveWorktreeError(branch, holder string) error {
 //     (findAdminDirForPath, adminRecordNotOursError);
 //   - that record keeps no submodule repositories under its `modules/`
 //     (adminRecordSubmoduleReposError), whose unpushed commits clearing it
-//     would lose, and no state of a stopped operation, such as a merge's
-//     autostash (adminRecordOperationStateError).
+//     would lose, no state of a stopped operation, such as a merge's
+//     autostash (adminRecordOperationStateError), and no staged changes in
+//     its index (adminRecordStagedChangesError).
 //
 // Otherwise it refuses with ruleBranchHeldByWorktree and changes nothing. The
 // root checkout holding branch is left to createWorktree's own refusal. The
@@ -959,7 +999,7 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 				"git still records %q in a worktree at %s that is gone from disk, and its record could not be found to clear: run git worktree prune in %s and prepare again",
 				branch, h.path, mainRepo))
 		}
-		if why := adminRecordKeepsWorkError(adminDir); why != nil {
+		if why := adminRecordKeepsWorkError(ctx, adminDir); why != nil {
 			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
 				"git still records %q in a worktree at %s that is gone from disk, but its record %s was left alone because %v: recover or push that work, then run git worktree prune in %s and prepare again",
 				branch, h.path, adminDir, why, mainRepo))
@@ -968,7 +1008,7 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 	}
 
 	for _, h := range holders {
-		if cerr := clearStaleAdminRecord(h.adminDir, h.path); cerr != nil {
+		if cerr := clearStaleAdminRecord(ctx, h.adminDir, h.path); cerr != nil {
 			return cleared, notes, fmt.Errorf("%w (it holds %q)", cerr, branch)
 		}
 		cleared = true

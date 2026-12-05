@@ -2199,3 +2199,74 @@ func TestEnsureRecreationKeepsARecordWithAStoppedOperation(t *testing.T) {
 		t.Fatalf("the operation state was removed: %v", serr)
 	}
 }
+
+// stageNewFile stages a new file in the worktree at wt and returns the blob id
+// git wrote for it, reachable only through that worktree's index.
+func stageNewFile(t *testing.T, wt string) string {
+	t.Helper()
+	wtWrite(t, filepath.Join(wt, "staged.txt"), "staged only\n")
+	wtMustGit(t, wt, "add", "staged.txt")
+	blob, err := wtGit(context.Background(), wt, "rev-parse", ":staged.txt")
+	if err != nil {
+		t.Fatalf("premise: no staged blob: %v", err)
+	}
+	return blob
+}
+
+// A vanished holder whose index keeps a staged change is refused with nothing
+// removed: the index in its admin record is the only place the staged file's
+// name and blob are reachable from.
+func TestEnsureRefusesAVanishedHolderWithStagedChanges(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	created, err := ensureWorktree(ctx, fx.featureReq(wtTestOldFeatureFolder, "feature/staged"))
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	blob := stageNewFile(t, created.Path)
+	admin, err := findAdminDirForPath(fx.MainRepo, created.Path)
+	if err != nil || admin == "" {
+		t.Fatalf("premise: no admin record (%v)", err)
+	}
+	if err := os.RemoveAll(filepath.Dir(created.Path)); err != nil {
+		t.Fatal(err)
+	}
+
+	req := fx.featureReq(wtTestNewFeatureFolder, "feature/staged")
+	_, err = ensureWorktree(ctx, req)
+	assertBranchHeldRefusal(t, err, admin)
+	if !strings.Contains(err.Error(), "staged changes") {
+		t.Fatalf("the refusal should name the staged changes: %v", err)
+	}
+	if out, gerr := wtGit(ctx, admin, "--git-dir="+admin, "ls-files", "-s", "--", "staged.txt"); gerr != nil || !strings.Contains(out, blob) {
+		t.Fatalf("the staged entry is gone from the index: %q (%v)", out, gerr)
+	}
+	assertNothingCreatedAt(t, fx, req.Path, "")
+}
+
+// The same holds for the ensure's own path: a stale record of the worktree
+// being recreated is not cleared while its index keeps staged changes.
+func TestEnsureRecreationKeepsARecordWithStagedChanges(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/own-staged")
+	created, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	stageNewFile(t, created.Path)
+	admin, err := findAdminDirForPath(fx.MainRepo, created.Path)
+	if err != nil || admin == "" {
+		t.Fatalf("premise: no admin record (%v)", err)
+	}
+	if err := os.RemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ensureWorktree(ctx, req); err == nil || !strings.Contains(err.Error(), "staged changes") {
+		t.Fatalf("recreating = %v, want a refusal naming the staged changes", err)
+	}
+	if _, serr := os.Stat(filepath.Join(admin, "index")); serr != nil {
+		t.Fatalf("the index was removed: %v", serr)
+	}
+}
