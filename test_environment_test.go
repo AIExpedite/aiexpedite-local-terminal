@@ -92,7 +92,7 @@ var (
 // sandbox. It returns the sandbox's removal; TestMain runs it as the last
 // phase of its bounded teardown (runSuiteTeardown), after the children that
 // hold sandbox files open are ended, because os.Exit skips deferred calls.
-func sandboxTestConfigDir() (removeSandbox func() error) {
+func sandboxTestConfigDir() (removeSandbox func() (failures int, err error)) {
 	// os.UserHomeDir, not $HOME: on Windows the home is %USERPROFILE% and HOME
 	// is unset outside Git Bash, which left this empty from PowerShell — so the
 	// harness never restored the real profile and Codex reported no models.
@@ -164,10 +164,9 @@ func sandboxTestConfigDir() (removeSandbox func() error) {
 	// profile, and os.RemoveAll descends a Windows junction
 	// (worktree_linksafe_delete.go). The error is returned, never printed
 	// here: it carries the sandbox path.
-	return func() error {
+	return func() (int, error) {
 		worktreeParentWalkCeiling = ""
-		_, err := removeSandboxTree(dir)
-		return err
+		return removeSandboxTree(dir)
 	}
 }
 

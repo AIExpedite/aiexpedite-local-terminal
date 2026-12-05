@@ -65,12 +65,7 @@ func TestSuiteTeardownFixture(t *testing.T) {
 	// The sandbox removal must unlink it, never descend it.
 	linked := false
 	if target := os.Getenv(teardownLinkTargetEnv); target != "" {
-		link := filepath.Join(testSandboxDir, "link-to-outside")
-		if runtime.GOOS == "windows" {
-			linked = exec.Command("cmd", "/c", "mklink", "/J", link, target).Run() == nil
-		} else {
-			linked = os.Symlink(target, link) == nil
-		}
+		linked = makeTestDirLink(filepath.Join(testSandboxDir, "link-to-outside"), target)
 	}
 
 	exe, err := os.Executable()
@@ -223,6 +218,16 @@ func runTeardownSubSuite(t *testing.T, stuck bool) teardownSubSuiteRun {
 	return teardownSubSuiteRun{output: output, exitCode: code, holder: holder, sentinel: sentinel}
 }
 
+// makeTestDirLink links link to the directory target the way each OS allows
+// without elevation: a junction on Windows, a symlink elsewhere. It reports
+// whether the link was made.
+func makeTestDirLink(link, target string) bool {
+	if runtime.GOOS == "windows" {
+		return exec.Command("cmd", "/c", "mklink", "/J", link, target).Run() == nil
+	}
+	return os.Symlink(target, link) == nil
+}
+
 func readTeardownHolder(path string) (teardownHolderIdentity, error) {
 	var h teardownHolderIdentity
 	raw, err := os.ReadFile(path)
@@ -318,7 +323,7 @@ func TestSuiteTeardown_SubSuiteSurvivorFailsNamed(t *testing.T) {
 	// The skipped removal leaves the sub-suite's sandbox behind; it is the
 	// parent's to clear, link-safely.
 	if run.holder.Sandbox != "" {
-		_, _ = linkSafeRemoveAll(run.holder.Sandbox)
+		_, _ = removeSandboxTree(run.holder.Sandbox)
 	}
 	if _, err := os.Stat(run.sentinel); err != nil {
 		t.Fatalf("sentinel outside the sandbox is gone (%v)", err)

@@ -93,7 +93,7 @@ type teardownPhase struct {
 // suiteTeardownPhases builds the production order from suiteTeardownBudgets.
 // The order matters: children are ended before the sandbox they hold open is
 // removed, and the removal never descends a link.
-func suiteTeardownPhases(stopWatchdog func(), removeSandbox func() error) []teardownPhase {
+func suiteTeardownPhases(stopWatchdog func(), removeSandbox func() (failures int, err error)) []teardownPhase {
 	b := suiteTeardownBudgets
 	return []teardownPhase{
 		{name: teardownPhaseStopWatchdog, budget: b.stopWatchdog, run: func() teardownPhaseResult {
@@ -103,9 +103,9 @@ func suiteTeardownPhases(stopWatchdog func(), removeSandbox func() error) []tear
 		{name: teardownPhaseShutdownHosts, budget: b.shutdownHosts, run: func() teardownPhaseResult {
 			// The process-global persistent PowerShell (a no-op off Windows)…
 			ShutdownPowerShell()
-			// …and the relay inbox's process-life lock in the sandbox's config
-			// dir, which Windows would otherwise refuse to delete.
-			globalRelayTurnInbox.release()
+			// …and the process-life locks in the sandbox's config dir, which
+			// Windows would otherwise refuse to delete.
+			releaseProcessLifeLocks()
 			return teardownPhaseResult{}
 		}},
 		{name: teardownPhaseSweepChildren, budget: b.sweepChildren, kind: teardownPhaseSweep, run: func() teardownPhaseResult {
@@ -120,11 +120,28 @@ func suiteTeardownPhases(stopWatchdog func(), removeSandbox func() error) []tear
 			return teardownPhaseResult{survivors: live, unreadable: unreadable}
 		}},
 		{name: teardownPhaseRemoveSandbox, budget: b.removeSandbox, kind: teardownPhaseRemoval, run: func() teardownPhaseResult {
-			if err := removeSandbox(); err != nil {
-				return teardownPhaseResult{failures: 1, errKind: teardownErrKind(err)}
+			if failures, err := removeSandbox(); err != nil {
+				return teardownPhaseResult{failures: max(failures, 1), errKind: teardownErrKind(err)}
 			}
 			return teardownPhaseResult{}
 		}},
+	}
+}
+
+// releaseProcessLifeLocks closes the lock files the agent holds for its
+// process's life (the relay inbox, the relay follow-up ledger and the spawn
+// ledger), all in the sandbox's config dir. Teardown only: the process exits
+// right after, so nothing reacquires them.
+func releaseProcessLifeLocks() {
+	globalRelayTurnInbox.release()
+	globalRelayFollowUpLedger.release()
+	l := globalSpawnLedger
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lockFile != nil {
+		_ = unlockFile(l.lockFile)
+		_ = l.lockFile.Close()
+		l.lockFile = nil
 	}
 }
 

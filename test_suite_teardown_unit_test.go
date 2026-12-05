@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -330,7 +329,7 @@ func TestSuiteTeardown_ProductionBudgetsFitTheOverallDeadline(t *testing.T) {
 	if sum >= b.overall {
 		t.Fatalf("phase budgets add up to %s, not inside the %s overall deadline", sum, b.overall)
 	}
-	phases := suiteTeardownPhases(func() {}, func() error { return nil })
+	phases := suiteTeardownPhases(func() {}, func() (int, error) { return 0, nil })
 	var names []string
 	for _, p := range phases {
 		names = append(names, p.name)
@@ -357,12 +356,7 @@ func TestSuiteTeardown_SandboxRemovalIsBestEffortAndLinkSafe(t *testing.T) {
 		}
 	}
 	link := filepath.Join(sandbox, "link")
-	linked := false
-	if runtime.GOOS == "windows" {
-		linked = exec.Command("cmd", "/c", "mklink", "/J", link, outside).Run() == nil
-	} else {
-		linked = os.Symlink(outside, link) == nil
-	}
+	linked := makeTestDirLink(link, outside)
 
 	// Windows refuses to delete a file held open; elsewhere an open file is
 	// unlinked, and the whole tree goes.
@@ -398,5 +392,28 @@ func TestSuiteTeardown_SandboxRemovalIsBestEffortAndLinkSafe(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, "sentinel.txt")); err != nil {
 		t.Fatalf("removal followed a link out of the sandbox: %v", err)
+	}
+}
+
+// The production removal phase reports how many entries the sandbox removal
+// could not delete, by count and error kind, never the path.
+func TestSuiteTeardown_RemovalPhaseReportsFailureCount(t *testing.T) {
+	isolateTeardownLedger(t)
+	held := &fs.PathError{Op: "remove", Path: filepath.Join(t.TempDir(), "held.lock"), Err: fs.ErrPermission}
+	phases := suiteTeardownPhases(func() {}, func() (int, error) { return 3, held })
+	removal := phases[len(phases)-1]
+	if removal.name != teardownPhaseRemoveSandbox {
+		t.Fatalf("last production phase = %s, want %s", removal.name, teardownPhaseRemoveSandbox)
+	}
+	var buf bytes.Buffer
+	if got := runSuiteTeardownWithBudget(0, []teardownPhase{removal}, 10*time.Second, &buf); got != 0 {
+		t.Fatalf("a leftover sandbox must not fail the suite: exit=%d\n%s", got, buf.String())
+	}
+	out := buf.String()
+	if !strings.Contains(out, "remove-sandbox-failures=3 remove-sandbox-error=permission") {
+		t.Fatalf("removal failures not reported by count and kind:\n%s", out)
+	}
+	if strings.Contains(out, held.Path) {
+		t.Fatalf("removal report leaked the path:\n%s", out)
 	}
 }
