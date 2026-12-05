@@ -1,0 +1,27 @@
+{
+  "comment": "Shared with aiexpedite-local-terminal testdata/web_pull_signature_vectors.json: keep identical. signedBody = web-pull:<grantId>:<object>; signature = hex HMAC-SHA256(secret, agentId:timestamp:sha256hex(signedBody)).",
+  "vectors": [
+    {
+      "name": "workList",
+      "agentId": "agent-1",
+      "secret": "secret",
+      "timestamp": 1800000000000,
+      "grantId": "0123456789abcdef0123456789abcdef",
+      "object": "worklist.json",
+      "signedBody": "web-pull:0123456789abcdef0123456789abcdef:worklist.json",
+      "signedMessage": "agent-1:1800000000000:aac2b230b16cfacbae4449e871185263b7b96fda3beb473404a1105d7fc0cfca",
+      "signature": "2cd5ce5d3ec1faeb9cb4a547d0b8618820690114286eb41d5214a9d777b5873d"
+    },
+    {
+      "name": "designDocument",
+      "agentId": "7f3c2a1e-agent",
+      "secret": "s3cr3t-with-symbols/+=",
+      "timestamp": 1800000000123,
+      "grantId": "ffffffffffffffffffffffffffffffff",
+      "object": "design-doc_2.md",
+      "signedBody": "web-pull:ffffffffffffffffffffffffffffffff:design-doc_2.md",
+      "signedMessage": "7f3c2a1e-agent:1800000000123:db41b3514566c3bd80ae635f68c833ea5d2e7c9b9175a74b60bf26617b55b3a4",
+      "signature": "dfdbfe02e71294afa043c4627e366940fe3be6a309658da19654c1d106f7aa73"
+    }
+  ]
+}

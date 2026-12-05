@@ -39,6 +39,14 @@ func main() {
 		return
 	}
 
+	// Web pull: `<binary> pull <grantId> <name>` prints one object of a grant
+	// made for this computer to stdout (web_pull.go). A coding agent runs it
+	// through the `aiexpedite` launcher. Before the log tee, so stdout carries
+	// the object and nothing else; it never touches the tray or Pub/Sub.
+	if len(os.Args) > 1 && os.Args[1] == webPullArg {
+		os.Exit(runWebPullCommand(os.Args[2:], os.Stdout, os.Stderr, defaultWebPullDeps()))
+	}
+
 	// Print version and exit. Used by CI smoke tests (and humans) to verify
 	// the binary loads and the build embedded the expected version string.
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
@@ -178,6 +186,12 @@ func main() {
 		_ = ensureAutoStart()
 		_ = ensureAppRegistration()
 	}
+
+	// The `aiexpedite` command coding agents run for web pull (web_pull_shim.go).
+	// Like the registrations above, only after relocation and the singleton
+	// gate: a stale duplicate that is about to exit must never point the
+	// launcher at itself. Before anything reports capabilities or starts a CLI.
+	ensureWebPullShim()
 
 	// Initialize command allow list for security
 	if cfg.EnableAllowList {
