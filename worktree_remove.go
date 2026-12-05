@@ -886,7 +886,81 @@ func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
 	if why := adminRecordOperationStateError(adminDir); why != nil {
 		return why
 	}
-	return adminRecordStagedChangesError(ctx, adminDir)
+	if why := adminRecordWorktreeRefsError(adminDir); why != nil {
+		return why
+	}
+	if why := adminRecordStagedChangesError(ctx, adminDir); why != nil {
+		return why
+	}
+	return adminRecordDetachedCommitError(ctx, adminDir)
+}
+
+// adminRecordWorktreeRefsError says why adminDir is not just stale
+// bookkeeping: refs private to that worktree (`<adminDir>/refs/`, such as
+// refs/worktree/* or a bisect's refs/bisect/*) live only in its record, and a
+// commit they name may be reachable from nothing else. nil when the record keeps
+// no refs/ or an empty one; a refs/ that cannot be read counts as keeping refs.
+func adminRecordWorktreeRefsError(adminDir string) error {
+	refs := filepath.Join(adminDir, "refs")
+	keeps := false
+	err := filepath.WalkDir(refs, func(_ string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if !d.IsDir() {
+			keeps = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("whether it keeps refs of its own under %s cannot be read (%v)", refs, err)
+	}
+	if keeps {
+		return fmt.Errorf("it keeps refs of its own under %s, which may name commits found nowhere else", refs)
+	}
+	return nil
+}
+
+// adminRecordDetachedCommitError says why adminDir is not just stale
+// bookkeeping: its HEAD (`<adminDir>/HEAD`) is detached at a commit that no
+// branch, remote-tracking branch or tag reaches, so the commits made there are
+// reachable only through this record:
+//
+//	git --git-dir=<adminDir> rev-list --ignore-missing --max-count=1 <HEAD> --not --branches --remotes --tags
+//
+// A HEAD on a branch is nil: the branch ref, which is never touched here, keeps
+// its commits. Commits reachable only from the record's HEAD reflog (amended or
+// rebased away, or left behind by a checkout) are NOT counted: a working
+// worktree's reflog routinely holds them, refusing on them would block nearly
+// every recreation, and git's own `worktree prune` and `worktree remove` drop
+// them too. A HEAD that cannot be read, or a check that fails, counts as a
+// detached commit.
+func adminRecordDetachedCommitError(ctx context.Context, adminDir string) error {
+	headPath := filepath.Join(adminDir, "HEAD")
+	raw, err := os.ReadFile(headPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("whether its HEAD %s is detached at an unsaved commit cannot be read (%v)", headPath, err)
+	}
+	head := strings.TrimSpace(string(raw))
+	if head == "" || strings.HasPrefix(head, "ref:") {
+		return nil
+	}
+	out, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "rev-list", "--ignore-missing",
+		"--max-count=1", head, "--not", "--branches", "--remotes", "--tags")
+	if err != nil {
+		return fmt.Errorf("whether its detached HEAD %s is saved on any branch cannot be read (%v)", head, err)
+	}
+	if strings.TrimSpace(out) != "" {
+		return fmt.Errorf("its HEAD is detached at %s, a commit no branch, remote or tag holds", head)
+	}
+	return nil
 }
 
 // branchHeldByLiveWorktreeError is the refusal for a branch checked out in a
@@ -946,8 +1020,17 @@ func worktreeFeatureKeyOf(wt resolvedWorktreePath) string {
 //   - that record keeps no submodule repositories under its `modules/`
 //     (adminRecordSubmoduleReposError), whose unpushed commits clearing it
 //     would lose, no state of a stopped operation, such as a merge's
-//     autostash (adminRecordOperationStateError), and no staged changes in
-//     its index (adminRecordStagedChangesError).
+//     autostash (adminRecordOperationStateError), no refs of its own
+//     (adminRecordWorktreeRefsError), no staged changes in its index
+//     (adminRecordStagedChangesError), and no HEAD detached at a commit
+//     nothing else holds (adminRecordDetachedCommitError).
+//
+// Known limit: on Linux, a holder under an earlier Default working directory
+// that is itself a mount point looks gone while that drive is unmounted (the
+// empty mount point still resolves), and is indistinguishable from a root whose
+// aixwt folder was deleted. Its record is cleared like any vanished holder; a
+// worktree that must survive an unmount is protected the way git intends, with
+// `git worktree lock`, which is refused above.
 //
 // Otherwise it refuses with ruleBranchHeldByWorktree and changes nothing. The
 // root checkout holding branch is left to createWorktree's own refusal. The

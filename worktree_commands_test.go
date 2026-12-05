@@ -2283,6 +2283,97 @@ func TestEnsureRecreationKeepsARecordWithStagedChanges(t *testing.T) {
 	}
 }
 
+// A stale record whose HEAD is detached at a commit no branch, remote or tag
+// holds is not cleared: that commit is reachable only through the record.
+func TestEnsureRecreationKeepsARecordDetachedAtAnUnsavedCommit(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/own-detached")
+	created, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wtConfigRepo(t, created.Path)
+	wtMustGit(t, created.Path, "checkout", "--detach")
+	wtWrite(t, filepath.Join(created.Path, "detached.txt"), "only on a detached HEAD\n")
+	wtMustGit(t, created.Path, "add", "-A")
+	wtMustGit(t, created.Path, "commit", "-m", "detached work")
+	admin, err := findAdminDirForPath(fx.MainRepo, created.Path)
+	if err != nil || admin == "" {
+		t.Fatalf("premise: no admin record (%v)", err)
+	}
+	if err := os.RemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = ensureWorktree(ctx, req)
+	assertStaleRecordKeepsWorkRefusal(t, err, admin)
+	if !strings.Contains(err.Error(), "detached") {
+		t.Fatalf("recreating = %v, want a refusal naming the detached commit", err)
+	}
+}
+
+// A stale record that keeps refs of its own (refs/worktree/*) is not cleared:
+// the commit such a ref names may be reachable from nothing else.
+func TestEnsureRecreationKeepsARecordWithItsOwnRefs(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/own-refs")
+	created, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wtMustGit(t, created.Path, "update-ref", "refs/worktree/keep", "HEAD")
+	admin, err := findAdminDirForPath(fx.MainRepo, created.Path)
+	if err != nil || admin == "" {
+		t.Fatalf("premise: no admin record (%v)", err)
+	}
+	if _, serr := os.Stat(filepath.Join(admin, "refs", "worktree", "keep")); serr != nil {
+		t.Skipf("this git keeps refs/worktree/keep somewhere else (%v)", serr)
+	}
+	if err := os.RemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = ensureWorktree(ctx, req)
+	assertStaleRecordKeepsWorkRefusal(t, err, admin)
+	if !strings.Contains(err.Error(), "refs of its own") {
+		t.Fatalf("recreating = %v, want a refusal naming the record's refs", err)
+	}
+}
+
+// Commits left only in the record's HEAD reflog (here one amended away) do not
+// block a recreation: a working worktree's reflog routinely holds them, and git's
+// own prune drops them too. The branch's tip is attached unchanged.
+func TestEnsureRecreationClearsARecordWhoseOnlyExtraCommitsAreInItsReflog(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/own-amended")
+	created, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wtConfigRepo(t, created.Path)
+	wtWrite(t, filepath.Join(created.Path, "work.txt"), "first\n")
+	wtMustGit(t, created.Path, "add", "-A")
+	wtMustGit(t, created.Path, "commit", "-m", "first try")
+	wtWrite(t, filepath.Join(created.Path, "work.txt"), "second\n")
+	wtMustGit(t, created.Path, "add", "-A")
+	wtMustGit(t, created.Path, "commit", "--amend", "-m", "second try")
+	tip := wtMustGit(t, created.Path, "rev-parse", "HEAD")
+	if err := os.RemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	again, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("recreating = %v, want it created", err)
+	}
+	if again.Head != tip {
+		t.Fatalf("head = %s, want the amended tip %s", again.Head, tip)
+	}
+}
+
 // assertStaleRecordKeepsWorkRefusal checks a recreation's refusal names the
 // rule and the admin record it left, and that the record is still there.
 func assertStaleRecordKeepsWorkRefusal(t *testing.T, err error, admin string) {
