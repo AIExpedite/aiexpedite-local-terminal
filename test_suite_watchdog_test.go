@@ -77,9 +77,16 @@ func formatSuiteWatchdogReport(records []testChildRecord, now time.Time) string 
 	return b.String()
 }
 
-func formatSuiteWatchdogOutput(records []testChildRecord, unreadable int, elapsed time.Duration, now time.Time) string {
+// formatSuiteWatchdogOutput is the watchdog's report. phase, when set, names
+// the suite-teardown phase the report is about (runSuiteTeardown); it is
+// redacted like every other field.
+func formatSuiteWatchdogOutput(records []testChildRecord, unreadable int, elapsed time.Duration, now time.Time, phase string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "suite watchdog: elapsed=%s live=%d", elapsed.Round(time.Second), len(records))
+	b.WriteString("suite watchdog:")
+	if phase != "" {
+		fmt.Fprintf(&b, " phase=%s", redactWatchdogField(phase, false))
+	}
+	fmt.Fprintf(&b, " elapsed=%s live=%d", elapsed.Round(time.Second), len(records))
 	if unreadable > 0 {
 		fmt.Fprintf(&b, " unreadable=%d", unreadable)
 	}
@@ -90,9 +97,25 @@ func formatSuiteWatchdogOutput(records []testChildRecord, unreadable int, elapse
 	return b.String()
 }
 
+// suiteWatchdogNoTimeoutFallback is the effective timeout of a run with
+// -test.timeout 0. Nothing else bounds such a binary, and `go test` then waits
+// for its output without limit, so this report is the only one a hang inside
+// it would produce.
+const suiteWatchdogNoTimeoutFallback = 20 * time.Minute
+
+// effectiveSuiteWatchdogTimeout maps -test.timeout to the timeout the watchdog
+// arms for: 0 (no limit) becomes suiteWatchdogNoTimeoutFallback.
+func effectiveSuiteWatchdogTimeout(timeout time.Duration) time.Duration {
+	if timeout == 0 {
+		return suiteWatchdogNoTimeoutFallback
+	}
+	return timeout
+}
+
 // armSuiteWatchdog schedules a diagnostic report 60 seconds before
-// -test.timeout expires. When -test.timeout is 0 or under 2 minutes, it returns
-// a no-op stop function.
+// -test.timeout expires (before suiteWatchdogNoTimeoutFallback when it is 0).
+// It only reports and never exits; the bounded teardown ends the process.
+// Under 2 minutes (a focused -run invocation) it returns a no-op stop.
 func armSuiteWatchdog() (stop func()) {
 	var timeout time.Duration
 	if f := flag.Lookup("test.timeout"); f != nil {
@@ -100,7 +123,7 @@ func armSuiteWatchdog() (stop func()) {
 			timeout = d
 		}
 	}
-	return armSuiteWatchdogWithTimeout(timeout, os.Stderr)
+	return armSuiteWatchdogWithTimeout(effectiveSuiteWatchdogTimeout(timeout), os.Stderr)
 }
 
 func armSuiteWatchdogWithTimeout(timeout time.Duration, sink io.Writer) func() {
@@ -111,7 +134,7 @@ func armSuiteWatchdogWithTimeout(timeout time.Duration, sink io.Writer) func() {
 	fireAfter := timeout - time.Minute
 	timer := time.AfterFunc(fireAfter, func() {
 		records, unreadable := liveTestChildrenWithUnreadable("")
-		out := formatSuiteWatchdogOutput(records, unreadable, time.Since(start), time.Now())
+		out := formatSuiteWatchdogOutput(records, unreadable, time.Since(start), time.Now(), "")
 		if sink != nil {
 			_, _ = io.WriteString(sink, out)
 		}

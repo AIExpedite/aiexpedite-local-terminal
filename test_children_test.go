@@ -227,32 +227,107 @@ func liveTestChildren(owner string) []testChildRecord {
 	return live
 }
 
+const (
+	// testChildSweepBudget bounds one per-test sweep: six times the wait for
+	// a single child, so an ordinary cleanup behaves as it always did.
+	testChildSweepBudget = 30 * time.Second
+	// testChildSweepParallelism caps how many children are ended at once.
+	testChildSweepParallelism = 8
+	// testChildEndWait is how long one end waits for its child to exit.
+	testChildEndWait = 5 * time.Second
+)
+
+// sweepEndRecordedProcess is endRecordedProcess behind a seam, so a test can
+// make an end stick on every OS (runRecordedTreeKill exists only on Windows).
+// A sweep reads it once, before it starts any goroutine.
+var sweepEndRecordedProcess = endRecordedProcess
+
 // sweepTestChildren ends all live recorded children for owner (or all owners
 // when owner is empty) using reuse-safe identity verification, and removes
-// their ledger files.
+// their ledger files. It returns how many it ended.
 func sweepTestChildren(owner string) (ended int) {
+	ended, _ = sweepTestChildrenWithin(owner, testChildSweepBudget, testChildSweepParallelism)
+	return ended
+}
+
+// sweepTestChildrenWithin is sweepTestChildren bounded by budget, ending up to
+// parallel children at once. Only a child that is gone afterwards counts as
+// ended and loses its ledger file. One still alive (processOurs), one that
+// cannot be read (processUnknown) and one whose end has not returned by the
+// budget are survivors, and their ledger files stay. An end still running at
+// the budget is abandoned, never awaited; ends not yet started are dropped.
+func sweepTestChildrenWithin(owner string, budget time.Duration, parallel int) (ended int, survivors []testChildRecord) {
 	dir := testChildLedgerDir()
 	if dir == "" {
-		return 0
+		return 0, nil
+	}
+	if parallel < 1 {
+		parallel = 1
+	}
+	ledgerFile := func(rec testChildRecord) string {
+		return filepath.Join(dir, fmt.Sprintf("%d.json", rec.PID))
 	}
 	records, _ := readTestChildLedger()
+	var targets []testChildRecord
 	for _, rec := range records {
-		filePath := filepath.Join(dir, fmt.Sprintf("%d.json", rec.PID))
 		res := probeRecordedProcess(rec.ledgerProcess())
 		if res == processGone {
-			_ = os.Remove(filePath)
+			_ = os.Remove(ledgerFile(rec))
 			continue
 		}
 		if owner != "" && rec.Owner != owner {
 			continue
 		}
 		if res == processOurs {
-			_ = endRecordedProcess(rec.ledgerProcess(), 5*time.Second)
-			ended++
-			_ = os.Remove(filePath)
+			targets = append(targets, rec)
 		}
 	}
-	return ended
+	if len(targets) == 0 {
+		return 0, nil
+	}
+
+	// Each goroutine writes only its own slot, then sends its index; the
+	// buffer holds every index, so an abandoned goroutine never blocks.
+	endFn := sweepEndRecordedProcess
+	results := make([]processProbeResult, len(targets))
+	done := make(chan int, len(targets))
+	sem := make(chan struct{}, parallel)
+	abandon := make(chan struct{})
+	defer close(abandon)
+	for i, rec := range targets {
+		go func(i int, rec testChildRecord) {
+			select {
+			case sem <- struct{}{}:
+			case <-abandon:
+				return
+			}
+			defer func() { <-sem }()
+			results[i] = endFn(rec.ledgerProcess(), testChildEndWait)
+			done <- i
+		}(i, rec)
+	}
+
+	reported := make([]bool, len(targets))
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+collect:
+	for received := 0; received < len(targets); received++ {
+		select {
+		case i := <-done:
+			reported[i] = true
+		case <-timer.C:
+			break collect
+		}
+	}
+	for i, rec := range targets {
+		if reported[i] && results[i] == processGone {
+			ended++
+			_ = os.Remove(ledgerFile(rec))
+			continue
+		}
+		survivors = append(survivors, rec)
+	}
+	return ended, survivors
 }
 
 // startTestChild starts a non-mock child process with a bounded WaitDelay,
