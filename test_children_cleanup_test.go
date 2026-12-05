@@ -425,3 +425,93 @@ func TestChildrenCleanup_OwnerFilterIsolatesTests(t *testing.T) {
 		t.Fatal("sweeping ownerA killed ownerB's live child")
 	}
 }
+
+// stubSweepEnd replaces sweepEndRecordedProcess for one test. Register it
+// AFTER starting the children, so its restore runs before their own cleanup
+// sweeps (t.Cleanup is LIFO) and those end them for real.
+func stubSweepEnd(t *testing.T, fn func(ledgerProcess, time.Duration) processProbeResult) {
+	t.Helper()
+	prev := sweepEndRecordedProcess
+	sweepEndRecordedProcess = fn
+	t.Cleanup(func() { sweepEndRecordedProcess = prev })
+}
+
+func ledgerFileExists(rec testChildRecord) bool {
+	_, err := os.Stat(filepath.Join(testChildLedgerDir(), fmt.Sprintf("%d.json", rec.PID)))
+	return err == nil
+}
+
+func TestChildrenCleanup_SweepWithinBudgetReportsSurvivor(t *testing.T) {
+	cmd := startLongLivedHelper(t, true)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	stubSweepEnd(t, func(ledgerProcess, time.Duration) processProbeResult {
+		<-release
+		return processGone
+	})
+
+	budget := 500 * time.Millisecond
+	start := time.Now()
+	ended, survivors := sweepTestChildrenWithin(t.Name(), budget, testChildSweepParallelism)
+	if elapsed := time.Since(start); elapsed > budget+time.Second {
+		t.Fatalf("sweep took %s with a %s budget: a stuck end was awaited", elapsed, budget)
+	}
+	if ended != 0 || len(survivors) != 1 || survivors[0].PID != cmd.Process.Pid {
+		t.Fatalf("ended=%d survivors=%+v, want the stuck child as the one survivor", ended, survivors)
+	}
+	if !ledgerFileExists(survivors[0]) {
+		t.Fatal("a survivor's ledger file was removed")
+	}
+
+	// The real end still works once the seam is back.
+	sweepEndRecordedProcess = endRecordedProcess
+	if ended, survivors := sweepTestChildrenWithin(t.Name(), 30*time.Second, testChildSweepParallelism); ended != 1 || len(survivors) != 0 {
+		t.Fatalf("real sweep: ended=%d survivors=%d, want 1 and 0", ended, len(survivors))
+	}
+}
+
+func TestChildrenCleanup_SweepIsParallel(t *testing.T) {
+	var pids []int
+	for i := 0; i < 4; i++ {
+		pids = append(pids, startLongLivedHelper(t, true).Process.Pid)
+	}
+	stubSweepEnd(t, func(rec ledgerProcess, wait time.Duration) processProbeResult {
+		time.Sleep(2 * time.Second)
+		return endRecordedProcess(rec, wait)
+	})
+
+	start := time.Now()
+	ended, survivors := sweepTestChildrenWithin(t.Name(), 30*time.Second, testChildSweepParallelism)
+	elapsed := time.Since(start)
+	if ended != len(pids) || len(survivors) != 0 {
+		t.Fatalf("ended=%d survivors=%d, want %d and 0", ended, len(survivors), len(pids))
+	}
+	// Serial would be 4 × 2 s = 8 s.
+	if elapsed > 5*time.Second {
+		t.Fatalf("sweep of %d children took %s: not parallel", len(pids), elapsed)
+	}
+}
+
+func TestChildrenCleanup_SweepCountsOnlyGone(t *testing.T) {
+	a := startLongLivedHelper(t, true).Process.Pid
+	b := startLongLivedHelper(t, true).Process.Pid
+	stubSweepEnd(t, func(rec ledgerProcess, _ time.Duration) processProbeResult {
+		if rec.PID == a {
+			return processOurs
+		}
+		return processUnknown
+	})
+
+	ended, survivors := sweepTestChildrenWithin(t.Name(), 10*time.Second, testChildSweepParallelism)
+	if ended != 0 || len(survivors) != 2 {
+		t.Fatalf("ended=%d survivors=%d, want 0 and 2", ended, len(survivors))
+	}
+	for _, rec := range survivors {
+		if rec.PID != a && rec.PID != b {
+			t.Errorf("unexpected survivor pid %d", rec.PID)
+		}
+		if !ledgerFileExists(rec) {
+			t.Errorf("ledger file of survivor %d was removed", rec.PID)
+		}
+	}
+}
