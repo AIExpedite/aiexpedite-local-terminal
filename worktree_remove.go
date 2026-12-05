@@ -64,6 +64,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -752,6 +753,414 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// clearStaleAdminRecord removes adminDir, the admin record of the worktree
+// that stood at path, after reading it again at that moment
+// (adminRecordNotOursError): still the record of path, with no folder
+// standing there. git gives a freed admin name to the next `git worktree add`
+// of the same repository folder name, so a record read earlier may be another
+// worktree's by now. The one clear an ensure runs, for its own path's stale
+// record and for a vanished holder of its branch alike. A record that keeps
+// submodule repositories (adminRecordSubmoduleReposError), a stopped
+// operation's state (adminRecordOperationStateError) or staged changes
+// (adminRecordStagedChangesError) is never cleared: that is refused with
+// ruleStaleRecordKeepsWork, naming the record and what it holds.
+func clearStaleAdminRecord(ctx context.Context, mainRepo, adminDir, path string) error {
+	if why := adminRecordNotOursError(adminDir, path); why != nil {
+		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
+	}
+	if why := adminRecordKeepsWorkError(ctx, adminDir); why != nil {
+		return policyRefusal(ruleStaleRecordKeepsWork, fmt.Sprintf(
+			"the worktree at %s is gone from disk, but git's admin record of it at %s was left alone because %v; recover or push that work from the record, then run git worktree prune in %s and prepare again; nothing was changed",
+			path, adminDir, why, mainRepo))
+	}
+	if _, err := linkSafeRemoveAll(adminDir); err != nil {
+		return fmt.Errorf("clearing the stale admin record %s of %s: %w", adminDir, path, err)
+	}
+	return nil
+}
+
+// adminRecordSubmoduleReposError says why adminDir is not just stale
+// bookkeeping: git keeps the repositories of a worktree's initialized
+// submodules, with their objects, under `<adminDir>/modules/`. Deleting the
+// worktree's folder leaves them there, so commits made in a submodule and
+// never pushed are still recoverable from that record; clearing it would lose
+// them for good, and an ensure has no proof (unlike a removal's
+// submodules_pushed_and_clean) that they exist anywhere else. nil when the
+// record keeps no `modules/`, or an empty one; a `modules/` that cannot be read
+// counts as keeping repositories.
+func adminRecordSubmoduleReposError(adminDir string) error {
+	modules := filepath.Join(adminDir, "modules")
+	names, err := os.ReadDir(modules)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("whether it keeps submodule repositories under %s cannot be read (%v)", modules, err)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return fmt.Errorf("it keeps submodule repositories under %s, which may hold commits found nowhere else", modules)
+}
+
+// adminRecordOperationMarkers are the files and directories a worktree's admin
+// record keeps while a git operation is stopped part-way there: the removal's
+// worktreeOperationMarkers, plus MERGE_AUTOSTASH, the only reference to the
+// edits a `git merge --autostash` stashed until that merge ends (a rebase's
+// autostash lives inside rebase-merge/ or rebase-apply/).
+var adminRecordOperationMarkers = func() []string {
+	names := []string{"MERGE_AUTOSTASH"}
+	for _, m := range worktreeOperationMarkers {
+		names = append(names, m.name)
+	}
+	return names
+}()
+
+// adminRecordOperationStateError says why adminDir is not just stale
+// bookkeeping: an operation stopped part-way in that worktree keeps its state
+// in the record (adminRecordOperationMarkers), and some of it, such as a merge's
+// or rebase's autostash, is the only reference to uncommitted edits. Clearing
+// the record would leave them unreachable and free for git's garbage
+// collection; the removal refuses the same state through wtOperationInProgress.
+// The worktree's folder is gone, so git cannot be asked for the paths
+// (`git rev-parse --git-path` needs the worktree); they are the record's own
+// files. nil when none is there; a marker that cannot be read counts as there.
+func adminRecordOperationStateError(adminDir string) error {
+	for _, name := range adminRecordOperationMarkers {
+		marker := filepath.Join(adminDir, name)
+		_, err := os.Lstat(marker)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("whether it keeps the state of a stopped git operation at %s cannot be read (%v)", marker, err)
+		}
+		return fmt.Errorf("it keeps the state of a stopped git operation at %s, which may be the only reference to uncommitted work", marker)
+	}
+	return nil
+}
+
+// adminRecordStagedChangesError says why adminDir is not just stale
+// bookkeeping: the worktree's index lives in the record (`<adminDir>/index`),
+// and changes staged there before the folder went away are still recoverable
+// from it (a staged new file's blob is reachable only through that index).
+// Clearing the record would drop their names and leave their blobs free for
+// git's garbage collection. The index is compared with the record's HEAD
+// without a work tree (`diff-index --cached`, which reads neither the folder
+// nor file stat data):
+//
+//	git --git-dir=<adminDir> diff-index --cached --quiet HEAD --
+//
+// nil when the record keeps no index (nothing was ever checked out) or its
+// index matches HEAD; an index that differs, or a comparison that fails, counts
+// as staged changes.
+func adminRecordStagedChangesError(ctx context.Context, adminDir string) error {
+	index := filepath.Join(adminDir, "index")
+	if _, err := os.Lstat(index); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("whether its index %s keeps staged changes cannot be read (%v)", index, err)
+	}
+	_, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "diff-index", "--cached", "--quiet", "HEAD", "--")
+	if err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return fmt.Errorf("its index %s keeps staged changes that differ from its HEAD, which may be found nowhere else", index)
+	}
+	return fmt.Errorf("whether its index %s keeps staged changes cannot be read (%v)", index, err)
+}
+
+// adminRecordKeepsWorkError is the first reason adminDir may hold work found
+// nowhere else (adminRecordSubmoduleReposError, adminRecordOperationStateError,
+// adminRecordRefTableError, adminRecordWorktreeRefsError,
+// adminRecordStagedChangesError, adminRecordDetachedCommitError), or nil when clearing it loses nothing but
+// bookkeeping. The file checks run first, so a record already refused never
+// starts git.
+func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
+	if why := adminRecordSubmoduleReposError(adminDir); why != nil {
+		return why
+	}
+	if why := adminRecordOperationStateError(adminDir); why != nil {
+		return why
+	}
+	if why := adminRecordRefTableError(adminDir); why != nil {
+		return why
+	}
+	if why := adminRecordWorktreeRefsError(adminDir); why != nil {
+		return why
+	}
+	if why := adminRecordStagedChangesError(ctx, adminDir); why != nil {
+		return why
+	}
+	return adminRecordDetachedCommitError(ctx, adminDir)
+}
+
+// adminRecordRefTableError says why adminDir is not just stale bookkeeping in
+// a repository that stores its refs in reftable: git keeps that worktree's own
+// refs (its HEAD, refs/worktree/*, a bisect's refs/bisect/*) in tables under
+// `<adminDir>/reftable/`, not as files under `<adminDir>/refs/` or `HEAD`, so
+// adminRecordWorktreeRefsError and adminRecordDetachedCommitError cannot see a
+// commit only those tables name. Such a record is never cleared here; a person
+// runs git worktree prune. nil when the record has no `reftable/`; one that
+// cannot be read counts as keeping refs.
+func adminRecordRefTableError(adminDir string) error {
+	tables := filepath.Join(adminDir, "reftable")
+	if _, err := os.Lstat(tables); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("whether it keeps refs of its own in reftable under %s cannot be read (%v)", tables, err)
+	}
+	return fmt.Errorf("it keeps refs of its own in reftable under %s, which may name commits found nowhere else", tables)
+}
+
+// adminRecordWorktreeRefsError says why adminDir is not just stale
+// bookkeeping: refs private to that worktree (`<adminDir>/refs/`, such as
+// refs/worktree/* or a bisect's refs/bisect/*) live only in its record, and a
+// commit they name may be reachable from nothing else. nil when the record keeps
+// no refs/ or an empty one; a refs/ that cannot be read counts as keeping refs.
+func adminRecordWorktreeRefsError(adminDir string) error {
+	refs := filepath.Join(adminDir, "refs")
+	keeps := false
+	err := filepath.WalkDir(refs, func(_ string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if !d.IsDir() {
+			keeps = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("whether it keeps refs of its own under %s cannot be read (%v)", refs, err)
+	}
+	if keeps {
+		return fmt.Errorf("it keeps refs of its own under %s, which may name commits found nowhere else", refs)
+	}
+	return nil
+}
+
+// adminRecordDetachedCommitError says why adminDir is not just stale
+// bookkeeping: its HEAD (`<adminDir>/HEAD`) is detached at a commit that no
+// branch, remote-tracking branch or tag reaches, so the commits made there are
+// reachable only through this record:
+//
+//	git --git-dir=<adminDir> rev-list --ignore-missing --max-count=1 <HEAD> --not --branches --remotes --tags
+//
+// A HEAD on a branch is nil: the branch ref, which is never touched here, keeps
+// its commits. Commits reachable only from the record's HEAD reflog (amended or
+// rebased away, or left behind by a checkout) are NOT counted: a working
+// worktree's reflog routinely holds them, refusing on them would block nearly
+// every recreation, and git's own `worktree prune` and `worktree remove` drop
+// them too. A HEAD that cannot be read, or a check that fails, counts as a
+// detached commit.
+func adminRecordDetachedCommitError(ctx context.Context, adminDir string) error {
+	headPath := filepath.Join(adminDir, "HEAD")
+	raw, err := os.ReadFile(headPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("whether its HEAD %s is detached at an unsaved commit cannot be read (%v)", headPath, err)
+	}
+	head := strings.TrimSpace(string(raw))
+	if head == "" || strings.HasPrefix(head, "ref:") {
+		return nil
+	}
+	out, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "rev-list", "--ignore-missing",
+		"--max-count=1", head, "--not", "--branches", "--remotes", "--tags")
+	if err != nil {
+		return fmt.Errorf("whether its detached HEAD %s is saved on any branch cannot be read (%v)", head, err)
+	}
+	if strings.TrimSpace(out) != "" {
+		return fmt.Errorf("its HEAD is detached at %s, a commit no branch, remote or tag holds", head)
+	}
+	return nil
+}
+
+// branchHeldByLiveWorktreeError is the refusal for a branch checked out in a
+// worktree that is on disk. That worktree may
+// hold uncommitted work, and only Computer Maintenance's removal, with its
+// proofs, ever deletes one, so it is never moved or cleared here.
+func branchHeldByLiveWorktreeError(branch, holder string) error {
+	return policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+		"%q is checked out in the worktree at %s; finish or remove that worktree (or switch it to another branch) and prepare again",
+		branch, holder))
+}
+
+// worktreeFeatureKeyOf is the feature's key in wt's feature folder
+// (`aixwt/<slug>-<key>`): its last 12 characters, the key trashEntryName
+// names a trash entry by. The slug may change between placements of one
+// feature; the key does not. "" when the folder is too short to carry one.
+func worktreeFeatureKeyOf(wt resolvedWorktreePath) string {
+	const keyLength = 12
+	if len(wt.FeatureFolder) < keyLength+1 {
+		return ""
+	}
+	return wt.FeatureFolder[len(wt.FeatureFolder)-keyLength:]
+}
+
+// clearVanishedBranchHolder frees branch from the records git keeps of
+// worktrees whose folders are gone, so ensureWorktree can attach it. git
+// refuses to check a branch out in a second worktree while ANY record names it,
+// including one whose folder was deleted by hand, placed under an earlier
+// feature title or Default working directory, or not yet reclaimed by the
+// trash reaper; every attempt of a prepare would then fail the same way.
+//
+// entries must be read AFTER the ensure cleared its own path's stale record,
+// never before: a list read before that clear still names the path being
+// recreated as a holder. The caller re-reads the list again when this reports
+// cleared, so no decision after a clear rests on a list from before it.
+//
+// A record is cleared only when ALL of these hold, for every holder, before
+// any is touched:
+//   - its folder is gone (Lstat says so; anything else, or an error, refuses);
+//   - git has not locked it (the owner's way of protecting a worktree on an
+//     unmounted drive);
+//   - its path is a platform worktree path under its own root
+//     (resolveWorktreePath on the root three levels up), so a person's own
+//     worktree, or another tool's, is never cleared;
+//   - it is the SAME feature's worktree: its feature folder carries the same
+//     key as wt's (worktreeFeatureKeyOf), as when the feature folder was
+//     recreated under a new slug or another Default working directory. A
+//     branch recorded in ANOTHER feature's worktree is never freed here, even
+//     with that folder gone: two features sharing one branch is a naming
+//     fault upstream, and taking the branch would hand one feature's commits
+//     to the other;
+//   - no removal holds its feature folder (holdWorktreeCreation) and no trash
+//     pointer of its root could be freed onto its admin name
+//     (trashPointersPendingError);
+//   - one admin record names it, and still does at the moment of its removal
+//     (findAdminDirForPath, adminRecordNotOursError);
+//   - that record keeps no submodule repositories under its `modules/`
+//     (adminRecordSubmoduleReposError), whose unpushed commits clearing it
+//     would lose, no state of a stopped operation, such as a merge's
+//     autostash (adminRecordOperationStateError), no refs of its own
+//     (adminRecordRefTableError, adminRecordWorktreeRefsError), no staged changes in its index
+//     (adminRecordStagedChangesError), and no HEAD detached at a commit
+//     nothing else holds (adminRecordDetachedCommitError).
+//
+// Known limit: on Linux, a holder under an earlier Default working directory
+// that is itself a mount point looks gone while that drive is unmounted (the
+// empty mount point still resolves), and is indistinguishable from a root whose
+// aixwt folder was deleted. Its record is cleared like any vanished holder; a
+// worktree that must survive an unmount is protected the way git intends, with
+// `git worktree lock`, which is refused above.
+//
+// Otherwise it refuses with ruleBranchHeldByWorktree and changes nothing. The
+// root checkout holding branch is left to createWorktree's own refusal. The
+// branch ref itself is never touched, so commits only on the local branch are
+// attached unchanged.
+func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
+	branch string, entries []gitWorktreeEntry) (cleared bool, notes []string, err error) {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		// createWorktree answers "branch is required". A detached entry has
+		// Branch "" and must never match.
+		return false, nil, nil
+	}
+	type vanishedHolder struct {
+		path     string
+		wt       resolvedWorktreePath
+		adminDir string
+	}
+	var holders []vanishedHolder
+	for _, e := range entries {
+		if e.Branch != branch {
+			continue
+		}
+		if pathIdentityKey(e.Path) == pathIdentityKey(mainRepo) {
+			return false, nil, nil // createWorktree refuses: restore the root first
+		}
+		if _, lerr := os.Lstat(e.Path); !errors.Is(lerr, fs.ErrNotExist) {
+			if lerr != nil {
+				return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+					"git records %q in a worktree at %s, and whether that worktree is still on disk cannot be read (%v), so it was left alone; check that path and prepare again",
+					branch, e.Path, lerr))
+			}
+			return false, nil, branchHeldByLiveWorktreeError(branch, e.Path)
+		}
+		holderRoot := filepath.Dir(filepath.Dir(filepath.Dir(e.Path)))
+		holderWt, perr := resolveWorktreePath(holderRoot, e.Path)
+		if e.Locked || perr != nil {
+			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+				"git still records %q in a worktree at %s that is gone from disk; it is not a platform worktree (or it is locked), so it was left alone: run git worktree prune in %s (or unlock it) and prepare again",
+				branch, e.Path, mainRepo))
+		}
+		if key := worktreeFeatureKeyOf(holderWt); key == "" || key != worktreeFeatureKeyOf(wt) {
+			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+				"%q belongs to another feature's worktree at %s, which is gone from disk; it was left alone, because only that feature's own worktree may take its branch: prepare this feature on its own branch, and if that worktree is no longer wanted, a person may decide to run git worktree prune in %s",
+				branch, e.Path, mainRepo))
+		}
+		holders = append(holders, vanishedHolder{path: e.Path, wt: holderWt})
+	}
+	if len(holders) == 0 {
+		return false, nil, nil
+	}
+
+	for i := range holders {
+		h := &holders[i]
+		// wt's own feature folder is already held by the ensure.
+		if pathIdentityKey(filepath.Dir(h.wt.Abs)) != pathIdentityKey(filepath.Dir(wt.Abs)) {
+			release, herr := holdWorktreeCreation(h.wt)
+			if herr != nil {
+				return false, nil, herr
+			}
+			defer release()
+		}
+		// The ensure already swept wt's root; a holder under another root may
+		// not be one the reaper persists.
+		if pathIdentityKey(h.wt.Root) != pathIdentityKey(wt.Root) {
+			if perr := trashPointersPendingError(ctx, h.wt.Root); perr != nil {
+				return false, nil, perr
+			}
+		}
+		adminDir, aerr := findAdminDirForPath(mainRepo, h.path)
+		if aerr != nil {
+			return false, nil, fmt.Errorf("finding the admin record of %s, which holds %q: %w", h.path, branch, aerr)
+		}
+		if adminDir == "" {
+			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+				"git still records %q in a worktree at %s that is gone from disk, and its record could not be found to clear: run git worktree prune in %s and prepare again",
+				branch, h.path, mainRepo))
+		}
+		if why := adminRecordKeepsWorkError(ctx, adminDir); why != nil {
+			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+				"git still records %q in a worktree at %s that is gone from disk, but its record %s was left alone because %v: recover or push that work, then run git worktree prune in %s and prepare again",
+				branch, h.path, adminDir, why, mainRepo))
+		}
+		h.adminDir = adminDir
+	}
+
+	for _, h := range holders {
+		// The record cleared below is the last that says where a write an
+		// earlier removal of the holder's path kept for its owner is
+		// (worktree_trash.go), as for the ensure's own path.
+		if held := heldTrashEntriesOf(h.wt); len(held) > 0 {
+			notes = append(notes, fmt.Sprintf(
+				"an earlier removal of %s kept a folder in its root's worktree trash for its owner, because a write landed in it while it was being removed (%s); it is never deleted automatically",
+				h.path, strings.Join(held, ", ")))
+			logLocalOnly("[worktree-trash] clearing the record of %s; its earlier removal kept %s in %s for its owner",
+				h.path, strings.Join(held, ", "), trashDirOf(h.wt.Root))
+		}
+		if cerr := clearStaleAdminRecord(ctx, mainRepo, h.adminDir, h.path); cerr != nil {
+			return cleared, notes, fmt.Errorf("%w (it holds %q)", cerr, branch)
+		}
+		cleared = true
+		notes = append(notes, fmt.Sprintf(
+			"git still recorded %q in a worktree at %s that is gone from disk; its stale record was cleared so the branch could be checked out here",
+			branch, h.path))
+		logLocalOnly("[worktree-ensure] cleared the stale admin record %s of %s, which held %q, to create %s",
+			h.adminDir, h.path, branch, wt.Abs)
+	}
+	return cleared, notes, nil
 }
 
 // adminRecordBackPointer is the `<path>/.git` an admin record's `gitdir` file

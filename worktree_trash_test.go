@@ -210,9 +210,7 @@ func handRenameIntoTrash(t *testing.T, fx wtFixture, rel string) string {
 // otherFeatureReq is an ensure of the same repository's folder in another
 // feature folder.
 func (fx wtFixture) otherFeatureReq(branch string) worktreeEnsureRequest {
-	req := fx.ensureReq(branch)
-	req.Path = filepath.Join("aixwt", "other-feature-001122334455", "demo"+wtTestRepoDiscriminator)
-	return req
+	return fx.featureReq("other-feature-001122334455", branch)
 }
 
 // ─── the rename, the answer, the reap ───────────────────────────────────────
@@ -963,6 +961,33 @@ func TestRemoveWorktreeLeavesThePointerAndTheRecordWhenTheUnlinkFails(t *testing
 	}
 	assertStillRegistered(t, fx, again.Path)
 	assertStillRegistered(t, fx, other.Path)
+}
+
+// The record a removal kept because its pointer could not be unlinked still
+// holds the feature's branch. Ensuring that branch at another platform path
+// is refused by the pointer check before anything is cleared, so the new
+// vanished-holder clear never frees an admin name a trash pointer names.
+func TestEnsureTheSameBranchElsewhereKeepsTheRecordWhileItsPointerIsPending(t *testing.T) {
+	fx, _ := busyFixture(t, "feature/pointer-held-branch")
+	ctx := context.Background()
+	restore := failTrashPointerUnlink(t)
+	defer restore()
+	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+	if err != nil || !res.TrashPointerLeft || res.AdminDirRemoved {
+		t.Fatalf("removeWorktree = %+v, %v; want removed with the pointer and the record left", res, err)
+	}
+	entry := onlyTrashEntry(t, fx.Root)
+
+	other := fx.otherFeatureReq("feature/pointer-held-branch")
+	if _, err := ensureWorktree(ctx, other); err == nil || !strings.Contains(err.Error(), entry) {
+		t.Fatalf("ensure of the same branch elsewhere = %v, want a refusal naming %s", err, entry)
+	}
+	if _, serr := os.Stat(res.AdminDir); serr != nil {
+		t.Fatalf("the record kept for the pointer was cleared: %v", serr)
+	}
+	if _, serr := os.Lstat(filepath.Join(fx.Root, other.Path)); !errors.Is(serr, fs.ErrNotExist) {
+		t.Fatalf("a refused ensure created something: %v", serr)
+	}
 }
 
 // The freed admin name: once the record is gone, git gives its name to the
