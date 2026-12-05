@@ -88,8 +88,20 @@ func TestSuiteWatchdog_RedactsPathsOutsideKnownRoots(t *testing.T) {
 }
 
 func TestSuiteWatchdog_ZeroAndShortTimeoutsAndStop(t *testing.T) {
+	// -test.timeout 0 (no limit) arms the 20-minute fallback, so a binary
+	// nothing else bounds still reports; a focused 90 s run stays a no-op.
+	if got := effectiveSuiteWatchdogTimeout(0); got != 20*time.Minute {
+		t.Fatalf("effectiveSuiteWatchdogTimeout(0) = %s, want 20m", got)
+	}
+	if got := effectiveSuiteWatchdogTimeout(90 * time.Second); got != 90*time.Second {
+		t.Fatalf("effectiveSuiteWatchdogTimeout(90s) = %s, want 90s", got)
+	}
+	if got := effectiveSuiteWatchdogTimeout(18 * time.Minute); got != 18*time.Minute {
+		t.Fatalf("effectiveSuiteWatchdogTimeout(18m) = %s, want 18m", got)
+	}
+
 	var buf bytes.Buffer
-	stopZero := armSuiteWatchdogWithTimeout(0, &buf)
+	stopZero := armSuiteWatchdogWithTimeout(effectiveSuiteWatchdogTimeout(0), &buf)
 	stopZero()
 
 	stopShort := armSuiteWatchdogWithTimeout(90*time.Second, &buf)
@@ -120,11 +132,31 @@ func TestSuiteWatchdog_UnreadableLedgerFileCountedNotEchoed(t *testing.T) {
 		t.Fatalf("expected unreadable=1, got %d", unreadable)
 	}
 
-	out := formatSuiteWatchdogOutput(live, unreadable, 5*time.Second, time.Now())
+	out := formatSuiteWatchdogOutput(live, unreadable, 5*time.Second, time.Now(), "")
 	if !strings.Contains(out, "unreadable=1") {
 		t.Fatalf("expected unreadable=1 in output, got %q", out)
 	}
 	if strings.Contains(out, secretPayload) {
 		t.Fatalf("unreadable file contents leaked into watchdog output: %q", out)
+	}
+}
+
+// The teardown's phase label shares the watchdog's format and redaction: a
+// phase string carrying a sandbox path prints [REDACTED].
+func TestSuiteWatchdog_PhaseLabelIsRedacted(t *testing.T) {
+	sandbox := testSandboxDir
+	if sandbox == "" {
+		t.Skip("no suite sandbox")
+	}
+	out := formatSuiteWatchdogOutput(nil, 0, 3*time.Second, time.Now(), "sweep-children")
+	if !strings.HasPrefix(out, "suite watchdog: phase=sweep-children elapsed=3s live=0") {
+		t.Fatalf("unexpected phase output: %q", out)
+	}
+	out = formatSuiteWatchdogOutput(nil, 0, time.Second, time.Now(), filepath.Join(sandbox, "phase"))
+	if strings.Contains(out, sandbox) || !strings.Contains(out, "phase=[REDACTED]") {
+		t.Fatalf("phase label not redacted: %q", out)
+	}
+	if out := formatSuiteWatchdogOutput(nil, 0, time.Second, time.Now(), ""); strings.Contains(out, "phase=") {
+		t.Fatalf("an empty phase must print no label: %q", out)
 	}
 }

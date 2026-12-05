@@ -110,14 +110,15 @@ func runMockMSPDriver() {
 		}
 	}
 	if os.Getenv(mockMSPIgnoreEOFEnv) == "1" {
-		time.Sleep(10 * time.Minute)
+		blockUntilReleased()
 	}
 	os.Exit(0)
 }
 
+// runMockMSPSleeper is the driver's grandchild: it lives until the suite ends
+// (or its tree is killed), never on a fixed clock.
 func runMockMSPSleeper() {
-	time.Sleep(10 * time.Minute)
-	os.Exit(0)
+	blockUntilReleased()
 }
 
 // mockMSPBinary copies the test binary into a temp dir as name.

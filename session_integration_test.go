@@ -203,8 +203,9 @@ func TestMain(m *testing.M) {
 	// BEFORE any test runs. Without this, anything that persists through
 	// ConfigPath() / GetConfigDir() writes to the developer's live agent
 	// install — see sandboxTestConfigDir for the incident this pins.
-	// Called explicitly rather than deferred: os.Exit skips defers.
-	restoreSandbox := sandboxTestConfigDir()
+	// Removed explicitly, as teardown's last phase, rather than deferred:
+	// os.Exit skips defers.
+	removeSandbox := sandboxTestConfigDir()
 	armSuiteChildLedger()
 	if !flag.Parsed() {
 		flag.Parse()
@@ -219,12 +220,10 @@ func TestMain(m *testing.M) {
 			removed, keptForTools)
 	}
 	code := m.Run()
-	stopWatchdog()
-	if ended := sweepTestChildren(""); ended > 0 {
-		fmt.Fprintf(os.Stderr, "test sandbox: swept %d lingering child process(es)\n", ended)
-	}
-	restoreSandbox()
-	os.Exit(code)
+	// Bounded, reported teardown (test_suite_teardown_test.go): a passing suite
+	// must also END, and a descendant left holding this binary's output must
+	// fail it by name rather than as go test's nameless "Test I/O incomplete".
+	os.Exit(runSuiteTeardown(code, suiteTeardownPhases(stopWatchdog, removeSandbox), os.Stderr))
 }
 
 // drainStdinPromptBeforeExit holds a stdin-fed mock open until the agent has
@@ -573,8 +572,7 @@ func runMockCLI(mode string) {
 		// lives. Used by
 		// TestStartSessionReleasesTheManagerLockBeforeTheInitialPromptWrite to
 		// prove the session manager's lock is not held across that write.
-		time.Sleep(10 * time.Minute)
-		os.Exit(0)
+		blockUntilReleased()
 
 	case "stderr-and-exit":
 		// CLI that writes only to stderr (some CLI error paths look like
@@ -847,8 +845,17 @@ func runMockCLI(mode string) {
 		if marker := os.Getenv(mockGrokSmokeHangPidEnv); marker != "" {
 			_ = os.WriteFile(marker, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600)
 		}
-		time.Sleep(10 * time.Minute)
-		os.Exit(0)
+		// Bounded by the suite's lifetime: a descendant whose test lost track
+		// of it would otherwise hold the inherited pipe for ten minutes.
+		blockUntilReleased()
+
+	case mockTeardownFixtureHolderMode:
+		// A lingering child holding whatever output its parent handed it
+		// (the sub-suite's own stdout/stderr). It recorded itself in TestMain
+		// (recordMockChild) and lives until the suite teardown ends it, or
+		// until the backstop sees the suite gone. Used by
+		// TestSuiteTeardown_SubSuite* (test_suite_teardown_integration_test.go).
+		blockUntilReleased()
 
 	case "session-kill-tree":
 		// An ordinary (non-shim) session root that spawns one grok-smoke-hang

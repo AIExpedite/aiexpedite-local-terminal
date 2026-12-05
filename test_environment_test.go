@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,9 +89,10 @@ var (
 
 // sandboxTestConfigDir redirects the process-wide config/data and temp
 // directories (and the environment they are derived from) into a fresh
-// sandbox. It returns a cleanup func; TestMain must call it explicitly because
-// os.Exit skips deferred calls.
-func sandboxTestConfigDir() func() {
+// sandbox. It returns the sandbox's removal; TestMain runs it as the last
+// phase of its bounded teardown (runSuiteTeardown), after the children that
+// hold sandbox files open are ended, because os.Exit skips deferred calls.
+func sandboxTestConfigDir() (removeSandbox func() (failures int, err error)) {
 	// os.UserHomeDir, not $HOME: on Windows the home is %USERPROFILE% and HOME
 	// is unset outside Git Bash, which left this empty from PowerShell — so the
 	// harness never restored the real profile and Codex reported no models.
@@ -156,11 +159,55 @@ func sandboxTestConfigDir() func() {
 		os.Exit(1)
 	}
 
-	return func() {
-		sweepTestChildren("")
+	// Link-safe, never os.RemoveAll: a fixture can leave a junction or a
+	// symlink in the sandbox that points outside it, even at the real
+	// profile, and os.RemoveAll descends a Windows junction
+	// (worktree_linksafe_delete.go). The error is returned, never printed
+	// here: it carries the sandbox path.
+	return func() (int, error) {
 		worktreeParentWalkCeiling = ""
-		_ = os.RemoveAll(dir)
+		return removeSandboxTree(dir)
 	}
+}
+
+// removeSandboxTree removes path without ever descending a link, and, unlike
+// linkSafeRemoveAll alone, keeps going past an entry it cannot remove (a file
+// some process still holds open on Windows), as os.RemoveAll did, so one held
+// file leaves only itself and its parent folders behind. It returns how many
+// entries could not be removed and the first error.
+func removeSandboxTree(path string) (failures int, firstErr error) {
+	_, firstErr = linkSafeRemoveAll(path)
+	if firstErr == nil {
+		return 0, nil
+	}
+	// Re-read after the partial delete: only a real directory is descended.
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 1, firstErr
+	}
+	if !info.IsDir() || isWorktreeLink(info, path) {
+		return 1, firstErr
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return 1, firstErr
+	}
+	for _, e := range entries {
+		if n, _ := removeSandboxTree(filepath.Join(path, e.Name())); n > 0 {
+			failures += n
+		}
+	}
+	if failures == 0 {
+		// Every child went this time; the folder itself is what is left.
+		if _, err := linkSafeRemoveAll(path); err == nil {
+			return 0, nil
+		}
+		failures = 1
+	}
+	return failures, firstErr
 }
 
 // fenceSandboxFromEnclosingRepositories makes the suite independent of WHERE
