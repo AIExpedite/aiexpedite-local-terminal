@@ -89,6 +89,12 @@ const (
 	// A root INSIDE a git checkout. Refused on creation, reported on a worktree
 	// that already exists — see assertWorktreeParentOutsideRepository.
 	ruleParentInsideRepository = "parent_inside_repository"
+	// An ensure whose branch git records in ANOTHER worktree that it may not
+	// clear: one on disk, one that is not a platform path, a locked one, or one
+	// whose admin record cannot be matched (clearVanishedBranchHolder). The
+	// name T4.7 reserves, built early for the worktree case; the root
+	// checkout's own refusal is unchanged.
+	ruleBranchHeldByWorktree = "branch_held_by_worktree"
 )
 
 // worktreePolicyError is a refusal naming the rule that failed. Every

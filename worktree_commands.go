@@ -581,6 +581,27 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 				}
 			}
 		}
+		// git's records are read AGAIN now: the list read before the clear
+		// above still names this very path as holding the branch, and
+		// createWorktree would refuse the recreation on it.
+		if entries, err = wtListWorktrees(ctx, mainRepo); err != nil {
+			return res, err
+		}
+		// A record of another platform worktree whose folder is gone, still
+		// holding the branch, is cleared under the same safeguards. Never for
+		// a companion, which is detached and holds no branch.
+		if !req.Detach {
+			cleared, notes, herr := clearVanishedBranchHolder(ctx, mainRepo, wt, req.Branch, entries)
+			res.Notes = append(res.Notes, notes...)
+			if herr != nil {
+				return res, herr
+			}
+			if cleared {
+				if entries, err = wtListWorktrees(ctx, mainRepo); err != nil {
+					return res, err
+				}
+			}
+		}
 		if cerr := createWorktree(ctx, mainRepo, wt, req, remote, entries, &res); cerr != nil {
 			return res, cerr
 		}
@@ -648,6 +669,13 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 // in the trash could not be unlinked (trashPointersPendingError,
 // worktree_trash.go): the `git worktree add` below would take the admin name
 // such a removal, or such a pointer, may still name.
+//
+// entries must be git's records as read AFTER every record the ensure cleared
+// (its own path's stale one, and any vanished holder of the branch,
+// clearVanishedBranchHolder). A list read before a clear still names the
+// cleared path as holding the branch, and refused every recreation of a
+// worktree whose folder had been deleted ("already holds", the incident behind
+// branch_held_by_worktree). The check below stays as the last guard.
 func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
 	req worktreeEnsureRequest, remote string, entries []gitWorktreeEntry, res *worktreeEnsureResult) error {
 	defaultBranch := strings.TrimSpace(req.DefaultBranch)
@@ -686,7 +714,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 		if pathIdentityKey(e.Path) == pathIdentityKey(mainRepo) {
 			return fmt.Errorf("the root checkout %s holds %q; restore the root first (__root_restore__)", mainRepo, branch)
 		}
-		return fmt.Errorf("the worktree at %s already holds %q", e.Path, branch)
+		return branchHeldByLiveWorktreeError(branch, e.Path)
 	}
 
 	localExists, err := wtLocalBranchExists(ctx, mainRepo, branch)
