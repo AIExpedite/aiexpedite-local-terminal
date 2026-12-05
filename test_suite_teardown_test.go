@@ -171,7 +171,8 @@ type teardownPhaseOutcome struct {
 }
 
 // runSuiteTeardownWithBudget runs each phase in order, in its own goroutine,
-// and never blocks past the phase's budget or the overall deadline. The final
+// and never blocks past the phase's budget or the overall deadline (plus at
+// most teardownReportReadBudget per overrun report). The final
 // code is the tests' code when non-zero; otherwise 1 when a phase overran or
 // panicked or a recorded child survived, else 0. It writes one redacted
 // summary line, then a watchdog block for every overrun and for survivors.
@@ -260,8 +261,12 @@ func runSuiteTeardownWithBudget(code int, phases []teardownPhase, overall time.D
 				stopped = true
 			}
 			fmt.Fprintf(&summary, " %s=overran(%s)", name, formatTeardownDuration(wait))
-			live, unreadable := liveTestChildrenWithUnreadable("")
-			details.WriteString(formatSuiteWatchdogOutput(live, unreadable, time.Since(start), time.Now(), phase.name))
+			if live, unreadable, ok := teardownLiveChildren(teardownReportReadBudget); ok {
+				details.WriteString(formatSuiteWatchdogOutput(live, unreadable, time.Since(start), time.Now(), phase.name))
+			} else {
+				fmt.Fprintf(&details, "suite watchdog: phase=%s elapsed=%s live=unknown (ledger read timed out)\n",
+					name, time.Since(start).Round(time.Second))
+			}
 		}
 	}
 
@@ -274,6 +279,32 @@ func runSuiteTeardownWithBudget(code int, phases []teardownPhase, overall time.D
 		_, _ = io.WriteString(sink, summary.String()+details.String())
 	}
 	return final
+}
+
+// teardownReportReadBudget bounds the ledger read behind an overrun's report.
+const teardownReportReadBudget = 2 * time.Second
+
+// teardownLiveChildren reads the live children for an overrun's report within
+// budget. A ledger read that hangs (the very thing that may have made the phase
+// overrun) is abandoned, so the report never holds teardown past its deadline.
+func teardownLiveChildren(budget time.Duration) (live []testChildRecord, unreadable int, ok bool) {
+	type read struct {
+		live       []testChildRecord
+		unreadable int
+	}
+	reads := make(chan read, 1)
+	go func() {
+		l, u := liveTestChildrenWithUnreadable("")
+		reads <- read{l, u}
+	}()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case r := <-reads:
+		return r.live, r.unreadable, true
+	case <-timer.C:
+		return nil, 0, false
+	}
 }
 
 // formatTeardownDuration prints a duration to a tenth of a second: 0s, 0.2s,

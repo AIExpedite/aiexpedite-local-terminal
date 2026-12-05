@@ -417,3 +417,17 @@ func TestSuiteTeardown_RemovalPhaseReportsFailureCount(t *testing.T) {
 		t.Fatalf("removal report leaked the path:\n%s", out)
 	}
 }
+
+// An overrun's report reads the ledger within its own budget: an unreadable
+// ledger file is counted, never echoed.
+func TestSuiteTeardown_OverrunReportReadsLedgerWithinBudget(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(testChildDirEnv, dir)
+	if err := os.WriteFile(filepath.Join(dir, "4242.json"), []byte("{torn"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live, unreadable, ok := teardownLiveChildren(teardownReportReadBudget)
+	if !ok || len(live) != 0 || unreadable != 1 {
+		t.Fatalf("teardownLiveChildren = %v live, %d unreadable, ok=%v; want 0, 1, true", len(live), unreadable, ok)
+	}
+}
