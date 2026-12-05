@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -47,37 +51,221 @@ func wtWrite(t *testing.T, path, body string) {
 	}
 }
 
-// newWorktreeFixture builds a bare "origin", a seed clone that pushes the
+// newWorktreeFixture gives a test a bare "origin", a seed clone that pushes the
 // default branch, and a root checkout under a root that stands in for the
 // computer's Default working directory.
+//
+// The layout is built by git ONCE per test binary (wtFixtureTemplate) and
+// copied for each test: building it costs eleven git processes, which on
+// Windows runners is over a second a test, and some 240 tests use it. A copy
+// is then re-pointed at its own origin and its index refreshed, because a
+// copied index records the template's file stats (inode, ctime), which a
+// stat-trusting read such as `git diff-index HEAD` would otherwise report as
+// changed files.
 func newWorktreeFixture(t *testing.T) wtFixture {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not on PATH")
 	}
+	tpl, err := wtFixtureTemplate()
+	if err != nil {
+		t.Fatalf("building the worktree fixture template: %v", err)
+	}
 	base := tempRootDir(t)
-	fx := wtFixture{Base: base, Default: "main"}
-	fx.Remote = filepath.Join(base, "remote.git")
-	wtMustGit(t, base, "init", "--bare", "--initial-branch=main", fx.Remote)
-
+	if err := wtCopyTree(tpl.Base, base); err != nil {
+		t.Fatalf("copying the worktree fixture template: %v", err)
+	}
+	fx := wtFixture{
+		Base:     base,
+		Default:  tpl.Default,
+		Remote:   filepath.Join(base, "remote.git"),
+		Root:     filepath.Join(base, "root"),
+		MainRepo: filepath.Join(base, "root", "demo"),
+	}
 	seed := filepath.Join(base, "seed")
-	wtMustGit(t, base, "init", "--initial-branch=main", seed)
-	wtConfigRepo(t, seed)
-	wtWrite(t, filepath.Join(seed, "README.md"), "demo\n")
-	wtWrite(t, filepath.Join(seed, ".gitignore"), "node_modules/\ndist/\n")
-	wtMustGit(t, seed, "add", "-A")
-	wtMustGit(t, seed, "commit", "-m", "initial")
-	wtMustGit(t, seed, "remote", "add", "origin", fx.Remote)
-	wtMustGit(t, seed, "push", "-u", "origin", "main")
+	for _, repo := range []string{seed, fx.MainRepo} {
+		wtMustGit(t, repo, "remote", "set-url", "origin", fx.Remote)
+		wtMustGit(t, repo, "update-index", "-q", "--refresh")
+	}
+	return fx
+}
 
+var (
+	wtTemplateOnce sync.Once
+	wtTemplate     wtFixture
+	wtTemplateErr  error
+)
+
+// wtFixtureTemplate builds the fixture layout once. It lives in the test
+// binary's temporary directory, which the suite's sandbox removes at exit.
+func wtFixtureTemplate() (wtFixture, error) {
+	wtTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "wttpl")
+		if err != nil {
+			wtTemplateErr = err
+			return
+		}
+		if resolved, rerr := filepath.EvalSymlinks(dir); rerr == nil {
+			dir = resolved
+		}
+		wtTemplate, wtTemplateErr = buildWorktreeFixtureAt(dir)
+	})
+	return wtTemplate, wtTemplateErr
+}
+
+func buildWorktreeFixtureAt(base string) (wtFixture, error) {
+	fx := wtFixture{Base: base, Default: "main"}
+	ctx := context.Background()
+	run := func(dir string, args ...string) error {
+		if _, err := wtGit(ctx, dir, args...); err != nil {
+			return fmt.Errorf("git %s in %s: %w", strings.Join(args, " "), dir, err)
+		}
+		return nil
+	}
+	configure := func(repo string) error {
+		for _, kv := range [][2]string{
+			{"user.email", "test@example.invalid"},
+			{"user.name", "AIX Test"},
+			{"commit.gpgsign", "false"},
+		} {
+			if err := run(repo, "config", kv[0], kv[1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	fx.Remote = filepath.Join(base, "remote.git")
+	if err := run(base, "init", "--bare", "--initial-branch=main", fx.Remote); err != nil {
+		return fx, err
+	}
+	seed := filepath.Join(base, "seed")
+	if err := run(base, "init", "--initial-branch=main", seed); err != nil {
+		return fx, err
+	}
+	if err := configure(seed); err != nil {
+		return fx, err
+	}
+	for name, body := range map[string]string{"README.md": "demo\n", ".gitignore": "node_modules/\ndist/\n"} {
+		if err := os.WriteFile(filepath.Join(seed, name), []byte(body), 0o644); err != nil {
+			return fx, err
+		}
+	}
+	for _, args := range [][]string{
+		{"add", "-A"},
+		{"commit", "-m", "initial"},
+		{"remote", "add", "origin", fx.Remote},
+		{"push", "-u", "origin", "main"},
+	} {
+		if err := run(seed, args...); err != nil {
+			return fx, err
+		}
+	}
 	fx.Root = filepath.Join(base, "root")
 	if err := os.MkdirAll(fx.Root, 0o755); err != nil {
+		return fx, err
+	}
+	if err := run(fx.Root, "clone", fx.Remote, "demo"); err != nil {
+		return fx, err
+	}
+	fx.MainRepo = filepath.Join(fx.Root, "demo")
+	return fx, configure(fx.MainRepo)
+}
+
+// wtCopyTree copies a directory of regular files and directories, keeping
+// each entry's mode and modification time. The template holds nothing else; a
+// symlink or other special file is an error rather than a silent skip.
+func wtCopyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			if err := os.MkdirAll(target, info.Mode().Perm()|0o700); err != nil {
+				return err
+			}
+		case info.Mode().IsRegular():
+			if err := wtCopyFile(path, target, info.Mode().Perm()); err != nil {
+				return err
+			}
+			if err := os.Chtimes(target, info.ModTime(), info.ModTime()); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unexpected file type %s at %s", info.Mode().Type(), path)
+		}
+		return nil
+	})
+}
+
+func wtCopyFile(src, dst string, perm fs.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm|0o200)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if perm&0o200 == 0 {
+		return os.Chmod(dst, perm)
+	}
+	return nil
+}
+
+// TestWorktreeFixtureCopyIsIndependentAndClean pins what the copied fixture
+// must give every test: its own origin (a push from one copy never reaches
+// another or the template), a clean root checkout under a stat-trusting read,
+// and a default branch that still tracks origin.
+func TestWorktreeFixtureCopyIsIndependentAndClean(t *testing.T) {
+	a := newWorktreeFixture(t)
+	b := newWorktreeFixture(t)
+	tpl, err := wtFixtureTemplate()
+	if err != nil {
 		t.Fatal(err)
 	}
-	wtMustGit(t, fx.Root, "clone", fx.Remote, "demo")
-	fx.MainRepo = filepath.Join(fx.Root, "demo")
-	wtConfigRepo(t, fx.MainRepo)
-	return fx
+	for _, fx := range []wtFixture{a, b} {
+		for _, repo := range []string{filepath.Join(fx.Base, "seed"), fx.MainRepo} {
+			if got := wtMustGit(t, repo, "remote", "get-url", "origin"); got != fx.Remote {
+				t.Fatalf("%s: origin = %q, want its own %q", repo, got, fx.Remote)
+			}
+		}
+		// diff-index without --cached trusts the index's stat data, so a
+		// copied index that still held the template's stats reads as dirty.
+		if _, err := wtGit(context.Background(), fx.MainRepo, "diff-index", "--quiet", "HEAD", "--"); err != nil {
+			t.Fatalf("the copied root checkout reads as changed: %v", err)
+		}
+		if got := wtMustGit(t, fx.MainRepo, "rev-parse", "--abbrev-ref", "main@{upstream}"); got != "origin/main" {
+			t.Fatalf("main tracks %q, want origin/main", got)
+		}
+	}
+	pushed := a.seedCommit(t, "only-in-a.txt")
+	wtMustGit(t, a.MainRepo, "fetch", "origin")
+	if got := wtMustGit(t, a.MainRepo, "rev-parse", "origin/main"); got != pushed {
+		t.Fatalf("a's root checkout fetched %s, want %s", got, pushed)
+	}
+	for name, remote := range map[string]string{"another copy": b.Remote, "the template": tpl.Remote} {
+		if got := wtMustGit(t, remote, "rev-parse", "refs/heads/main"); got == pushed {
+			t.Fatalf("a push to one copy reached %s", name)
+		}
+	}
 }
 
 // seedCommit adds a commit to the default branch on the remote, so a fetch has
