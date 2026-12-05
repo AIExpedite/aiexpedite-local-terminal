@@ -2530,6 +2530,59 @@ func TestEnsureRecreationKeepsARecordWithItsOwnRefs(t *testing.T) {
 	}
 }
 
+// In a reftable repository a worktree's own refs live in tables under
+// `<adminDir>/reftable/`, not as files under `refs/`, so a commit only
+// refs/worktree/* names there is invisible to the file checks. Such a record
+// is never cleared.
+func TestAdminRecordKeepsWorkRefusesAReftableRecord(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	if _, err := wtGit(ctx, base, "init", "--ref-format=reftable", repo); err != nil {
+		t.Skipf("this git cannot create a reftable repository (%v)", err)
+	}
+	wtConfigRepo(t, repo)
+	wtWrite(t, filepath.Join(repo, "a.txt"), "a\n")
+	wtMustGit(t, repo, "add", "-A")
+	wtMustGit(t, repo, "commit", "-m", "init")
+	wt := filepath.Join(base, "wt")
+	wtMustGit(t, repo, "worktree", "add", "-b", "feature/rt", wt)
+	wtWrite(t, filepath.Join(wt, "b.txt"), "b\n")
+	wtMustGit(t, wt, "add", "-A")
+	wtMustGit(t, wt, "commit", "-m", "kept only by a worktree ref")
+	wtMustGit(t, wt, "update-ref", "refs/worktree/keep", "HEAD")
+	wtMustGit(t, wt, "reset", "--hard", "HEAD~1")
+	admin, err := findAdminDirForPath(repo, wt)
+	if err != nil || admin == "" {
+		t.Fatalf("premise: no admin record (%v)", err)
+	}
+	if _, serr := os.Stat(filepath.Join(admin, "reftable")); serr != nil {
+		t.Skipf("this git keeps the worktree's refs somewhere else (%v)", serr)
+	}
+	if err := os.RemoveAll(wt); err != nil {
+		t.Fatal(err)
+	}
+
+	why := adminRecordKeepsWorkError(ctx, admin)
+	if why == nil || !strings.Contains(why.Error(), "reftable") {
+		t.Fatalf("adminRecordKeepsWorkError = %v, want a refusal naming the reftable refs", why)
+	}
+}
+
+// A record with no reftable/ is not refused by the reftable check.
+func TestAdminRecordRefTableErrorIgnoresAFilesRecord(t *testing.T) {
+	admin := t.TempDir()
+	if why := adminRecordRefTableError(admin); why != nil {
+		t.Fatalf("adminRecordRefTableError = %v, want nil", why)
+	}
+	if err := os.Mkdir(filepath.Join(admin, "reftable"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if why := adminRecordRefTableError(admin); why == nil {
+		t.Fatal("adminRecordRefTableError = nil, want a refusal for a reftable/ store")
+	}
+}
+
 // Commits left only in the record's HEAD reflog (here one amended away) do not
 // block a recreation: a working worktree's reflog routinely holds them, and git's
 // own prune drops them too. The branch's tip is attached unchanged.

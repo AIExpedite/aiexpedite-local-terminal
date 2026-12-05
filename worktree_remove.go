@@ -876,7 +876,8 @@ func adminRecordStagedChangesError(ctx context.Context, adminDir string) error {
 
 // adminRecordKeepsWorkError is the first reason adminDir may hold work found
 // nowhere else (adminRecordSubmoduleReposError, adminRecordOperationStateError,
-// adminRecordStagedChangesError), or nil when clearing it loses nothing but
+// adminRecordRefTableError, adminRecordWorktreeRefsError,
+// adminRecordStagedChangesError, adminRecordDetachedCommitError), or nil when clearing it loses nothing but
 // bookkeeping. The file checks run first, so a record already refused never
 // starts git.
 func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
@@ -886,6 +887,9 @@ func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
 	if why := adminRecordOperationStateError(adminDir); why != nil {
 		return why
 	}
+	if why := adminRecordRefTableError(adminDir); why != nil {
+		return why
+	}
 	if why := adminRecordWorktreeRefsError(adminDir); why != nil {
 		return why
 	}
@@ -893,6 +897,24 @@ func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
 		return why
 	}
 	return adminRecordDetachedCommitError(ctx, adminDir)
+}
+
+// adminRecordRefTableError says why adminDir is not just stale bookkeeping in
+// a repository that stores its refs in reftable: git keeps that worktree's own
+// refs (its HEAD, refs/worktree/*, a bisect's refs/bisect/*) in tables under
+// `<adminDir>/reftable/`, not as files under `<adminDir>/refs/` or `HEAD`, so
+// adminRecordWorktreeRefsError and adminRecordDetachedCommitError cannot see a
+// commit only those tables name. Such a record is never cleared here; a person
+// runs git worktree prune. nil when the record has no `reftable/`; one that
+// cannot be read counts as keeping refs.
+func adminRecordRefTableError(adminDir string) error {
+	tables := filepath.Join(adminDir, "reftable")
+	if _, err := os.Lstat(tables); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("whether it keeps refs of its own in reftable under %s cannot be read (%v)", tables, err)
+	}
+	return fmt.Errorf("it keeps refs of its own in reftable under %s, which may name commits found nowhere else", tables)
 }
 
 // adminRecordWorktreeRefsError says why adminDir is not just stale
@@ -1021,7 +1043,7 @@ func worktreeFeatureKeyOf(wt resolvedWorktreePath) string {
 //     (adminRecordSubmoduleReposError), whose unpushed commits clearing it
 //     would lose, no state of a stopped operation, such as a merge's
 //     autostash (adminRecordOperationStateError), no refs of its own
-//     (adminRecordWorktreeRefsError), no staged changes in its index
+//     (adminRecordRefTableError, adminRecordWorktreeRefsError), no staged changes in its index
 //     (adminRecordStagedChangesError), and no HEAD detached at a commit
 //     nothing else holds (adminRecordDetachedCommitError).
 //
