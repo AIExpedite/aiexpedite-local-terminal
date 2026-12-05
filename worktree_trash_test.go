@@ -210,9 +210,7 @@ func handRenameIntoTrash(t *testing.T, fx wtFixture, rel string) string {
 // otherFeatureReq is an ensure of the same repository's folder in another
 // feature folder.
 func (fx wtFixture) otherFeatureReq(branch string) worktreeEnsureRequest {
-	req := fx.ensureReq(branch)
-	req.Path = filepath.Join("aixwt", "other-feature-001122334455", "demo"+wtTestRepoDiscriminator)
-	return req
+	return fx.featureReq("other-feature-001122334455", branch)
 }
 
 // ─── the rename, the answer, the reap ───────────────────────────────────────

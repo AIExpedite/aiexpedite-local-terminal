@@ -772,7 +772,7 @@ func clearStaleAdminRecord(adminDir, path string) error {
 }
 
 // branchHeldByLiveWorktreeError is the refusal for a branch checked out in a
-// worktree that is on disk (or whose path cannot be read). That worktree may
+// worktree that is on disk. That worktree may
 // hold uncommitted work, and only Computer Maintenance's removal, with its
 // proofs, ever deletes one, so it is never moved or cleared here.
 func branchHeldByLiveWorktreeError(branch, holder string) error {
