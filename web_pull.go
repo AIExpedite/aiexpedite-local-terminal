@@ -112,10 +112,21 @@ func webPullCredentialsFromConfig() (string, string, error) {
 	return cfg.AgentID, cfg.CommandSecret, nil
 }
 
+// webPullBaseURL resolves the terminal-service endpoint by the same rule as
+// getRegistrationURL (an override only when https, or http to loopback), but
+// silently: that function prints its warning to stdout, and a pull's stdout
+// carries the object and nothing else.
+func webPullBaseURL() string {
+	if override := os.Getenv("TERMINAL_SERVICE_URL"); override != "" && isAllowedRegistrationURL(override) {
+		return override
+	}
+	return EnvAPIEndpoint
+}
+
 func defaultWebPullDeps() webPullDeps {
 	return webPullDeps{
 		credentials: webPullCredentialsFromConfig,
-		baseURL:     getRegistrationURL,
+		baseURL:     webPullBaseURL,
 		client:      &http.Client{Timeout: webPullHTTPTimeout},
 		now:         time.Now,
 	}

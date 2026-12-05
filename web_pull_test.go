@@ -301,3 +301,37 @@ func TestWebPullCapabilityFollowsTheLauncher(t *testing.T) {
 		t.Errorf("wire shape: %s", encoded)
 	}
 }
+
+// The endpoint is resolved without a word on stdout: a pull's stdout is the
+// object. (getRegistrationURL prints its warning there.)
+func TestWebPullBaseURLIsSilentAndKeepsTheOverrideRule(t *testing.T) {
+	realStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	t.Setenv("TERMINAL_SERVICE_URL", "http://evil.example.com")
+	refused := webPullBaseURL()
+	t.Setenv("TERMINAL_SERVICE_URL", "https://dev.example.com/terminal")
+	accepted := webPullBaseURL()
+	t.Setenv("TERMINAL_SERVICE_URL", "")
+	unset := webPullBaseURL()
+	_ = w.Close()
+	os.Stdout = realStdout
+	var printed bytes.Buffer
+	_, _ = printed.ReadFrom(r)
+
+	if printed.Len() != 0 {
+		t.Errorf("stdout received %q", printed.String())
+	}
+	if refused != EnvAPIEndpoint || unset != EnvAPIEndpoint {
+		t.Errorf("refused=%q unset=%q, want %q", refused, unset, EnvAPIEndpoint)
+	}
+	if accepted != "https://dev.example.com/terminal" {
+		t.Errorf("accepted=%q", accepted)
+	}
+	if deps := defaultWebPullDeps(); deps.baseURL() != EnvAPIEndpoint {
+		t.Errorf("default deps resolved %q", deps.baseURL())
+	}
+}
