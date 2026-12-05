@@ -760,15 +760,43 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 // standing there. git gives a freed admin name to the next `git worktree add`
 // of the same repository folder name, so a record read earlier may be another
 // worktree's by now. The one clear an ensure runs, for its own path's stale
-// record and for a vanished holder of its branch alike.
+// record and for a vanished holder of its branch alike. A record that keeps
+// submodule repositories is never cleared (adminRecordSubmoduleReposError).
 func clearStaleAdminRecord(adminDir, path string) error {
 	if why := adminRecordNotOursError(adminDir, path); why != nil {
+		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
+	}
+	if why := adminRecordSubmoduleReposError(adminDir); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
 	}
 	if _, err := linkSafeRemoveAll(adminDir); err != nil {
 		return fmt.Errorf("clearing the stale admin record %s of %s: %w", adminDir, path, err)
 	}
 	return nil
+}
+
+// adminRecordSubmoduleReposError says why adminDir is not just stale
+// bookkeeping: git keeps the repositories of a worktree's initialized
+// submodules, with their objects, under `<adminDir>/modules/`. Deleting the
+// worktree's folder leaves them there, so commits made in a submodule and
+// never pushed are still recoverable from that record; clearing it would lose
+// them for good, and an ensure has no proof (unlike a removal's
+// submodules_pushed_and_clean) that they exist anywhere else. nil when the
+// record keeps no `modules/`, or an empty one; a `modules/` that cannot be read
+// counts as keeping repositories.
+func adminRecordSubmoduleReposError(adminDir string) error {
+	modules := filepath.Join(adminDir, "modules")
+	names, err := os.ReadDir(modules)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("whether it keeps submodule repositories under %s cannot be read (%v)", modules, err)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return fmt.Errorf("it keeps submodule repositories under %s, which may hold commits found nowhere else", modules)
 }
 
 // branchHeldByLiveWorktreeError is the refusal for a branch checked out in a
@@ -805,7 +833,10 @@ func branchHeldByLiveWorktreeError(branch, holder string) error {
 //     pointer of its root could be freed onto its admin name
 //     (trashPointersPendingError);
 //   - one admin record names it, and still does at the moment of its removal
-//     (findAdminDirForPath, adminRecordNotOursError).
+//     (findAdminDirForPath, adminRecordNotOursError);
+//   - that record keeps no submodule repositories under its `modules/`
+//     (adminRecordSubmoduleReposError), whose unpushed commits clearing it
+//     would lose.
 //
 // Otherwise it refuses with ruleBranchHeldByWorktree and changes nothing. The
 // root checkout holding branch is left to createWorktree's own refusal. The
@@ -878,6 +909,11 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
 				"git still records %q in a worktree at %s that is gone from disk, and its record could not be found to clear: run git worktree prune in %s and prepare again",
 				branch, h.path, mainRepo))
+		}
+		if why := adminRecordSubmoduleReposError(adminDir); why != nil {
+			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+				"git still records %q in a worktree at %s that is gone from disk, but its record %s was left alone because %v: recover or push that work, then run git worktree prune in %s and prepare again",
+				branch, h.path, adminDir, why, mainRepo))
 		}
 		h.adminDir = adminDir
 	}

@@ -2065,3 +2065,61 @@ func TestEnsureRefusesWhileARemovalHoldsTheVanishedHoldersFeatureFolder(t *testi
 		t.Fatalf("ensure once the removal let go = %v, want it created", err)
 	}
 }
+
+// fakeSubmoduleRepo puts a submodule repository under admin's `modules/`, where
+// git keeps an initialized submodule's objects; a commit made in it and never
+// pushed exists only there once the worktree's folder is gone.
+func fakeSubmoduleRepo(t *testing.T, admin string) string {
+	t.Helper()
+	head := filepath.Join(admin, "modules", "lib", "HEAD")
+	wtWrite(t, head, "ref: refs/heads/main\n")
+	return head
+}
+
+// A vanished holder whose record keeps submodule repositories is refused with
+// nothing removed: clearing the record would delete those repositories and
+// any commit made only in them.
+func TestEnsureRefusesAVanishedHolderWhoseRecordKeepsSubmoduleRepositories(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	_, admin := fx.vanishedHolder(t, "feature/submodules")
+	head := fakeSubmoduleRepo(t, admin)
+
+	req := fx.featureReq(wtTestNewFeatureFolder, "feature/submodules")
+	_, err := ensureWorktree(ctx, req)
+	assertBranchHeldRefusal(t, err, admin)
+	if !strings.Contains(err.Error(), "submodule repositories") {
+		t.Fatalf("the refusal should name the submodule repositories: %v", err)
+	}
+	if _, serr := os.Stat(head); serr != nil {
+		t.Fatalf("the submodule repository was removed: %v", serr)
+	}
+	assertNothingCreatedAt(t, fx, req.Path, "")
+}
+
+// The same holds for the ensure's own path: a stale record of the worktree
+// being recreated is not cleared while it keeps submodule repositories.
+func TestEnsureRecreationKeepsARecordWithSubmoduleRepositories(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	req := fx.ensureReq("feature/own-submodules")
+	created, err := ensureWorktree(ctx, req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	admin, err := findAdminDirForPath(fx.MainRepo, created.Path)
+	if err != nil || admin == "" {
+		t.Fatalf("premise: no admin record (%v)", err)
+	}
+	head := fakeSubmoduleRepo(t, admin)
+	if err := os.RemoveAll(created.Path); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ensureWorktree(ctx, req); err == nil || !strings.Contains(err.Error(), "submodule repositories") {
+		t.Fatalf("recreating = %v, want a refusal naming the submodule repositories", err)
+	}
+	if _, serr := os.Stat(head); serr != nil {
+		t.Fatalf("the submodule repository was removed: %v", serr)
+	}
+}
