@@ -570,14 +570,8 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 					wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
 			}
 			if adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs); aerr == nil && adminDir != "" {
-				// Read again at the moment of its removal: still the record
-				// of this path, with no folder standing there
-				// (adminRecordNotOursError).
-				if why := adminRecordNotOursError(adminDir, wt.Abs); why != nil {
-					return res, fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, wt.Abs, why)
-				}
-				if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
-					return res, fmt.Errorf("clearing the stale admin record %s: %w", adminDir, derr)
+				if cerr := clearStaleAdminRecord(adminDir, wt.Abs); cerr != nil {
+					return res, cerr
 				}
 			}
 		}

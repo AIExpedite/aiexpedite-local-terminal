@@ -754,6 +754,23 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 	return "", nil
 }
 
+// clearStaleAdminRecord removes adminDir, the admin record of the worktree
+// that stood at path, after reading it again at that moment
+// (adminRecordNotOursError): still the record of path, with no folder
+// standing there. git gives a freed admin name to the next `git worktree add`
+// of the same repository folder name, so a record read earlier may be another
+// worktree's by now. The one clear an ensure runs, for its own path's stale
+// record and for a vanished holder of its branch alike.
+func clearStaleAdminRecord(adminDir, path string) error {
+	if why := adminRecordNotOursError(adminDir, path); why != nil {
+		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
+	}
+	if _, err := linkSafeRemoveAll(adminDir); err != nil {
+		return fmt.Errorf("clearing the stale admin record %s of %s: %w", adminDir, path, err)
+	}
+	return nil
+}
+
 // branchHeldByLiveWorktreeError is the refusal for a branch checked out in a
 // worktree that is on disk (or whose path cannot be read). That worktree may
 // hold uncommitted work, and only Computer Maintenance's removal, with its
@@ -816,6 +833,11 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 			return false, nil, nil // createWorktree refuses: restore the root first
 		}
 		if _, lerr := os.Lstat(e.Path); !errors.Is(lerr, fs.ErrNotExist) {
+			if lerr != nil {
+				return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+					"git records %q in a worktree at %s, and whether that worktree is still on disk cannot be read (%v), so it was left alone; check that path and prepare again",
+					branch, e.Path, lerr))
+			}
 			return false, nil, branchHeldByLiveWorktreeError(branch, e.Path)
 		}
 		holderRoot := filepath.Dir(filepath.Dir(filepath.Dir(e.Path)))
@@ -861,13 +883,8 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 	}
 
 	for _, h := range holders {
-		// Read again at the moment of its removal: still the record of this
-		// path, with no folder standing there.
-		if why := adminRecordNotOursError(h.adminDir, h.path); why != nil {
-			return cleared, notes, fmt.Errorf("not clearing the admin record %s of %s, which holds %q: %v; nothing else was changed", h.adminDir, h.path, branch, why)
-		}
-		if _, derr := linkSafeRemoveAll(h.adminDir); derr != nil {
-			return cleared, notes, fmt.Errorf("clearing the stale admin record %s of %s: %w", h.adminDir, h.path, derr)
+		if cerr := clearStaleAdminRecord(h.adminDir, h.path); cerr != nil {
+			return cleared, notes, fmt.Errorf("%w (it holds %q)", cerr, branch)
 		}
 		cleared = true
 		notes = append(notes, fmt.Sprintf(

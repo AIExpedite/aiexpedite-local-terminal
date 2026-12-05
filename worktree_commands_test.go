@@ -1875,6 +1875,33 @@ func TestEnsureClearsAVanishedPlatformHolderAtAnotherPath(t *testing.T) {
 	}
 }
 
+// A vanished holder placed under an earlier Default working directory (another
+// root) is a platform worktree of ITS root: the path policy is run on the
+// root three levels above it, that root's trash is checked, and its record is
+// cleared.
+func TestEnsureClearsAVanishedPlatformHolderUnderAnotherRoot(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	oldRoot := tempRootDir(t)
+	oldReq := fx.featureReq(wtTestOldFeatureFolder, "feature/old-root")
+	oldReq.Root = oldRoot
+	created, err := ensureWorktree(ctx, oldReq)
+	if err != nil {
+		t.Fatalf("ensure under the old root: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(oldRoot, "aixwt")); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ensureWorktree(ctx, fx.featureReq(wtTestNewFeatureFolder, "feature/old-root"))
+	if err != nil || !res.Created || res.Branch != "feature/old-root" {
+		t.Fatalf("ensure under the new root = %+v, %v; want it created on feature/old-root", res, err)
+	}
+	if admin, err := findAdminDirForPath(fx.MainRepo, created.Path); err != nil || admin != "" {
+		t.Fatalf("the old root's record is still there: %q (%v)", admin, err)
+	}
+}
+
 // A locked record is the owner's protection (a worktree on an unmounted
 // drive): it is refused and left alone, and nothing is created.
 func TestEnsureRefusesALockedVanishedHolder(t *testing.T) {
