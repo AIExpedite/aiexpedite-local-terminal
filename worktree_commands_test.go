@@ -64,6 +64,12 @@ func wtWrite(t *testing.T, path, body string) {
 // changed files.
 func newWorktreeFixture(t *testing.T) wtFixture {
 	t.Helper()
+	return newWorktreeFixtureAt(t, tempRootDir(t))
+}
+
+// newWorktreeFixtureAt is newWorktreeFixture in a directory the caller owns.
+func newWorktreeFixtureAt(t *testing.T, base string) wtFixture {
+	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not on PATH")
 	}
@@ -71,23 +77,27 @@ func newWorktreeFixture(t *testing.T) wtFixture {
 	if err != nil {
 		t.Fatalf("building the worktree fixture template: %v", err)
 	}
-	base := tempRootDir(t)
 	if err := wtCopyTree(tpl.Base, base); err != nil {
 		t.Fatalf("copying the worktree fixture template: %v", err)
 	}
-	fx := wtFixture{
-		Base:     base,
-		Default:  tpl.Default,
-		Remote:   filepath.Join(base, "remote.git"),
-		Root:     filepath.Join(base, "root"),
-		MainRepo: filepath.Join(base, "root", "demo"),
-	}
+	fx := wtFixtureIn(base, tpl.Default)
 	seed := filepath.Join(base, "seed")
 	for _, repo := range []string{seed, fx.MainRepo} {
 		wtMustGit(t, repo, "remote", "set-url", "origin", fx.Remote)
 		wtMustGit(t, repo, "update-index", "-q", "--refresh")
 	}
 	return fx
+}
+
+// wtFixtureIn names the fixture layout under base.
+func wtFixtureIn(base, defaultBranch string) wtFixture {
+	return wtFixture{
+		Base:     base,
+		Default:  defaultBranch,
+		Remote:   filepath.Join(base, "remote.git"),
+		Root:     filepath.Join(base, "root"),
+		MainRepo: filepath.Join(base, "root", "demo"),
+	}
 }
 
 var (
@@ -175,6 +185,13 @@ func buildWorktreeFixtureAt(base string) (wtFixture, error) {
 // each entry's mode and modification time. The template holds nothing else; a
 // symlink or other special file is an error rather than a silent skip.
 func wtCopyTree(src, dst string) error {
+	return wtCopyTreeWith(src, dst, nil)
+}
+
+// wtCopyTreeWith is wtCopyTree with a say in each file's bytes: rewrite, when
+// set, is asked for every regular file (by its path relative to src) and
+// returns the bytes to write, or ok=false to copy the file as it is.
+func wtCopyTreeWith(src, dst string, rewrite func(rel string, read func() ([]byte, error)) (data []byte, ok bool, err error)) error {
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -194,8 +211,28 @@ func wtCopyTree(src, dst string) error {
 				return err
 			}
 		case info.Mode().IsRegular():
-			if err := wtCopyFile(path, target, info.Mode().Perm()); err != nil {
-				return err
+			copied := false
+			if rewrite != nil {
+				data, ok, rerr := rewrite(rel, func() ([]byte, error) { return os.ReadFile(path) })
+				if rerr != nil {
+					return rerr
+				}
+				if ok {
+					if err := os.WriteFile(target, data, info.Mode().Perm()|0o200); err != nil {
+						return err
+					}
+					if info.Mode().Perm()&0o200 == 0 {
+						if err := os.Chmod(target, info.Mode().Perm()); err != nil {
+							return err
+						}
+					}
+					copied = true
+				}
+			}
+			if !copied {
+				if err := wtCopyFile(path, target, info.Mode().Perm()); err != nil {
+					return err
+				}
 			}
 			if err := os.Chtimes(target, info.ModTime(), info.ModTime()); err != nil {
 				return err
