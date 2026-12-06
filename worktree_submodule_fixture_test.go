@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -39,6 +40,7 @@ type wtWorktreeTemplate struct {
 	built bool
 	base  string
 	rel   string // the worktree, relative to base
+	live  string // the one copy whose url redirect is set, until its test ends
 }
 
 var (
@@ -82,11 +84,20 @@ func (tpl *wtWorktreeTemplate) copyFor(t *testing.T, branch string, build func(t
 	}
 	fx := wtFixtureIn(base, "main")
 	allowLocalSubmoduleClones(t, fx)
+	// One live copy of a template at a time. The redirect is global and keyed
+	// by the template's url, so with two set git would send both copies'
+	// reads to whichever it lists first. A test that needs two such
+	// worktrees at once builds the second in place (buildSubmoduleWorktree).
+	release, err := tpl.claim(base)
+	if err != nil {
+		t.Fatal(err)
+	}
 	redirect := "url." + filepath.ToSlash(base) + "/.insteadOf"
-	wtMustGit(t, base, "config", "--global", redirect, filepath.ToSlash(tpl.base)+"/")
 	t.Cleanup(func() {
 		_, _ = wtGit(context.Background(), base, "config", "--global", "--unset", redirect)
+		release()
 	})
+	wtMustGit(t, base, "config", "--global", redirect, filepath.ToSlash(tpl.base)+"/")
 	path := filepath.Join(base, tpl.rel)
 	// A copied index records the template's file stats; see newWorktreeFixture.
 	for _, repo := range []string{
@@ -103,6 +114,21 @@ func (tpl *wtWorktreeTemplate) copyFor(t *testing.T, branch string, build func(t
 		wtMustGit(t, path, "branch", "-m", wtSubmoduleTemplateBranch, branch)
 	}
 	return fx, path
+}
+
+// claim makes base the template's one live copy, or says which copy still is.
+func (tpl *wtWorktreeTemplate) claim(base string) (release func(), err error) {
+	tpl.mu.Lock()
+	defer tpl.mu.Unlock()
+	if tpl.live != "" {
+		return nil, fmt.Errorf("a copy of this submodule fixture is still live at %s: one test may hold one copy; build a second in place", tpl.live)
+	}
+	tpl.live = base
+	return func() {
+		tpl.mu.Lock()
+		defer tpl.mu.Unlock()
+		tpl.live = ""
+	}, nil
 }
 
 // wtPathRewriter rewrites the template's base path to the copy's in every file
@@ -316,54 +342,82 @@ func wtAssertSameShape(t *testing.T, want, got []string) {
 // A copy is its own: nothing in it names the template except the committed
 // `.gitmodules`, a read through the url `.gitmodules` records lands on the
 // copy's own submodule remote, and a push from one copy reaches neither the
-// template nor another copy.
+// template nor a later copy. Each copy lives in its own subtest, because only
+// one may be live at a time (see copyFor).
 func TestSubmoduleFixtureCopyIsIndependent(t *testing.T) {
-	first := newSubmoduleWorktree(t, "feature/copy-one")
-	tplBase := wtSubmoduleTemplate.base
-	if first.fx.Base == tplBase {
-		t.Fatalf("the copy is the template: %q", tplBase)
-	}
-	for _, rel := range wtFilesNaming(t, first.fx.Base, filepath.Base(tplBase)) {
-		if filepath.Base(rel) != ".gitmodules" {
-			t.Errorf("%s in the copy still names the template", rel)
+	// recordedHead reads the submodule remote's main through the url the
+	// copy's `.gitmodules` records, which is the template's.
+	recordedHead := func(t *testing.T, sw submoduleWorktree) string {
+		t.Helper()
+		recorded := wtMustGit(t, sw.path, "config", "--file", ".gitmodules", "submodule.sub.url")
+		if !strings.Contains(recorded, filepath.Base(wtSubmoduleTemplate.base)) {
+			t.Fatalf("fixture: .gitmodules records %q, expected the template's url", recorded)
 		}
+		fields := strings.Fields(wtMustGit(t, sw.fx.Base, "ls-remote", recorded, "refs/heads/main"))
+		if len(fields) == 0 {
+			t.Fatalf("a read through the recorded url %q named no main", recorded)
+		}
+		return fields[0]
 	}
-	if got := wtMustGit(t, first.sub, "remote", "get-url", "origin"); got != filepath.ToSlash(first.subRemote) {
-		t.Fatalf("the copy's submodule fetches from %q, want its own remote %q", got, filepath.ToSlash(first.subRemote))
-	}
-	if got := wtMustGit(t, first.path, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature/copy-one" {
-		t.Fatalf("the copy is on %q, want its test's branch", got)
-	}
+	var firstBase, pushed string
 
-	// A commit pushed to the first copy's submodule remote.
-	wtWrite(t, filepath.Join(first.subSeed, "only-first.txt"), "first\n")
-	wtMustGit(t, first.subSeed, "add", "-A")
-	wtMustGit(t, first.subSeed, "commit", "-m", "only in the first copy")
-	pushed := wtMustGit(t, first.subSeed, "rev-parse", "HEAD")
-	wtMustGit(t, first.subSeed, "push", "origin", "main")
-	if got := wtMustGit(t, first.subRemote, "rev-parse", "refs/heads/main"); got != pushed {
-		t.Fatalf("the copy's submodule remote is at %s, want the pushed %s", got, pushed)
-	}
-	if got := wtMustGit(t, filepath.Join(tplBase, "sub.git"), "rev-parse", "refs/heads/main"); got == pushed {
-		t.Fatal("a push in a copy reached the template's submodule remote")
-	}
+	t.Run("a copy and the template", func(t *testing.T) {
+		first := newSubmoduleWorktree(t, "feature/copy-one")
+		tplBase := wtSubmoduleTemplate.base
+		firstBase = first.fx.Base
+		if first.fx.Base == tplBase {
+			t.Fatalf("the copy is the template: %q", tplBase)
+		}
+		for _, rel := range wtFilesNaming(t, first.fx.Base, filepath.Base(tplBase)) {
+			if filepath.Base(rel) != ".gitmodules" {
+				t.Errorf("%s in the copy still names the template", rel)
+			}
+		}
+		if got := wtMustGit(t, first.sub, "remote", "get-url", "origin"); got != filepath.ToSlash(first.subRemote) {
+			t.Fatalf("the copy's submodule fetches from %q, want its own remote %q", got, filepath.ToSlash(first.subRemote))
+		}
+		if got := wtMustGit(t, first.path, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature/copy-one" {
+			t.Fatalf("the copy is on %q, want its test's branch", got)
+		}
 
-	// The url `.gitmodules` records is the template's. A read through it must
-	// find the commit only the copy's own remote holds.
-	recorded := wtMustGit(t, first.path, "config", "--file", ".gitmodules", "submodule.sub.url")
-	if !strings.Contains(recorded, filepath.Base(tplBase)) {
-		t.Fatalf("fixture: .gitmodules records %q, expected the template's url", recorded)
-	}
-	fields := strings.Fields(wtMustGit(t, first.fx.Base, "ls-remote", recorded, "refs/heads/main"))
-	if len(fields) == 0 || fields[0] != pushed {
-		t.Fatalf("a read through the recorded url found %v, want the copy's own %s", fields, pushed)
-	}
+		// A commit pushed to this copy's submodule remote.
+		wtWrite(t, filepath.Join(first.subSeed, "only-first.txt"), "only in the first copy")
+		wtMustGit(t, first.subSeed, "add", "-A")
+		wtMustGit(t, first.subSeed, "commit", "-m", "only in the first copy")
+		pushed = wtMustGit(t, first.subSeed, "rev-parse", "HEAD")
+		wtMustGit(t, first.subSeed, "push", "origin", "main")
+		if got := wtMustGit(t, first.subRemote, "rev-parse", "refs/heads/main"); got != pushed {
+			t.Fatalf("the copy's submodule remote is at %s, want the pushed %s", got, pushed)
+		}
+		if got := wtMustGit(t, filepath.Join(tplBase, "sub.git"), "rev-parse", "refs/heads/main"); got == pushed {
+			t.Fatal("a push in a copy reached the template's submodule remote")
+		}
+		// Only the copy's own remote holds the pushed commit.
+		if got := recordedHead(t, first); got != pushed {
+			t.Fatalf("a read through the recorded url found %s, want the copy's own %s", got, pushed)
+		}
 
-	second := newSubmoduleWorktree(t, "feature/copy-two")
-	if second.fx.Base == first.fx.Base {
-		t.Fatal("two copies share a base")
-	}
-	if got := wtMustGit(t, second.subRemote, "rev-parse", "refs/heads/main"); got == pushed {
-		t.Fatal("a push in one copy reached another copy's submodule remote")
-	}
+		// A second copy while this one is live would share its redirect.
+		if release, err := wtSubmoduleTemplate.claim("a second copy"); err == nil {
+			release()
+			t.Fatal("a second copy could be claimed while the first was live")
+		}
+	})
+
+	t.Run("the next copy", func(t *testing.T) {
+		if pushed == "" {
+			t.Skip("the first copy did not get as far as its push")
+		}
+		second := newSubmoduleWorktree(t, "feature/copy-two")
+		if second.fx.Base == firstBase {
+			t.Fatal("two copies share a base")
+		}
+		own := wtMustGit(t, second.subRemote, "rev-parse", "refs/heads/main")
+		if own == pushed {
+			t.Fatal("a push in one copy reached the next copy's submodule remote")
+		}
+		if got := recordedHead(t, second); got != own {
+			t.Fatalf("a read through the recorded url found %s, want this copy's own %s", got, own)
+		}
+	})
 }
