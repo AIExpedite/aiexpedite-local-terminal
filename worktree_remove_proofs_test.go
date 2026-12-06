@@ -54,9 +54,20 @@ type submoduleWorktree struct {
 	subSeed   string
 }
 
+// newSubmoduleWorktree copies the layout buildSubmoduleWorktree makes, built
+// once per test binary (worktree_submodule_fixture_test.go).
 func newSubmoduleWorktree(t *testing.T, branch string) submoduleWorktree {
 	t.Helper()
-	fx := newWorktreeFixture(t)
+	fx, path := wtSubmoduleTemplate.copyFor(t, branch, func(t *testing.T, fx wtFixture, branch string) string {
+		return buildSubmoduleWorktree(t, fx, branch).path
+	})
+	return submoduleWorktree{fx: fx, path: path, sub: filepath.Join(path, "sub"),
+		subRemote: filepath.Join(fx.Base, "sub.git"), subSeed: filepath.Join(fx.Base, "sub-seed")}
+}
+
+// buildSubmoduleWorktree makes the layout with git and ensure, in fx.
+func buildSubmoduleWorktree(t *testing.T, fx wtFixture, branch string) submoduleWorktree {
+	t.Helper()
 	subRemote, subSeed, subHead := newSubmoduleRemote(t, fx, "sub")
 	addSubmodule(t, fx, filepath.ToSlash(subRemote), subHead)
 	allowLocalSubmoduleClones(t, fx)
@@ -201,9 +212,19 @@ type nestedSubmoduleWorktree struct {
 	innerSeed string
 }
 
+// newNestedSubmoduleWorktree copies the layout buildNestedSubmoduleWorktree
+// makes, built once per test binary.
 func newNestedSubmoduleWorktree(t *testing.T, branch string) nestedSubmoduleWorktree {
 	t.Helper()
-	fx := newWorktreeFixture(t)
+	fx, path := wtNestedSubmoduleTemplate.copyFor(t, branch, func(t *testing.T, fx wtFixture, branch string) string {
+		return buildNestedSubmoduleWorktree(t, fx, branch).path
+	})
+	return nestedSubmoduleWorktree{fx: fx, path: path, sub: filepath.Join(path, "sub"),
+		inner: filepath.Join(path, "sub", "inner"), innerSeed: filepath.Join(fx.Base, "inner-seed")}
+}
+
+func buildNestedSubmoduleWorktree(t *testing.T, fx wtFixture, branch string) nestedSubmoduleWorktree {
+	t.Helper()
 	allowLocalSubmoduleClones(t, fx)
 	innerRemote, innerSeed, innerHead := newSubmoduleRemote(t, fx, "inner")
 	subRemote, subSeed, _ := newSubmoduleRemote(t, fx, "sub")
