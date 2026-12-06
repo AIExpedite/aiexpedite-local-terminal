@@ -142,12 +142,26 @@ func (h *codexDirectHarness) dayDir(day time.Time) string {
 }
 
 // writeRollout writes (or appends to) a rollout in dir and stamps its mtime.
+//
+// A new rollout in an existing dir also moves dir's mtime by a second. The scan
+// lists a directory only when the directory's own stat moves, and NTFS stamps a
+// directory's mtime at clock-tick granularity, so a second rollout created in
+// the same tick as the first would leave that stat unchanged and go unseen. A
+// real Codex run creates its rollout in a later tick; the stamp stands in for
+// it. An append leaves dir alone, as every filesystem does.
 func (h *codexDirectHarness) writeRollout(t *testing.T, dir, name, body string, mtime time.Time) string {
 	t.Helper()
+	path := filepath.Join(dir, "rollout-"+name+".jsonl")
+	var dirMtime time.Time
+	stampDir := false
+	if dirInfo, err := os.Stat(dir); err == nil {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			dirMtime, stampDir = dirInfo.ModTime(), true
+		}
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	path := filepath.Join(dir, "rollout-"+name+".jsonl")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatalf("open rollout: %v", err)
@@ -158,6 +172,12 @@ func (h *codexDirectHarness) writeRollout(t *testing.T, dir, name, body string, 
 	_ = f.Close()
 	if err := os.Chtimes(path, mtime, mtime); err != nil {
 		t.Fatalf("chtimes rollout: %v", err)
+	}
+	if stampDir {
+		bumped := dirMtime.Add(time.Second)
+		if err := os.Chtimes(dir, bumped, bumped); err != nil {
+			t.Fatalf("chtimes day dir: %v", err)
+		}
 	}
 	return path
 }
@@ -171,7 +191,53 @@ func (h *codexDirectHarness) poll() {
 func (h *codexDirectHarness) wantReconciles(t *testing.T, want int, why string) {
 	t.Helper()
 	if got := h.reconciles(); got != want {
-		t.Fatalf("%s: reconciles = %d, want %d", why, got, want)
+		t.Fatalf("%s: reconciles = %d, want %d\n%s", why, got, want, h.scanState())
+	}
+}
+
+// scanState summarizes the scan's state and gates for a failure message:
+// counts and booleans only, never a path, rollout content or account value.
+func (h *codexDirectHarness) scanState() string {
+	codexDirectMu.Lock()
+	w := &codexDirectState
+	state := fmt.Sprintf("scan state: storedSet=%t unsettled=%d stored=%d tracked=%d listed=%d",
+		w.storedSet, w.unsettled, len(w.stored), len(w.tracked), len(w.listed))
+	codexDirectMu.Unlock()
+	return state + fmt.Sprintf("; gates: enabled=%t detected=%t refresh=%t shutdown=%t draining=%t openRun=%t",
+		codexDirectScanEnabled, codexDirectDetected(), codexUsageRefresh.isEnabled(),
+		IsShutdownInProgress(), isDraining(), codexNewestOpenRunFloor() != 0)
+}
+
+// The harness contract the rows below rely on: each new rollout in an existing
+// day directory moves the directory's mtime, even two created back to back in
+// one filesystem tick, and an append leaves it alone.
+func TestCodexDirectScan_HarnessNewRolloutMovesTheDirectoryStat(t *testing.T) {
+	h := codexDirectFixture(t, codexDirectTestStart)
+	today := h.dayDir(h.clock())
+	if err := os.MkdirAll(today, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	dirMtime := func() time.Time {
+		t.Helper()
+		info, err := os.Stat(today)
+		if err != nil {
+			t.Fatalf("stat day dir: %v", err)
+		}
+		return info.ModTime()
+	}
+
+	for _, name := range []string{"a", "b"} {
+		before := dirMtime()
+		h.writeRollout(t, today, name, "{}\n", h.clock())
+		if after := dirMtime(); after.Equal(before) {
+			t.Fatalf("creating rollout %q left the day directory's mtime unchanged", name)
+		}
+	}
+
+	before := dirMtime()
+	h.writeRollout(t, today, "a", "{}\n", h.clock())
+	if after := dirMtime(); !after.Equal(before) {
+		t.Fatalf("an append moved the day directory's mtime: %v -> %v", before, after)
 	}
 }
 
@@ -203,20 +269,7 @@ func TestCodexDirectScan_NewFileOrAppendReconcilesOnce(t *testing.T) {
 	codexDirectRunScanIfChanged()
 	h.wantReconciles(t, 1, "baseline")
 
-	before, err := os.Stat(today)
-	if err != nil {
-		t.Fatalf("stat day dir: %v", err)
-	}
 	h.writeRollout(t, today, "b", "{}\n", h.clock())
-	// NTFS stamps a directory's mtime at clock-tick granularity, so creating
-	// "b" in the same tick as "a" can leave the directory's stat unchanged on
-	// Windows. Stand in for the later tick a real new rollout arrives in.
-	if after, err := os.Stat(today); err == nil && after.ModTime().Equal(before.ModTime()) {
-		bumped := before.ModTime().Add(time.Second)
-		if err := os.Chtimes(today, bumped, bumped); err != nil {
-			t.Fatalf("chtimes day dir: %v", err)
-		}
-	}
 	h.poll()
 	h.wantReconciles(t, 2, "a new rollout in local-today")
 	h.poll()
@@ -349,6 +402,7 @@ func TestCodexDirectScan_StopsReconcilingAnUnsettledUnchangedTree(t *testing.T) 
 		"an always-unsettled tree stops at the attempt bound")
 
 	// The bound is not a permanent stand-down: a change to the tree re-arms it.
+	// writeRollout moves the day directory's stat, whatever the NTFS tick.
 	h.writeRollout(t, h.dayDir(h.clock()), "b", "{}\n", h.clock())
 	h.poll()
 	h.wantReconciles(t, codexDirectUnsettledAttempts+1, "a changed tree re-arms the scan")
