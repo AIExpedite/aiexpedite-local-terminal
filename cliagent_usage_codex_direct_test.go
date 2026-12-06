@@ -209,8 +209,8 @@ func (h *codexDirectHarness) scanState() string {
 }
 
 // The harness contract the rows below rely on: each new rollout in an existing
-// day directory moves the directory's mtime, even two created back to back in
-// one filesystem tick, and an append leaves it alone.
+// day directory moves the directory's mtime by exactly a second, even two
+// created back to back in one filesystem tick, and an append leaves it alone.
 func TestCodexDirectScan_HarnessNewRolloutMovesTheDirectoryStat(t *testing.T) {
 	h := codexDirectFixture(t, codexDirectTestStart)
 	today := h.dayDir(h.clock())
@@ -226,11 +226,13 @@ func TestCodexDirectScan_HarnessNewRolloutMovesTheDirectoryStat(t *testing.T) {
 		return info.ModTime()
 	}
 
+	// The exact stamp, not just any move: on a filesystem whose directory mtime
+	// moves on every creation anyway, only this catches a lost stamp.
 	for _, name := range []string{"a", "b"} {
 		before := dirMtime()
 		h.writeRollout(t, today, name, "{}\n", h.clock())
-		if after := dirMtime(); after.Equal(before) {
-			t.Fatalf("creating rollout %q left the day directory's mtime unchanged", name)
+		if after, want := dirMtime(), before.Add(time.Second); !after.Equal(want) {
+			t.Fatalf("creating rollout %q stamped the day directory %v, want %v", name, after, want)
 		}
 	}
 
