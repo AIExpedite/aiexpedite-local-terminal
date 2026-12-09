@@ -101,6 +101,33 @@ func codexFixture(t *testing.T) (home string, now time.Time) {
 	return home, now
 }
 
+// A thread `codex exec` started says so (`startedVia`), so a reader can leave
+// unattended runs out of a person's sessions; a thread a person started in a
+// terminal or an editor reports no entrypoint.
+func TestCodexDiscoveryMarksExecThreads(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	now := time.Now().Truncate(time.Second)
+	day := now.Add(-time.Hour)
+	const exec, typed, edited = "0199aaaa-0000-7000-8000-00000000e001", "0199aaaa-0000-7000-8000-00000000e002", "0199aaaa-0000-7000-8000-00000000e003"
+	writeCodexSessionRollout(t, home, exec, day, now.Add(-1*time.Minute),
+		map[string]any{"originator": "codex_exec", "source": "exec"}, codexUserEvent("describe the source files"))
+	writeCodexSessionRollout(t, home, typed, day, now.Add(-2*time.Minute), nil, codexUserEvent("typed in a terminal"))
+	writeCodexSessionRollout(t, home, edited, day, now.Add(-3*time.Minute),
+		map[string]any{"originator": "codex_vscode", "source": "vscode"}, codexUserEvent("typed in an editor"))
+	pinCliSessionProcesses(t, func() []cliSessionProcess { return nil })
+	res := runCliSessionDiscover(context.Background(), codexSessionReader, newCliSessionDiscoverRequest(30, 500))
+	if len(res.Rows) != 3 {
+		t.Fatalf("rows = %+v, want all three threads", res.Rows)
+	}
+	want := map[string]string{exec: cliSessionStartedViaCodexExec, typed: "", edited: ""}
+	for _, r := range res.Rows {
+		if r.StartedVia != want[r.SessionID] {
+			t.Fatalf("row %s startedVia = %q, want %q", r.SessionID, r.StartedVia, want[r.SessionID])
+		}
+	}
+}
+
 // Rollouts are listed newest first with the thread's cwd, a title (the name
 // a person gave it, else its first prompt — never a context block Codex
 // wrote), and whether AI Expedite started it; sub-agent threads and old
