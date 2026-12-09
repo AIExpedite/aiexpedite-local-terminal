@@ -211,7 +211,8 @@ type cliSessionRow struct {
 	// "claude-desktop", "cli", "sdk-cli", …), raw and capped; absent when the
 	// transcript names none. A value this build does not know passes through
 	// unchanged: readers map it through their own allowlist (shared-constants
-	// CLI_SESSION_ENTRYPOINTS). Protocol 2.
+	// CLI_SESSION_ENTRYPOINTS). Protocol 2. A Codex row reports "codex-exec"
+	// when `codex exec` started the thread, and nothing otherwise.
 	StartedVia string `json:"startedVia,omitempty"`
 	LastVia    string `json:"lastVia,omitempty"`
 	// The model the session last ran and its effort level, as the session's

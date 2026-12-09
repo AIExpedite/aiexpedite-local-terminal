@@ -53,6 +53,13 @@ const (
 	// codexOriginatorAIExpedite is the originator agent-orchestrator-service's
 	// app-server client stamps on the threads it starts.
 	codexOriginatorAIExpedite = "ai-expedite-agent-orchestrator"
+	// codexSourceExec is the session_meta `source` of a thread `codex exec`
+	// started: one run with no person at it (a script, a job).
+	codexSourceExec = "exec"
+	// cliSessionStartedViaCodexExec is what a row reports as `startedVia` for
+	// such a thread (shared-constants CLI_SESSION_ENTRYPOINTS.CODEX_EXEC), so a
+	// reader can leave unattended runs out of a person's sessions.
+	cliSessionStartedViaCodexExec = "codex-exec"
 	// A rollout's head is read up to this much / this many records for its
 	// header and first prompt (the header carries Codex's base instructions).
 	codexRolloutHeadMaxBytes = 1 << 20
@@ -108,7 +115,9 @@ type codexRolloutHead struct {
 	cwd        string
 	originator string
 	subagent   bool
-	prompt     string
+	// exec: `codex exec` started the thread (its header's `source`).
+	exec   bool
+	prompt string
 	// The model and effort of the first turn the head holds (its
 	// `turn_context`), "" when it holds none.
 	model, effort string
@@ -327,6 +336,7 @@ func readCodexRolloutHead(path string) (codexRolloutHead, error) {
 			case rec.Type != nil && *rec.Type == codexRolloutSessionMetaType:
 				head.threadID, head.cwd, head.originator = rec.Payload.ID, rec.Payload.Cwd, rec.Payload.Originator
 				head.subagent = codexSourceIsSubagent(rec.Payload.Source) || rec.Payload.ThreadSource == "subagent"
+				head.exec = codexSourceIsExec(rec.Payload.Source)
 				sawHeader = true
 				// A sub-agent's thread is never listed or titled: nothing past
 				// its header is read.
@@ -406,6 +416,13 @@ func codexSourceIsSubagent(raw json.RawMessage) bool {
 	}
 	_, sub := obj["subagent"]
 	return sub
+}
+
+// codexSourceIsExec reports a session_meta `source` that is the plain string
+// "exec". Anything else (another string, an object, nothing) is not.
+func codexSourceIsExec(raw json.RawMessage) bool {
+	var name string
+	return json.Unmarshal(raw, &name) == nil && name == codexSourceExec
 }
 
 // codexThreadName is a name a person gave a thread.
@@ -518,6 +535,9 @@ func discoverCodexSessions(ctx context.Context, home string, req cliSessionDisco
 			Resumable:           true,
 			StartedByAiExpedite: head.originator == codexOriginatorAIExpedite,
 			Running:             cliSessionRowRunning(running[head.threadID], f.modified, req.now),
+		}
+		if head.exec {
+			row.StartedVia = cliSessionStartedViaCodexExec
 		}
 		row.Title, row.TitleSource, row.TitleSavedAt = codexRowTitle(head, names)
 		row.Model, row.Effort = codexRolloutModel(f.path, head)
