@@ -15,9 +15,9 @@ import (
 	"testing"
 )
 
-func TestCaffeinateCommandHoldsIdleSleepForTheAgentProcess(t *testing.T) {
+func TestCaffeinateCommandHoldsIdleAndACSystemSleepForTheAgentProcess(t *testing.T) {
 	cmd := caffeinateCommand(4242)
-	want := []string{"caffeinate", "-i", "-w", "4242"}
+	want := []string{"caffeinate", "-i", "-s", "-w", "4242"}
 	if !reflect.DeepEqual(cmd.Args, want) {
 		t.Fatalf("argv %q, want %q", cmd.Args, want)
 	}

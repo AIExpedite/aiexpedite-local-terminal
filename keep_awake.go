@@ -1,33 +1,44 @@
 // File: keep_awake.go
 // -----------------------------------------------------------------------------
-// Keep the computer awake while a CLI session this agent started is running
+// Keep the computer awake while it can be given work
 // (ORCHESTRATOR_SPEND_GUARD_AND_COMPUTER_LOSS_PLAN.md §4.7b).
 //
-// A Ship run whose computer idle-sleeps goes silent, parks
-// `computer-unreachable`, and on every brief macOS dark wake resumes for a few
-// minutes before the computer sleeps again — ten of those and the run is
-// stopped. So while any session is in the spawn ledger, the agent holds ONE
-// OS keep-awake lock:
+// A computer that idle-sleeps cannot hear the work it is given. A Mac with
+// Power Nap wakes in the dark for ~45 s every few minutes, answers a ping,
+// looks online, is reserved, and is asleep again before the CLI start arrives
+// (the start then lands late and is rejected as stale). The run parks
+// `computer-unreachable` over and over. Holding the lock only while a session
+// runs is too late: the session never starts. So the agent holds ONE OS
+// keep-awake lock while
 //
-//	macOS    caffeinate -i -w <agent pid>       (keep_awake_darwin.go)
+//   - it is connected to the cloud (the Pub/Sub loop runs and the person has
+//     not chosen "Disconnect from cloud"), or
+//   - any CLI session this agent started is running,
+//
+// and lets go of it, sessions included, the moment the person chooses
+// "Disconnect from cloud": that choice means "this computer may sleep now".
+// Reconnecting takes the lock back.
+//
+//	macOS    caffeinate -i -s -w <agent pid>    (keep_awake_darwin.go)
 //	Windows  PowerSetRequest(SystemRequired)    (keep_awake_windows.go)
 //	Linux    systemd-inhibit --what=idle …      (keep_awake_linux.go)
 //
 // Idle sleep only: the display may still sleep, a closed lid still sleeps,
 // and a sleep the person asks for is never refused.
 //
-// Reference counted by session id: the first Hold takes the OS lock, the last
-// Release lets it go. The choke points are the spawn-ledger helpers every
-// manager already calls (session_ledger.go: beginSessionSpawn /
+// Sessions are reference counted by id: the choke points are the spawn-ledger
+// helpers every manager already calls (session_ledger.go: beginSessionSpawn /
 // openLedgerLogicalSession → Hold, releaseLedgerSession → Release), so every
-// CLI session is covered with no per-manager edit — including a chat or voice
-// session, which the agent cannot tell apart from a Ship run.
+// CLI session is covered with no per-manager edit. The connection is one flag
+// (SetConnected, from StartPubSubLoop) and so is the person's disconnect
+// (SetOffline, from SetOffline / StartAgent).
 //
-// Two safeguards: a session held longer than keepAwakeSessionCap is dropped
-// (a forgotten release must not keep a laptop up for days), and
+// Safeguards: a session held longer than keepAwakeSessionCap is dropped (a
+// forgotten release must not keep a laptop up for days; the connection has no
+// cap, because "Disconnect from cloud" is its off switch), and
 // AIEXPEDITE_KEEP_AWAKE=off|0|false|no on this machine never takes the lock.
 // A lock that cannot be taken (no binary, an API error) is logged once; the
-// session runs anyway, just without keep-awake.
+// agent runs anyway, just without keep-awake.
 // -----------------------------------------------------------------------------
 
 package main
@@ -50,20 +61,24 @@ const keepAwakeSessionCap = 12 * time.Hour
 
 // keepAwakeReason names the lock where the OS shows it (pmset -g assertions,
 // powercfg /requests, systemd-inhibit --list).
-const keepAwakeReason = "AI Expedite: a coding-agent session is running"
+const keepAwakeReason = "AI Expedite: connected to the cloud for coding-agent work"
 
 type keepAwakeHoldEntry struct {
 	gen  uint64
 	stop func() bool
 }
 
-// keepAwakeManager owns the session set and the one OS lock.
+// keepAwakeManager owns the session set, the connection and disconnect flags,
+// and the one OS lock. The lock is wanted while !offline && (connected ||
+// sessions held); reconcileLocked is the one place that takes or drops it.
 type keepAwakeManager struct {
-	mu      sync.Mutex
-	held    map[string]keepAwakeHoldEntry
-	gen     uint64
-	release func() // non-nil while the OS lock is held
-	lockGen uint64 // bumped per acquisition, so a stale onLost is ignored
+	mu        sync.Mutex
+	held      map[string]keepAwakeHoldEntry
+	connected bool // the Pub/Sub loop runs (SetConnected)
+	offline   bool // the person chose "Disconnect from cloud" (SetOffline)
+	gen       uint64
+	release   func() // non-nil while the OS lock is held
+	lockGen   uint64 // bumped per acquisition, so a stale onLost is ignored
 
 	// Seams for tests. acquire's onLost is called (from another goroutine)
 	// when the OS lock ends without a release: the inhibitor child exited.
@@ -94,6 +109,8 @@ var globalKeepAwake = newKeepAwakeManager()
 func keepAwakeHold(sessionID string)    { globalKeepAwake.Hold(sessionID) }
 func keepAwakeRelease(sessionID string) { globalKeepAwake.Release(sessionID) }
 func keepAwakeReleaseAll()              { globalKeepAwake.ReleaseAll() }
+func keepAwakeSetConnected(on bool)     { globalKeepAwake.SetConnected(on) }
+func keepAwakeSetOffline(off bool)      { globalKeepAwake.SetOffline(off) }
 
 // keepAwakeDisabledByEnv: off / 0 / false / no (case-insensitive) turns it off.
 func keepAwakeDisabledByEnv() bool {
@@ -105,7 +122,9 @@ func keepAwakeDisabledByEnv() bool {
 	}
 }
 
-// Hold keeps the computer awake for sessionID. Idempotent per id.
+// Hold keeps the computer awake for sessionID. Idempotent per id. While the
+// person is disconnected the hold is recorded but takes no lock; reconnecting
+// takes it then.
 func (m *keepAwakeManager) Hold(sessionID string) {
 	if sessionID == "" || m.disabled() {
 		return
@@ -118,18 +137,63 @@ func (m *keepAwakeManager) Hold(sessionID string) {
 		stop := m.afterFunc(m.sessionCap, func() { m.expire(sessionID, gen) })
 		m.held[sessionID] = keepAwakeHoldEntry{gen: gen, stop: stop}
 	}
-	// Taken on the first hold; retried on a later one if it failed.
-	if m.release == nil {
-		m.lockGen++
-		lockGen := m.lockGen
-		release, err := m.acquire(func(err error) { m.lost(lockGen, err) })
-		if err != nil {
-			m.warnAcquireLocked(err)
-			return
-		}
-		m.release = release
-		m.logf("[keep-awake] Keeping the computer awake while sessions run\n")
+	m.reconcileLocked()
+}
+
+// SetConnected records whether the agent is connected to the cloud (the
+// Pub/Sub loop runs). Connected, the computer stays awake so it can hear work.
+func (m *keepAwakeManager) SetConnected(on bool) {
+	if m.disabled() {
+		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.connected = on
+	m.reconcileLocked()
+}
+
+// SetOffline records the person's "Disconnect from cloud" choice. Offline,
+// nothing keeps the computer awake, not even a running session.
+func (m *keepAwakeManager) SetOffline(off bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.offline = off
+	m.reconcileLocked()
+}
+
+// wantedLocked: the one rule for whether the OS lock should be held.
+func (m *keepAwakeManager) wantedLocked() bool {
+	return !m.offline && (m.connected || len(m.held) > 0)
+}
+
+// reconcileLocked takes the OS lock when it is wanted and not held (a failed
+// or lost lock is retried here on the next change), and drops it when it is
+// held and no longer wanted.
+func (m *keepAwakeManager) reconcileLocked() {
+	if !m.wantedLocked() {
+		if m.release != nil {
+			m.release()
+			m.release = nil
+			if m.offline {
+				m.logf("[keep-awake] Disconnected from cloud; the computer may sleep again\n")
+			} else {
+				m.logf("[keep-awake] Not connected and no session running; the computer may sleep again\n")
+			}
+		}
+		return
+	}
+	if m.release != nil {
+		return
+	}
+	m.lockGen++
+	lockGen := m.lockGen
+	release, err := m.acquire(func(err error) { m.lost(lockGen, err) })
+	if err != nil {
+		m.warnAcquireLocked(err)
+		return
+	}
+	m.release = release
+	m.logf("[keep-awake] Keeping the computer awake while connected or sessions run\n")
 }
 
 // lost forgets an OS lock that ended on its own (the inhibitor child exited),
@@ -166,10 +230,10 @@ func (m *keepAwakeManager) Release(sessionID string) {
 	}
 	entry.stop()
 	delete(m.held, sessionID)
-	m.releaseIfIdleLocked()
+	m.reconcileLocked()
 }
 
-// ReleaseAll drops every hold and the OS lock (shutdown).
+// ReleaseAll drops every hold, the connection and the OS lock (shutdown).
 func (m *keepAwakeManager) ReleaseAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -177,7 +241,8 @@ func (m *keepAwakeManager) ReleaseAll() {
 		entry.stop()
 		delete(m.held, id)
 	}
-	m.releaseIfIdleLocked()
+	m.connected = false
+	m.reconcileLocked()
 }
 
 // expire drops a session held past the cap. The generation guards a release
@@ -192,16 +257,7 @@ func (m *keepAwakeManager) expire(sessionID string, gen uint64) {
 	delete(m.held, sessionID)
 	m.logf("%s[keep-awake] Session %s held the computer awake for %s; letting it go%s\n",
 		colorYellow, sessionID, m.sessionCap, colorReset)
-	m.releaseIfIdleLocked()
-}
-
-func (m *keepAwakeManager) releaseIfIdleLocked() {
-	if len(m.held) > 0 || m.release == nil {
-		return
-	}
-	m.release()
-	m.release = nil
-	m.logf("[keep-awake] No session running; the computer may sleep again\n")
+	m.reconcileLocked()
 }
 
 // heldCount is for tests.

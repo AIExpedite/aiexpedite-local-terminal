@@ -32,7 +32,7 @@ import (
 // inlined at compile time). The default value here is what nonprod builds
 // ship with; bump it before pushing to main when you want nonprod's
 // `--version` and the auto-update comparison to reflect the new release.
-var Version = "v1.1.61"
+var Version = "v1.1.62"
 
 var (
 	ttydCmd      *exec.Cmd // ttyd process (killed on exit)
@@ -91,6 +91,9 @@ func SetOffline(offline bool, cfg ...*Config) {
 	offlineMutex.Lock()
 	isOffline = offline
 	offlineMutex.Unlock()
+	// Disconnected, the computer may sleep; reconnecting keeps it awake again
+	// (keep_awake.go).
+	keepAwakeSetOffline(offline)
 
 	// Log transitions so operators can correlate disconnect events in the
 	// console with backend offlineSince writes.
@@ -161,6 +164,7 @@ func StartAgent(cfg *Config) {
 	offlineMutex.Lock()
 	isOffline = cfg.OfflineMode
 	offlineMutex.Unlock()
+	keepAwakeSetOffline(cfg.OfflineMode)
 
 	// Wire Claude Code's status line to our hook so the CLI Agents tab's
 	// rate-limit metrics stay fresh from interactive usage (not just the

@@ -355,3 +355,133 @@ func TestHoldWhileChildRunsReportsAChildThatExitsOnItsOwn(t *testing.T) {
 	}
 	release() // after the exit: returns, no panic
 }
+
+// Connected to the cloud, the computer stays awake with no session running:
+// a computer asleep when work arrives cannot hear it.
+func TestKeepAwakeHoldsWhileConnectedWithNoSession(t *testing.T) {
+	f := &fakeKeepAwake{}
+	m := newFakeKeepAwakeManager(f)
+	m.SetConnected(true)
+	if !f.holding() {
+		t.Fatal("a connected computer with no session was allowed to sleep")
+	}
+	m.SetConnected(true) // idempotent
+	m.Hold("a")
+	m.Release("a")
+	if acquired, _ := f.counts(); acquired != 1 || !f.holding() {
+		t.Fatalf("a session ending let a connected computer sleep (acquired %d)", acquired)
+	}
+	m.SetConnected(false)
+	if f.holding() {
+		t.Fatal("the lock outlived the connection with no session running")
+	}
+	if len(f.timers) != 1 {
+		t.Fatalf("the connection armed a cap timer (%d timers, want 1 for the session)", len(f.timers))
+	}
+}
+
+// "Disconnect from cloud" means the computer may sleep: it lets go of the
+// lock even while a session runs, and reconnecting takes it back.
+func TestKeepAwakeDisconnectFromCloudLetsTheComputerSleep(t *testing.T) {
+	f := &fakeKeepAwake{}
+	m := newFakeKeepAwakeManager(f)
+	m.SetConnected(true)
+	m.Hold("running")
+
+	m.SetOffline(true)
+	if f.holding() {
+		t.Fatal("Disconnect from cloud kept the computer awake")
+	}
+	m.Hold("started-while-offline")
+	if f.holding() {
+		t.Fatal("a session held while disconnected took the lock")
+	}
+	if m.heldCount() != 2 {
+		t.Fatalf("holds while disconnected were forgotten (%d held, want 2)", m.heldCount())
+	}
+
+	m.SetOffline(false)
+	if !f.holding() {
+		t.Fatal("reconnecting did not keep the computer awake again")
+	}
+	// Disconnected again, then the loop is gone: only sessions are left, and
+	// they come back on reconnect.
+	m.SetOffline(true)
+	m.SetConnected(false)
+	m.SetOffline(false)
+	if !f.holding() {
+		t.Fatal("running sessions did not keep the computer awake after reconnecting")
+	}
+	m.Release("running")
+	m.Release("started-while-offline")
+	if f.holding() {
+		t.Fatal("the lock outlived the last session with no connection")
+	}
+}
+
+// A computer that starts disconnected (the persisted choice) never takes the
+// lock until the person reconnects.
+func TestKeepAwakePersistedDisconnectNeverAcquires(t *testing.T) {
+	f := &fakeKeepAwake{}
+	m := newFakeKeepAwakeManager(f)
+	m.SetOffline(true)
+	m.SetConnected(true)
+	if acquired, _ := f.counts(); acquired != 0 {
+		t.Fatalf("a disconnected computer took the lock %d times", acquired)
+	}
+}
+
+func TestKeepAwakeOffSwitchIgnoresTheConnection(t *testing.T) {
+	t.Setenv(keepAwakeEnvVar, "off")
+	f := &fakeKeepAwake{}
+	m := newFakeKeepAwakeManager(f)
+	m.disabled = keepAwakeDisabledByEnv
+	m.SetConnected(true)
+	if acquired, _ := f.counts(); acquired != 0 {
+		t.Fatalf("%s=off still took the lock for the connection", keepAwakeEnvVar)
+	}
+}
+
+func TestKeepAwakeReleaseAllDropsTheConnection(t *testing.T) {
+	f := &fakeKeepAwake{}
+	m := newFakeKeepAwakeManager(f)
+	m.SetConnected(true)
+	m.Hold("a")
+	m.ReleaseAll()
+	if f.holding() {
+		t.Fatal("ReleaseAll left a connected computer awake")
+	}
+}
+
+// A connection lock that could not be taken is retried on the next change.
+func TestKeepAwakeFailedConnectionLockIsRetried(t *testing.T) {
+	f := &fakeKeepAwake{failWith: errors.New("caffeinate: not found")}
+	m := newFakeKeepAwakeManager(f)
+	m.SetConnected(true)
+	f.mu.Lock()
+	f.failWith = nil
+	f.mu.Unlock()
+	m.Hold("a")
+	if !f.holding() {
+		t.Fatal("the lock was not retried after a failed connection lock")
+	}
+}
+
+// The tray's toggle reaches the manager: SetOffline is the one path every
+// disconnect takes (tray, signal handlers, graceful shutdown).
+func TestSetOfflineDrivesKeepAwake(t *testing.T) {
+	f := helperFakeKeepAwake(t)
+	t.Cleanup(func() { SetOffline(false) })
+	globalKeepAwake.SetConnected(true)
+	if !f.holding() {
+		t.Fatal("the connected computer was not held awake")
+	}
+	SetOffline(true)
+	if f.holding() {
+		t.Fatal("SetOffline(true) did not let the computer sleep")
+	}
+	SetOffline(false)
+	if !f.holding() {
+		t.Fatal("SetOffline(false) did not keep the computer awake again")
+	}
+}
