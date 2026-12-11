@@ -1707,6 +1707,12 @@ func StartPubSubLoop(cfg *Config) {
 	}
 	defer pubsubLoopRunning.Unlock()
 
+	// While this loop runs the computer stays awake, so it can hear the work
+	// it is given; "Disconnect from cloud" lets it sleep (keep_awake.go). The
+	// loop ends at shutdown or when the registration is gone.
+	keepAwakeSetConnected(true)
+	defer keepAwakeSetConnected(false)
+
 	// Reconnection loop with exponential backoff
 	backoff := time.Second        // Initial: 1 second
 	maxBackoff := 5 * time.Minute // Max: 5 minutes
