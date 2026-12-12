@@ -138,10 +138,24 @@ func (r shardResult) survivors() bool {
 	return m != nil && m[1] != "0"
 }
 
-// sandboxKept: the shard's teardown left its sandbox (and possibly live
-// children in it) as found.
+// sandboxKept: the shard may have left its sandbox (and possibly live
+// children in it) as found, so nothing may delete under it. Only a teardown
+// summary whose remove-sandbox phase ran proves the children were swept and
+// the sandbox released; a shard that exited without printing one (a panic, a
+// crash, an os.Exit before teardown) counts as not torn down.
 func (r shardResult) sandboxKept() bool {
-	return r.killed || r.output.timedOut != "" || strings.Contains(r.output.teardown, "remove-sandbox=skipped")
+	switch {
+	case r.killed || r.output.timedOut != "":
+		return true
+	case r.startErr:
+		// It never started, so it made no sandbox.
+		return false
+	case r.output.shardListErr != "":
+		// TestMain removed its sandbox itself before running any test.
+		return false
+	}
+	t := r.output.teardown
+	return t == "" || strings.Contains(t, "remove-sandbox=skipped") || strings.Contains(t, "remove-sandbox=not-run")
 }
 
 // categories names, in fixed words, why the shard failed; none when it

@@ -73,6 +73,39 @@ func TestReport_Categories(t *testing.T) {
 	}
 }
 
+// A shard counts as torn down only when its teardown summary shows the
+// remove-sandbox phase ran; anything else keeps the run folder, since its
+// children's sweep and verification may never have run.
+func TestReport_SandboxKeptUnlessTeardownRemovedIt(t *testing.T) {
+	cases := []struct {
+		name string
+		res  shardResult
+		want bool
+	}{
+		{"teardown removed the sandbox", shardFrom([]string{"TestA"}, 0, "=== RUN   TestA\n--- PASS: TestA (0.00s)\n"+passingTeardown), false},
+		{"removal failed after the sweep", shardFrom([]string{"TestA"}, 0,
+			"=== RUN   TestA\n--- PASS: TestA (0.00s)\nsuite teardown: tests=0 survivors=0 remove-sandbox=0s remove-sandbox-failures=1 remove-sandbox-error=in-use exit=0\n"), false},
+		{"panic exits without teardown", shardFrom([]string{"TestA"}, 2,
+			"=== RUN   TestA\n--- FAIL: TestA (0.00s)\npanic: boom [recovered]\n\ngoroutine 7 [running]:\n"), true},
+		{"crash with no output", shardFrom([]string{"TestA"}, 3, ""), true},
+		{"removal skipped", shardFrom([]string{"TestA"}, 1,
+			"=== RUN   TestA\n--- PASS: TestA (0.00s)\nsuite teardown: tests=0 survivors=1 remove-sandbox=skipped exit=1\n"), true},
+		{"removal not run", shardFrom([]string{"TestA"}, 1,
+			"=== RUN   TestA\n--- PASS: TestA (0.00s)\nsuite teardown: tests=0 shutdown-hosts=overran(10s) remove-sandbox=not-run exit=1\n"), true},
+		{"timeout", shardFrom([]string{"TestA"}, 2,
+			"=== RUN   TestA\npanic: test timed out after 1s\n\trunning tests:\n\t\tTestA (1s)\n"), true},
+		{"killed at the ceiling", shardResult{tests: []string{"TestA"}, exitCode: 1, killed: true,
+			output: parseShardOutput(strings.NewReader("=== RUN   TestA\n"))}, true},
+		{"never started", shardResult{tests: []string{"TestA"}, exitCode: -1, startErr: true}, false},
+		{"shard list unusable", shardFrom([]string{"TestA"}, 2, "test shard: shard-list-empty\n"), false},
+	}
+	for _, c := range cases {
+		if got := c.res.sandboxKept(); got != c.want {
+			t.Errorf("%s: sandboxKept = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 // writeModule writes a throwaway Go module for a runner-level failure.
 func writeModule(t *testing.T, testFile string) string {
 	t.Helper()
