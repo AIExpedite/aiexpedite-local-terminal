@@ -132,11 +132,14 @@ jobs:
       # the test binary once and runs it as parallel shards, each with its own
       # TEMP/TMP under the neutral TEMP above and a -test.timeout inside the
       # ceiling. It prints sanitized results only; its raw logs stay in its
-      # run folder.
+      # run folder. -shards 2 explicitly: windows-latest has 4 vCPUs, where
+      # the runner's conservative default (NumCPU/4) is a single serial
+      # shard. Two shards halve the wall time; more would crowd the suite's
+      # 10-100 ms timeouts on 4 cores.
       - name: go test tools (Windows)
         if: runner.os == 'Windows'
         run: go test -timeout 5m ./tools/...
 
       - name: go test via shard runner (Windows)
         if: runner.os == 'Windows'
-        run: go run ./tools/testshards -ceiling 18m
+        run: go run ./tools/testshards -ceiling 18m -shards 2
