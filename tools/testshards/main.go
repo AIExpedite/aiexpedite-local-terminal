@@ -269,7 +269,9 @@ func (r *runner) build() (string, bool) {
 // list runs `-test.list .`, which also runs the suite's TestMain (its
 // sandbox, child ledger and teardown), so it gets a TEMP of its own in the
 // run folder like a shard. Only stdout is read; the teardown summary goes to
-// stderr, which is discarded.
+// stderr, which goes to the null device: no pipe a leftover child could hold
+// open. Stdout is a pipe, bounded by WaitDelay, and the backstop kills the
+// whole tree as it does a shard's.
 func (r *runner) list(bin string) ([]string, bool) {
 	tmp := filepath.Join(r.root, listTempName)
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
@@ -280,8 +282,9 @@ func (r *runner) list(bin string) ([]string, bool) {
 	cmd := exec.CommandContext(ctx, bin, "-test.list", ".")
 	cmd.Dir = r.cfg.dir
 	cmd.Env = shardEnv(tmp, "")
-	cmd.Stderr = io.Discard
-	cmd.WaitDelay = backstopMargin
+	prepareTreeKill(cmd)
+	cmd.Cancel = func() error { return killTree(cmd) }
+	cmd.WaitDelay = r.backstopLead()
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, false
