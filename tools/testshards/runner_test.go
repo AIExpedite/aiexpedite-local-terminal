@@ -50,7 +50,7 @@ func runFixture(t *testing.T, cfg config, env map[string]string) fixtureRun {
 // runFolders lists the run folders left in temp.
 func runFolders(t *testing.T, temp string) []string {
 	t.Helper()
-	left, err := filepath.Glob(filepath.Join(temp, "aix-suite-*"))
+	left, err := filepath.Glob(filepath.Join(temp, runFolderPrefix+"*"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,8 +96,8 @@ func TestRunner_ShardsFinishInsideTheCeilingWithProcessLocalTemp(t *testing.T) {
 			t.Fatalf("%s ran with a TEMP outside the run's temp folder", name)
 		}
 		parts := strings.Split(filepath.ToSlash(rel), "/")
-		if len(parts) != 3 || !strings.HasPrefix(parts[0], "aix-suite-") || !strings.HasPrefix(parts[1], "shard-") || parts[2] != "tmp" {
-			t.Fatalf("%s TEMP = <temp>/%s, want <temp>/aix-suite-*/shard-<i>/tmp", name, filepath.ToSlash(rel))
+		if len(parts) != 3 || !strings.HasPrefix(parts[0], runFolderPrefix) || parts[1] < "1" || parts[1] > "3" || parts[2] != shardTempName {
+			t.Fatalf("%s TEMP = <temp>/%s, want <temp>/%s*/<i>/%s", name, filepath.ToSlash(rel), runFolderPrefix, shardTempName)
 		}
 		shardsSeen[parts[1]] = true
 	}
@@ -191,7 +191,7 @@ func TestRunner_LinkLeftInAShardKeepsTheRoot(t *testing.T) {
 	}
 	// t.TempDir's own cleanup uses os.RemoveAll, which would follow the
 	// junction: unlink it first.
-	link := filepath.Join(left[0], "shard-1", "tmp", "link-to-outside")
+	link := filepath.Join(left[0], "1", shardTempName, "link-to-outside")
 	if err := os.Remove(link); err != nil {
 		t.Fatalf("unlinking the fixture's link: %v", err)
 	}

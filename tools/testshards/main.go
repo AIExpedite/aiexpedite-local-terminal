@@ -9,7 +9,8 @@
 // Go names the test that was running. testshards compiles the test binary
 // once and runs it as N processes, each with:
 //
-//   - its own TEMP/TMP/TMPDIR under a run folder made for this run, so each
+//   - its own TEMP/TMP/TMPDIR under a run folder made for this run (<run>/<i>/t
+//     for shard i), so each
 //     process makes its own sandbox, child ledger and mock-binary cache there;
 //   - its share of the tests in a file named by AIX_TEST_SHARD_LIST, which the
 //     suite's TestMain turns into -test.run (a list too long for a command
@@ -37,6 +38,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +47,17 @@ import (
 // shardListEnv names the file holding a shard's tests, one per line. The
 // suite's TestMain reads it (test_suite_shard_test.go).
 const shardListEnv = "AIX_TEST_SHARD_LIST"
+
+// The run folder's layout. Short names on purpose: every path a test makes
+// sits under a shard's TEMP, and deep tests (junctions, git worktrees) already
+// come near Windows' 260-character limit under a long TEMP.
+const (
+	runFolderPrefix = "aixs-"
+	// listTempName is the listing's TEMP; a shard's folder is its 1-based
+	// index, with its TEMP in shardTempName.
+	listTempName  = "l"
+	shardTempName = "t"
+)
 
 // backstopMargin: the runner kills any shard still running this long before
 // the ceiling, and then waits at most this long for it. Never more than half
@@ -116,7 +129,7 @@ func run(cfg config, w io.Writer) int {
 		return 1
 	}
 
-	root, err := os.MkdirTemp("", "aix-suite-")
+	root, err := os.MkdirTemp("", runFolderPrefix)
 	if err != nil {
 		fmt.Fprintln(w, "testshards: FAIL error: run-folder-unavailable")
 		return 1
@@ -258,7 +271,7 @@ func (r *runner) build() (string, bool) {
 // run folder like a shard. Only stdout is read; the teardown summary goes to
 // stderr, which is discarded.
 func (r *runner) list(bin string) ([]string, bool) {
-	tmp := filepath.Join(r.root, "list-tmp")
+	tmp := filepath.Join(r.root, listTempName)
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return nil, false
 	}
@@ -280,8 +293,8 @@ func (r *runner) list(bin string) ([]string, bool) {
 // runShard runs one shard to its end, or until the backstop kills its tree.
 func (r *runner) runShard(bin string, index int, tests []string, timeout time.Duration) shardResult {
 	res := shardResult{index: index, tests: tests}
-	dir := filepath.Join(r.root, fmt.Sprintf("shard-%d", index+1))
-	tmp := filepath.Join(dir, "tmp")
+	dir := filepath.Join(r.root, strconv.Itoa(index+1))
+	tmp := filepath.Join(dir, shardTempName)
 	listFile := filepath.Join(dir, "tests.txt")
 	logFile := filepath.Join(dir, "output.log")
 	if err := os.MkdirAll(tmp, 0o755); err != nil {

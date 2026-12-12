@@ -94,7 +94,7 @@ func runModule(t *testing.T, dir string) (string, int) {
 	}
 	var buf bytes.Buffer
 	code := run(config{dir: dir, shards: 2, ceiling: time.Minute, teardownMargin: 10 * time.Second}, &buf)
-	if left, _ := filepath.Glob(filepath.Join(temp, "aix-suite-*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(temp, runFolderPrefix+"*")); len(left) != 0 {
 		t.Errorf("a failed run left %d run folder(s)", len(left))
 	}
 	if strings.Contains(buf.String(), dir) || strings.Contains(buf.String(), temp) {

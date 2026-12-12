@@ -143,10 +143,14 @@ func runTeardownSubSuite(t *testing.T, stuck bool) teardownSubSuiteRun {
 	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	subTemp := filepath.Join(parentDir, "tmp")
-	if err := os.MkdirAll(subTemp, 0o755); err != nil {
+	// Its own TEMP, kept short: t.TempDir's folder carries the test's long
+	// name, and the sub-suite nests its sandbox and its tests' folders under
+	// this one. Removed link-safely: the fixture links out of its sandbox.
+	subTemp, err := os.MkdirTemp("", "sst-")
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _, _ = removeSandboxTree(subTemp) })
 
 	// The sub-suite builds its own sandbox and ledger: none of the parent's
 	// ledger variables, no mock mode, no owner.
