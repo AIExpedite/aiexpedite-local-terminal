@@ -37,6 +37,15 @@ func isRenameBusyError(err error) bool {
 		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
+// isUnlinkInUseError reports a removal refused because a process holds the
+// file open or locked. ERROR_ACCESS_DENIED is left out on purpose: it also
+// means a real permission problem, so the suite teardown reports it as
+// permission rather than misreport it as in-use (teardownErrKind).
+func isUnlinkInUseError(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+}
+
 // makeDirOwnerWritable does nothing on Windows: a folder's read-only
 // attribute never stops what is in it from being unlinked, and the walk
 // clears a read-only file's own attribute (removeOne).

@@ -128,11 +128,15 @@ func suiteTeardownPhases(stopWatchdog func(), removeSandbox func() (failures int
 	}
 }
 
-// releaseProcessLifeLocks closes the lock files the agent holds for its
-// process's life (the relay inbox, the relay follow-up ledger and the spawn
-// ledger), all in the sandbox's config dir. Teardown only: the process exits
-// right after, so nothing reacquires them.
+// releaseProcessLifeLocks closes the files the agent holds open for its
+// process's life (the relay inbox, the relay follow-up ledger, the spawn
+// ledger and the security.log audit log), all in the sandbox's config dir.
+// Windows refuses to delete a file still open, so a held one left the
+// sandbox behind (remove-sandbox-failures=1). Teardown only: the process
+// exits right after, so nothing reacquires them; an event logged after this
+// goes to stderr (CloseSecurityLogger).
 func releaseProcessLifeLocks() {
+	CloseSecurityLogger()
 	globalRelayTurnInbox.release()
 	globalRelayFollowUpLedger.release()
 	l := globalSpawnLedger
@@ -146,10 +150,15 @@ func releaseProcessLifeLocks() {
 }
 
 // teardownErrKind names an error by kind only: its text holds the path.
+// in-use (a file some process still holds open, Windows only) is checked
+// before permission; an access-denied refusal stays permission, since it also
+// means a real permission problem (isUnlinkInUseError).
 func teardownErrKind(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case isUnlinkInUseError(err):
+		return "in-use"
 	case errors.Is(err, fs.ErrPermission):
 		return "permission"
 	case errors.Is(err, fs.ErrNotExist):

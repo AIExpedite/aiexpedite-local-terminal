@@ -101,8 +101,9 @@ jobs:
       # (not 20m) so Go's own `running tests:` panic and goroutine dump land
       # inside the 20-minute validation ceiling instead of being killed from
       # outside before Go prints what was running. The root package's serial
-      # suite runs ~530-560s under -race on ubuntu-latest, leaving ~1.8x
-      # headroom.
+      # suite runs ~550s under -race on ubuntu-latest (of 1,080s), so it stays
+      # serial: sharding it would multiply the race detector's memory by the
+      # shard count. This also runs ./tools/testshards' own tests.
       - name: go test
         if: runner.os == 'Linux'
         run: go test -race -timeout 18m ./...
@@ -118,9 +119,27 @@ jobs:
           "TEMP=$neutral" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$neutral" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      # windows-latest runs the root package's serial suite in ~560-600s
-      # (main's own run took 593s). Use -timeout 18m so Go's own dump lands
-      # inside the 20-minute validation ceiling.
+      # macOS keeps the plain serial suite. -timeout 18m so Go's own dump
+      # lands inside the 20-minute validation ceiling.
       - name: go test (no race)
-        if: runner.os != 'Linux'
+        if: runner.os == 'macOS'
         run: go test -timeout 18m ./...
+
+      # Windows runs the root package through the shard runner. Serially it
+      # took ~600s on windows-latest and 801s of the 1,200s ceiling on a
+      # developer computer: two thirds of the ceiling, so a busier computer
+      # went over it and was killed before Go named a test. The runner builds
+      # the test binary once and runs it as parallel shards, each with its own
+      # TEMP/TMP under the neutral TEMP above and a -test.timeout inside the
+      # ceiling. It prints sanitized results only; its raw logs stay in its
+      # run folder. -shards 2 explicitly: windows-latest has 4 vCPUs, where
+      # the runner's conservative default (NumCPU/4) is a single serial
+      # shard. Two shards halve the wall time; more would crowd the suite's
+      # 10-100 ms timeouts on 4 cores.
+      - name: go test tools (Windows)
+        if: runner.os == 'Windows'
+        run: go test -timeout 5m ./tools/...
+
+      - name: go test via shard runner (Windows)
+        if: runner.os == 'Windows'
+        run: go run ./tools/testshards -ceiling 18m -shards 2
