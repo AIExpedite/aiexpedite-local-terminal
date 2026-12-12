@@ -442,6 +442,20 @@ Build, packaging, signing and protocol documentation lives alongside the source:
 `INSTALLER-README.md`, `WINDOWS_CODE_SIGNING.md`, `MACOS_CODE_SIGNING.md` and
 `CLI_AGENT_INTEGRATION.md`.
 
+The test suite runs one test at a time, which takes most of the 20-minute
+validation ceiling. To run it in parallel shards that end inside the ceiling:
+
+```
+go run ./tools/testshards -ceiling 20m
+```
+
+The runner builds the test binary once, then runs it as up to 4 processes,
+each with its own temporary folder and its own share of the tests. It prints a
+sanitized summary: counts per shard, failing test names and an error category
+for each failure. `-shards N` sets the process count, `-run <regexp>` limits
+the tests, `-race` turns on the race detector, and `-keep` keeps the raw logs.
+Plain `go test ./...` still works.
+
 ## License
 
 Copyright (c) AI Expedite. All rights reserved. Source-available; see `LICENSE`.

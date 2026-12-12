@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -316,10 +317,125 @@ func TestSuiteTeardown_ErrKindNeverCarriesText(t *testing.T) {
 		&fs.PathError{Op: "remove", Path: path, Err: fs.ErrNotExist}:   "not-exist",
 		errors.New("reading " + path + ": boom"):                       "error",
 	}
+	// A file some process holds open: Windows' ERROR_SHARING_VIOLATION (32)
+	// and ERROR_LOCK_VIOLATION (33). Off Windows the same numbers are other
+	// errors entirely, and an open file never refuses removal there.
+	inUse := "in-use"
+	if runtime.GOOS != "windows" {
+		inUse = "error"
+	}
+	cases[&fs.PathError{Op: "unlinkat", Path: path, Err: syscall.Errno(32)}] = inUse
+	cases[&fs.PathError{Op: "unlinkat", Path: path, Err: syscall.Errno(33)}] = inUse
+	if runtime.GOOS == "windows" {
+		// ERROR_ACCESS_DENIED (5) also means a real permission problem, so it
+		// stays permission, never misreported as in-use.
+		cases[&fs.PathError{Op: "unlinkat", Path: path, Err: syscall.Errno(5)}] = "permission"
+	}
 	for err, want := range cases {
-		if got := teardownErrKind(err); got != want {
-			t.Errorf("teardownErrKind(%v) = %q, want %q", err, got, want)
+		got := teardownErrKind(err)
+		if got != want {
+			t.Errorf("teardownErrKind(%T) = %q, want %q", err, got, want)
 		}
+		if strings.Contains(got, path) {
+			t.Errorf("teardownErrKind carried the error's path")
+		}
+	}
+}
+
+// The audit log is the file that held the suite's sandbox open on Windows.
+// CloseSecurityLogger is tested directly: the shutdown-hosts phase would also
+// end this process's persistent PowerShell and release its process-life
+// locks halfway through the suite. That shutdown-hosts closes it is proven by
+// TestSuiteTeardown_SubSuiteRemovesItsSandboxAfterAnAuditEvent, in its own
+// process.
+func TestCloseSecurityLoggerReleasesTheFile(t *testing.T) {
+	resetSecurityLoggerForTest(t)
+	origBase := baseDir
+	baseDir = t.TempDir()
+	t.Cleanup(func() { baseDir = origBase })
+	logPath := filepath.Join(baseDir, "security.log")
+
+	LogSecurityEvent(SecEvtPathTraversal, "before close")
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("security.log not written: %v", err)
+	}
+
+	// Events logged during the close race it (run under -race in CI).
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				LogSecurityEvent(SecEvtPathTraversal, "during close")
+			}
+		}
+	}()
+	// The fallback is built at close time from os.Stderr: point it at a file.
+	stderrFile, err := os.CreateTemp(t.TempDir(), "stderr-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStderr := os.Stderr
+	os.Stderr = stderrFile
+	CloseSecurityLogger()
+	os.Stderr = origStderr
+	close(stop)
+	<-done
+
+	secLogMu.Lock()
+	file, closed := secLogFile, secLogClosed
+	secLogMu.Unlock()
+	if file != nil || !closed {
+		t.Fatalf("after close: secLogFile set=%v closed=%v, want nil and closed", file != nil, closed)
+	}
+	// Nothing holds it: Windows lets it be renamed and removed.
+	moved := logPath + ".moved"
+	if err := os.Rename(logPath, moved); err != nil {
+		t.Fatalf("security.log still held after close: rename %s", teardownErrKind(err))
+	}
+	if err := os.Remove(moved); err != nil {
+		t.Fatalf("security.log still held after close: remove %s", teardownErrKind(err))
+	}
+
+	CloseSecurityLogger() // a second close is harmless
+
+	// Closed means closed: a later event goes to stderr and never reopens
+	// the file teardown released.
+	LogSecurityEvent(SecEvtPathTraversal, "after close")
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("an event after close recreated security.log (stat err=%v)", err)
+	}
+	_ = stderrFile.Close()
+	got, err := os.ReadFile(stderrFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "after close") {
+		t.Fatalf("the event after close was not recorded on the stderr fallback")
+	}
+}
+
+// A close before the first event (teardown of a suite that never logged one)
+// must keep security.log from ever being opened afterwards.
+func TestCloseSecurityLoggerBeforeFirstEventNeverOpensTheFile(t *testing.T) {
+	resetSecurityLoggerForTest(t)
+	origBase := baseDir
+	baseDir = t.TempDir()
+	t.Cleanup(func() { baseDir = origBase })
+
+	CloseSecurityLogger()
+	LogSecurityEvent(SecEvtPathTraversal, "after close")
+	if _, err := os.Stat(filepath.Join(baseDir, "security.log")); !os.IsNotExist(err) {
+		t.Fatalf("an event after an early close opened security.log (stat err=%v)", err)
+	}
+	secLogMu.Lock()
+	defer secLogMu.Unlock()
+	if secLogFile != nil {
+		t.Fatal("an event after an early close left a file handle")
 	}
 }
 
