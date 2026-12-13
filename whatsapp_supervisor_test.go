@@ -72,7 +72,7 @@ func (c *fakeWAClient) emit(evt any) {
 	// whatsmeow emits Connected only from a connected client. A test that
 	// emits it first hands the runner a "connected" link whose client is not,
 	// and a send then fails WHATSAPP_SEND_NOT_CONNECTED depending on whether
-	// the pairing goroutine got scheduled (waitForPairingConnect). Errorf, not
+	// the connecting goroutine got scheduled (waitForConnect). Errorf, not
 	// Fatal or panic: emit also runs on goroutines other than the test's.
 	if _, ok := evt.(*events.Connected); ok && !connected && tb != nil {
 		tb.Errorf("fake WhatsApp client: Connected emitted before Connect")
@@ -251,13 +251,14 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// waitForPairingConnect waits for the runner's own Connect on c. linkStart
-// returns with the client built but its pairing goroutine maybe not yet run;
-// whatsmeow only emits PairSuccess and Connected once connected, so a test
-// driving the pairing waits for this before it emits either.
-func waitForPairingConnect(t *testing.T, c *fakeWAClient) {
+// waitForConnect waits for the runner's own Connect on c. linkStart (or a
+// boot resume) returns with the client built but the goroutine that connects
+// it (pair, connectLoop) maybe not yet run; whatsmeow only emits PairSuccess
+// and Connected once connected, so a test waits for this before it emits
+// either.
+func waitForConnect(t *testing.T, c *fakeWAClient) {
 	t.Helper()
-	waitFor(t, "the pairing connect", func() bool { n, _ := c.count(); return n > 0 })
+	waitFor(t, "the client's connect", func() bool { n, _ := c.count(); return n > 0 })
 }
 
 func lastState(f *fakeWATransport) string {
@@ -342,7 +343,7 @@ func (h *supervisorHarness) pair(t *testing.T) *fakeWAClient {
 	h.sup.linkStart(whatsAppLinkStartParams{LinkID: "lnk_1", Generation: 2, WorkspaceID: "ws", Method: waPairQR, BrowserPub: pub})
 	waitFor(t, "client", func() bool { return h.client(0) != nil })
 	c := h.client(0)
-	waitForPairingConnect(t, c)
+	waitForConnect(t, c)
 	c.emit(&events.PairSuccess{ID: types.NewJID("15550000001", types.DefaultUserServer)})
 	c.mu.Lock()
 	c.session = true
@@ -791,7 +792,7 @@ func TestWhatsAppSupervisorResumesFromLinksJSONAtBoot(t *testing.T) {
 	h.transport.bound = []whatsAppBoundLink{{LinkID: "lnk_boot", WorkspaceID: "ws", Generation: 5, State: waStateConnected}}
 	h.sup.start(h.transport)
 	waitFor(t, "client", func() bool { return h.client(0) != nil })
-	waitForPairingConnect(t, h.client(0))
+	waitForConnect(t, h.client(0))
 	h.client(0).emit(&events.Connected{})
 	waitFor(t, "connected (history already done)", func() bool { return lastState(h.transport) == waStateConnected })
 	if h.sup.runner("lnk_boot") == nil {
@@ -1951,7 +1952,7 @@ func TestWhatsAppSupervisorShutdownHonoursTheCallerDeadline(t *testing.T) {
 	h.sup.linkStart(whatsAppLinkStartParams{LinkID: "lnk_1", Generation: 2, WorkspaceID: "ws", Method: waPairQR, BrowserPub: pub})
 	waitFor(t, "client", func() bool { return h.client(0) != nil })
 	c := h.client(0)
-	waitForPairingConnect(t, c)
+	waitForConnect(t, c)
 	c.emit(&events.PairSuccess{ID: types.NewJID("15550000001", types.DefaultUserServer)})
 	c.mu.Lock()
 	c.session = true
