@@ -78,11 +78,23 @@ const (
 )
 
 var (
-	secLogOnce   sync.Once
-	secLogger    *slog.Logger
-	secLogFile   *os.File
-	secLogInitOk bool
+	secLogOnce sync.Once
+	// secLogMu guards secLogger, secLogFile and secLogClosed: a background
+	// goroutine may log while a shutdown path closes the file.
+	secLogMu   sync.Mutex
+	secLogger  *slog.Logger
+	secLogFile *os.File
+	// secLogClosed: CloseSecurityLogger ran. Closed means closed: a later
+	// event goes to stderr and never reopens security.log, which teardown
+	// has released so its folder can be deleted.
+	secLogClosed bool
 )
+
+// stderrSecurityLogger is the fallback whenever security.log cannot be
+// written: before the file opens, after it is closed, or when it cannot be.
+func stderrSecurityLogger() *slog.Logger {
+	return slog.New(slog.NewJSONHandler(os.Stderr, nil))
+}
 
 // initSecurityLogger sets up a JSON-emitting logger writing to
 // `<config>/security.log`. Safe to call concurrently — runs at most once.
@@ -91,23 +103,28 @@ var (
 // failure to block a security event from being recorded.
 func initSecurityLogger() {
 	secLogOnce.Do(func() {
+		secLogMu.Lock()
+		defer secLogMu.Unlock()
+		if secLogClosed {
+			secLogger = stderrSecurityLogger()
+			return
+		}
 		dir := GetConfigDir()
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			// Couldn't even create the config dir — fall back to stderr.
-			secLogger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+			secLogger = stderrSecurityLogger()
 			return
 		}
 		path := filepath.Join(dir, "security.log")
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
-			secLogger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+			secLogger = stderrSecurityLogger()
 			return
 		}
 		secLogFile = f
 		secLogger = slog.New(slog.NewJSONHandler(f, &slog.HandlerOptions{
 			Level: slog.LevelInfo,
 		}))
-		secLogInitOk = true
 	})
 }
 
@@ -121,10 +138,13 @@ func initSecurityLogger() {
 // time the slog handler errors out.
 func LogSecurityEvent(evt SecurityEvent, msg string, fields ...any) {
 	initSecurityLogger()
+	secLogMu.Lock()
+	logger := secLogger
+	secLogMu.Unlock()
 	// Always include the event-type field so log-readers can filter by it
 	// without parsing the message string.
 	allFields := append([]any{"event", string(evt)}, fields...)
-	secLogger.Info(msg, allFields...)
+	logger.Info(msg, allFields...)
 
 	// Console mirror — preserves the existing operator UX (people watching
 	// the terminal see the event in real time). Kept brief; the JSON log
@@ -132,11 +152,21 @@ func LogSecurityEvent(evt SecurityEvent, msg string, fields ...any) {
 	fmt.Printf("[security] %s: %s\n", evt, msg)
 }
 
-// CloseSecurityLogger flushes and closes the audit log file. Call from
-// shutdown paths. Safe to call even if init didn't run.
+// CloseSecurityLogger flushes and closes the audit log file, then points the
+// logger at stderr so an event logged afterwards is still recorded. Call from
+// shutdown paths. Idempotent, and safe to call even if init didn't run: a
+// close before the first event keeps security.log from ever being opened.
 func CloseSecurityLogger() {
+	secLogMu.Lock()
+	defer secLogMu.Unlock()
+	if secLogClosed {
+		return
+	}
+	secLogClosed = true
 	if secLogFile != nil {
 		_ = secLogFile.Sync()
 		_ = secLogFile.Close()
+		secLogFile = nil
 	}
+	secLogger = stderrSecurityLogger()
 }

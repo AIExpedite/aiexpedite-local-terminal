@@ -36,18 +36,8 @@ func redirectSecurityLog(t *testing.T) string {
 	origBase := baseDir
 	dir := t.TempDir()
 	baseDir = dir
-	// Reset the sync.Once + handle so initSecurityLogger re-runs against the
-	// temp dir instead of any previously-initialised logger.
-	secLogOnce = sync.Once{}
-	secLogFile = nil
-	secLogInitOk = false
-	t.Cleanup(func() {
-		CloseSecurityLogger()
-		baseDir = origBase
-		secLogOnce = sync.Once{}
-		secLogFile = nil
-		secLogInitOk = false
-	})
+	t.Cleanup(func() { baseDir = origBase })
+	resetSecurityLoggerForTest(t)
 	return filepath.Join(dir, "security.log")
 }
 

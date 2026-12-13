@@ -61,6 +61,11 @@ func TestSuiteTeardownFixture(t *testing.T) {
 		suiteTeardownBudgets.sweepChildren = 2 * time.Second
 	}
 
+	// The audit log stays open in the sandbox's config dir from its first
+	// event to teardown: Windows refuses to delete a held file, so teardown
+	// must close it before it removes the sandbox.
+	LogSecurityEvent(SecEvtPathTraversal, "teardown fixture audit event")
+
 	// Real-home isolation: a link in the sandbox to a folder the parent owns.
 	// The sandbox removal must unlink it, never descend it.
 	linked := false
@@ -115,6 +120,9 @@ type teardownSubSuiteRun struct {
 	exitCode int
 	holder   teardownHolderIdentity
 	sentinel string
+	// tempDir is the sub-suite's own TEMP/TMP/TMPDIR, where it makes its
+	// sandbox.
+	tempDir string
 }
 
 // runTeardownSubSuite runs the fixture sub-suite and returns once it has
@@ -135,6 +143,14 @@ func runTeardownSubSuite(t *testing.T, stuck bool) teardownSubSuiteRun {
 	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Its own TEMP, kept short: t.TempDir's folder carries the test's long
+	// name, and the sub-suite nests its sandbox and its tests' folders under
+	// this one. Removed link-safely: the fixture links out of its sandbox.
+	subTemp, err := os.MkdirTemp("", "sst-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = removeSandboxTree(subTemp) })
 
 	// The sub-suite builds its own sandbox and ledger: none of the parent's
 	// ledger variables, no mock mode, no owner.
@@ -143,7 +159,7 @@ func runTeardownSubSuite(t *testing.T, stuck bool) teardownSubSuiteRun {
 		key, _, _ := strings.Cut(kv, "=")
 		switch key {
 		case mockCLIEnvVar, testSuitePIDEnv, testSuiteStartEnv, testChildDirEnv, testOwnerEnv,
-			teardownFixtureStuckEnv, "AIX_TEST_MOCK_MAX_LIFETIME":
+			teardownFixtureStuckEnv, testShardListEnv, "AIX_TEST_MOCK_MAX_LIFETIME":
 			continue
 		}
 		env = append(env, kv)
@@ -151,6 +167,9 @@ func runTeardownSubSuite(t *testing.T, stuck bool) teardownSubSuiteRun {
 	env = setEnvVar(env, teardownFixtureEnv, "1")
 	env = setEnvVar(env, teardownHolderFileEnv, holderFile)
 	env = setEnvVar(env, teardownLinkTargetEnv, linkTarget)
+	for _, key := range []string{"TEMP", "TMP", "TMPDIR"} {
+		env = setEnvVar(env, key, subTemp)
+	}
 	if stuck {
 		env = setEnvVar(env, teardownFixtureStuckEnv, "1")
 	}
@@ -215,7 +234,7 @@ func runTeardownSubSuite(t *testing.T, stuck bool) teardownSubSuiteRun {
 	if err != nil {
 		t.Fatalf("fixture never reached the hazard (holder file: %v); output:\n%s", err, output)
 	}
-	return teardownSubSuiteRun{output: output, exitCode: code, holder: holder, sentinel: sentinel}
+	return teardownSubSuiteRun{output: output, exitCode: code, holder: holder, sentinel: sentinel, tempDir: subTemp}
 }
 
 // makeTestDirLink links link to the directory target the way each OS allows
@@ -289,6 +308,41 @@ func TestSuiteTeardown_SubSuiteExitsWithLingeringChild(t *testing.T) {
 	}
 	if _, err := os.Stat(run.sentinel); err != nil {
 		t.Fatalf("remove-sandbox followed a link out of the sandbox: sentinel gone (%v)", err)
+	}
+}
+
+// The cleanup leak: security.log, opened by the fixture's audit event, stayed
+// open through teardown, so on Windows remove-sandbox failed and every run
+// left its sandbox in its temp folder while the suite still exited 0.
+func TestSuiteTeardown_SubSuiteRemovesItsSandboxAfterAnAuditEvent(t *testing.T) {
+	run := runTeardownSubSuite(t, false)
+	if run.exitCode != 0 {
+		t.Fatalf("sub-suite exit = %d, want 0; output:\n%s", run.exitCode, run.output)
+	}
+	summary := teardownSummaryLine(t, run.output)
+	if !strings.Contains(summary, "remove-sandbox=") || strings.Contains(summary, "remove-sandbox=skipped") ||
+		strings.Contains(summary, "remove-sandbox-failures") {
+		t.Fatalf("summary = %q, want remove-sandbox with a duration and no failures", summary)
+	}
+	assertTeardownOutputRedacted(t, run)
+	// The sandbox is resolved through links when it is made; resolve the
+	// TEMP it was made in the same way before comparing.
+	resolvedTemp := run.tempDir
+	if r, err := filepath.EvalSymlinks(run.tempDir); err == nil {
+		resolvedTemp = r
+	}
+	if filepath.Dir(run.holder.Sandbox) != resolvedTemp {
+		t.Fatal("sub-suite made its sandbox outside the TEMP it was given")
+	}
+	if _, err := os.Stat(run.holder.Sandbox); !os.IsNotExist(err) {
+		t.Fatalf("sub-suite sandbox still present after teardown (stat err=%v)", err)
+	}
+	left, err := filepath.Glob(filepath.Join(run.tempDir, "aix-agent-test-home-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) > 0 {
+		t.Fatalf("sub-suite left %d sandbox folder(s) in its TEMP after teardown", len(left))
 	}
 }
 

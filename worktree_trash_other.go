@@ -32,6 +32,10 @@ func isRenameBusyError(err error) bool {
 	return errors.Is(err, syscall.EBUSY)
 }
 
+// isUnlinkInUseError: an open file never refuses its own removal off
+// Windows, so no removal error means "in use" here (teardownErrKind).
+func isUnlinkInUseError(error) bool { return false }
+
 // makeDirOwnerWritable adds u+rwx to the real directory at path, so the
 // link-safe walk can unlink what is in it (worktree_linksafe_delete.go). It
 // opens the directory with O_NOFOLLOW and O_DIRECTORY and changes the mode of

@@ -210,6 +210,14 @@ func TestMain(m *testing.M) {
 	if !flag.Parsed() {
 		flag.Parse()
 	}
+	// A shard of tools/testshards runs only its own share of the tests
+	// (test_suite_shard_test.go). A list it cannot use must not quietly run
+	// the whole suite: exit 2 with its category, the sandbox removed.
+	if err := applySuiteShardList(); err != nil {
+		fmt.Fprintf(os.Stderr, "test shard: %s\n", err)
+		_, _ = removeSandbox()
+		os.Exit(2)
+	}
 	stopWatchdog := armSuiteWatchdog()
 	// …and the developer's real `agy` is not on PATH, as on every CI runner: a
 	// stray classified spawn then retires its debt as "not installed" instead
