@@ -408,12 +408,21 @@ func TestWhatsAppShutdownKeepsItsDeadlineAndExitWaitsForTheChunk(t *testing.T) {
 		runtime.Gosched()
 	}
 	finished := writeFinish(ob)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	// The deadline passes once shutdown is at its store close (closeStores
+	// took the stores off the runner; the held session-store close keeps it
+	// there). A fixed few-ms deadline would race the runner's own stop, and
+	// on one busy CPU shutdown would take the earlier deadline path instead
+	// (TestWhatsAppShutdownDisconnectsAtItsDeadlineAndExitWaitsForTheChunk's).
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	start := time.Now()
-	h.sup.ShutdownAll(ctx)
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("ShutdownAll took %v past a 5ms deadline: it must leave the write to the exit", took)
+	shutDown := make(chan struct{})
+	go func() { defer close(shutDown); h.sup.ShutdownAll(ctx) }()
+	waitFor(t, "shutdown at its store close", func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.client == nil })
+	cancel()
+	select {
+	case <-shutDown:
+	case <-time.After(time.Second):
+		t.Fatal("ShutdownAll outlived its deadline: it must leave the write to the exit")
 	}
 	if !waitWhatsAppWritesAtExit(whatsAppShutdownWriteGrace) {
 		t.Fatal("the exit gave up on the write")
