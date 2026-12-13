@@ -44,6 +44,12 @@ type fakeWAClient struct {
 	send  func(ctx context.Context, to types.JID, text string, id types.MessageID) (time.Time, error)
 	sends []fakeWASend
 	ids   int
+	// tb, set on clients the harness factory builds, reports harness
+	// defects (see emit).
+	tb testing.TB
+	// connectDelay stands in for the handshake: Connect returns, connected,
+	// only after it.
+	connectDelay time.Duration
 }
 
 // fakeWASend is one SendText call.
@@ -61,12 +67,25 @@ func (c *fakeWAClient) AddEventHandler(h func(any)) {
 func (c *fakeWAClient) emit(evt any) {
 	c.mu.Lock()
 	hs := append([]func(any){}, c.handlers...)
+	connected, tb := c.connected, c.tb
 	c.mu.Unlock()
+	// whatsmeow emits Connected only from a connected client. A test that
+	// emits it first hands the runner a "connected" link whose client is not,
+	// and a send then fails WHATSAPP_SEND_NOT_CONNECTED depending on whether
+	// the connecting goroutine got scheduled (waitForConnect). Errorf, not
+	// Fatal or panic: emit also runs on goroutines other than the test's.
+	if _, ok := evt.(*events.Connected); ok && !connected && tb != nil {
+		tb.Errorf("fake WhatsApp client: Connected emitted before Connect")
+	}
 	for _, h := range hs {
 		h(evt)
 	}
 }
 func (c *fakeWAClient) Connect() error {
+	c.mu.Lock()
+	delay := c.connectDelay
+	c.mu.Unlock()
+	time.Sleep(delay)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.connects++
@@ -232,6 +251,16 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+// waitForConnect waits for the runner's own Connect on c. linkStart (or a
+// boot resume) returns with the client built but the goroutine that connects
+// it (pair, connectLoop) maybe not yet run; whatsmeow only emits PairSuccess
+// and Connected once connected, so a test waits for this before it emits
+// either.
+func waitForConnect(t *testing.T, c *fakeWAClient) {
+	t.Helper()
+	waitFor(t, "the client's connect", func() bool { n, _ := c.count(); return n > 0 })
+}
+
 func lastState(f *fakeWATransport) string {
 	s := f.states()
 	if len(s) == 0 {
@@ -250,6 +279,8 @@ type supervisorHarness struct {
 	session   bool // HasSession of the next client created
 	// alternates seeds the LID store of the next client created.
 	alternates map[types.JID]types.JID
+	// connectDelay is the next client's handshake time.
+	connectDelay time.Duration
 }
 
 func newSupervisorHarness(t *testing.T) *supervisorHarness {
@@ -265,7 +296,7 @@ func newSupervisorHarness(t *testing.T) *supervisorHarness {
 		}
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		c := &fakeWAClient{qr: make(chan whatsmeow.QRChannelItem, 4), session: h.session, alternates: h.alternates}
+		c := &fakeWAClient{qr: make(chan whatsmeow.QRChannelItem, 4), session: h.session, alternates: h.alternates, connectDelay: h.connectDelay, tb: t}
 		h.clients = append(h.clients, c)
 		return c, nil
 	}
@@ -300,12 +331,19 @@ func newBrowserKey(t *testing.T) (*ecdh.PrivateKey, string) {
 // pairedHarness drives a QR pairing to `connected`.
 func pairedHarness(t *testing.T) (*supervisorHarness, *fakeWAClient) {
 	h := newSupervisorHarness(t)
+	return h, h.pair(t)
+}
+
+// pair drives a QR pairing of lnk_1 on h to `connected`.
+func (h *supervisorHarness) pair(t *testing.T) *fakeWAClient {
+	t.Helper()
 	h.transport.bound = []whatsAppBoundLink{{LinkID: "lnk_1", WorkspaceID: "ws", Generation: 2, State: waStateConnected}}
 	h.sup.start(h.transport)
 	_, pub := newBrowserKey(t)
 	h.sup.linkStart(whatsAppLinkStartParams{LinkID: "lnk_1", Generation: 2, WorkspaceID: "ws", Method: waPairQR, BrowserPub: pub})
 	waitFor(t, "client", func() bool { return h.client(0) != nil })
 	c := h.client(0)
+	waitForConnect(t, c)
 	c.emit(&events.PairSuccess{ID: types.NewJID("15550000001", types.DefaultUserServer)})
 	c.mu.Lock()
 	c.session = true
@@ -313,10 +351,33 @@ func pairedHarness(t *testing.T) (*supervisorHarness, *fakeWAClient) {
 	c.emit(&events.Connected{})
 	c.emit(&events.HistorySync{Data: &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum(), Progress: proto.Uint32(100)}})
 	waitFor(t, "connected", func() bool { return lastState(h.transport) == waStateConnected })
-	return h, c
+	return c
 }
 
 /* -------------------------------- tests --------------------------------- */
+
+// The paired harness hands back a link whose client is connected, however
+// late the runner's pairing goroutine gets to Connect. On a loaded full-suite
+// run it used to emit Connected first, and the first send was refused
+// WHATSAPP_SEND_NOT_CONNECTED with nothing sent. A slow handshake makes that
+// late Connect deterministic.
+func TestWhatsAppPairedHarnessReturnsAConnectedClient(t *testing.T) {
+	h := newSupervisorHarness(t)
+	h.connectDelay = 100 * time.Millisecond
+	c := h.pair(t)
+	if !c.IsConnected() {
+		t.Fatal("the paired client is not connected")
+	}
+	if retry := h.sup.sendText(testSend(testProposalID, 1), nowTs()); retry {
+		t.Fatal("a send was deferred")
+	}
+	if sends := c.sent(); len(sends) != 1 {
+		t.Fatalf("SendText calls = %d, want 1", len(sends))
+	}
+	if got := onlySendResult(t, h); got["outcome"] != waSendOutcomeSent {
+		t.Fatalf("sendResult outcome = %v, want %s", got["outcome"], waSendOutcomeSent)
+	}
+}
 
 func TestWhatsAppSupervisorQRPairingIsSealedForTheBrowser(t *testing.T) {
 	h := newSupervisorHarness(t)
@@ -730,14 +791,8 @@ func TestWhatsAppSupervisorResumesFromLinksJSONAtBoot(t *testing.T) {
 	h.session = true
 	h.transport.bound = []whatsAppBoundLink{{LinkID: "lnk_boot", WorkspaceID: "ws", Generation: 5, State: waStateConnected}}
 	h.sup.start(h.transport)
-	waitFor(t, "connect", func() bool {
-		c := h.client(0)
-		n, _ := 0, 0
-		if c != nil {
-			n, _ = c.count()
-		}
-		return n == 1
-	})
+	waitFor(t, "client", func() bool { return h.client(0) != nil })
+	waitForConnect(t, h.client(0))
 	h.client(0).emit(&events.Connected{})
 	waitFor(t, "connected (history already done)", func() bool { return lastState(h.transport) == waStateConnected })
 	if h.sup.runner("lnk_boot") == nil {
@@ -1897,6 +1952,7 @@ func TestWhatsAppSupervisorShutdownHonoursTheCallerDeadline(t *testing.T) {
 	h.sup.linkStart(whatsAppLinkStartParams{LinkID: "lnk_1", Generation: 2, WorkspaceID: "ws", Method: waPairQR, BrowserPub: pub})
 	waitFor(t, "client", func() bool { return h.client(0) != nil })
 	c := h.client(0)
+	waitForConnect(t, c)
 	c.emit(&events.PairSuccess{ID: types.NewJID("15550000001", types.DefaultUserServer)})
 	c.mu.Lock()
 	c.session = true
