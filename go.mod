@@ -7,8 +7,8 @@ require (
 	cloud.google.com/go/storage v1.71.1 // direct
 	github.com/BurntSushi/toml v1.6.0 // direct
 	github.com/getlantern/systray v1.2.2 // direct
-	golang.org/x/mod v0.43.0 // semver‑compare helper
-	golang.org/x/sys v0.50.0 // direct
+	golang.org/x/mod v0.44.0 // semver‑compare helper
+	golang.org/x/sys v0.51.0 // direct
 )
 
 require (
