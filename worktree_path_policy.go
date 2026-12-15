@@ -101,6 +101,18 @@ const (
 	// repositories, a stopped operation's state, or staged changes
 	// (adminRecordKeepsWorkError). The record is left for a person.
 	ruleStaleRecordKeepsWork = "stale_record_keeps_work"
+	// An ensure that would CREATE a worktree this checkout's remote cannot give a
+	// base (worktree_origin_check.go). The same words as shared-constants
+	// WORKTREE_ENSURE_REFUSAL_RULES: terminal-service reads them and the run is
+	// moved, retried or stopped on them, so renaming one is a wire change.
+	//
+	// The checkout has no URL for the remote.
+	ruleRemoteMissing = "remote_missing"
+	// The base ref is absent and the remote could not be asked for it: the fetch
+	// failed, timed out or was disabled.
+	ruleFetchFailed = "fetch_failed"
+	// The remote answered that it has no such base branch.
+	ruleBaseBranchMissing = "base_branch_missing"
 )
 
 // worktreePolicyError is a refusal naming the rule that failed. Every

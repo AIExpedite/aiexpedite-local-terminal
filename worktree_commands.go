@@ -442,6 +442,7 @@ var worktreeEnsureBeforeCreationHold = func() {}
 
 // ensureWorktree is §4.4 steps 1–5.
 func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEnsureResult, error) {
+	fetch := worktreeFetchOutcome{Skipped: req.Fetch != nil && !*req.Fetch}
 	var res worktreeEnsureResult
 	if len(req.Companions) > maxEnsureCompanions {
 		return res, fmt.Errorf("too many companions (%d, max %d)", len(req.Companions), maxEnsureCompanions)
@@ -463,9 +464,22 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	remote := remoteOrDefault(req.Remote)
 	res.Path, res.Rel = wt.Abs, wt.Rel
 
-	// Step 1: one fetch in the main checkout serves every worktree.
-	if req.Fetch == nil || *req.Fetch {
-		if _, ferr := wtGitNetwork(ctx, mainRepo, "fetch", remote, "--prune"); ferr != nil {
+	// A NEW worktree needs the remote: without one its branch could never be
+	// pushed, even when that branch already exists here. A worktree that stands
+	// is reused whatever the remote says, because it may hold work that a run
+	// moved to another computer would leave behind.
+	if !wt.Exists {
+		if rerr := assertWorktreeRemote(ctx, mainRepo, remote); rerr != nil {
+			return res, rerr
+		}
+	}
+
+	// Step 1: one fetch in the main checkout serves every worktree. A failed one
+	// is a note while the base ref is already here (assertWorktreeBaseRef). A
+	// stalled one ends while there is still time to create or to say so.
+	if !fetch.Skipped {
+		if _, ferr := wtRunGitIn(ctx, mainRepo, worktreeFetchBudget(ctx), "fetch", remote, "--prune"); ferr != nil {
+			fetch.Err = ferr
 			res.Notes = append(res.Notes, "fetch failed: "+ferr.Error())
 		} else {
 			res.Fetched = true
@@ -519,6 +533,11 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		}
 		if gitNote != "" {
 			res.Notes = append(res.Notes, gitNote)
+		}
+		// The ref the branch is cut from, also BEFORE anything changes: past this
+		// point `git worktree add` would answer its raw "invalid reference".
+		if berr := assertWorktreeBaseRef(ctx, mainRepo, remote, req, fetch); berr != nil {
+			return res, berr
 		}
 		// Not while a removal holds this feature folder (worktree_trash.go),
 		// also BEFORE the stale admin record is cleared: a removal that has
@@ -632,7 +651,7 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	for _, c := range req.Companions {
 		// The same switch the top-level fetch above honours, and the same git
 		// floor.
-		companion := ensureCompanion(ctx, req.Root, c, req.Fetch == nil || *req.Fetch, req.EnforceGitFloor)
+		companion := ensureCompanion(ctx, req.Root, c, !fetch.Skipped, req.EnforceGitFloor)
 		// The note is about this computer's git, not about one worktree, so an
 		// ensure that created several below the floor carries it once.
 		if companion.gitFloorNote != "" && !slices.Contains(res.Notes, companion.gitFloorNote) {

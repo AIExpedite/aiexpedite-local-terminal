@@ -2759,3 +2759,207 @@ func TestEnsureClearingAVanishedHolderNotesItsHeldTrashEntry(t *testing.T) {
 		t.Fatalf("notes = %v, want one naming %s kept for %s", res.Notes, held, oldPath)
 	}
 }
+
+// ─── the checkout's origin (worktree_origin_check.go) ───────────────────────
+
+// fetchingReq is ensureReq as terminal-service sends it: no `fetch`, which the
+// device reads as true.
+func (fx wtFixture) fetchingReq(branch string) worktreeEnsureRequest {
+	req := fx.ensureReq(branch)
+	req.Fetch = nil
+	return req
+}
+
+func readGitConfig(t *testing.T, repo string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(repo, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// readRemoteConfig is the repository's remote.* settings. A creation may write
+// other keys (core.longpaths on Windows, createWorktree), so a test that
+// creates a worktree compares only what the origin checks could have touched.
+func readRemoteConfig(t *testing.T, repo string) string {
+	t.Helper()
+	return wtMustGit(t, repo, "config", "--local", "--get-regexp", `^remote\.`)
+}
+
+func assertEnsureRule(t *testing.T, err error, want string) {
+	t.Helper()
+	if got := worktreePolicyRuleOf(err); got != want {
+		t.Fatalf("rule = %q, want %q (err: %v)", got, want, err)
+	}
+}
+
+// takeOriginOffline points origin at a path that is not there, and drops the
+// tracking refs the clone brought, unless keepRefs.
+func (fx wtFixture) takeOriginOffline(t *testing.T, keepRefs bool) {
+	t.Helper()
+	wtMustGit(t, fx.MainRepo, "remote", "set-url", "origin", filepath.Join(fx.Base, "gone.git"))
+	if !keepRefs {
+		fx.dropTrackingRefs(t)
+	}
+}
+
+func (fx wtFixture) dropTrackingRefs(t *testing.T) {
+	t.Helper()
+	wtMustGit(t, fx.MainRepo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+	wtMustGit(t, fx.MainRepo, "update-ref", "-d", "refs/remotes/origin/"+fx.Default)
+}
+
+func TestEnsureRefusesACheckoutWithNoRemote(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	wtMustGit(t, fx.MainRepo, "remote", "remove", "origin")
+	before := readGitConfig(t, fx.MainRepo)
+
+	_, err := ensureWorktree(context.Background(), fx.fetchingReq("feature/x"))
+	assertEnsureRule(t, err, ruleRemoteMissing)
+	assertNothingCreatedAt(t, fx, fx.wtPath("demo"), "feature/x")
+	if after := readGitConfig(t, fx.MainRepo); after != before {
+		t.Fatalf("the repository's configuration changed:\n%s\nwas:\n%s", after, before)
+	}
+}
+
+// Work on that branch could never be pushed, so a branch that exists only here
+// is no reason to go ahead; and it is left exactly as it was.
+func TestEnsureRefusesNoRemoteEvenWithALocalFeatureBranch(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	wtMustGit(t, fx.MainRepo, "branch", "feature/local")
+	tip := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/feature/local")
+	wtMustGit(t, fx.MainRepo, "remote", "remove", "origin")
+
+	_, err := ensureWorktree(context.Background(), fx.fetchingReq("feature/local"))
+	assertEnsureRule(t, err, ruleRemoteMissing)
+	assertNothingCreatedAt(t, fx, fx.wtPath("demo"), "")
+	if got := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/feature/local"); got != tip {
+		t.Fatalf("the local branch moved from %s to %s", tip, got)
+	}
+}
+
+func TestEnsureOfflineWithoutTheBaseRefIsFetchFailed(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	fx.takeOriginOffline(t, false)
+
+	_, err := ensureWorktree(context.Background(), fx.fetchingReq("feature/x"))
+	assertEnsureRule(t, err, ruleFetchFailed)
+	if !strings.Contains(err.Error(), "gone.git") {
+		t.Fatalf("the refusal should carry git's own error, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "invalid reference") {
+		t.Fatalf("git's raw error reached the run: %v", err)
+	}
+	assertNothingCreatedAt(t, fx, fx.wtPath("demo"), "feature/x")
+}
+
+func TestEnsureOfflineWithTheBaseRefCreatesWithANote(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	fx.takeOriginOffline(t, true)
+
+	res, err := ensureWorktree(context.Background(), fx.fetchingReq("feature/x"))
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if !res.Created || res.Fetched {
+		t.Fatalf("res = %+v, want created and not fetched", res)
+	}
+	if !slices.ContainsFunc(res.Notes, func(n string) bool { return strings.HasPrefix(n, "fetch failed: ") }) {
+		t.Fatalf("notes = %v, want the failed fetch", res.Notes)
+	}
+}
+
+func TestEnsureRefusesABaseBranchTheRemoteDoesNotHave(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	req := fx.fetchingReq("feature/x")
+	req.DefaultBranch = "dev"
+
+	_, err := ensureWorktree(context.Background(), req)
+	assertEnsureRule(t, err, ruleBaseBranchMissing)
+	assertNothingCreatedAt(t, fx, fx.wtPath("demo"), "feature/x")
+}
+
+// A single-branch clone's refspec names only its own branch, so the general
+// fetch succeeds without the base; the remote has it, so the ensure goes ahead.
+func TestEnsureFetchesTheBaseBranchASingleBranchCloneLacks(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	seed := filepath.Join(fx.Base, "seed")
+	wtMustGit(t, seed, "push", "origin", "main:refs/heads/dev")
+	wtMustGit(t, fx.MainRepo, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+	before := readRemoteConfig(t, fx.MainRepo)
+
+	req := fx.fetchingReq("")
+	req.DefaultBranch, req.Detach = "dev", true
+	res, err := ensureWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if !res.Created || !res.Fetched {
+		t.Fatalf("res = %+v, want created and fetched", res)
+	}
+	if after := readRemoteConfig(t, fx.MainRepo); after != before {
+		t.Fatalf("the clone's remote configuration changed:\n%s\nwas:\n%s", after, before)
+	}
+}
+
+// Every refusal comes before the stale admin record of a worktree whose folder
+// is gone is cleared, so git's bookkeeping survives it. The branch is deleted
+// from git's refs, so the recreation needs its base again.
+func TestEnsureOriginRefusalsKeepAStaleRecord(t *testing.T) {
+	for rule, breakOrigin := range map[string]func(*testing.T, wtFixture, *worktreeEnsureRequest){
+		ruleRemoteMissing: func(t *testing.T, fx wtFixture, _ *worktreeEnsureRequest) {
+			wtMustGit(t, fx.MainRepo, "remote", "remove", "origin")
+		},
+		ruleFetchFailed: func(t *testing.T, fx wtFixture, _ *worktreeEnsureRequest) {
+			fx.takeOriginOffline(t, false)
+		},
+		ruleBaseBranchMissing: func(_ *testing.T, _ wtFixture, req *worktreeEnsureRequest) {
+			req.DefaultBranch = "dev"
+		},
+	} {
+		t.Run(rule, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			ctx := context.Background()
+			req := fx.fetchingReq("feature/gone")
+			created, err := ensureWorktree(ctx, req)
+			if err != nil {
+				t.Fatalf("ensure: %v", err)
+			}
+			admin, err := findAdminDirForPath(fx.MainRepo, created.Path)
+			if err != nil || admin == "" {
+				t.Fatalf("precondition: no admin record for %s (%v)", created.Path, err)
+			}
+			if err := os.RemoveAll(created.Path); err != nil {
+				t.Fatal(err)
+			}
+			wtMustGit(t, fx.MainRepo, "update-ref", "-d", "refs/heads/feature/gone")
+			breakOrigin(t, fx, &req)
+
+			_, err = ensureWorktree(ctx, req)
+			assertEnsureRule(t, err, rule)
+			if after, err := findAdminDirForPath(fx.MainRepo, created.Path); err != nil || after != admin {
+				t.Fatalf("the stale admin record was touched: %q before, %q after (%v)", admin, after, err)
+			}
+		})
+	}
+}
+
+// A worktree that stands may hold uncommitted work, so it is reused whatever
+// became of the remote.
+func TestEnsureReusesAnExistingWorktreeWithoutARemote(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	if _, err := ensureWorktree(ctx, fx.fetchingReq("feature/x")); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wtMustGit(t, fx.MainRepo, "remote", "remove", "origin")
+
+	res, err := ensureWorktree(ctx, fx.fetchingReq("feature/x"))
+	if err != nil {
+		t.Fatalf("reuse: %v", err)
+	}
+	if res.Created || res.Fetched || !res.Registered {
+		t.Fatalf("res = %+v, want the existing worktree, unfetched", res)
+	}
+}
