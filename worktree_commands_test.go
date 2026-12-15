@@ -2779,6 +2779,14 @@ func readGitConfig(t *testing.T, repo string) string {
 	return string(data)
 }
 
+// readRemoteConfig is the repository's remote.* settings. A creation may write
+// other keys (core.longpaths on Windows, createWorktree), so a test that
+// creates a worktree compares only what the origin checks could have touched.
+func readRemoteConfig(t *testing.T, repo string) string {
+	t.Helper()
+	return wtMustGit(t, repo, "config", "--local", "--get-regexp", `^remote\.`)
+}
+
 func assertEnsureRule(t *testing.T, err error, want string) {
 	t.Helper()
 	if got := worktreePolicyRuleOf(err); got != want {
@@ -2879,7 +2887,7 @@ func TestEnsureFetchesTheBaseBranchASingleBranchCloneLacks(t *testing.T) {
 	seed := filepath.Join(fx.Base, "seed")
 	wtMustGit(t, seed, "push", "origin", "main:refs/heads/dev")
 	wtMustGit(t, fx.MainRepo, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
-	before := readGitConfig(t, fx.MainRepo)
+	before := readRemoteConfig(t, fx.MainRepo)
 
 	req := fx.fetchingReq("")
 	req.DefaultBranch, req.Detach = "dev", true
@@ -2890,8 +2898,8 @@ func TestEnsureFetchesTheBaseBranchASingleBranchCloneLacks(t *testing.T) {
 	if !res.Created || !res.Fetched {
 		t.Fatalf("res = %+v, want created and fetched", res)
 	}
-	if after := readGitConfig(t, fx.MainRepo); after != before {
-		t.Fatalf("the clone's configuration changed:\n%s\nwas:\n%s", after, before)
+	if after := readRemoteConfig(t, fx.MainRepo); after != before {
+		t.Fatalf("the clone's remote configuration changed:\n%s\nwas:\n%s", after, before)
 	}
 }
 
