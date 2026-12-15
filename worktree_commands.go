@@ -442,7 +442,7 @@ var worktreeEnsureBeforeCreationHold = func() {}
 
 // ensureWorktree is §4.4 steps 1–5.
 func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEnsureResult, error) {
-	fetch := worktreeFetchOutcome{Started: time.Now(), Skipped: req.Fetch != nil && !*req.Fetch}
+	fetch := worktreeFetchOutcome{Skipped: req.Fetch != nil && !*req.Fetch}
 	var res worktreeEnsureResult
 	if len(req.Companions) > maxEnsureCompanions {
 		return res, fmt.Errorf("too many companions (%d, max %d)", len(req.Companions), maxEnsureCompanions)
@@ -475,9 +475,10 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	}
 
 	// Step 1: one fetch in the main checkout serves every worktree. A failed one
-	// is a note while the base ref is already here (assertWorktreeBaseRef).
+	// is a note while the base ref is already here (assertWorktreeBaseRef). A
+	// stalled one ends while there is still time to create or to say so.
 	if !fetch.Skipped {
-		if _, ferr := wtGitNetwork(ctx, mainRepo, "fetch", remote, "--prune"); ferr != nil {
+		if _, ferr := wtRunGitIn(ctx, mainRepo, worktreeFetchBudget(ctx), "fetch", remote, "--prune"); ferr != nil {
 			fetch.Err = ferr
 			res.Notes = append(res.Notes, "fetch failed: "+ferr.Error())
 		} else {

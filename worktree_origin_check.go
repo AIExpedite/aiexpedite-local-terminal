@@ -31,13 +31,13 @@ import (
 	"time"
 )
 
-// worktreeBaseFetchWindow is how long after the start of an ensure the extra
-// single-branch fetch may still be running. terminal-service waits 120 seconds
-// for the whole command (WORKTREE_PREPARE_COMMAND_TIMEOUT_MS), and an answer
-// that names the cause is worth more than a fetch nobody is waiting for.
-const worktreeBaseFetchWindow = 100 * time.Second
+// worktreeCreationReserve is the part of a command's deadline its fetches may not
+// use. terminal-service gives an ensure 120 seconds and stops listening when they
+// end (WORKTREE_PREPARE_COMMAND_TIMEOUT_MS), so a fetch that stalls to the end
+// takes the answer naming it along, and the creation that did not need it.
+const worktreeCreationReserve = 30 * time.Second
 
-// worktreeBaseFetchTimeout bounds that fetch itself. A var so a test can stop a
+// worktreeBaseFetchTimeout bounds the extra single-branch fetch. A var so a test can stop a
 // slow one without waiting for it.
 var worktreeBaseFetchTimeout = 30 * time.Second
 
@@ -48,12 +48,21 @@ const worktreeGitDetailMaxChars = 300
 // worktreeFetchOutcome is what ensureWorktree's general fetch did, for the
 // base-ref check.
 type worktreeFetchOutcome struct {
-	// Started is when the ensure began, not the fetch.
-	Started time.Time
 	// Skipped is true when the request disabled fetching.
 	Skipped bool
 	// Err is the fetch's failure, nil when it succeeded or was skipped.
 	Err error
+}
+
+// worktreeFetchBudget is how long a fetch may run now: the network timeout, or
+// what the command's deadline leaves before worktreeCreationReserve. Zero or less
+// when nothing is left.
+func worktreeFetchBudget(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return wtGitNetworkTimeout
+	}
+	return min(wtGitNetworkTimeout, time.Until(deadline)-worktreeCreationReserve)
 }
 
 // assertWorktreeRemote refuses with remote_missing when mainRepo has no URL
@@ -122,7 +131,7 @@ func assertWorktreeBaseRef(ctx context.Context, mainRepo, remote string,
 		return policyRefusal(ruleFetchFailed, fmt.Sprintf("%s, and fetching from %s failed: %s",
 			absent, remote, worktreeGitDetail(mainRepo, fetch.Err)))
 	}
-	return fetchWorktreeBaseBranch(ctx, mainRepo, remote, base, absent, fetch.Started)
+	return fetchWorktreeBaseBranch(ctx, mainRepo, remote, base, absent)
 }
 
 // fetchWorktreeBaseBranch fetches one branch into its tracking ref, after a
@@ -134,8 +143,8 @@ func assertWorktreeBaseRef(ctx context.Context, mainRepo, remote string,
 // Only git's own "couldn't find remote ref" is base_branch_missing, which stops
 // the run. Everything else, a translated message included, is fetch_failed,
 // which is retried.
-func fetchWorktreeBaseBranch(ctx context.Context, mainRepo, remote, base, absent string, started time.Time) error {
-	timeout := min(worktreeBaseFetchTimeout, worktreeBaseFetchWindow-time.Since(started))
+func fetchWorktreeBaseBranch(ctx context.Context, mainRepo, remote, base, absent string) error {
+	timeout := min(worktreeBaseFetchTimeout, worktreeFetchBudget(ctx))
 	if timeout <= 0 {
 		return policyRefusal(ruleFetchFailed, absent+", and no time was left to fetch it")
 	}
