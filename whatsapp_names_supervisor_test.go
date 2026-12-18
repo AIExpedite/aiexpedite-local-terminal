@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -186,9 +188,23 @@ func TestWhatsAppNamesHistoryNamesAreRankedAndGroupsUnchanged(t *testing.T) {
 	}
 }
 
+// The runner's loops are never started: the link's own pass (a connect
+// schedules one) would otherwise race the cursor this test plants, and name
+// the page before it.
 func TestWhatsAppNamesReconcileResumesFromItsCursor(t *testing.T) {
-	h, c := pairedHarness(t)
-	r := h.sup.runner("lnk_1")
+	_, _ = withWhatsAppTestEnv(t)
+	sup := &whatsAppSupervisor{links: map[string]*whatsAppLinkRunner{}}
+	sup.ctx, sup.cancel = context.WithCancel(context.Background())
+	defer sup.cancel()
+	sup.transport = &fakeWATransport{}
+	r := sup.newRunner("lnk_names_cursor", "ws", 1)
+	ob, _ := openTestOutbox(t, "lnk_names_cursor")
+	defer ob.Close()
+	c := &fakeWAClient{}
+	book := newWhatsAppNameBook(ob, newWhatsAppIdentityResolver(ob, c.AlternateJID), c)
+	r.mu.Lock()
+	r.client, r.outbox, r.names = c, ob, book
+	r.mu.Unlock()
 	peers := []types.JID{
 		types.NewJID("15550000021", types.DefaultUserServer),
 		types.NewJID("15550000022", types.DefaultUserServer),
@@ -201,12 +217,12 @@ func TestWhatsAppNamesReconcileResumesFromItsCursor(t *testing.T) {
 	}
 	// Seeded, but the pass did not run yet (a restart before it began).
 	_, rows, _ := r.names.markKnown(jids)
-	if err := r.outbox.commitNames(rows, nil); err != nil {
+	if err := ob.commitNames(rows, nil); err != nil {
 		t.Fatal(err)
 	}
-	keys := r.outbox.knownNameKeys()
+	keys := ob.knownNameKeys()
 	// A pass that already committed its first page before the restart.
-	if err := r.outbox.commitNames(nil, map[string]string{
+	if err := ob.commitNames(nil, map[string]string{
 		whatsAppNamesMetaReconcilePending: "1", whatsAppNamesMetaReconcileCursor: keys[0],
 	}); err != nil {
 		t.Fatal(err)
@@ -214,17 +230,31 @@ func TestWhatsAppNamesReconcileResumesFromItsCursor(t *testing.T) {
 	if !r.reconcileNames(r.ctx) {
 		t.Fatal("pass did not finish")
 	}
-	var named []string
-	for _, rec := range uploadedConversationsAfter(t, h, 2) {
-		named = append(named, rec["chatJid"].(string))
+	batch, err := ob.Next()
+	if err != nil || batch == nil {
+		t.Fatalf("no name refreshes queued: %+v %v", batch, err)
 	}
-	first, _ := r.outbox.nameRowByKey(keys[0])
-	for _, j := range named {
-		if j == first.JID {
-			t.Fatalf("the page before the cursor was decided again: %v", named)
+	var named, want []string
+	for _, raw := range batch.Records {
+		var rec whatsAppRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatal(err)
 		}
+		if !rec.NameRefresh {
+			t.Fatalf("not a name-only record: %s", raw)
+		}
+		named = append(named, rec.ChatJid)
 	}
-	if r.outbox.nameMeta(whatsAppNamesMetaReconcileCursor) != "" {
+	for _, k := range keys[1:] {
+		row, _ := ob.nameRowByKey(k)
+		want = append(want, row.JID)
+	}
+	slices.Sort(named)
+	slices.Sort(want)
+	if !slices.Equal(named, want) {
+		t.Fatalf("pass resumed past the cursor named %v, want %v", named, want)
+	}
+	if ob.nameMeta(whatsAppNamesMetaReconcileCursor) != "" {
 		t.Fatal("cursor kept after the pass")
 	}
 }
