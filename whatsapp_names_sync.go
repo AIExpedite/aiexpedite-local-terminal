@@ -150,8 +150,20 @@ func (r *whatsAppLinkRunner) refreshNames(peers []types.JID, lookup whatsAppCont
 	if book == nil || ob == nil || len(peers) == 0 {
 		return
 	}
-	records, rows := book.refreshRecords(peers, lookup)
-	r.appendLiveNamed(records, rows)
+	var appended []whatsAppRecord
+	if _, err := book.commitRefresh(peers, lookup, func(records []whatsAppRecord, rows []whatsAppNameRow) error {
+		if len(records) == 0 && len(rows) == 0 {
+			return nil
+		}
+		appended = records
+		return ob.AppendNamed(records, false, rows, nil)
+	}); err != nil {
+		r.log("contact names not stored: " + err.Error())
+		return
+	}
+	if len(appended) > 0 {
+		r.liveAppended(appended)
+	}
 }
 
 // appendLiveNamed is appendLive with the name rows that go with the records.
@@ -366,15 +378,20 @@ func (r *whatsAppLinkRunner) reconcileNames(ctx context.Context) (done bool) {
 				}
 			}
 		}
-		records, rows := book.refreshRecords(peers, lookup)
 		meta := map[string]string{whatsAppNamesMetaReconcileCursor: page[len(page)-1]}
+		stored := 0
 		for {
 			if ctx.Err() != nil {
 				return false
 			}
+			// Decided only once there is room, and written under the book's
+			// lock: a page decided before a wait for room would write rows
+			// older than what live name events committed meanwhile.
 			err := errWhatsAppOutboxFull
 			if ob.HasRoomForHistory() {
-				err = ob.AppendNamed(records, true, rows, meta)
+				stored, err = book.commitRefresh(peers, lookup, func(records []whatsAppRecord, rows []whatsAppNameRow) error {
+					return ob.AppendNamed(records, true, rows, meta)
+				})
 			}
 			if err == nil {
 				break
@@ -393,8 +410,8 @@ func (r *whatsAppLinkRunner) reconcileNames(ctx context.Context) (done bool) {
 			case <-time.After(whatsAppHistoryRoomPoll):
 			}
 		}
-		if len(records) > 0 {
-			sent += len(records)
+		if stored > 0 {
+			sent += stored
 			r.kickUploader()
 		}
 	}
@@ -421,30 +438,40 @@ func (r *whatsAppLinkRunner) applyKnownChats(p whatsAppKnownChatsParams) {
 	if book == nil || ob == nil {
 		return
 	}
-	records, rows, peers := book.markKnown(p.ChatJids)
-	var seed whatsAppNamesSeed
-	if raw := ob.nameMeta(whatsAppNamesMetaSeed); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &seed)
-	}
-	if seed.ID != p.SeedID {
-		seed = whatsAppNamesSeed{ID: p.SeedID}
-	}
-	if !slices.Contains(seed.Parts, *p.Part) {
-		seed.Parts = append(seed.Parts, *p.Part)
-	}
-	if p.Total != nil {
-		seed.Total = *p.Total
-	}
-	encoded, err := json.Marshal(seed)
+	complete := false
+	records, peers, err := book.commitKnown(p.ChatJids, func(records []whatsAppRecord, rows []whatsAppNameRow) error {
+		// Read and extended under the book's lock: parts arrive on
+		// goroutines of their own, and two parts each writing back the
+		// seed state they read would lose one of them.
+		var seed whatsAppNamesSeed
+		if raw := ob.nameMeta(whatsAppNamesMetaSeed); raw != "" {
+			_ = json.Unmarshal([]byte(raw), &seed)
+		}
+		if seed.ID != p.SeedID {
+			seed = whatsAppNamesSeed{ID: p.SeedID}
+		}
+		if !slices.Contains(seed.Parts, *p.Part) {
+			seed.Parts = append(seed.Parts, *p.Part)
+		}
+		if p.Total != nil {
+			seed.Total = *p.Total
+		}
+		encoded, err := json.Marshal(seed)
+		if err != nil {
+			return err
+		}
+		meta := map[string]string{whatsAppNamesMetaSeed: string(encoded)}
+		done := seed.complete()
+		if done {
+			meta[whatsAppNamesMetaSeeded] = "1"
+		}
+		if err := ob.AppendNamed(records, false, rows, meta); err != nil {
+			return err
+		}
+		complete = done
+		return nil
+	})
 	if err != nil {
-		return
-	}
-	meta := map[string]string{whatsAppNamesMetaSeed: string(encoded)}
-	complete := seed.complete()
-	if complete {
-		meta[whatsAppNamesMetaSeeded] = "1"
-	}
-	if err := ob.AppendNamed(records, false, rows, meta); err != nil {
 		r.log("known chats part not stored: " + err.Error())
 		return
 	}

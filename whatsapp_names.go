@@ -568,6 +568,29 @@ func (b *whatsAppNameBook) refreshRecords(peers []types.JID, lookup whatsAppCont
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.refreshRecordsLocked(peers, lookup)
+}
+
+// commitRefresh decides peers' name-only records and hands them, with their
+// rows, to store while still holding the book: no observation can commit a
+// newer row for the same person between the decision and its write (which
+// the stale row would then overwrite). store writes the outbox (lock order
+// book, then outbox, as in observe). It returns how many records were
+// stored; on an error nothing was.
+func (b *whatsAppNameBook) commitRefresh(peers []types.JID, lookup whatsAppContactLookup, store func([]whatsAppRecord, []whatsAppNameRow) error) (int, error) {
+	if lookup == nil {
+		lookup = b.liveLookup()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	records, rows := b.refreshRecordsLocked(peers, lookup)
+	if err := store(records, rows); err != nil {
+		return 0, err
+	}
+	return len(records), nil
+}
+
+func (b *whatsAppNameBook) refreshRecordsLocked(peers []types.JID, lookup whatsAppContactLookup) (records []whatsAppRecord, rows []whatsAppNameRow) {
 	for _, peer := range peers {
 		row, found := b.store.nameRow(peer.String())
 		if !found || !row.Known {
@@ -599,6 +622,24 @@ func (b *whatsAppNameBook) refreshRecords(peers []types.JID, lookup whatsAppCont
 func (b *whatsAppNameBook) markKnown(chatJids []string) (records []whatsAppRecord, rows []whatsAppNameRow, peers []types.JID) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.markKnownLocked(chatJids)
+}
+
+// commitKnown is markKnown with store called while the book is still held,
+// so seed parts applied concurrently are serialized: each reads and extends
+// the seed state the previous one committed, and no row is written over a
+// newer one. It returns the stored records and the parts' peers.
+func (b *whatsAppNameBook) commitKnown(chatJids []string, store func([]whatsAppRecord, []whatsAppNameRow) error) ([]whatsAppRecord, []types.JID, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	records, rows, peers := b.markKnownLocked(chatJids)
+	if err := store(records, rows); err != nil {
+		return nil, nil, err
+	}
+	return records, peers, nil
+}
+
+func (b *whatsAppNameBook) markKnownLocked(chatJids []string) (records []whatsAppRecord, rows []whatsAppNameRow, peers []types.JID) {
 	seen := map[types.JID]bool{}
 	for _, s := range chatJids {
 		raw, err := types.ParseJID(s)

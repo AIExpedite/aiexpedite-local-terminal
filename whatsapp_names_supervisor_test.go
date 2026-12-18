@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -308,5 +310,30 @@ func TestWhatsAppNamesReconcileWaitsForRoomForAWholePage(t *testing.T) {
 	}
 	if got := len(uploadedConversationsAfter(t, h, 3)); got < 3 {
 		t.Fatalf("name refreshes = %d", got)
+	}
+}
+
+// Parts are applied on goroutines of their own (one per command), and the
+// cloud sends up to 8 back to back: every part must count, or the seed never
+// completes. 64 parts make the lost update a reliable failure, not a rare one.
+func TestWhatsAppNamesKnownChatsPartsAppliedConcurrentlyAllCount(t *testing.T) {
+	h, _ := pairedHarness(t)
+	r := h.sup.runner("lnk_1")
+	const parts = 64
+	total := parts
+	var wg sync.WaitGroup
+	for i := 0; i < parts; i++ {
+		part := i
+		p := whatsAppKnownChatsParams{LinkID: "lnk_1", Generation: 2, SeedID: "s-race", Part: &part,
+			ChatJids: []string{types.NewJID(fmt.Sprintf("155500010%02d", i), types.DefaultUserServer).String()}}
+		if i == parts-1 {
+			p.Total = &total
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); h.sup.knownChats(p) }()
+	}
+	wg.Wait()
+	if r.contactNamesReport()["seeded"] != true {
+		t.Fatalf("seed state after concurrent parts = %s", r.outbox.nameMeta(whatsAppNamesMetaSeed))
 	}
 }
