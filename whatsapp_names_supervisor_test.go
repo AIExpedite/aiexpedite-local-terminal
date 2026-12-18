@@ -280,3 +280,33 @@ func liveWeb(chat types.JID, id string) *waWeb.WebMessageInfo {
 	return &waWeb.WebMessageInfo{Key: &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), ID: proto.String(id)},
 		MessageTimestamp: proto.Uint64(1_800_000_000), Message: &waE2E.Message{Conversation: proto.String("old")}}
 }
+
+// A page the outbox has some room for, but not all of, waits for the uploader
+// to drain and is then stored whole: the pass never spins and never drops it.
+func TestWhatsAppNamesReconcileWaitsForRoomForAWholePage(t *testing.T) {
+	h, c := pairedHarness(t)
+	r := h.sup.runner("lnk_1")
+	prevMax, prevPoll := whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll
+	whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll = 4, 5*time.Millisecond
+	defer func() { whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll = prevMax, prevPoll }()
+	var jids []string
+	for _, u := range []string{"15550000031", "15550000032", "15550000033"} {
+		p := types.NewJID(u, types.DefaultUserServer)
+		jids = append(jids, p.String())
+		c.setContact(p, types.ContactInfo{FullName: "Saved " + u})
+	}
+	_, rows, _ := r.names.markKnown(jids)
+	// Two records already queued: room is left, but not for a page of three.
+	if err := r.outbox.AppendNamed([]whatsAppRecord{
+		textRecord("15550000039@s.whatsapp.net", "Q1", "a"),
+		textRecord("15550000039@s.whatsapp.net", "Q2", "b"),
+	}, false, rows, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !r.reconcileNames(r.ctx) {
+		t.Fatal("pass did not finish")
+	}
+	if got := len(uploadedConversationsAfter(t, h, 3)); got < 3 {
+		t.Fatalf("name refreshes = %d", got)
+	}
+}

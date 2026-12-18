@@ -372,24 +372,26 @@ func (r *whatsAppLinkRunner) reconcileNames(ctx context.Context) (done bool) {
 			if ctx.Err() != nil {
 				return false
 			}
-			if !ob.HasRoomForHistory() {
-				r.kickUploader()
-				select {
-				case <-ctx.Done():
-					return false
-				case <-time.After(whatsAppHistoryRoomPoll):
-				}
-				continue
+			err := errWhatsAppOutboxFull
+			if ob.HasRoomForHistory() {
+				err = ob.AppendNamed(records, true, rows, meta)
 			}
-			err := ob.AppendNamed(records, true, rows, meta)
-			if errors.Is(err, errWhatsAppOutboxFull) {
-				continue
+			if err == nil {
+				break
 			}
-			if err != nil {
+			if !errors.Is(err, errWhatsAppOutboxFull) {
 				r.log("contact names reconcile page not stored: " + err.Error())
 				return false
 			}
-			break
+			// At the cap, or with room for less than the page: let the
+			// uploader drain before retrying the same page (live messages
+			// go first; the cursor has not moved, so nothing is dropped).
+			r.kickUploader()
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(whatsAppHistoryRoomPoll):
+			}
 		}
 		if len(records) > 0 {
 			sent += len(records)
@@ -415,8 +417,8 @@ func (r *whatsAppLinkRunner) reconcileNames(ctx context.Context) (done bool) {
 // refreshes those chats' names. When every part of the seedId is held the
 // seed is complete and a full reconcile runs.
 func (r *whatsAppLinkRunner) applyKnownChats(p whatsAppKnownChatsParams) {
-	book, ob, client := r.nameStores()
-	if book == nil || ob == nil || client == nil {
+	book, ob, _ := r.nameStores()
+	if book == nil || ob == nil {
 		return
 	}
 	records, rows, peers := book.markKnown(p.ChatJids)
@@ -454,7 +456,7 @@ func (r *whatsAppLinkRunner) applyKnownChats(p whatsAppKnownChatsParams) {
 		r.scheduleNamesReconcile()
 		return
 	}
-	if all, err := client.AllContacts(r.ctx); err == nil {
-		r.refreshNames(peers, whatsAppMapLookup(all))
-	}
+	// One contact lookup per chat in the part, not a whole-store read per
+	// part: a large link's seed arrives as many parts.
+	r.refreshNames(peers, nil)
 }
