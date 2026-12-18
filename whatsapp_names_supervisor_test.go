@@ -161,6 +161,28 @@ func TestWhatsAppNamesPushNameChunkAndBusinessNameRefresh(t *testing.T) {
 	waitForConversation(t, h, "first name", func(r map[string]any) bool { return r["name"] == "Otto" })
 }
 
+// A push or business name changed to an ineligible value replaces the old
+// local source instead of leaving it to win.
+func TestWhatsAppNamesProfileNameChangeReplacesItsSource(t *testing.T) {
+	h, c := pairedHarness(t)
+	other := types.NewJID("15550000004", types.DefaultUserServer)
+	c.emit(liveMsg(other, other, true, "OUT1", &waE2E.Message{Conversation: proto.String("hi")}))
+	waitForConversation(t, h, "other known", func(r map[string]any) bool { return r["chatJid"] == other.String() })
+	c.emit(&events.PushName{JID: other, NewPushName: "Old Push"})
+	waitForConversation(t, h, "push", func(r map[string]any) bool { return r["chatJid"] == other.String() && r["name"] == "Old Push" })
+	c.emit(&events.BusinessName{JID: other, NewBusinessName: "Old Bikes"})
+	waitForConversation(t, h, "business", func(r map[string]any) bool { return r["chatJid"] == other.String() && r["name"] == "Old Bikes" })
+	c.emit(&events.BusinessName{JID: other, OldBusinessName: "Old Bikes", NewBusinessName: ""})
+	rec := waitForConversation(t, h, "business dropped", func(r map[string]any) bool {
+		return r["chatJid"] == other.String() && r["name"] == "Old Push" && r["priorSourceEmpty"] == true
+	})
+	if rec["nameRank"].(float64) != waNameRankPush {
+		t.Fatalf("fallback = %v", rec)
+	}
+	c.emit(&events.PushName{JID: other, OldPushName: "Old Push", NewPushName: "-"})
+	waitForConversation(t, h, "push dropped", func(r map[string]any) bool { return r["chatJid"] == other.String() && r["clearName"] == true })
+}
+
 func TestWhatsAppNamesHistoryNamesAreRankedAndGroupsUnchanged(t *testing.T) {
 	h, c := pairedHarness(t)
 	web := func(chat types.JID, id string) *waHistorySync.HistorySyncMsg {

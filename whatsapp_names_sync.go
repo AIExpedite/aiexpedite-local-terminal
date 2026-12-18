@@ -243,13 +243,18 @@ func (r *whatsAppLinkRunner) onNameEvent(raw any) {
 			Primary: lid, Names: names, Replace: []string{waNameLidFull, waNameLidFirst, waNameLidUser},
 			At: evt.GetTimestamp(),
 		}})
+	// A profile or business name change replaces its source: a new value
+	// that is ineligible (the "-" placeholder, or empty) drops the old one
+	// rather than leaving it to win.
 	case *events.PushName:
 		r.observeNames([]whatsAppNameObservation{{
 			Primary: evt.JID, Alt: evt.JIDAlt, Names: map[string]string{waNamePush: evt.NewPushName},
+			Replace: []string{waNamePush},
 		}})
 	case *events.BusinessName:
 		r.observeNames([]whatsAppNameObservation{{
 			Primary: evt.JID, Names: map[string]string{waNameBusiness: evt.NewBusinessName},
+			Replace: []string{waNameBusiness},
 		}})
 	case *events.AppStateSyncComplete:
 		if evt.Name == appstate.WAPatchCriticalUnblockLow {
