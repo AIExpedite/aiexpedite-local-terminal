@@ -1922,7 +1922,14 @@ func (r *whatsAppLinkRunner) appendHistoryChunk(ob *whatsAppOutbox, records []wh
 	admitted := 0
 	for admitted < len(records) {
 		rest := records[admitted:]
-		err := r.appendHistoryNamed(ob, rest)
+		// At the cap, wait without offering the chunk: an offer names it
+		// (contact lookups under the name book's lock) only to be refused.
+		// An empty queue always has room, so the halving below still sees
+		// its refusals.
+		err := errWhatsAppOutboxFull
+		if ob.HasRoomForHistory() {
+			err = r.appendHistoryNamed(ob, rest)
+		}
 		if err == nil {
 			return len(records)
 		}
