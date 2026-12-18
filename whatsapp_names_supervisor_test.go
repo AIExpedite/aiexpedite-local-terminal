@@ -345,6 +345,123 @@ func TestWhatsAppNamesReconcileWaitsForRoomForAWholePage(t *testing.T) {
 	}
 }
 
+// A reconcile page that waited for outbox room reads contacts when it is
+// written: a saved name edited during the wait is neither overwritten nor
+// re-sent under its old value. A contact store that stops answering fails the
+// page without moving the cursor, so the retry still names it.
+func TestWhatsAppNamesReconcileReadsContactsAfterItsWait(t *testing.T) {
+	_, _ = withWhatsAppTestEnv(t)
+	prevMax, prevPoll := whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll
+	whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll = 2, 5*time.Millisecond
+	defer func() { whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll = prevMax, prevPoll }()
+	sup := &whatsAppSupervisor{links: map[string]*whatsAppLinkRunner{}}
+	sup.ctx, sup.cancel = context.WithCancel(context.Background())
+	defer sup.cancel()
+	sup.transport = &fakeWATransport{}
+	r := sup.newRunner("lnk_names_wait", "ws", 1)
+	ob, _ := openTestOutbox(t, "lnk_names_wait")
+	defer ob.Close()
+	c := &fakeWAClient{}
+	book := newWhatsAppNameBook(ob, newWhatsAppIdentityResolver(ob, c.AlternateJID), c)
+	r.mu.Lock()
+	r.client, r.outbox, r.names = c, ob, book
+	r.mu.Unlock()
+	c.setContact(nameBobPN, types.ContactInfo{FullName: "Old Bob"})
+	_, rows, _ := book.markKnown([]string{nameBobPN.String()})
+	if err := ob.AppendNamed([]whatsAppRecord{
+		textRecord("15550000099@s.whatsapp.net", "L1", "x"), textRecord("15550000099@s.whatsapp.net", "L2", "x"),
+	}, false, rows, nil); err != nil {
+		t.Fatal(err)
+	}
+	start := func() chan bool {
+		done := make(chan bool, 1)
+		go func() { done <- r.reconcileNames(r.ctx) }()
+		time.Sleep(50 * time.Millisecond) // the page is waiting for room
+		return done
+	}
+	finish := func(done chan bool) bool {
+		t.Helper()
+		select {
+		case ok := <-done:
+			return ok
+		case <-time.After(5 * time.Second):
+			t.Fatal("pass never returned")
+			return false
+		}
+	}
+
+	done := start()
+	c.setContact(nameBobPN, types.ContactInfo{FullName: "New Bob"})
+	c.mu.Lock()
+	c.contactsErr = errWhatsAppNoContactStore
+	c.mu.Unlock()
+	if err := ob.Ack(2); err != nil {
+		t.Fatal(err)
+	}
+	if finish(done) {
+		t.Fatal("a pass that could not read its contacts reported done")
+	}
+	if row, _ := ob.nameRow(nameBobPN.String()); row.Emitted != nil || ob.nameMeta(whatsAppNamesMetaReconcileCursor) != "" {
+		t.Fatalf("the unread page was passed over: %+v", row)
+	}
+	c.mu.Lock()
+	c.contactsErr = nil
+	c.mu.Unlock()
+	if !finish(start()) {
+		t.Fatal("retry did not finish")
+	}
+	if got := queuedNames(t, ob); !slices.Equal(got, []string{"New Bob"}) {
+		t.Fatalf("queued names = %v", got)
+	}
+
+	// Again at the cap, with the edit's own event committing during the wait.
+	if err := ob.Append([]whatsAppRecord{textRecord("15550000099@s.whatsapp.net", "L3", "x")}, false); err != nil {
+		t.Fatal(err)
+	}
+	done = start()
+	c.setContact(nameBobPN, types.ContactInfo{FullName: "Newest Bob"})
+	r.refreshNames([]types.JID{nameBobPN})
+	if got := queuedNames(t, ob); !slices.Equal(got, []string{"New Bob", "Newest Bob"}) {
+		t.Fatalf("queued names after the edit = %v", got)
+	}
+	batch, err := ob.Next()
+	if err != nil || batch == nil {
+		t.Fatal(err)
+	}
+	if err := ob.Ack(batch.SeqTo); err != nil {
+		t.Fatal(err)
+	}
+	if !finish(done) {
+		t.Fatal("pass did not finish")
+	}
+	if got := queuedNames(t, ob); len(got) != 0 {
+		t.Fatalf("the pass re-sent %v after the edit", got)
+	}
+}
+
+// queuedNames is the names on the name-only records in the outbox's next batch.
+func queuedNames(t *testing.T, ob *whatsAppOutbox) []string {
+	t.Helper()
+	batch, err := ob.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch == nil {
+		return nil
+	}
+	var out []string
+	for _, raw := range batch.Records {
+		var rec whatsAppRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatal(err)
+		}
+		if rec.NameRefresh {
+			out = append(out, rec.Name)
+		}
+	}
+	return out
+}
+
 // Parts are applied on goroutines of their own (one per command), and the
 // cloud sends up to 8 back to back: every part must count, or the seed never
 // completes. 64 parts make the lost update a reliable failure, not a rare one.

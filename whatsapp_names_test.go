@@ -82,7 +82,7 @@ func (f *nameBookFixture) observe(t *testing.T, primary types.JID, names map[str
 // commits the rows like AppendNamed does.
 func (f *nameBookFixture) refresh(t *testing.T, peer types.JID) *whatsAppRecord {
 	t.Helper()
-	records, rows := f.book.refreshRecords([]types.JID{peer}, nil)
+	records, rows := f.book.refreshRecords([]types.JID{peer})
 	if err := f.store.commitNames(rows, nil); err != nil {
 		t.Fatal(err)
 	}

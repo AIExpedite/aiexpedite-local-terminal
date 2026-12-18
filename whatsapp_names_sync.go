@@ -140,18 +140,18 @@ func (r *whatsAppLinkRunner) observeNames(obs []whatsAppNameObservation, also ..
 			peers = append(peers, peer)
 		}
 	}
-	r.refreshNames(peers, nil)
+	r.refreshNames(peers)
 }
 
 // refreshNames appends name-only records for the known chats among peers
 // whose decision changed.
-func (r *whatsAppLinkRunner) refreshNames(peers []types.JID, lookup whatsAppContactLookup) {
+func (r *whatsAppLinkRunner) refreshNames(peers []types.JID) {
 	book, ob, _ := r.nameStores()
 	if book == nil || ob == nil || len(peers) == 0 {
 		return
 	}
 	var appended []whatsAppRecord
-	if _, err := book.commitRefresh(peers, lookup, func(records []whatsAppRecord, rows []whatsAppNameRow) error {
+	if _, err := book.commitRefresh(peers, false, func(records []whatsAppRecord, rows []whatsAppNameRow) error {
 		if len(records) == 0 && len(rows) == 0 {
 			return nil
 		}
@@ -340,13 +340,15 @@ func (r *whatsAppLinkRunner) reconcileNames(ctx context.Context) (done bool) {
 	if book == nil || ob == nil || client == nil {
 		return true // nothing open; the next open schedules its own pass
 	}
-	all, err := client.AllContacts(ctx)
-	if err != nil {
+	// One whole-store read: it proves the store readable and fills whatsmeow's
+	// contact cache, so the per-person reads below are cheap. The result is
+	// not kept: a page can wait minutes for outbox room, and names from before
+	// the wait would overwrite what live contact events committed meanwhile.
+	if _, err := client.AllContacts(ctx); err != nil {
 		// An unreadable store must not read as every saved name gone.
 		r.log("contact names reconcile: contact store not readable; retrying")
 		return false
 	}
-	lookup := whatsAppMapLookup(all)
 	keys := ob.knownNameKeys()
 	cursor := ob.nameMeta(whatsAppNamesMetaReconcileCursor)
 	start := 0
@@ -373,12 +375,13 @@ func (r *whatsAppLinkRunner) reconcileNames(ctx context.Context) (done bool) {
 			if ctx.Err() != nil {
 				return false
 			}
-			// Decided only once there is room, and written under the book's
-			// lock: a page decided before a wait for room would write rows
-			// older than what live name events committed meanwhile.
+			// Decided (contacts read included) only once there is room, and
+			// written under the book's lock: a page decided before a wait
+			// for room would write rows older than what live name events
+			// committed meanwhile.
 			err := errWhatsAppOutboxFull
 			if ob.HasRoomForHistory() {
-				stored, err = book.commitRefresh(peers, lookup, func(records []whatsAppRecord, rows []whatsAppNameRow) error {
+				stored, err = book.commitRefresh(peers, true, func(records []whatsAppRecord, rows []whatsAppNameRow) error {
 					return ob.AppendNamed(records, true, rows, meta)
 				})
 			}
@@ -474,5 +477,5 @@ func (r *whatsAppLinkRunner) applyKnownChats(p whatsAppKnownChatsParams) {
 	}
 	// One contact lookup per chat in the part, not a whole-store read per
 	// part: a large link's seed arrives as many parts.
-	r.refreshNames(peers, nil)
+	r.refreshNames(peers)
 }

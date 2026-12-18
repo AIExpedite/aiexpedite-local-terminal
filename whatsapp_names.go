@@ -32,6 +32,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -187,6 +188,10 @@ type whatsAppNameIdentity interface {
 // unreadable store must not read as an emptied source).
 type whatsAppContactLookup func(types.JID) (types.ContactInfo, bool)
 
+// errWhatsAppContactsUnreadable: whatsmeow's contact store did not answer, so
+// nothing was decided.
+var errWhatsAppContactsUnreadable = errors.New("contact store not readable")
+
 // whatsAppNameBook ranks names and decides what to send. All of its state is
 // the store's rows: it holds none of its own, so a restart loses nothing.
 type whatsAppNameBook struct {
@@ -237,11 +242,6 @@ func (b *whatsAppNameBook) liveLookup() whatsAppContactLookup {
 		info, err := b.contacts.Contact(ctx, j)
 		return info, err == nil
 	}
-}
-
-// mapLookup answers from one AllContacts read.
-func whatsAppMapLookup(all map[types.JID]types.ContactInfo) whatsAppContactLookup {
-	return func(j types.JID) (types.ContactInfo, bool) { return all[j], true }
 }
 
 /* ------------------------------ observations ----------------------------- */
@@ -613,37 +613,39 @@ func whatsAppSelfRefreshRecord(chatJid string) whatsAppRecord {
 }
 
 // refreshRecords is the name-only records for known peers whose decision
-// changed, and the rows to commit with them. lookup nil reads whatsmeow one
-// person at a time.
-func (b *whatsAppNameBook) refreshRecords(peers []types.JID, lookup whatsAppContactLookup) (records []whatsAppRecord, rows []whatsAppNameRow) {
-	if lookup == nil {
-		lookup = b.liveLookup()
-	}
+// changed, and the rows to commit with them.
+func (b *whatsAppNameBook) refreshRecords(peers []types.JID) (records []whatsAppRecord, rows []whatsAppNameRow) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.refreshRecordsLocked(peers, lookup)
+	records, rows, _ = b.refreshRecordsLocked(peers, false)
+	return records, rows
 }
 
 // commitRefresh decides peers' name-only records and hands them, with their
 // rows, to store while still holding the book: no observation can commit a
 // newer row for the same person between the decision and its write (which
-// the stale row would then overwrite). store writes the outbox (lock order
-// book, then outbox, as in observe). It returns how many records were
-// stored; on an error nothing was.
-func (b *whatsAppNameBook) commitRefresh(peers []types.JID, lookup whatsAppContactLookup, store func([]whatsAppRecord, []whatsAppNameRow) error) (int, error) {
-	if lookup == nil {
-		lookup = b.liveLookup()
-	}
+// the stale row would then overwrite). Contacts are read under the lock too:
+// whatsmeow stores a contact before it emits the event, so what is read here
+// is never older than a name an event already committed. store writes the
+// outbox (lock order book, then outbox, as in observe). A peer whose contact
+// cannot be read is skipped, or with whole set fails the call
+// (errWhatsAppContactsUnreadable). It returns how many records were stored;
+// on an error nothing was.
+func (b *whatsAppNameBook) commitRefresh(peers []types.JID, whole bool, store func([]whatsAppRecord, []whatsAppNameRow) error) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	records, rows := b.refreshRecordsLocked(peers, lookup)
+	records, rows, err := b.refreshRecordsLocked(peers, whole)
+	if err != nil {
+		return 0, err
+	}
 	if err := store(records, rows); err != nil {
 		return 0, err
 	}
 	return len(records), nil
 }
 
-func (b *whatsAppNameBook) refreshRecordsLocked(peers []types.JID, lookup whatsAppContactLookup) (records []whatsAppRecord, rows []whatsAppNameRow) {
+func (b *whatsAppNameBook) refreshRecordsLocked(peers []types.JID, whole bool) (records []whatsAppRecord, rows []whatsAppNameRow, err error) {
+	lookup := b.liveLookup()
 	for _, peer := range peers {
 		row, found := b.store.nameRow(peer.String())
 		if !found || !row.Known {
@@ -651,6 +653,9 @@ func (b *whatsAppNameBook) refreshRecordsLocked(peers []types.JID, lookup whatsA
 		}
 		d, emit, dirty, ok := b.decideLocked(&row, peer, lookup)
 		if !ok {
+			if whole {
+				return nil, nil, errWhatsAppContactsUnreadable
+			}
 			continue
 		}
 		if emit {
@@ -666,7 +671,7 @@ func (b *whatsAppNameBook) refreshRecordsLocked(peers []types.JID, lookup whatsA
 			rows = append(rows, row)
 		}
 	}
-	return records, rows
+	return records, rows, nil
 }
 
 // markKnown records chats the cloud holds (a seed part). A chat whose
