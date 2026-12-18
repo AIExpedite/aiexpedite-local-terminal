@@ -63,6 +63,9 @@ type whatsAppNameRow struct {
 	Slots   map[string]whatsAppNameSlot  `json:"s,omitempty"`
 	Stamps  map[string]whatsAppNameStamp `json:"t,omitempty"`
 	Emitted *whatsAppNameEmitted         `json:"e,omitempty"`
+	// Joined lists the retired identities whose Slots were taken into this
+	// row (whatsAppNameBook.rowLocked).
+	Joined []string `json:"f,omitempty"`
 }
 
 // whatsAppNameStore is where the book keeps its rows: the outbox, or a map in
@@ -273,8 +276,18 @@ func (ob *whatsAppOutbox) commitNames(rows []whatsAppNameRow, meta map[string]st
 	if err := writeWhatsAppNamesTx(tx, sealed, meta); err != nil {
 		return err
 	}
+	// A row is filed under an identity, and may record a retired one as taken
+	// in (Joined): the staged identities that say so are durable with it.
+	if len(rows) > 0 {
+		if err := ob.writePendingIdentitiesLocked(tx); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if len(rows) > 0 {
+		clear(ob.pendingIdentities)
 	}
 	ob.cacheNamesLocked(sealed, meta)
 	return nil
@@ -334,6 +347,7 @@ func cloneWhatsAppNameRow(row whatsAppNameRow) whatsAppNameRow {
 		e := *row.Emitted
 		out.Emitted = &e
 	}
+	out.Joined = slices.Clone(row.Joined)
 	return out
 }
 

@@ -244,6 +244,53 @@ func (b *whatsAppNameBook) liveLookup() whatsAppContactLookup {
 	}
 }
 
+// rowLocked is a person's row, with the local sources kept under an identity
+// a join has since retired taken in. A lid_contact seen before its PN/LID pair
+// was known is stored under the LID; once the pair is learned the resolver
+// re-points the LID to the phone number's identity, and only that row is read
+// from then on. Each retired row is taken in once (Joined), the newer value
+// winning per source: taken in again, it would bring back a name since
+// emptied. It is left as it was, because the cloud may still hold a chat under
+// it. joined reports that the row changed and has to be committed.
+//
+// A former identity that no longer resolves to this person (a phone number
+// someone else has now) is never read: its names may be theirs. pending holds
+// rows changed but not committed yet (observe), read in place of the store's.
+func (b *whatsAppNameBook) rowLocked(peer types.JID, pending map[types.JID]*whatsAppNameRow) (row whatsAppNameRow, joined bool) {
+	row, _ = b.store.nameRow(peer.String())
+	row.JID = peer.String()
+	id, formers := b.identity.Resolve(peer, types.EmptyJID, false)
+	if id != peer {
+		return row, false // itself a retired identity
+	}
+	for _, f := range formers {
+		key := f.JID.String()
+		if slices.Contains(row.Joined, key) || b.identity.Canonical(f.JID, types.EmptyJID) != peer {
+			continue
+		}
+		var retired whatsAppNameRow
+		if p := pending[f.JID]; p != nil {
+			retired = *p
+		} else {
+			retired, _ = b.store.nameRow(key)
+		}
+		if len(retired.Slots) == 0 {
+			continue
+		}
+		if row.Slots == nil {
+			row.Slots = map[string]whatsAppNameSlot{}
+		}
+		for source, slot := range retired.Slots {
+			if have, ok := row.Slots[source]; !ok || slot.At > have.At {
+				row.Slots[source] = slot
+			}
+		}
+		row.Joined = append(row.Joined, key)
+		joined = true
+	}
+	return row, joined
+}
+
 /* ------------------------------ observations ----------------------------- */
 
 // whatsAppNameObservation is one name a source gave for a person. Replace
@@ -275,17 +322,15 @@ func (b *whatsAppNameBook) observe(obs []whatsAppNameObservation) ([]types.JID, 
 		if !ok || b.isSelf(peer) {
 			continue
 		}
-		row := changed[peer]
+		row, dirty := changed[peer], false
 		if row == nil {
-			r, _ := b.store.nameRow(peer.String())
-			r.JID = peer.String()
-			row = &r
+			r, joined := b.rowLocked(peer, changed)
+			row, dirty = &r, joined
 		}
 		at := o.At
 		if at <= 0 {
 			at = b.nowMs()
 		}
-		dirty := false
 		for _, key := range o.Replace {
 			if _, given := o.Names[key]; !given && row.Slots[key].Name != "" {
 				delete(row.Slots, key)
@@ -570,8 +615,7 @@ func (b *whatsAppNameBook) commitNamedHistory(records []whatsAppRecord, store fu
 }
 
 func (b *whatsAppNameBook) conversationRecordsLocked(chat types.JID, first bool) (records []whatsAppRecord, rows []whatsAppNameRow) {
-	row, _ := b.store.nameRow(chat.String())
-	row.JID = chat.String()
+	row, joined := b.rowLocked(chat, nil)
 	newlyKnown := !row.Known
 	row.Known = true
 	d, emit, dirty, ok := b.decideLocked(&row, chat, b.liveLookup())
@@ -585,7 +629,7 @@ func (b *whatsAppNameBook) conversationRecordsLocked(chat types.JID, first bool)
 	if ok && emit && d.IsSelf {
 		records = append(records, b.selfFormerRecordsLocked(chat)...)
 	}
-	if newlyKnown || dirty || (ok && emit) {
+	if newlyKnown || joined || dirty || (ok && emit) {
 		rows = append(rows, row)
 	}
 	return records, rows
@@ -647,10 +691,10 @@ func (b *whatsAppNameBook) commitRefresh(peers []types.JID, whole bool, store fu
 func (b *whatsAppNameBook) refreshRecordsLocked(peers []types.JID, whole bool) (records []whatsAppRecord, rows []whatsAppNameRow, err error) {
 	lookup := b.liveLookup()
 	for _, peer := range peers {
-		row, found := b.store.nameRow(peer.String())
-		if !found || !row.Known {
+		if row, _ := b.store.nameRow(peer.String()); !row.Known {
 			continue // the cloud holds no chat for them: nothing is sent
 		}
+		row, joined := b.rowLocked(peer, nil)
 		d, emit, dirty, ok := b.decideLocked(&row, peer, lookup)
 		if !ok {
 			if whole {
@@ -667,7 +711,7 @@ func (b *whatsAppNameBook) refreshRecordsLocked(peers []types.JID, whole bool) (
 				records = append(records, b.selfFormerRecordsLocked(peer)...)
 			}
 		}
-		if emit || dirty {
+		if emit || joined || dirty {
 			rows = append(rows, row)
 		}
 	}

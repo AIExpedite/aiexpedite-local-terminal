@@ -784,6 +784,18 @@ func whatsAppConversationRecord(chatJid string, isGroup bool) whatsAppRecord {
 	return whatsAppRecord{Kind: waRecordConversation, ChatJid: chatJid, ChatType: chatType}
 }
 
+// whatsAppHistoryMappedPeople is the phone-number JID of every PN/LID pair a
+// history chunk lists.
+func whatsAppHistoryMappedPeople(data *waHistorySync.HistorySync) []types.JID {
+	var out []types.JID
+	for _, m := range data.GetPhoneNumberToLidMappings() {
+		if pn, err := types.ParseJID(m.GetPnJID()); err == nil {
+			out = append(out, pn)
+		}
+	}
+	return out
+}
+
 // whatsAppHistoryNameObservations is what a history chunk says about direct
 // chats' names (whatsapp_names.go): InlineContacts (full name, first name,
 // username), the chunk's Pushnames, and a direct conversation's Name and

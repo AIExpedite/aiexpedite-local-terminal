@@ -2004,8 +2004,10 @@ func (r *whatsAppLinkRunner) onHistorySync(data *waHistorySync.HistorySync) {
 	}
 	records, skipped := normalizeWhatsAppHistory(data, client.ParseWebMessage, r.normalizeContext())
 	// Observed after the chunk's own PN/LID mappings were learned, so each
-	// name lands on the identity the chunk's chats were written under.
-	r.observeNames(whatsAppHistoryNameObservations(data))
+	// name lands on the identity the chunk's chats were written under. The
+	// mapped people are refreshed too: a pair can join a known chat to a name
+	// kept under its LID, and the chunk may say nothing else about them.
+	r.observeNames(whatsAppHistoryNameObservations(data), whatsAppHistoryMappedPeople(data)...)
 	admitted := r.appendHistoryChunk(ob, records)
 	whole := admitted == len(records)
 	records = records[:admitted]

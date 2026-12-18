@@ -539,3 +539,28 @@ func TestWhatsAppNamesHistoryChunkNamedWhenWrittenNotBeforeItsWait(t *testing.T)
 		t.Fatalf("the chunk did not carry the name current at its write: %+v %v", batch, err)
 	}
 }
+
+// A lid_contact that arrives before its PN/LID mapping names the known
+// phone-number chat as soon as a history chunk supplies the mapping, though
+// the chunk says nothing else about the person.
+func TestWhatsAppNamesHistoryMappingJoinsAnEarlierLIDContact(t *testing.T) {
+	h, c := pairedHarness(t)
+	lid := types.NewJID("900000000000002", types.HiddenUserServer)
+	c.emit(liveMsg(waPeer, waPeer, false, "IN1", &waE2E.Message{Conversation: proto.String("hi")}))
+	waitForConversation(t, h, "peer known", func(r map[string]any) bool { return r["chatJid"] == waPeer.String() })
+	c.emit(&events.AppState{Index: []string{appstate.IndexLIDContact, lid.String()}, SyncActionValue: &waSyncAction.SyncActionValue{
+		Timestamp:        proto.Int64(waTS.Add(time.Hour).UnixMilli()),
+		LidContactAction: &waSyncAction.LidContactAction{FullName: proto.String("Lid Saved")},
+	}})
+	noConversation(t, h, "named before the mapping", func(r map[string]any) bool { return r["name"] == "Lid Saved" })
+	c.emit(&events.HistorySync{Data: &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+		PhoneNumberToLidMappings: []*waHistorySync.PhoneNumberToLIDMapping{
+			{PnJID: proto.String(waPeer.String()), LidJID: proto.String(lid.String())},
+		},
+	}})
+	rec := waitForConversation(t, h, "joined name", func(r map[string]any) bool { return r["name"] == "Lid Saved" })
+	if rec["chatJid"] != waPeer.String() || rec["nameRefresh"] != true || rec["nameRank"].(float64) != waNameRankSavedFull {
+		t.Fatalf("joined record = %v", rec)
+	}
+}

@@ -418,3 +418,107 @@ func TestWhatsAppNameCommitConversationHoldsTheBookThroughStore(t *testing.T) {
 		t.Fatalf("row = %+v: the observation was lost or the chat is not known", row)
 	}
 }
+
+// A lid_contact name stored before the person's PN/LID pair was known reaches
+// their phone-number chat once the pair is learned, and is taken in only once.
+func TestWhatsAppNameTakesInTheRetiredIdentitysSourcesOnJoin(t *testing.T) {
+	f := newNameBookFixture(t)
+	f.contacts.alternates = nil // nothing has mapped Bob's two forms yet
+	f.known(t, nameBobPN.String())
+	f.observe(t, nameBobPN, map[string]string{waNamePush: "Bobby"})
+	if rec := f.refresh(t, nameBobPN); rec == nil || rec.Name != "Bobby" {
+		t.Fatalf("before the join: %+v", rec)
+	}
+	f.observe(t, nameBobLID, map[string]string{waNameLidFull: "Bob Saved", waNamePush: "Robby"})
+	if rec := f.refresh(t, nameBobPN); rec != nil {
+		t.Fatalf("named before anything joined them: %+v", rec)
+	}
+	f.observe(t, nameBobPN, map[string]string{waNamePush: "Bobster"}) // newer than the LID row's
+	f.book.identity.Learn(nameBobPN, nameBobLID)
+	rec := f.refresh(t, nameBobPN)
+	if rec == nil || rec.Name != "Bob Saved" || rec.NameRank != waNameRankSavedFull || rec.ChatJid != nameBobPN.String() {
+		t.Fatalf("after the join: %+v", rec)
+	}
+	row, _ := f.store.nameRow(nameBobPN.String())
+	if row.Slots[waNamePush].Name != "Bobster" {
+		t.Fatalf("an older push name replaced a newer one: %+v", row.Slots)
+	}
+	// The saved name is emptied: the retired row must not bring it back.
+	f.tick()
+	if _, err := f.book.observe([]whatsAppNameObservation{{
+		Primary: nameBobLID, Replace: []string{waNameLidFull, waNameLidFirst, waNameLidUser},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := f.refresh(t, nameBobPN); rec == nil || rec.Name != "Bobster" || !rec.PriorSourceEmpty {
+		t.Fatalf("after the saved name was emptied: %+v", rec)
+	}
+	if rec := f.refresh(t, nameBobPN); rec != nil {
+		t.Fatalf("the emptied name came back: %+v", rec)
+	}
+}
+
+// Both halves of a join can come in one batch: the second observation carries
+// the pair, and takes in what the first only just put under the LID.
+func TestWhatsAppNameJoinWithinOneBatchKeepsBothNames(t *testing.T) {
+	f := newNameBookFixture(t)
+	f.contacts.alternates = nil
+	f.known(t, nameBobPN.String())
+	if _, err := f.book.observe([]whatsAppNameObservation{
+		{Primary: nameBobLID, Names: map[string]string{waNameLidFull: "Bob Saved"}},
+		{Primary: nameBobPN, Alt: nameBobLID, Names: map[string]string{waNamePush: "Bobby"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := f.store.nameRow(nameBobPN.String())
+	if row.Slots[waNameLidFull].Name != "Bob Saved" || row.Slots[waNamePush].Name != "Bobby" || !row.Known {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+// A LID that moves to another phone number retires the old number's identity,
+// but that number still resolves to itself and may be someone else's now: its
+// names are not taken in.
+func TestWhatsAppNameJoinNeverTakesAnotherNumbersNames(t *testing.T) {
+	f := newNameBookFixture(t)
+	f.contacts.alternates = nil
+	newPN := types.NewJID("15550000011", types.DefaultUserServer)
+	f.known(t, nameBobPN.String(), newPN.String())
+	f.book.identity.Learn(nameBobPN, nameBobLID)
+	f.observe(t, nameBobPN, map[string]string{waNamePush: "Old Number"})
+	f.book.identity.Learn(newPN, nameBobLID)
+	if rec := f.refresh(t, newPN); rec != nil {
+		t.Fatalf("named from another number's row: %+v", rec)
+	}
+}
+
+// The join a row records as taken in is durable with the row: were only the
+// row kept across a crash, names later filed under the LID would be lost.
+func TestWhatsAppNameJoinIsDurableWithItsRow(t *testing.T) {
+	_, _ = withWhatsAppTestEnv(t)
+	ob, _ := openTestOutbox(t, "lnk_names_join")
+	defer ob.Close()
+	ir := newWhatsAppIdentityResolver(ob, nil)
+	ir.Canonical(nameBobPN, types.EmptyJID)
+	ir.Canonical(nameBobLID, types.EmptyJID)
+	ir.Learn(nameBobPN, nameBobLID)
+	if err := ob.commitNames([]whatsAppNameRow{{JID: nameBobPN.String(), Known: true, Joined: []string{nameBobLID.String()}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ob.mu.Lock()
+	ob.pendingIdentities = nil // a crash: what is only staged is gone
+	err := ob.loadIdentities()
+	ob.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := ob.lookupIdentity(nameBobLID.String()); id != nameBobPN.String() {
+		t.Fatalf("the LID's identity after a restart = %q", id)
+	}
+	if err := ob.loadNames(); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := ob.nameRow(nameBobPN.String()); len(row.Joined) != 1 {
+		t.Fatalf("row after a restart = %+v", row)
+	}
+}

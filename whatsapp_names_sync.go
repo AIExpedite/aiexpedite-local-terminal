@@ -125,7 +125,7 @@ func (r *whatsAppLinkRunner) contactNamesReport() map[string]any {
 }
 
 // observeNames records observations and sends a name-only refresh for the
-// known chats among the people they changed.
+// known chats among the people they changed, and among also.
 func (r *whatsAppLinkRunner) observeNames(obs []whatsAppNameObservation, also ...types.JID) {
 	book, _, _ := r.nameStores()
 	if book == nil || (len(obs) == 0 && len(also) == 0) {
@@ -135,8 +135,13 @@ func (r *whatsAppLinkRunner) observeNames(obs []whatsAppNameObservation, also ..
 	if err != nil {
 		r.log("contact names not stored: " + err.Error())
 	}
+	seen := make(map[types.JID]bool, len(peers)+len(also))
+	for _, peer := range peers {
+		seen[peer] = true
+	}
 	for _, j := range also {
-		if peer, ok := book.canonical(j, types.EmptyJID); ok && !slices.Contains(peers, peer) {
+		if peer, ok := book.canonical(j, types.EmptyJID); ok && !seen[peer] {
+			seen[peer] = true
 			peers = append(peers, peer)
 		}
 	}
