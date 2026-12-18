@@ -64,6 +64,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -645,7 +646,7 @@ func (s *whatsAppSupervisor) newRunner(linkID, workspaceID string, generation in
 	ctx, cancel := context.WithCancel(s.ctx)
 	return &whatsAppLinkRunner{
 		sup: s, linkID: linkID, workspaceID: workspaceID, generation: generation,
-		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), seenChats: map[string]bool{},
+		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), namesWake: make(chan struct{}, 1), seenChats: map[string]bool{},
 		state: waStatePairing,
 	}
 }
@@ -1354,10 +1355,17 @@ type whatsAppCapability struct {
 	// unknown command as a shell command. Never omitempty: a build that
 	// reports false must not read as one too old to say.
 	SendText bool `json:"sendText"`
+	// ContactNames: this build ranks chat names, labels the linked account's
+	// own chat (whatsapp_names.go) and runs __whatsapp_known_chats__.
+	// terminal-service publishes the seed only to a computer reporting it
+	// (shared-constants isWhatsAppContactNamesCapable). Never omitempty, like
+	// SendText.
+	ContactNames bool `json:"contactNames"`
 }
 
 func currentWhatsAppCapability() *whatsAppCapability {
-	return &whatsAppCapability{Supported: true, SecureStorage: whatsAppSecureStorageAvailable(), Protocol: whatsAppAgentProtocol, SendText: true}
+	return &whatsAppCapability{Supported: true, SecureStorage: whatsAppSecureStorageAvailable(), Protocol: whatsAppAgentProtocol,
+		SendText: true, ContactNames: true}
 }
 
 /* --------------------------------------------------------------------------
@@ -1386,6 +1394,11 @@ type whatsAppLinkRunner struct {
 	// identity is the link's identity resolver over the outbox's table
 	// (whatsapp_identity.go); nil while the stores are closed.
 	identity *whatsAppIdentityResolver
+	// names is the link's name book over the outbox's names table
+	// (whatsapp_names.go); nil while the stores are closed. namesWake wakes
+	// the reconcile loop (whatsapp_names_sync.go).
+	names     *whatsAppNameBook
+	namesWake chan struct{}
 	// dormant: the session ended and the stores are closed; the link's
 	// outbox, identity table and key wait for a re-link (top of this file).
 	dormant         bool
@@ -1485,9 +1498,10 @@ func (r *whatsAppLinkRunner) open(fresh bool) error {
 		return errors.New("stale session found in a fresh link directory")
 	}
 	identity := newWhatsAppIdentityResolver(ob, client.AlternateJID)
+	names := newWhatsAppNameBook(ob, identity, client)
 	client.AddEventHandler(r.handleEvent)
 	r.mu.Lock()
-	r.client, r.outbox, r.identity = client, ob, identity
+	r.client, r.outbox, r.identity, r.names = client, ob, identity, names
 	r.mu.Unlock()
 	return nil
 }
@@ -1499,13 +1513,14 @@ func (r *whatsAppLinkRunner) startLoops() {
 		return
 	}
 	r.loopsStarted = true
-	r.loops.Add(2)
+	r.loops.Add(3)
 	r.mu.Unlock()
 	go func() { defer r.loops.Done(); r.uploadLoop() }()
 	go func() { defer r.loops.Done(); r.heartbeatLoop() }()
+	go func() { defer r.loops.Done(); r.namesLoop() }()
 }
 
-// waitLoops waits (bounded) for the upload and heartbeat goroutines to exit
+// waitLoops waits (bounded) for the upload, heartbeat and names goroutines to exit
 // after the runner's context was cancelled.
 func (r *whatsAppLinkRunner) waitLoops() {
 	done := make(chan struct{})
@@ -1557,7 +1572,7 @@ func (r *whatsAppLinkRunner) stopClientOnly() {
 func (r *whatsAppLinkRunner) closeStores() error {
 	r.mu.Lock()
 	client, ob := r.client, r.outbox
-	r.client, r.outbox, r.identity = nil, nil, nil
+	r.client, r.outbox, r.identity, r.names = nil, nil, nil, nil
 	r.mu.Unlock()
 	var errs []error
 	if ob != nil {
@@ -1702,6 +1717,9 @@ func (r *whatsAppLinkRunner) handleEvent(raw any) {
 		r.sup.persist()
 		r.reportState(nil)
 		r.log("connected")
+		r.scheduleNamesReconcile()
+	case *events.Contact, *events.AppState, *events.PushName, *events.BusinessName, *events.AppStateSyncComplete:
+		r.onNameEvent(evt)
 	case *events.HistorySync:
 		r.onHistorySync(evt.Data)
 	case *events.Message:
@@ -1897,11 +1915,21 @@ func (r *whatsAppLinkRunner) normalizeContext() whatsAppNormalizeContext {
 // even the empty queue refuses is logged, skipped and counted); a short
 // return means the runner stopped or the outbox failed, and the caller must
 // not count the rest as synced.
+//
+// Direct chats' names are decided as each part is written
+// (appendHistoryNamed), never before a wait for room.
 func (r *whatsAppLinkRunner) appendHistoryChunk(ob *whatsAppOutbox, records []whatsAppRecord) int {
 	admitted := 0
 	for admitted < len(records) {
 		rest := records[admitted:]
-		err := ob.Append(rest, true)
+		// At the cap, wait without offering the chunk: an offer names it
+		// (contact lookups under the name book's lock) only to be refused.
+		// An empty queue always has room, so the halving below still sees
+		// its refusals.
+		err := errWhatsAppOutboxFull
+		if ob.HasRoomForHistory() {
+			err = r.appendHistoryNamed(ob, rest)
+		}
 		if err == nil {
 			return len(records)
 		}
@@ -1958,8 +1986,13 @@ func (r *whatsAppLinkRunner) onHistorySync(data *waHistorySync.HistorySync) {
 	}
 	switch data.GetSyncType() {
 	case waHistorySync.HistorySync_INITIAL_BOOTSTRAP, waHistorySync.HistorySync_RECENT, waHistorySync.HistorySync_FULL:
+	case waHistorySync.HistorySync_PUSH_NAME:
+		// Read from the chunk itself: whatsmeow stores its push names on a
+		// goroutine of its own, racing this dispatch.
+		r.observeNames(whatsAppHistoryNameObservations(data))
+		return
 	default:
-		return // push names, status, non-blocking data: not messages
+		return // status, non-blocking data: not messages
 	}
 	r.mu.Lock()
 	client := r.client
@@ -1970,6 +2003,11 @@ func (r *whatsAppLinkRunner) onHistorySync(data *waHistorySync.HistorySync) {
 		return
 	}
 	records, skipped := normalizeWhatsAppHistory(data, client.ParseWebMessage, r.normalizeContext())
+	// Observed after the chunk's own PN/LID mappings were learned, so each
+	// name lands on the identity the chunk's chats were written under. The
+	// mapped people are refreshed too: a pair can join a known chat to a name
+	// kept under its LID, and the chunk may say nothing else about them.
+	r.observeNames(whatsAppHistoryNameObservations(data), whatsAppHistoryMappedPeople(data)...)
 	admitted := r.appendHistoryChunk(ob, records)
 	whole := admitted == len(records)
 	records = records[:admitted]
@@ -2010,37 +2048,41 @@ func (r *whatsAppLinkRunner) completeHistory() {
 }
 
 func (r *whatsAppLinkRunner) onLiveMessage(evt *events.Message) {
-	name := ""
-	if !evt.Info.IsGroup && !evt.Info.IsFromMe {
-		name = evt.Info.PushName
+	if !evt.Info.IsGroup && !evt.Info.IsFromMe && evt.Info.PushName != "" {
+		// The peer's profile name, ranked by the book (whatsapp_names.go).
+		r.observeNames([]whatsAppNameObservation{{
+			Primary: evt.Info.Sender, Alt: evt.Info.SenderAlt, Names: map[string]string{waNamePush: evt.Info.PushName},
+		}})
 	}
-	r.appendLiveMessage(normalizeWhatsAppMessage(evt, waSourceLive, r.normalizeContext()), evt.Info.IsGroup, name)
+	records := normalizeWhatsAppMessage(evt, waSourceLive, r.normalizeContext())
+	r.appendLiveNamed(records, evt.Info.IsGroup)
 }
 
-// appendLiveMessage stores one live message's records, announcing the chat
-// the first time this runner sees it live (withConversationRecord).
-func (r *whatsAppLinkRunner) appendLiveMessage(records []whatsAppRecord, isGroup bool, name string) {
-	r.appendLive(r.withConversationRecord(records, isGroup, name))
-}
-
-// withConversationRecord is one live message's records, led by the record
-// announcing its chat (with name, for a direct chat whose peer wrote) the
-// first time this runner sees the chat live. A text this computer sent itself
-// is queued this way too (whatsapp_send.go).
-func (r *whatsAppLinkRunner) withConversationRecord(records []whatsAppRecord, isGroup bool, name string) []whatsAppRecord {
+// withConversationRecord hands store one live message's records, led by its
+// chat's record the first time this runner sees the chat live, and whenever a
+// direct chat's name decision changed (the book's winner, for incoming and own
+// messages alike, or isSelf for the linked account's own chat). The rows mark
+// the chat known and must commit with the records, so store runs under the
+// book's lock (commitConversation). A text this computer sent itself is queued
+// this way too (whatsapp_send.go). It returns store's error.
+func (r *whatsAppLinkRunner) withConversationRecord(records []whatsAppRecord, isGroup bool, store func([]whatsAppRecord, []whatsAppNameRow) error) error {
 	if len(records) == 0 {
-		return records
+		return store(records, nil)
 	}
 	chat := records[0].ChatJid
 	r.mu.Lock()
 	first := !r.seenChats[chat]
 	r.seenChats[chat] = true
+	book := r.names
 	r.mu.Unlock()
-	if first {
-		conv := whatsAppConversationRecord(chat, isGroup, name)
-		records = append([]whatsAppRecord{conv}, records...)
+	jid, err := types.ParseJID(chat)
+	if book == nil || err != nil {
+		if first {
+			records = append([]whatsAppRecord{whatsAppConversationRecord(chat, isGroup)}, records...)
+		}
+		return store(records, nil)
 	}
-	return records
+	return book.commitConversation(jid, first, records, store)
 }
 
 func (r *whatsAppLinkRunner) appendLive(records []whatsAppRecord) {
@@ -2360,6 +2402,9 @@ func (r *whatsAppLinkRunner) reportState(extra map[string]any) {
 		payload["historySyncComplete"] = true
 	}
 	r.mu.Unlock()
+	if names := r.contactNamesReport(); names != nil {
+		payload["contactNames"] = names
+	}
 	for k, v := range extra {
 		payload[k] = v
 	}
@@ -2408,9 +2453,13 @@ func (r *whatsAppLinkRunner) heartbeat() {
 	r.mu.Lock()
 	gen := r.generation
 	r.mu.Unlock()
-	res := r.sup.transport.Post(r.ctx, map[string]any{
+	payload := map[string]any{
 		"v": 1, "linkId": r.linkID, "generation": gen, "kind": waSyncKindHeartbeat, "diagnostics": r.diagnostics(),
-	})
+	}
+	if names := r.contactNamesReport(); names != nil {
+		payload["contactNames"] = names
+	}
+	res := r.sup.transport.Post(r.ctx, payload)
 	switch {
 	case res.Status == 409:
 		r.fence()

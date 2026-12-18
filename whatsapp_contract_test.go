@@ -28,6 +28,7 @@ func TestWhatsAppContractPins(t *testing.T) {
 		{whatsAppUnlinkCommand, "__whatsapp_unlink__"},
 		{whatsAppResyncStateCommand, "__whatsapp_resync_state__"},
 		{whatsAppSendTextCommand, "__whatsapp_send_text__"},
+		{whatsAppKnownChatsCommand, "__whatsapp_known_chats__"},
 		{waSyncKindState, "state"},
 		{waSyncKindHeartbeat, "heartbeat"},
 		{waSyncKindPairing, "pairing"},
@@ -90,9 +91,10 @@ func TestWhatsAppContractPins(t *testing.T) {
 	// terminal-service's WHATSAPP_MIN_AGENT_PROTOCOL refuses to pair below
 	// this; raising it there before a release reports it locks every
 	// computer out of linking. `sendText` is what isWhatsAppSendCapable
-	// reads before terminal-service publishes a send.
-	capability, _ := json.Marshal(whatsAppCapability{Supported: true, SecureStorage: true, Protocol: whatsAppAgentProtocol, SendText: true})
-	if whatsAppAgentProtocol != 2 || string(capability) != `{"supported":true,"secureStorage":true,"protocol":2,"sendText":true}` {
+	// reads before terminal-service publishes a send, `contactNames` what
+	// isWhatsAppContactNamesCapable reads before it publishes the seed.
+	capability, _ := json.Marshal(currentWhatsAppCapability())
+	if whatsAppAgentProtocol != 2 || !strings.HasSuffix(string(capability), `,"protocol":2,"sendText":true,"contactNames":true}`) {
 		t.Errorf("capabilities.whatsapp drifted: %s", capability)
 	}
 	// The sendResult report's keys (the whatsapp-service ingest reads them).
@@ -149,7 +151,8 @@ func TestWhatsAppSyncSignatureVectors(t *testing.T) {
 // answer on the results topic, which whatsapp-service never reads. The send
 // applies the staleness rule itself (whatsapp_send_test.go).
 func TestWhatsAppCommandsAreOperationalDemand(t *testing.T) {
-	for _, c := range []string{whatsAppLinkStartCommand, whatsAppLinkCancelCommand, whatsAppUnlinkCommand, whatsAppResyncStateCommand, whatsAppSendTextCommand} {
+	for _, c := range []string{whatsAppLinkStartCommand, whatsAppLinkCancelCommand, whatsAppUnlinkCommand, whatsAppResyncStateCommand, whatsAppSendTextCommand,
+		whatsAppKnownChatsCommand} {
 		if !isInternalDemandCommand(c) {
 			t.Errorf("%s must skip staleness / rate limits", c)
 		}
@@ -244,5 +247,64 @@ func TestWhatsAppCommandsOnlyFromTheFrontDoor(t *testing.T) {
 		if got := isWhatsAppFrontDoorCommand(cmd); got != c.want {
 			t.Errorf("workspaceID %q: got %v, want %v", c.workspaceID, got, c.want)
 		}
+	}
+}
+
+// shared-constants WHATSAPP_NAME_RANKS, and the conversation record's name
+// fields as whatsapp-service reads them (normalize.util.js).
+func TestWhatsAppNameContractPins(t *testing.T) {
+	ranks := map[string]int{
+		"SAVED_FULL": waNameRankSavedFull, "SAVED_FIRST": waNameRankSavedFirst,
+		"HISTORY_INLINE_FULL": waNameRankHistoryInlineFull, "HISTORY_INLINE_FIRST": waNameRankHistoryInlineFirst,
+		"BUSINESS": waNameRankBusiness, "PUSH": waNameRankPush, "USERNAME": waNameRankUsername,
+		"HISTORY_UNATTRIBUTED": waNameRankHistoryUnattributed,
+	}
+	want := map[string]int{"SAVED_FULL": 1, "SAVED_FIRST": 2, "HISTORY_INLINE_FULL": 3, "HISTORY_INLINE_FIRST": 4,
+		"BUSINESS": 5, "PUSH": 6, "USERNAME": 7, "HISTORY_UNATTRIBUTED": 8}
+	for k, v := range want {
+		if ranks[k] != v {
+			t.Errorf("rank %s = %d, want %d", k, ranks[k], v)
+		}
+	}
+	if whatsAppDisplayNameMaxUnits != 256 {
+		t.Error("the name clamp drifted from WHATSAPP_DISPLAY_NAME_MAX_CHARS")
+	}
+	rec := whatsAppRecord{Kind: waRecordConversation, ChatJid: "1@s.whatsapp.net", ChatType: waChatDirect, Name: "Ana",
+		NameRank: 1, SourceUpdatedAt: 5, PriorSourceEmpty: true, NameRefresh: true}
+	raw, _ := json.Marshal(rec)
+	if string(raw) != `{"kind":"conversation","deviceSeq":0,"chatJid":"1@s.whatsapp.net","chatType":"direct","name":"Ana","nameRank":1,"sourceUpdatedAt":5,"priorSourceEmpty":true,"nameRefresh":true}` {
+		t.Errorf("conversation record drifted: %s", raw)
+	}
+	self := whatsAppSelfRefreshRecord("1@lid")
+	raw, _ = json.Marshal(self)
+	if string(raw) != `{"kind":"conversation","deviceSeq":0,"chatJid":"1@lid","chatType":"direct","clearName":true,"isSelf":true,"nameRefresh":true}` {
+		t.Errorf("self record drifted: %s", raw)
+	}
+}
+
+// The eligibility vectors of shared-constants tests/whatsapp.test.js
+// (isEligibleWhatsAppDisplayName): both sides refuse exactly these.
+func TestWhatsAppNameEligibilityVectors(t *testing.T) {
+	for _, name := range []string{"Will Chen", "  Ana  ", "O'Brien", "Zoë", "李雷", "Agent 007", "R2-D2", "🙂", "John @ Work", "You"} {
+		if _, ok := eligibleWhatsAppName(name); !ok {
+			t.Errorf("%q refused", name)
+		}
+	}
+	for _, name := range []string{"", "   ", "\t\n", "-", " - ", "+1\u2219\u2219\u2219\u2219\u2219\u2219\u2219\u221980", "\u2219\u2219\u2219",
+		"15551234567", "+1 (555) 123-4567", "123456789012345", "15551234567@s.whatsapp.net", "123456789012345@lid",
+		"123456789012345:3@lid", "someone@example.com"} {
+		if _, ok := eligibleWhatsAppName(name); ok {
+			t.Errorf("%q accepted", name)
+		}
+	}
+	if got, _ := eligibleWhatsAppName("  Ana  "); got != "Ana" {
+		t.Errorf("not trimmed: %q", got)
+	}
+	long := strings.Repeat("a", 300)
+	if got, _ := eligibleWhatsAppName(long); len(got) != 256 {
+		t.Errorf("not clamped: %d", len(got))
+	}
+	if got, _ := eligibleWhatsAppName(strings.Repeat("🙂", 200)); len([]rune(got)) != 128 {
+		t.Errorf("clamp counts UTF-16 units: %d runes", len([]rune(got)))
 	}
 }

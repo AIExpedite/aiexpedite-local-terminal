@@ -36,6 +36,11 @@ type fakeWAClient struct {
 	qr        chan whatsmeow.QRChannelItem
 	// alternates is whatsmeow's LID store (both directions).
 	alternates map[types.JID]types.JID
+	// ownLID is the linked account's LID; contacts is whatsmeow's contact
+	// store, and contactsErr makes it unreadable.
+	ownLID      types.JID
+	contacts    map[types.JID]types.ContactInfo
+	contactsErr error
 	// closeGate, when set, holds Close until it is closed (a session store
 	// close that does not finish).
 	closeGate chan struct{}
@@ -111,6 +116,38 @@ func (c *fakeWAClient) AlternateJID(j types.JID) types.JID {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.alternates[j]
+}
+func (c *fakeWAClient) OwnLID() types.JID { c.mu.Lock(); defer c.mu.Unlock(); return c.ownLID }
+func (c *fakeWAClient) Contact(_ context.Context, j types.JID) (types.ContactInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.contactsErr != nil {
+		return types.ContactInfo{}, c.contactsErr
+	}
+	return c.contacts[j], nil
+}
+func (c *fakeWAClient) AllContacts(context.Context) (map[types.JID]types.ContactInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.contactsErr != nil {
+		return nil, c.contactsErr
+	}
+	out := make(map[types.JID]types.ContactInfo, len(c.contacts))
+	for k, v := range c.contacts {
+		out[k] = v
+	}
+	return out, nil
+}
+
+// setContact sets one person's whatsmeow contact.
+func (c *fakeWAClient) setContact(j types.JID, info types.ContactInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.contacts == nil {
+		c.contacts = map[types.JID]types.ContactInfo{}
+	}
+	info.Found = true
+	c.contacts[j] = info
 }
 func (c *fakeWAClient) GetQRChannel(context.Context) (<-chan whatsmeow.QRChannelItem, error) {
 	return c.qr, nil

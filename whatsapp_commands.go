@@ -1,10 +1,11 @@
-// whatsapp_commands.go — the five signed WhatsApp demand commands.
+// whatsapp_commands.go — the six signed WhatsApp demand commands.
 //
 //	__whatsapp_link_start__   {linkId, generation, workspaceID, method, browserPub, phoneNumber?, lastAckedSeq?}
 //	__whatsapp_link_cancel__  {linkId, generation}
 //	__whatsapp_unlink__       {linkId, generation, workspaceID}
 //	__whatsapp_resync_state__ {linkId, generation}
 //	__whatsapp_send_text__    {linkId, generation, proposalId, attempt, chatJid, text}
+//	__whatsapp_known_chats__  {linkId, generation, seedId, part, total?, chatJids}
 //
 // The parameters travel as ONE JSON object in the signed Args[0], so the
 // command signature canonical is unchanged on both sides. They are internal
@@ -13,8 +14,8 @@
 // staleness rule itself, whatsapp_send.go) and operational (a drain never
 // refuses them; see isWhatsAppCommand). Results go back over POST
 // /device/:agentId/whatsapp/sync, not the results topic, so the handler
-// publishes nothing. The phone number, browserPub, and a send's text and chat
-// are never logged.
+// publishes nothing. The phone number, browserPub, a send's text and chat,
+// and a seed's chats are never logged.
 package main
 
 import (
@@ -41,7 +42,7 @@ const whatsAppCommandParamsMaxBytes = 4 * 1024
 // whatsAppProposalIDPattern is shared-constants WHATSAPP_PROPOSAL_ID_PATTERN.
 var whatsAppProposalIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{20}$`)
 
-// isWhatsAppCommand admits the five commands, and through it
+// isWhatsAppCommand admits the six commands, and through it
 // isInternalDemandCommand and isOperationalCommand admit them too. For the
 // send that is a decision, not a side effect: every generic refusal it skips
 // would answer on the results topic, which whatsapp-service never reads, and
@@ -81,7 +82,7 @@ func isWhatsAppFrontDoorCommand(cmd commandMsg) bool {
 func isWhatsAppCommand(command string) bool {
 	switch command {
 	case whatsAppLinkStartCommand, whatsAppLinkCancelCommand, whatsAppUnlinkCommand, whatsAppResyncStateCommand,
-		whatsAppSendTextCommand:
+		whatsAppSendTextCommand, whatsAppKnownChatsCommand:
 		return true
 	}
 	return false
@@ -152,6 +153,15 @@ func handleWhatsAppCommand(cmd commandMsg) (ack bool) {
 		// Synchronous, for the drain (isWhatsAppCommand) and for a crash: a
 		// send cut short by one is redelivered, and its ledger row answers.
 		return !sup.sendText(p, cmd.Ts)
+	}
+	if cmd.Command == whatsAppKnownChatsCommand {
+		p, err := parseWhatsAppKnownChatsParams(cmd)
+		if err != nil {
+			logWhatsApp("-", "command "+cmd.Command+" refused: "+err.Error())
+			return true
+		}
+		go sup.knownChats(p)
+		return true
 	}
 	p, err := parseWhatsAppCommandParams(cmd)
 	if err != nil {

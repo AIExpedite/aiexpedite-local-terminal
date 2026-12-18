@@ -96,6 +96,19 @@ type whatsAppRecord struct {
 	// MemberCount is how many people a group lists; set only from a history
 	// sync (whatsAppHistoryMemberCount), absent otherwise.
 	MemberCount int `json:"memberCount,omitempty"`
+	// A direct chat's name decision (whatsapp_names.go): the winning name's
+	// rank (shared-constants WHATSAPP_NAME_RANKS) and source time (Unix ms);
+	// PriorSourceEmpty when the better source sent before is now empty;
+	// ClearName when no eligible name is left (never with Name); IsSelf for
+	// the linked account's own chat (always with ClearName); NameRefresh for a
+	// name-only record, which the cloud applies to an existing chat and never
+	// uses to create one.
+	NameRank         int   `json:"nameRank,omitempty"`
+	SourceUpdatedAt  int64 `json:"sourceUpdatedAt,omitempty"`
+	PriorSourceEmpty bool  `json:"priorSourceEmpty,omitempty"`
+	ClearName        bool  `json:"clearName,omitempty"`
+	IsSelf           bool  `json:"isSelf,omitempty"`
+	NameRefresh      bool  `json:"nameRefresh,omitempty"`
 	// message
 	SenderJid   string         `json:"senderJid,omitempty"`
 	FromMe      bool           `json:"fromMe,omitempty"`
@@ -625,16 +638,21 @@ func normalizeWhatsAppHistory(data *waHistorySync.HistorySync, parse whatsAppWeb
 		}
 		// A direct chat is announced under the same identity its messages
 		// normalize to, or the two would land in different conversations.
+		// Its name is the runner's to fill (whatsapp_names.go ranks it
+		// against every other source); a group's name is the chunk's.
 		rawChat := chat.ToNonAD()
 		chat = nc.canonicalUser(rawChat, types.EmptyJID)
-		name := conv.GetName()
-		if name == "" {
-			name = conv.GetDisplayName()
-		}
-		records = append(records, whatsAppRecord{
-			Kind: waRecordConversation, ChatJid: chat.String(), ChatType: whatsAppChatType(chat), Name: name,
+		rec := whatsAppRecord{
+			Kind: waRecordConversation, ChatJid: chat.String(), ChatType: whatsAppChatType(chat),
 			MemberCount: whatsAppHistoryMemberCount(conv, chat),
-		})
+		}
+		if rec.ChatType == waChatGroup {
+			rec.Name = conv.GetName()
+			if rec.Name == "" {
+				rec.Name = conv.GetDisplayName()
+			}
+		}
+		records = append(records, rec)
 		for _, hm := range conv.GetMessages() {
 			web := hm.GetMessage()
 			if web == nil {
@@ -755,14 +773,101 @@ func whatsAppConversationPair(conv *waHistorySync.Conversation) (pn, lid types.J
 	return pn, lid
 }
 
-// whatsAppConversationRecord announces a chat seen live for the first time,
-// under the chat identity its first message was normalized to.
-func whatsAppConversationRecord(chatJid string, isGroup bool, name string) whatsAppRecord {
+// whatsAppConversationRecord announces a chat, under the chat identity its
+// messages were normalized to. A direct chat's name decision is applied to
+// it by the name book (whatsAppNameDecision.apply).
+func whatsAppConversationRecord(chatJid string, isGroup bool) whatsAppRecord {
 	chatType := waChatDirect
 	if isGroup {
 		chatType = waChatGroup
 	}
-	return whatsAppRecord{Kind: waRecordConversation, ChatJid: chatJid, ChatType: chatType, Name: strings.TrimSpace(name)}
+	return whatsAppRecord{Kind: waRecordConversation, ChatJid: chatJid, ChatType: chatType}
+}
+
+// whatsAppHistoryMappedPeople is the phone-number JID of every PN/LID pair a
+// history chunk lists.
+func whatsAppHistoryMappedPeople(data *waHistorySync.HistorySync) []types.JID {
+	var out []types.JID
+	for _, m := range data.GetPhoneNumberToLidMappings() {
+		if pn, err := types.ParseJID(m.GetPnJID()); err == nil {
+			out = append(out, pn)
+		}
+	}
+	return out
+}
+
+// whatsAppHistoryNameObservations is what a history chunk says about direct
+// chats' names (whatsapp_names.go): InlineContacts (full name, first name,
+// username), the chunk's Pushnames, and a direct conversation's Name and
+// DisplayName (rank 8). Each is only an observation: the book ranks it.
+// Groups contribute nothing.
+func whatsAppHistoryNameObservations(data *waHistorySync.HistorySync) []whatsAppNameObservation {
+	if data == nil {
+		return nil
+	}
+	var out []whatsAppNameObservation
+	parse := func(s string) types.JID {
+		if s == "" {
+			return types.EmptyJID
+		}
+		j, err := types.ParseJID(s)
+		if err != nil {
+			return types.EmptyJID
+		}
+		return j.ToNonAD()
+	}
+	for _, c := range data.GetInlineContacts() {
+		pn, lid := parse(c.GetPnJID()), parse(c.GetLidJID())
+		primary, alt := pn, lid
+		if primary.IsEmpty() {
+			primary, alt = lid, types.EmptyJID
+		}
+		if primary.IsEmpty() {
+			continue
+		}
+		names := map[string]string{}
+		for key, value := range map[string]string{
+			waNameInlineFull: c.GetFullName(), waNameInlineFirst: c.GetFirstName(), waNameInlineUser: c.GetUsername(),
+		} {
+			if value != "" {
+				names[key] = value
+			}
+		}
+		out = append(out, whatsAppNameObservation{
+			Primary: primary, Alt: alt, Names: names,
+			Replace: []string{waNameInlineFull, waNameInlineFirst, waNameInlineUser},
+		})
+	}
+	for _, p := range data.GetPushnames() {
+		if who := parse(p.GetID()); !who.IsEmpty() && p.GetPushname() != "" {
+			out = append(out, whatsAppNameObservation{Primary: who, Names: map[string]string{waNamePush: p.GetPushname()}})
+		}
+	}
+	for _, conv := range data.GetConversations() {
+		chat := parse(conv.GetID())
+		if _, person := whatsAppPersonForm(chat); !person {
+			continue
+		}
+		names := map[string]string{}
+		if v := conv.GetName(); v != "" {
+			names[waNameHistName] = v
+		}
+		if v := conv.GetDisplayName(); v != "" {
+			names[waNameHistDisplay] = v
+		}
+		if len(names) == 0 {
+			continue
+		}
+		pn, lid := whatsAppConversationPair(conv)
+		primary, alt := chat, types.EmptyJID
+		if chat == pn {
+			alt = lid
+		} else if chat == lid {
+			alt = pn
+		}
+		out = append(out, whatsAppNameObservation{Primary: primary, Alt: alt, Names: names})
+	}
+	return out
 }
 
 // normalizeWhatsAppOwnSend is the record of a text this computer sent itself

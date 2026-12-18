@@ -44,6 +44,15 @@ type whatsAppClient interface {
 	// the phone-number JID for a LID, the LID for a phone-number JID, or the
 	// empty JID when none is known.
 	AlternateJID(j types.JID) types.JID
+	// OwnLID is the linked account's LID (non-AD), the empty JID until
+	// WhatsApp has told this companion.
+	OwnLID() types.JID
+	// Contact and AllContacts read whatsmeow's contact store: saved contact
+	// names from app-state sync, push names and verified business names.
+	// Bounded by whatsAppLIDLookupTimeout. Read for names only
+	// (whatsapp_names.go); RedactedPhone is never used.
+	Contact(ctx context.Context, jid types.JID) (types.ContactInfo, error)
+	AllContacts(ctx context.Context) (map[types.JID]types.ContactInfo, error)
 	GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	PairPhone(ctx context.Context, phone string) (string, error)
 	ParseWebMessage(chat types.JID, msg *waWeb.WebMessageInfo) (*events.Message, error)
@@ -144,6 +153,33 @@ func (c *whatsmeowClient) AlternateJID(j types.JID) types.JID {
 	}
 	return alt
 }
+func (c *whatsmeowClient) OwnLID() types.JID {
+	if c.cli.Store == nil || c.cli.Store.ID == nil {
+		return types.EmptyJID
+	}
+	return c.cli.Store.GetLID().ToNonAD()
+}
+
+var errWhatsAppNoContactStore = errors.New("whatsapp contact store unavailable")
+
+func (c *whatsmeowClient) Contact(ctx context.Context, jid types.JID) (types.ContactInfo, error) {
+	if c.cli.Store == nil || c.cli.Store.Contacts == nil {
+		return types.ContactInfo{}, errWhatsAppNoContactStore
+	}
+	ctx, cancel := context.WithTimeout(ctx, whatsAppLIDLookupTimeout)
+	defer cancel()
+	return c.cli.Store.Contacts.GetContact(ctx, jid.ToNonAD())
+}
+
+func (c *whatsmeowClient) AllContacts(ctx context.Context) (map[types.JID]types.ContactInfo, error) {
+	if c.cli.Store == nil || c.cli.Store.Contacts == nil {
+		return nil, errWhatsAppNoContactStore
+	}
+	ctx, cancel := context.WithTimeout(ctx, whatsAppLIDLookupTimeout)
+	defer cancel()
+	return c.cli.Store.Contacts.GetAllContacts(ctx)
+}
+
 func (c *whatsmeowClient) GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error) {
 	return c.cli.GetQRChannel(ctx)
 }

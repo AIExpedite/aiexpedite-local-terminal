@@ -12,8 +12,9 @@
 // Rows are AES-256-GCM sealed under the link's key from the OS credential store
 // (whatsapp_keystore.go); the AAD binds each row to its link and sequence, so a
 // row copied between links or reordered fails to open. The same file holds the
-// link's identity table (whatsapp_identity.go), indexed by HMAC and sealed
-// under the same key. The database file therefore holds only ciphertext —
+// link's identity table (whatsapp_identity.go) and its names table
+// (whatsapp_names_store.go), indexed by HMAC and sealed under the same key.
+// The database file therefore holds only ciphertext —
 // message text and phone numbers never sit on disk in the clear outside
 // whatsmeow's own store.
 //
@@ -104,6 +105,11 @@ type whatsAppOutbox struct {
 	// pendingIdentities are staged identities not yet committed (index hex →
 	// identity); see stageIdentities.
 	pendingIdentities map[string]string
+	// namesKey indexes the names table and keys its name digests; names and
+	// namesMeta cache the table and its meta keys (whatsapp_names_store.go).
+	namesKey  []byte
+	names     map[string]whatsAppNameRow
+	namesMeta map[string]string
 	// closed: Close ran (under mu, so it waited for any write in flight).
 	closed bool
 	// writing is set while an Append or a Rebase holds mu (beginWrite), and
@@ -165,6 +171,14 @@ func openWhatsAppOutbox(dir, linkID string) (ob *whatsAppOutbox, discarded bool,
 		db.Close()
 		return nil, false, err
 	}
+	// The names table (whatsapp_names_store.go): sealed like identity.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS names (
+		k BLOB PRIMARY KEY,
+		nonce BLOB NOT NULL,
+		payload BLOB NOT NULL)`); err != nil {
+		db.Close()
+		return nil, false, err
+	}
 	// The send ledger: ids and outcomes, in the clear (see the top of this
 	// file).
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS sends (
@@ -187,13 +201,19 @@ func openWhatsAppOutbox(dir, linkID string) (ob *whatsAppOutbox, discarded bool,
 		db.Close()
 		return nil, false, err
 	}
+	nameRows, err := countWhatsAppNameRows(db)
+	if err != nil {
+		db.Close()
+		return nil, false, err
+	}
 
-	key, keyErr := loadOrCreateWhatsAppOutboxKey(linkID, ob.count == 0 && identityRows == 0)
+	key, keyErr := loadOrCreateWhatsAppOutboxKey(linkID, ob.count == 0 && identityRows == 0 && nameRows == 0)
 	if errors.Is(keyErr, errWhatsAppKeyNotFound) {
 		// Rows exist but their key is gone: unreadable by construction. The
 		// send ledger is not sealed, and is kept: forgetting it would let a
 		// proposal already sent go out again.
-		for _, stmt := range []string{`DELETE FROM outbox`, `DELETE FROM identity`} {
+		for _, stmt := range []string{`DELETE FROM outbox`, `DELETE FROM identity`, `DELETE FROM names`,
+			`DELETE FROM meta WHERE k LIKE 'names\_%' ESCAPE '\'`} {
 			if _, err := db.Exec(stmt); err != nil {
 				db.Close()
 				return nil, false, err
@@ -209,12 +229,17 @@ func openWhatsAppOutbox(dir, linkID string) (ob *whatsAppOutbox, discarded bool,
 	}
 	ob.aead, err = newWhatsAppGCM(key)
 	ob.idxKey = deriveWhatsAppIdentityIndexKey(key)
+	ob.namesKey = deriveWhatsAppNamesIndexKey(key)
 	clear(key)
 	if err != nil {
 		db.Close()
 		return nil, false, err
 	}
 	if err := ob.loadIdentities(); err != nil {
+		db.Close()
+		return nil, false, err
+	}
+	if err := ob.loadNames(); err != nil {
 		db.Close()
 		return nil, false, err
 	}
@@ -698,6 +723,13 @@ var errWhatsAppSendNotAttempting = errors.New("whatsapp send ledger: the proposa
 // the row and sends nothing, and WhatsApp echoes none of this client's own
 // sends.
 func (ob *whatsAppOutbox) RecordSendOutcome(proposalID, state string, sentAt int64, errorCode string, queue []whatsAppRecord) error {
+	return ob.RecordSendOutcomeNamed(proposalID, state, sentAt, errorCode, queue, nil)
+}
+
+// RecordSendOutcomeNamed is RecordSendOutcome with the name rows that go with
+// the queued conversation record (whatsapp_names_store.go), in the same
+// transaction.
+func (ob *whatsAppOutbox) RecordSendOutcomeNamed(proposalID, state string, sentAt int64, errorCode string, queue []whatsAppRecord, nameRows []whatsAppNameRow) error {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	if ob.closed {
@@ -727,7 +759,20 @@ func (ob *whatsAppOutbox) RecordSendOutcome(proposalID, state string, sentAt int
 		return nil
 	}
 	if len(queue) > 0 {
-		return ob.appendLocked(queue, false, settle)
+		sealed, err := ob.sealNameRows(nameRows)
+		if err != nil {
+			return err
+		}
+		if err := ob.appendLocked(queue, false, func(tx *sql.Tx) error {
+			if err := settle(tx); err != nil {
+				return err
+			}
+			return writeWhatsAppNamesTx(tx, sealed, nil)
+		}); err != nil {
+			return err
+		}
+		ob.cacheNamesLocked(sealed, nil)
+		return nil
 	}
 	tx, err := ob.db.Begin()
 	if err != nil {
