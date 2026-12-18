@@ -384,3 +384,37 @@ func TestWhatsAppNamesTableIsSealedAndCommitsWithItsRecords(t *testing.T) {
 		t.Fatal("names survived the key's loss")
 	}
 }
+
+// A live message's conversation record and its rows are stored under the
+// book's lock: a name observed meanwhile commits after them, so the live
+// path's older copy of the row never overwrites it.
+func TestWhatsAppNameCommitConversationHoldsTheBookThroughStore(t *testing.T) {
+	f := newNameBookFixture(t)
+	f.tick()
+	observed := make(chan error, 1)
+	err := f.book.commitConversation(nameBobPN, true, nil, func(records []whatsAppRecord, rows []whatsAppNameRow) error {
+		if len(records) != 1 || len(rows) != 1 || !rows[0].Known {
+			t.Fatalf("records = %+v, rows = %+v", records, rows)
+		}
+		go func() {
+			_, err := f.book.observe([]whatsAppNameObservation{{Primary: nameBobPN, Names: map[string]string{waNamePush: "Bob"}}})
+			observed <- err
+		}()
+		select {
+		case err := <-observed:
+			t.Fatalf("an observation committed while the live rows were being stored (err %v)", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		return f.store.commitNames(rows, nil)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-observed; err != nil {
+		t.Fatal(err)
+	}
+	row, found := f.store.nameRow(nameBobPN.String())
+	if !found || !row.Known || row.Slots[waNamePush].Name != "Bob" {
+		t.Fatalf("row = %+v: the observation was lost or the chat is not known", row)
+	}
+}

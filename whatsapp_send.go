@@ -232,8 +232,7 @@ func (r *whatsAppLinkRunner) sendText(p whatsAppSendTextParams, ts int64) (res w
 	at, sendErr := client.SendText(ctx, chat, p.Text, types.MessageID(id))
 	cancel()
 	state := whatsAppSendSent
-	var own []whatsAppRecord
-	var ownRows []whatsAppNameRow
+	sent := false
 	switch outcome, code := classifyWhatsAppSendError(sendErr); outcome {
 	case waSendOutcomeSent:
 		if at.IsZero() {
@@ -241,9 +240,9 @@ func (r *whatsAppLinkRunner) sendText(p whatsAppSendTextParams, ts int64) (res w
 		}
 		res = whatsAppSendResult{Outcome: waSendOutcomeSent, WaMessageID: id, SentAt: at.UnixMilli()}
 		r.log(tag + ": sent")
-		// 4. The message itself, into the thread: queued by the same commit
-		// that records the outcome.
-		own, ownRows = r.ownSendRecords(chat, id, at, p.Text)
+		// 4. The message itself, into the thread: queued below by the same
+		// commit that records the outcome.
+		sent = true
 	case waSendOutcomeFailed:
 		state, res = whatsAppSendFailed, whatsAppSendFailure(code)
 		r.log(tag + ": definitely not sent (" + code + "): " + sendErr.Error())
@@ -251,7 +250,18 @@ func (r *whatsAppLinkRunner) sendText(p whatsAppSendTextParams, ts int64) (res w
 		state, res = whatsAppSendUnknown, whatsAppSendResult{Outcome: waSendOutcomeUnknown}
 		r.log(tag + ": no definite answer from WhatsApp; never sent again: " + sendErr.Error())
 	}
-	if err := ob.RecordSendOutcomeNamed(p.ProposalID, state, res.SentAt, res.ErrorCode, own, ownRows); err != nil {
+	var own []whatsAppRecord
+	record := func(queue []whatsAppRecord, rows []whatsAppNameRow) error {
+		own = queue
+		return ob.RecordSendOutcomeNamed(p.ProposalID, state, res.SentAt, res.ErrorCode, queue, rows)
+	}
+	var recordErr error
+	if sent {
+		recordErr = r.ownSendRecords(chat, id, at, p.Text, record)
+	} else {
+		recordErr = record(nil, nil)
+	}
+	if err := recordErr; err != nil {
 		// Neither the outcome nor the message landed. The row stays
 		// `attempting`, which a repeat reports as unknown and never sends
 		// again.
@@ -263,13 +273,13 @@ func (r *whatsAppLinkRunner) sendText(p whatsAppSendTextParams, ts int64) (res w
 	return res, true
 }
 
-// ownSendRecords are the records of a text this computer just sent
+// ownSendRecords hands record the records of a text this computer just sent
 // (normalizeWhatsAppOwnSend), exactly as a live message's are queued: led by
-// the chat's record the first time this runner sees the chat live. Nothing
-// without a linked account.
-func (r *whatsAppLinkRunner) ownSendRecords(chat types.JID, id string, at time.Time, text string) ([]whatsAppRecord, []whatsAppNameRow) {
+// the chat's record the first time this runner sees the chat live, under the
+// book's lock (withConversationRecord). Nothing without a linked account.
+func (r *whatsAppLinkRunner) ownSendRecords(chat types.JID, id string, at time.Time, text string, record func([]whatsAppRecord, []whatsAppNameRow) error) error {
 	records := normalizeWhatsAppOwnSend(chat, id, at, text, r.normalizeContext())
-	return r.withConversationRecord(records, chat.Server == types.GroupServer)
+	return r.withConversationRecord(records, chat.Server == types.GroupServer, record)
 }
 
 // parseWhatsAppSendChat is the JID a send goes to: a person (a phone number

@@ -520,6 +520,23 @@ func (b *whatsAppNameBook) conversationRecords(chat types.JID, first bool) (reco
 	return b.conversationRecordsLocked(chat, first)
 }
 
+// commitConversation leads a live message's records with its chat's
+// conversation record(s) (conversationRecords) and hands them, with the rows
+// to commit, to store while still holding the book, as commitRefresh does: no
+// observation can commit a newer row for the chat between the decision and
+// its write, which this older copy would then overwrite. store writes the
+// outbox (lock order book, then outbox). On an error nothing was stored.
+func (b *whatsAppNameBook) commitConversation(chat types.JID, first bool, records []whatsAppRecord, store func([]whatsAppRecord, []whatsAppNameRow) error) error {
+	if chat.Server == types.GroupServer {
+		conv, _ := b.conversationRecords(chat, first)
+		return store(append(conv, records...), nil)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	conv, rows := b.conversationRecordsLocked(chat, first)
+	return store(append(conv, records...), rows)
+}
+
 // commitNamedHistory names a history chunk's direct conversation records and
 // hands the chunk, with the rows to commit, to store while still holding the
 // book. A chunk can wait minutes for outbox room; decided before that wait,

@@ -166,21 +166,30 @@ func (r *whatsAppLinkRunner) refreshNames(peers []types.JID, lookup whatsAppCont
 	}
 }
 
-// appendLiveNamed is appendLive with the name rows that go with the records.
-func (r *whatsAppLinkRunner) appendLiveNamed(records []whatsAppRecord, rows []whatsAppNameRow) {
-	if len(records) == 0 && len(rows) == 0 {
-		return
-	}
+// appendLiveNamed queues one live message's records, led by its chat's
+// conversation record (withConversationRecord), with the name rows that go
+// with them, all under the book's lock.
+func (r *whatsAppLinkRunner) appendLiveNamed(records []whatsAppRecord, isGroup bool) {
 	_, ob, _ := r.nameStores()
 	if ob == nil {
 		return
 	}
-	if err := ob.AppendNamed(records, false, rows, nil); err != nil {
+	var stored []whatsAppRecord
+	if err := r.withConversationRecord(records, isGroup, func(recs []whatsAppRecord, rows []whatsAppNameRow) error {
+		if len(recs) == 0 && len(rows) == 0 {
+			return nil
+		}
+		if err := ob.AppendNamed(recs, false, rows, nil); err != nil {
+			return err
+		}
+		stored = recs
+		return nil
+	}); err != nil {
 		r.log("live records not stored: " + err.Error())
 		return
 	}
-	if len(records) > 0 {
-		r.liveAppended(records)
+	if len(stored) > 0 {
+		r.liveAppended(stored)
 	}
 }
 

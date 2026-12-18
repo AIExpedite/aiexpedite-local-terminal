@@ -2053,18 +2053,19 @@ func (r *whatsAppLinkRunner) onLiveMessage(evt *events.Message) {
 		}})
 	}
 	records := normalizeWhatsAppMessage(evt, waSourceLive, r.normalizeContext())
-	r.appendLiveNamed(r.withConversationRecord(records, evt.Info.IsGroup))
+	r.appendLiveNamed(records, evt.Info.IsGroup)
 }
 
-// withConversationRecord is one live message's records, led by its chat's
-// record the first time this runner sees the chat live, and whenever a direct
-// chat's name decision changed (the book's winner, for incoming and own
-// messages alike, or isSelf for the linked account's own chat). The rows
-// mark the chat known and must commit with the records. A text this computer
-// sent itself is queued this way too (whatsapp_send.go).
-func (r *whatsAppLinkRunner) withConversationRecord(records []whatsAppRecord, isGroup bool) ([]whatsAppRecord, []whatsAppNameRow) {
+// withConversationRecord hands store one live message's records, led by its
+// chat's record the first time this runner sees the chat live, and whenever a
+// direct chat's name decision changed (the book's winner, for incoming and own
+// messages alike, or isSelf for the linked account's own chat). The rows mark
+// the chat known and must commit with the records, so store runs under the
+// book's lock (commitConversation). A text this computer sent itself is queued
+// this way too (whatsapp_send.go). It returns store's error.
+func (r *whatsAppLinkRunner) withConversationRecord(records []whatsAppRecord, isGroup bool, store func([]whatsAppRecord, []whatsAppNameRow) error) error {
 	if len(records) == 0 {
-		return records, nil
+		return store(records, nil)
 	}
 	chat := records[0].ChatJid
 	r.mu.Lock()
@@ -2077,10 +2078,9 @@ func (r *whatsAppLinkRunner) withConversationRecord(records []whatsAppRecord, is
 		if first {
 			records = append([]whatsAppRecord{whatsAppConversationRecord(chat, isGroup)}, records...)
 		}
-		return records, nil
+		return store(records, nil)
 	}
-	conv, rows := book.conversationRecords(jid, first)
-	return append(conv, records...), rows
+	return book.commitConversation(jid, first, records, store)
 }
 
 func (r *whatsAppLinkRunner) appendLive(records []whatsAppRecord) {
