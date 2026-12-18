@@ -384,3 +384,49 @@ func TestNormalizeWhatsAppOwnSendIsWhatALiveCopyNormalizesTo(t *testing.T) {
 		t.Fatalf("records without a linked account: %+v", recs)
 	}
 }
+
+// A history chunk's names are observations for the name book, never a
+// direct chat's record name; a group's name stays the chunk's.
+func TestWhatsAppHistoryNameObservations(t *testing.T) {
+	lid := types.NewJID("900000000000002", types.HiddenUserServer)
+	data := &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum(),
+		Conversations: []*waHistorySync.Conversation{
+			{ID: proto.String(waPeer.String()), Name: proto.String("Hist Name"), DisplayName: proto.String("Hist Display")},
+			{ID: proto.String(waGroup.String()), Name: proto.String("Design team")},
+		},
+		InlineContacts: []*waHistorySync.InlineContact{
+			{PnJID: proto.String(waPeer.String()), LidJID: proto.String(lid.String()), FullName: proto.String("Inline Full"), Username: proto.String("peer_u")},
+		},
+		Pushnames: []*waHistorySync.Pushname{{ID: proto.String(waPeer.String()), Pushname: proto.String("Peer Push")}, {ID: proto.String(waPeer.String())}},
+	}
+	recs, _ := normalizeWhatsAppHistory(data, nil, whatsAppNormalizeContext{})
+	for _, r := range recs {
+		if r.ChatJid == waPeer.String() && r.Name != "" {
+			t.Fatalf("direct record named by the chunk: %+v", r)
+		}
+		if r.ChatJid == waGroup.String() && r.Name != "Design team" {
+			t.Fatalf("group record = %+v", r)
+		}
+	}
+	obs := whatsAppHistoryNameObservations(data)
+	if len(obs) != 3 {
+		t.Fatalf("observations = %+v", obs)
+	}
+	if o := obs[0]; o.Primary != waPeer || o.Alt != lid || o.Names[waNameInlineFull] != "Inline Full" || o.Names[waNameInlineUser] != "peer_u" || o.Names[waNameInlineFirst] != "" {
+		t.Fatalf("inline = %+v", o)
+	}
+	if o := obs[1]; o.Names[waNamePush] != "Peer Push" {
+		t.Fatalf("push = %+v", o)
+	}
+	if o := obs[2]; o.Names[waNameHistName] != "Hist Name" || o.Names[waNameHistDisplay] != "Hist Display" {
+		t.Fatalf("history names = %+v", o)
+	}
+	// No InlineContacts in the chunk: nothing inline is observed.
+	data.InlineContacts = nil
+	for _, o := range whatsAppHistoryNameObservations(data) {
+		if o.Names[waNameInlineFull] != "" {
+			t.Fatalf("inline without InlineContacts: %+v", o)
+		}
+	}
+}

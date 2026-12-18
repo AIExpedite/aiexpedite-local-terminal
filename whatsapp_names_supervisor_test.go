@@ -1,0 +1,282 @@
+package main
+
+import (
+	"testing"
+	"time"
+
+	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	"go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+)
+
+// uploadedConversations is every conversation record uploaded so far.
+func uploadedConversations(h *supervisorHarness) []map[string]any {
+	var out []map[string]any
+	for _, b := range h.transport.find(func(p map[string]any) bool { return p["kind"] == waSyncKindBatch }) {
+		for _, r := range b["records"].([]any) {
+			if rec := r.(map[string]any); rec["kind"] == waRecordConversation {
+				out = append(out, rec)
+			}
+		}
+	}
+	return out
+}
+
+// waitForConversation waits for an uploaded conversation record matching want.
+func waitForConversation(t *testing.T, h *supervisorHarness, what string, want func(map[string]any) bool) map[string]any {
+	t.Helper()
+	var hit map[string]any
+	waitFor(t, what, func() bool {
+		for _, rec := range uploadedConversations(h) {
+			if want(rec) {
+				hit = rec
+				return true
+			}
+		}
+		return false
+	})
+	return hit
+}
+
+func noConversation(t *testing.T, h *supervisorHarness, what string, bad func(map[string]any) bool) {
+	t.Helper()
+	time.Sleep(150 * time.Millisecond)
+	for _, rec := range uploadedConversations(h) {
+		if bad(rec) {
+			t.Fatalf("%s: %v", what, rec)
+		}
+	}
+}
+
+func TestWhatsAppNamesLiveMessagesCarryTheWinnerAndSelfIsYou(t *testing.T) {
+	h, c := pairedHarness(t)
+	// A peer's message names the chat with their push name (rank 6).
+	c.emit(liveMsg(waPeer, waPeer, false, "IN1", &waE2E.Message{Conversation: proto.String("hi")}))
+	rec := waitForConversation(t, h, "peer named", func(r map[string]any) bool {
+		return r["chatJid"] == waPeer.String() && r["name"] == "Peer"
+	})
+	if rec["nameRank"].(float64) != waNameRankPush || rec["sourceUpdatedAt"] == nil || rec["isSelf"] != nil {
+		t.Fatalf("peer record = %v", rec)
+	}
+	// A message to yourself: isSelf and clearName, never a name or number.
+	c.emit(liveMsg(waMe, waMe, true, "SELF1", &waE2E.Message{Conversation: proto.String("note")}))
+	self := waitForConversation(t, h, "self record", func(r map[string]any) bool { return r["chatJid"] == waMe.String() })
+	if self["isSelf"] != true || self["clearName"] != true || self["name"] != nil || self["nameRank"] != nil {
+		t.Fatalf("self record = %v", self)
+	}
+	// A group keeps no name decision.
+	c.emit(liveMsg(waGroup, waPeer, false, "G1", &waE2E.Message{Conversation: proto.String("all")}))
+	grp := waitForConversation(t, h, "group record", func(r map[string]any) bool { return r["chatJid"] == waGroup.String() })
+	if grp["isSelf"] != nil || grp["nameRank"] != nil || grp["clearName"] != nil {
+		t.Fatalf("group record = %v", grp)
+	}
+}
+
+func TestWhatsAppNamesContactEditRefreshesAKnownChatWithoutAMessage(t *testing.T) {
+	h, c := pairedHarness(t)
+	c.emit(liveMsg(waPeer, waPeer, false, "IN1", &waE2E.Message{Conversation: proto.String("hi")}))
+	waitForConversation(t, h, "peer known", func(r map[string]any) bool { return r["chatJid"] == waPeer.String() })
+	// A full-sync contact is ignored: the AppStateSyncComplete reconcile reads them.
+	c.setContact(waPeer, types.ContactInfo{FullName: "Peer Saved"})
+	c.emit(&events.Contact{JID: waPeer, Timestamp: waTS, FromFullSync: true, Action: &waSyncAction.ContactAction{FullName: proto.String("Peer Saved")}})
+	noConversation(t, h, "full-sync contact", func(r map[string]any) bool { return r["name"] == "Peer Saved" })
+	// A SET mutation renames the chat with a name-only record.
+	c.emit(&events.Contact{JID: waPeer, Timestamp: waTS.Add(time.Minute), Action: &waSyncAction.ContactAction{FullName: proto.String("Peer Saved")}})
+	rec := waitForConversation(t, h, "contact refresh", func(r map[string]any) bool { return r["name"] == "Peer Saved" })
+	if rec["nameRefresh"] != true || rec["nameRank"].(float64) != waNameRankSavedFull ||
+		int64(rec["sourceUpdatedAt"].(float64)) != waTS.Add(time.Minute).UnixMilli() {
+		t.Fatalf("refresh = %v", rec)
+	}
+}
+
+func TestWhatsAppNamesLIDContactLandsOnThePNChat(t *testing.T) {
+	h, c := pairedHarness(t)
+	lid := types.NewJID("900000000000002", types.HiddenUserServer)
+	c.mu.Lock()
+	c.alternates = map[types.JID]types.JID{waPeer: lid, lid: waPeer}
+	c.mu.Unlock()
+	c.emit(liveMsg(waPeer, waPeer, false, "IN1", &waE2E.Message{Conversation: proto.String("hi")}))
+	waitForConversation(t, h, "peer known", func(r map[string]any) bool { return r["chatJid"] == waPeer.String() })
+	c.emit(&events.AppState{Index: []string{appstate.IndexLIDContact, lid.String()}, SyncActionValue: &waSyncAction.SyncActionValue{
+		Timestamp:        proto.Int64(waTS.Add(time.Hour).UnixMilli()),
+		LidContactAction: &waSyncAction.LidContactAction{FullName: proto.String("Lid Saved")},
+	}})
+	rec := waitForConversation(t, h, "lid refresh", func(r map[string]any) bool { return r["name"] == "Lid Saved" })
+	if rec["chatJid"] != waPeer.String() {
+		t.Fatalf("a lid_contact name opened a second chat: %v", rec)
+	}
+}
+
+func TestWhatsAppNamesAppStateSyncCompleteReconciles(t *testing.T) {
+	h, c := pairedHarness(t)
+	c.emit(liveMsg(waPeer, waPeer, false, "IN1", &waE2E.Message{Conversation: proto.String("hi")}))
+	waitForConversation(t, h, "peer known", func(r map[string]any) bool { return r["chatJid"] == waPeer.String() })
+	// The mass write of a full sync: no per-contact event.
+	c.setContact(waPeer, types.ContactInfo{FullName: "Mass Saved"})
+	c.emit(&events.AppStateSyncComplete{Name: appstate.WAPatchRegular})
+	noConversation(t, h, "another patch", func(r map[string]any) bool { return r["name"] == "Mass Saved" })
+	c.emit(&events.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	rec := waitForConversation(t, h, "reconcile", func(r map[string]any) bool { return r["name"] == "Mass Saved" })
+	if rec["nameRefresh"] != true {
+		t.Fatalf("reconcile record = %v", rec)
+	}
+	r := h.sup.runner("lnk_1")
+	waitFor(t, "pass recorded done", func() bool {
+		return r.outbox.nameMeta(whatsAppNamesMetaReconcilePending) == "" && r.outbox.nameMeta(whatsAppNamesMetaReconcileCursor) == ""
+	})
+}
+
+func TestWhatsAppNamesPushNameChunkAndBusinessNameRefresh(t *testing.T) {
+	h, c := pairedHarness(t)
+	other := types.NewJID("15550000003", types.DefaultUserServer)
+	c.emit(liveMsg(other, other, true, "OUT1", &waE2E.Message{Conversation: proto.String("hi")}))
+	waitForConversation(t, h, "other known", func(r map[string]any) bool { return r["chatJid"] == other.String() })
+	c.emit(&events.HistorySync{Data: &waHistorySync.HistorySync{
+		SyncType:  waHistorySync.HistorySync_PUSH_NAME.Enum(),
+		Pushnames: []*waHistorySync.Pushname{{ID: proto.String(other.String()), Pushname: proto.String("Chunk Push")}},
+	}})
+	waitForConversation(t, h, "push chunk", func(r map[string]any) bool {
+		return r["chatJid"] == other.String() && r["name"] == "Chunk Push" && r["nameRefresh"] == true
+	})
+	c.emit(&events.BusinessName{JID: other, NewBusinessName: "Other Bikes"})
+	waitForConversation(t, h, "business", func(r map[string]any) bool {
+		return r["chatJid"] == other.String() && r["name"] == "Other Bikes" && r["nameRank"].(float64) == waNameRankBusiness
+	})
+	// An own message to the peer carries the peer's winner, not a push name of ours.
+	c.emit(&events.Contact{JID: other, Timestamp: waTS, Action: &waSyncAction.ContactAction{FirstName: proto.String("Otto")}})
+	c.setContact(other, types.ContactInfo{FirstName: "Otto"})
+	c.emit(&events.Contact{JID: other, Timestamp: waTS.Add(time.Second), Action: &waSyncAction.ContactAction{FirstName: proto.String("Otto")}})
+	waitForConversation(t, h, "first name", func(r map[string]any) bool { return r["name"] == "Otto" })
+}
+
+func TestWhatsAppNamesHistoryNamesAreRankedAndGroupsUnchanged(t *testing.T) {
+	h, c := pairedHarness(t)
+	web := func(chat types.JID, id string) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{Message: liveWeb(chat, id)}
+	}
+	c.emit(&events.HistorySync{Data: &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+		Conversations: []*waHistorySync.Conversation{
+			{ID: proto.String(waPeer.String()), Name: proto.String("Hist Name"), DisplayName: proto.String("Hist Display"), Messages: []*waHistorySync.HistorySyncMsg{web(waPeer, "H1")}},
+			{ID: proto.String(waGroup.String()), Name: proto.String("12345"), Messages: []*waHistorySync.HistorySyncMsg{web(waGroup, "H2")}},
+			{ID: proto.String(waMe.String()), Name: proto.String("+1∙∙∙01"), Messages: []*waHistorySync.HistorySyncMsg{web(waMe, "H3")}},
+		},
+	}})
+	peer := waitForConversation(t, h, "history peer", func(r map[string]any) bool { return r["chatJid"] == waPeer.String() && r["name"] != nil })
+	if peer["name"] != "Hist Name" || peer["nameRank"].(float64) != waNameRankHistoryUnattributed || peer["nameRefresh"] != nil {
+		t.Fatalf("history peer = %v", peer)
+	}
+	grp := waitForConversation(t, h, "history group", func(r map[string]any) bool { return r["chatJid"] == waGroup.String() })
+	if grp["name"] != "12345" || grp["nameRank"] != nil {
+		t.Fatalf("history group = %v", grp)
+	}
+	self := waitForConversation(t, h, "history self", func(r map[string]any) bool { return r["chatJid"] == waMe.String() })
+	if self["isSelf"] != true || self["name"] != nil {
+		t.Fatalf("history self = %v", self)
+	}
+}
+
+func TestWhatsAppNamesReconcileResumesFromItsCursor(t *testing.T) {
+	h, c := pairedHarness(t)
+	r := h.sup.runner("lnk_1")
+	peers := []types.JID{
+		types.NewJID("15550000021", types.DefaultUserServer),
+		types.NewJID("15550000022", types.DefaultUserServer),
+		types.NewJID("15550000023", types.DefaultUserServer),
+	}
+	var jids []string
+	for _, p := range peers {
+		jids = append(jids, p.String())
+		c.setContact(p, types.ContactInfo{FullName: "Saved " + p.User})
+	}
+	// Seeded, but the pass did not run yet (a restart before it began).
+	_, rows, _ := r.names.markKnown(jids)
+	if err := r.outbox.commitNames(rows, nil); err != nil {
+		t.Fatal(err)
+	}
+	keys := r.outbox.knownNameKeys()
+	// A pass that already committed its first page before the restart.
+	if err := r.outbox.commitNames(nil, map[string]string{
+		whatsAppNamesMetaReconcilePending: "1", whatsAppNamesMetaReconcileCursor: keys[0],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !r.reconcileNames(r.ctx) {
+		t.Fatal("pass did not finish")
+	}
+	var named []string
+	for _, rec := range uploadedConversationsAfter(t, h, 2) {
+		named = append(named, rec["chatJid"].(string))
+	}
+	first, _ := r.outbox.nameRowByKey(keys[0])
+	for _, j := range named {
+		if j == first.JID {
+			t.Fatalf("the page before the cursor was decided again: %v", named)
+		}
+	}
+	if r.outbox.nameMeta(whatsAppNamesMetaReconcileCursor) != "" {
+		t.Fatal("cursor kept after the pass")
+	}
+}
+
+// uploadedConversationsAfter waits for n name-only records and returns them.
+func uploadedConversationsAfter(t *testing.T, h *supervisorHarness, n int) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	waitFor(t, "name refreshes", func() bool {
+		out = out[:0]
+		for _, rec := range uploadedConversations(h) {
+			if rec["nameRefresh"] == true {
+				out = append(out, rec)
+			}
+		}
+		return len(out) >= n
+	})
+	time.Sleep(100 * time.Millisecond)
+	out = out[:0]
+	for _, rec := range uploadedConversations(h) {
+		if rec["nameRefresh"] == true {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func TestWhatsAppNamesKnownChatsSeedReportsSeeded(t *testing.T) {
+	h, c := pairedHarness(t)
+	other := types.NewJID("15550000031", types.DefaultUserServer)
+	c.setContact(other, types.ContactInfo{FullName: "Seeded Saved"})
+	part0, part1, total := 0, 1, 2
+	h.sup.knownChats(whatsAppKnownChatsParams{LinkID: "lnk_1", Generation: 2, SeedID: "s1", Part: &part1, Total: &total, ChatJids: []string{other.String()}})
+	r := h.sup.runner("lnk_1")
+	waitForConversation(t, h, "seeded chat named", func(r map[string]any) bool { return r["chatJid"] == other.String() && r["name"] == "Seeded Saved" })
+	if r.contactNamesReport()["seeded"] != false {
+		t.Fatal("seeded with part 0 missing")
+	}
+	// A stale generation is fenced.
+	h.sup.knownChats(whatsAppKnownChatsParams{LinkID: "lnk_1", Generation: 1, SeedID: "s1", Part: &part0, ChatJids: nil})
+	time.Sleep(50 * time.Millisecond)
+	if r.contactNamesReport()["seeded"] != false {
+		t.Fatal("a fenced part completed the seed")
+	}
+	h.sup.knownChats(whatsAppKnownChatsParams{LinkID: "lnk_1", Generation: 2, SeedID: "s1", Part: &part0, ChatJids: nil})
+	if r.contactNamesReport()["seeded"] != true {
+		t.Fatal("not seeded with every part held")
+	}
+	r.heartbeat()
+	hb := h.transport.find(func(p map[string]any) bool { return p["kind"] == waSyncKindHeartbeat })
+	if names, _ := hb[len(hb)-1]["contactNames"].(map[string]any); names["seeded"] != true {
+		t.Fatalf("heartbeat contactNames = %v", hb[len(hb)-1]["contactNames"])
+	}
+}
+
+func liveWeb(chat types.JID, id string) *waWeb.WebMessageInfo {
+	return &waWeb.WebMessageInfo{Key: &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), ID: proto.String(id)},
+		MessageTimestamp: proto.Uint64(1_800_000_000), Message: &waE2E.Message{Conversation: proto.String("old")}}
+}

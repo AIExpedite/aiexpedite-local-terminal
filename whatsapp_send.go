@@ -233,6 +233,7 @@ func (r *whatsAppLinkRunner) sendText(p whatsAppSendTextParams, ts int64) (res w
 	cancel()
 	state := whatsAppSendSent
 	var own []whatsAppRecord
+	var ownRows []whatsAppNameRow
 	switch outcome, code := classifyWhatsAppSendError(sendErr); outcome {
 	case waSendOutcomeSent:
 		if at.IsZero() {
@@ -242,7 +243,7 @@ func (r *whatsAppLinkRunner) sendText(p whatsAppSendTextParams, ts int64) (res w
 		r.log(tag + ": sent")
 		// 4. The message itself, into the thread: queued by the same commit
 		// that records the outcome.
-		own = r.ownSendRecords(chat, id, at, p.Text)
+		own, ownRows = r.ownSendRecords(chat, id, at, p.Text)
 	case waSendOutcomeFailed:
 		state, res = whatsAppSendFailed, whatsAppSendFailure(code)
 		r.log(tag + ": definitely not sent (" + code + "): " + sendErr.Error())
@@ -250,7 +251,7 @@ func (r *whatsAppLinkRunner) sendText(p whatsAppSendTextParams, ts int64) (res w
 		state, res = whatsAppSendUnknown, whatsAppSendResult{Outcome: waSendOutcomeUnknown}
 		r.log(tag + ": no definite answer from WhatsApp; never sent again: " + sendErr.Error())
 	}
-	if err := ob.RecordSendOutcome(p.ProposalID, state, res.SentAt, res.ErrorCode, own); err != nil {
+	if err := ob.RecordSendOutcomeNamed(p.ProposalID, state, res.SentAt, res.ErrorCode, own, ownRows); err != nil {
 		// Neither the outcome nor the message landed. The row stays
 		// `attempting`, which a repeat reports as unknown and never sends
 		// again.
@@ -266,9 +267,9 @@ func (r *whatsAppLinkRunner) sendText(p whatsAppSendTextParams, ts int64) (res w
 // (normalizeWhatsAppOwnSend), exactly as a live message's are queued: led by
 // the chat's record the first time this runner sees the chat live. Nothing
 // without a linked account.
-func (r *whatsAppLinkRunner) ownSendRecords(chat types.JID, id string, at time.Time, text string) []whatsAppRecord {
+func (r *whatsAppLinkRunner) ownSendRecords(chat types.JID, id string, at time.Time, text string) ([]whatsAppRecord, []whatsAppNameRow) {
 	records := normalizeWhatsAppOwnSend(chat, id, at, text, r.normalizeContext())
-	return r.withConversationRecord(records, chat.Server == types.GroupServer, "")
+	return r.withConversationRecord(records, chat.Server == types.GroupServer)
 }
 
 // parseWhatsAppSendChat is the JID a send goes to: a person (a phone number
