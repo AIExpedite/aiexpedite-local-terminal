@@ -1916,12 +1916,13 @@ func (r *whatsAppLinkRunner) normalizeContext() whatsAppNormalizeContext {
 // return means the runner stopped or the outbox failed, and the caller must
 // not count the rest as synced.
 //
-// nameRows (whatsapp_names_store.go) commit with the first part stored.
-func (r *whatsAppLinkRunner) appendHistoryChunk(ob *whatsAppOutbox, records []whatsAppRecord, nameRows []whatsAppNameRow) int {
+// Direct chats' names are decided as each part is written
+// (appendHistoryNamed), never before a wait for room.
+func (r *whatsAppLinkRunner) appendHistoryChunk(ob *whatsAppOutbox, records []whatsAppRecord) int {
 	admitted := 0
 	for admitted < len(records) {
 		rest := records[admitted:]
-		err := ob.AppendNamed(rest, true, nameRows, nil)
+		err := r.appendHistoryNamed(ob, rest)
 		if err == nil {
 			return len(records)
 		}
@@ -1949,10 +1950,9 @@ func (r *whatsAppLinkRunner) appendHistoryChunk(ob *whatsAppOutbox, records []wh
 			// pass the byte cap). Halving always terminates — a single
 			// record fits an empty queue.
 			half := len(rest) / 2
-			if got := r.appendHistoryChunk(ob, rest[:half], nameRows); got < half {
+			if got := r.appendHistoryChunk(ob, rest[:half]); got < half {
 				return admitted + got
 			}
-			nameRows = nil
 			admitted += half
 			continue
 		}
@@ -1999,8 +1999,7 @@ func (r *whatsAppLinkRunner) onHistorySync(data *waHistorySync.HistorySync) {
 	// Observed after the chunk's own PN/LID mappings were learned, so each
 	// name lands on the identity the chunk's chats were written under.
 	r.observeNames(whatsAppHistoryNameObservations(data))
-	records, nameRows := r.withNamedHistory(records)
-	admitted := r.appendHistoryChunk(ob, records, nameRows)
+	admitted := r.appendHistoryChunk(ob, records)
 	whole := admitted == len(records)
 	records = records[:admitted]
 	r.mu.Lock()

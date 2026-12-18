@@ -1486,7 +1486,7 @@ func TestWhatsAppSupervisorOversizedHistoryChunkSplits(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		records = append(records, textRecord("chat@s.whatsapp.net", "H"+strconv.Itoa(i), "msg"))
 	}
-	if got := r.appendHistoryChunk(ob, records, nil); got != len(records) {
+	if got := r.appendHistoryChunk(ob, records); got != len(records) {
 		t.Fatalf("admitted %d of %d oversized-chunk records", got, len(records))
 	}
 	// onHistorySync kicks the uploader after every chunk; the parked loop
@@ -1759,7 +1759,7 @@ func TestWhatsAppSupervisorSingleHistoryRecordAtTheCapWaitsForRoom(t *testing.T)
 	}
 	got := make(chan int, 1)
 	go func() {
-		got <- r.appendHistoryChunk(ob, []whatsAppRecord{textRecord("chat@s.whatsapp.net", "H1", "old")}, nil)
+		got <- r.appendHistoryChunk(ob, []whatsAppRecord{textRecord("chat@s.whatsapp.net", "H1", "old")})
 	}()
 	select {
 	case n := <-got:

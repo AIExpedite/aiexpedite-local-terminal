@@ -260,37 +260,17 @@ func (r *whatsAppLinkRunner) learnPair(pn, lid types.JID) {
 	}
 }
 
-// withNamedHistory fills each direct conversation record of a history chunk
-// from the book (the chunk's own names were observed first), adds isSelf
-// records for the linked account's former identities, and returns the rows
-// to commit with the chunk.
-func (r *whatsAppLinkRunner) withNamedHistory(records []whatsAppRecord) ([]whatsAppRecord, []whatsAppNameRow) {
+// appendHistoryNamed stores one history (part-)chunk, its direct chats'
+// conversation records named from the book at the moment of the write
+// (commitNamedHistory), with the name rows that go with them.
+func (r *whatsAppLinkRunner) appendHistoryNamed(ob *whatsAppOutbox, records []whatsAppRecord) error {
 	book, _, _ := r.nameStores()
 	if book == nil {
-		return records, nil
+		return ob.Append(records, true)
 	}
-	out := make([]whatsAppRecord, 0, len(records))
-	var rows []whatsAppNameRow
-	for _, rec := range records {
-		if rec.Kind != waRecordConversation || rec.ChatType != waChatDirect {
-			out = append(out, rec)
-			continue
-		}
-		chat, err := types.ParseJID(rec.ChatJid)
-		if err != nil {
-			out = append(out, rec)
-			continue
-		}
-		conv, rws := book.conversationRecords(chat, true)
-		if len(conv) == 0 {
-			out = append(out, rec)
-			continue
-		}
-		conv[0].MemberCount = rec.MemberCount
-		out = append(out, conv...)
-		rows = append(rows, rws...)
-	}
-	return out, rows
+	return book.commitNamedHistory(records, func(named []whatsAppRecord, rows []whatsAppNameRow) error {
+		return ob.AppendNamed(named, true, rows, nil)
+	})
 }
 
 /* ------------------------------- reconcile ------------------------------- */

@@ -517,6 +517,42 @@ func (b *whatsAppNameBook) conversationRecords(chat types.JID, first bool) (reco
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.conversationRecordsLocked(chat, first)
+}
+
+// commitNamedHistory names a history chunk's direct conversation records and
+// hands the chunk, with the rows to commit, to store while still holding the
+// book. A chunk can wait minutes for outbox room; decided before that wait,
+// its rows would overwrite names live events committed meanwhile. On an error
+// nothing was stored and the chunk can be offered again.
+func (b *whatsAppNameBook) commitNamedHistory(records []whatsAppRecord, store func([]whatsAppRecord, []whatsAppNameRow) error) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]whatsAppRecord, 0, len(records))
+	var rows []whatsAppNameRow
+	for _, rec := range records {
+		if rec.Kind != waRecordConversation || rec.ChatType != waChatDirect {
+			out = append(out, rec)
+			continue
+		}
+		chat, err := types.ParseJID(rec.ChatJid)
+		if err != nil {
+			out = append(out, rec)
+			continue
+		}
+		conv, rws := b.conversationRecordsLocked(chat, true)
+		if len(conv) == 0 {
+			out = append(out, rec)
+			continue
+		}
+		conv[0].MemberCount = rec.MemberCount
+		out = append(out, conv...)
+		rows = append(rows, rws...)
+	}
+	return store(out, rows)
+}
+
+func (b *whatsAppNameBook) conversationRecordsLocked(chat types.JID, first bool) (records []whatsAppRecord, rows []whatsAppNameRow) {
 	row, _ := b.store.nameRow(chat.String())
 	row.JID = chat.String()
 	newlyKnown := !row.Known

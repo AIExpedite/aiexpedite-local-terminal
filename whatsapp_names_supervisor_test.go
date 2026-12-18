@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -335,5 +337,58 @@ func TestWhatsAppNamesKnownChatsPartsAppliedConcurrentlyAllCount(t *testing.T) {
 	wg.Wait()
 	if r.contactNamesReport()["seeded"] != true {
 		t.Fatalf("seed state after concurrent parts = %s", r.outbox.nameMeta(whatsAppNamesMetaSeed))
+	}
+}
+
+// A history chunk waiting for outbox room is named when it is written: a
+// saved name a contact event commits during the wait is kept, and is the
+// name the chunk carries (decided before the wait, the chunk's older row
+// would have overwritten it).
+func TestWhatsAppNamesHistoryChunkNamedWhenWrittenNotBeforeItsWait(t *testing.T) {
+	_, _ = withWhatsAppTestEnv(t)
+	prevMax, prevPoll := whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll
+	whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll = 2, 5*time.Millisecond
+	defer func() { whatsAppOutboxMaxRecords, whatsAppHistoryRoomPoll = prevMax, prevPoll }()
+	sup := &whatsAppSupervisor{links: map[string]*whatsAppLinkRunner{}}
+	sup.ctx, sup.cancel = context.WithCancel(context.Background())
+	defer sup.cancel()
+	sup.transport = &fakeWATransport{}
+	r := sup.newRunner("lnk_hist_names", "ws", 1)
+	ob, _ := openTestOutbox(t, "lnk_hist_names")
+	defer ob.Close()
+	f := newNameBookFixture(t)
+	book := newWhatsAppNameBook(ob, newWhatsAppIdentityResolver(newMemoryWhatsAppIdentityStore(), f.contacts.AlternateJID), f.contacts)
+	r.mu.Lock()
+	r.outbox, r.names = ob, book
+	r.mu.Unlock()
+	if err := ob.Append([]whatsAppRecord{textRecord("15550000099@s.whatsapp.net", "L1", "x"), textRecord("15550000099@s.whatsapp.net", "L2", "x")}, false); err != nil {
+		t.Fatal(err)
+	}
+	chat := nameBobPN.String()
+	got := make(chan int, 1)
+	go func() {
+		got <- r.appendHistoryChunk(ob, []whatsAppRecord{whatsAppConversationRecord(chat, false), textRecord(chat, "H1", "old")})
+	}()
+	time.Sleep(50 * time.Millisecond) // the chunk is waiting for room
+	if _, err := book.observe([]whatsAppNameObservation{{Primary: nameBobPN, Names: map[string]string{waNameLidFull: "Saved Bob"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ob.Ack(2); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case n := <-got:
+		if n != 2 {
+			t.Fatalf("admitted %d of 2", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("chunk never admitted")
+	}
+	if row, _ := ob.nameRow(chat); row.Slots[waNameLidFull].Name != "Saved Bob" || !row.Known {
+		t.Fatalf("the saved name committed during the wait was lost: %+v", row)
+	}
+	batch, err := ob.Next()
+	if err != nil || batch == nil || !strings.Contains(string(batch.Records[0]), `"Saved Bob"`) {
+		t.Fatalf("the chunk did not carry the name current at its write: %+v %v", batch, err)
 	}
 }
