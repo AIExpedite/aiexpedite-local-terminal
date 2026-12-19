@@ -225,14 +225,14 @@ func TestRunEndToEnd(t *testing.T) {
 	copyFile("go.mod")
 	gitRun(t, dir, "init", "-q")
 	gitRun(t, dir, "add", ".")
-	gitRun(t, dir, "commit", "-q", "-m", "base")
+	gitRun(t, dir, "commit", "-q", "--no-verify", "-m", "base")
 	copyFile("fixture.go")
 	copyFile("cover.out")
 	if err := os.WriteFile(filepath.Join(dir, "fixture_windows.go"), []byte("package coverfixture\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	gitRun(t, dir, "add", "fixture.go", "fixture_windows.go")
-	gitRun(t, dir, "commit", "-q", "-m", "change")
+	gitRun(t, dir, "commit", "-q", "--no-verify", "-m", "change")
 
 	summaryPath := filepath.Join(dir, "summary.md")
 	env := map[string]string{
@@ -286,5 +286,30 @@ func TestRunMissingProfile(t *testing.T) {
 	}
 	if strings.Contains(s, "Total:") {
 		t.Fatalf("summary reports a figure without a profile:\n%s", s)
+	}
+}
+
+// A failure after the profile is read still leaves a summary that says there
+// is no report, not an empty one.
+func TestRunLaterFailureExplained(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/m\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, defaultProfile), []byte("mode: atomic\nexample.com/other/a.go:1.1,2.2 1 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	err := run(dir, func(k string) string {
+		if k == "TEST_OUTCOME" {
+			return "success"
+		}
+		return ""
+	}, &stdout)
+	if err == nil {
+		t.Fatal("profile outside the module: want an error")
+	}
+	if s := stdout.String(); !strings.Contains(s, "**No coverage report.**") || !strings.Contains(s, "not in module") {
+		t.Fatalf("summary does not explain the failure:\n%s", s)
 	}
 }

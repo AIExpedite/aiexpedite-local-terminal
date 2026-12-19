@@ -77,6 +77,13 @@ func run(dir string, getenv func(string) string, stdout io.Writer) (err error) {
 		writeNoProfile(summary, platform, profilePath, testsPassed, err)
 		return fmt.Errorf("no coverage result: %w", err)
 	}
+	// Any later failure (go tool cover, git) also leaves no report; say so in
+	// the summary rather than leave it empty.
+	defer func() {
+		if err != nil {
+			fmt.Fprintf(summary, "## Go test coverage (%s)\n\n**No coverage report.** %s\n", platform, err)
+		}
+	}()
 	module, err := readModulePath(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return err
