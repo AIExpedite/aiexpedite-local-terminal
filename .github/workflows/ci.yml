@@ -115,15 +115,25 @@ jobs:
       # own tests.
       #
       # It also writes the coverage profile (atomic: the counter mode that is
-      # safe under -race).
-      # It measures what builds on Linux only; the _windows.go and _darwin.go
-      # files, and any //go:build that rules Linux out, are not in it. The
-      # report below lists them.
+      # safe under -race). It measures what builds on Linux only; the
+      # _windows.go and _darwin.go files, and any //go:build that rules Linux
+      # out, are not in it. The report below lists them.
       - name: go test
         id: test
         if: runner.os == 'Linux'
         run: go test -race -timeout 18m -coverprofile=coverage.out -covermode=atomic ./...
 
+      # The WhatsApp tests again on one CPU. Their harness hands work between
+      # goroutines, and one P holds open the ordering windows that a loaded
+      # full-suite run (Windows, intermittently) hits: a test that emits an
+      # event before the goroutine it races has run fails here far more often
+      # than once in many suites. No -race: the step above covers data
+      # races, this one is about scheduling order.
+      - name: go test WhatsApp (one CPU)
+        if: runner.os == 'Linux'
+        run: go test -run 'WhatsApp' -cpu 1 -count 2 -timeout 5m .
+
+      # After every Linux test step, so a fault in the report cannot skip one.
       # Reports even when the tests failed (labelled incomplete), so a red run
       # still shows what was measured. Fails only when there is no profile to
       # read, never on the figure. On a pull request it lists the changed Go
@@ -145,16 +155,6 @@ jobs:
             coverage-func.txt
           if-no-files-found: error
           retention-days: 14
-
-      # The WhatsApp tests again on one CPU. Their harness hands work between
-      # goroutines, and one P holds open the ordering windows that a loaded
-      # full-suite run (Windows, intermittently) hits: a test that emits an
-      # event before the goroutine it races has run fails here far more often
-      # than once in many suites. No -race: the step above covers data
-      # races, this one is about scheduling order.
-      - name: go test WhatsApp (one CPU)
-        if: runner.os == 'Linux'
-        run: go test -run 'WhatsApp' -cpu 1 -count 2 -timeout 5m .
 
       # Reproduce the neutral TEMP/TMP shape outside the runner profile on
       # Windows so CI exercises the exact path layout that timed out locally.
