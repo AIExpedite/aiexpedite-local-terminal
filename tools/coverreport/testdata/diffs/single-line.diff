@@ -1,0 +1,7 @@
+diff --git a/session.go b/session.go
+index 1111111..2222222 100644
+--- a/session.go
++++ b/session.go
+@@ -42 +42 @@ func (s *session) close() {
+-	s.done = true
++	s.done = false

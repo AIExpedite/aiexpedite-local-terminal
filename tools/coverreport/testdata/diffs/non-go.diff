@@ -1,0 +1,21 @@
+diff --git a/README.md b/README.md
+index 1111111..2222222 100644
+--- a/README.md
++++ b/README.md
+@@ -1,0 +2,4 @@
++more docs
++more docs
++more docs
++more docs
+diff --git a/agent_test.go b/agent_test.go
+index 1111111..2222222 100644
+--- a/agent_test.go
++++ b/agent_test.go
+@@ -3,0 +4 @@ func TestAgent(t *testing.T) {
++	t.Parallel()
+diff --git a/agent.go b/agent.go
+index 1111111..2222222 100644
+--- a/agent.go
++++ b/agent.go
+@@ -7,0 +8 @@ func agent() {
++	start()

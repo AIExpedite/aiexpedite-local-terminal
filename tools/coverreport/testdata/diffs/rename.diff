@@ -1,0 +1,15 @@
+diff --git a/old_name.go b/new_name.go
+similarity index 90%
+rename from old_name.go
+rename to new_name.go
+index 1111111..2222222 100644
+--- a/old_name.go
++++ b/new_name.go
+@@ -12 +12,2 @@ func helper() {
+-	x := 1
++	x := 2
++	y := x
+diff --git a/same.go b/moved/same.go
+similarity index 100%
+rename from same.go
+rename to moved/same.go
