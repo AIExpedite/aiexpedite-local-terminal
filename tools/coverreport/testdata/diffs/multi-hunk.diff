@@ -1,0 +1,21 @@
+diff --git a/pubsub.go b/pubsub.go
+index 1111111..2222222 100644
+--- a/pubsub.go
++++ b/pubsub.go
+@@ -5,0 +6,2 @@ import (
++	"errors"
++	"fmt"
+@@ -30,2 +32,3 @@ func publish() error {
+-	return nil
+-}
++	err := send()
++	return err
++}
+@@ -80 +83,0 @@ func drop() {
+-	log()
+diff --git a/session.go b/session.go
+index 1111111..2222222 100644
+--- a/session.go
++++ b/session.go
+@@ -1,0 +2 @@ package main
++// a comment

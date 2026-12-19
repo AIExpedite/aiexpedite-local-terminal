@@ -7,6 +7,10 @@ name: ci
 #     _linux.go split files
 #   - go vet warnings + gofmt drift
 #
+# Also measures statement coverage on Linux and reports it in the job summary
+# and, on a pull request, as notices on changed lines no test executes. There
+# is no threshold: the report describes coverage and never fails on a figure.
+#
 # Kept as a separate workflow from release-* because:
 #   - Different trigger (PR/push vs main-only push / workflow_dispatch)
 #   - Different runner needs (no signing, no self-hosted)
@@ -47,7 +51,11 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
+      # fetch-depth 2 so HEAD^1, the base side of a pull request's merge
+      # commit, exists for the coverage report's changed-line diff.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -103,10 +111,40 @@ jobs:
       # outside before Go prints what was running. The root package's serial
       # suite runs ~550s under -race on ubuntu-latest (of 1,080s), so it stays
       # serial: sharding it would multiply the race detector's memory by the
-      # shard count. This also runs ./tools/testshards' own tests.
+      # shard count. This also runs ./tools/testshards' and ./tools/coverreport's
+      # own tests.
+      #
+      # It also writes the coverage profile (atomic: the counter mode that is
+      # safe under -race).
+      # It measures what builds on Linux only; the _windows.go and _darwin.go
+      # files, and any //go:build that rules Linux out, are not in it. The
+      # report below lists them.
       - name: go test
+        id: test
         if: runner.os == 'Linux'
-        run: go test -race -timeout 18m ./...
+        run: go test -race -timeout 18m -coverprofile=coverage.out -covermode=atomic ./...
+
+      # Reports even when the tests failed (labelled incomplete), so a red run
+      # still shows what was measured. Fails only when there is no profile to
+      # read, never on the figure. On a pull request it lists the changed Go
+      # lines no test executes, against HEAD^1 (the base side of the merge).
+      - name: Report coverage
+        if: runner.os == 'Linux' && !cancelled() && steps.test.outcome != 'skipped'
+        env:
+          COVERAGE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+        run: go run ./tools/coverreport
+
+      - name: Upload coverage
+        if: runner.os == 'Linux' && !cancelled() && steps.test.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: |
+            coverage.out
+            coverage-func.txt
+          if-no-files-found: error
+          retention-days: 14
 
       # The WhatsApp tests again on one CPU. Their harness hands work between
       # goroutines, and one P holds open the ordering windows that a loaded
