@@ -63,13 +63,31 @@ func gitChangedLines(dir, base string) (changedLines, error) {
 // parseDiff reads `git diff --unified=0` output and returns the added line
 // ranges of every measurable Go file. A deleted file, a pure deletion
 // (+c,0) and a file that is not measurable Go add nothing.
+//
+// Each hunk's body is consumed by the line counts in its header, so an added
+// line whose text starts with "++ " (shown as "+++ ...") is never mistaken
+// for the next file's header.
 func parseDiff(r io.Reader) (changedLines, error) {
 	out := changedLines{}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	current := "" // "" while the current file is skipped
+	current := ""            // "" while the current file is skipped
+	oldLeft, newLeft := 0, 0 // body lines still to come in the current hunk
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r")
+		if oldLeft > 0 || newLeft > 0 {
+			switch {
+			case strings.HasPrefix(line, "-") && oldLeft > 0:
+				oldLeft--
+				continue
+			case strings.HasPrefix(line, "+") && newLeft > 0:
+				newLeft--
+				continue
+			case strings.HasPrefix(line, `\`): // "\ No newline at end of file"
+				continue
+			}
+			return nil, fmt.Errorf("diff: hunk in %q ends early at %q", current, line)
+		}
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
 			current = ""
@@ -83,20 +101,21 @@ func parseDiff(r io.Reader) (changedLines, error) {
 				current = name
 			}
 		case strings.HasPrefix(line, "@@ "):
-			if current == "" {
-				continue
-			}
-			rg, ok, err := parseHunkHeader(line)
+			h, err := parseHunkHeader(line)
 			if err != nil {
 				return nil, err
 			}
-			if ok {
-				out[current] = append(out[current], rg)
+			oldLeft, newLeft = h.oldCount, h.added.end-h.added.start+1
+			if current != "" && newLeft > 0 {
+				out[current] = append(out[current], h.added)
 			}
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
+	}
+	if oldLeft > 0 || newLeft > 0 {
+		return nil, fmt.Errorf("diff: hunk in %q is cut short", current)
 	}
 	for f, rs := range out {
 		sort.Slice(rs, func(i, j int) bool { return rs[i].start < rs[j].start })
@@ -128,28 +147,43 @@ func diffPath(s string) (string, error) {
 	return name, nil
 }
 
-// parseHunkHeader reads "@@ -a[,b] +c[,d] @@ ..." and returns the added
-// lines c..c+d-1. A missing ,d means one line; d == 0 means none (ok false).
-func parseHunkHeader(line string) (lineRange, bool, error) {
+// hunkHeader is "@@ -a[,b] +c[,d] @@": b removed lines, and the added lines
+// c..c+d-1 (an empty range, end < start, when d == 0).
+type hunkHeader struct {
+	oldCount int
+	added    lineRange
+}
+
+// parseHunkHeader reads a hunk header. A missing ,count means one line.
+func parseHunkHeader(line string) (hunkHeader, error) {
 	bad := fmt.Errorf("diff: malformed hunk header %q", line)
 	fields := strings.Fields(line)
 	if len(fields) < 4 || fields[0] != "@@" || fields[3] != "@@" ||
 		!strings.HasPrefix(fields[1], "-") || !strings.HasPrefix(fields[2], "+") {
-		return lineRange{}, false, bad
+		return hunkHeader{}, bad
 	}
-	startStr, countStr, hasCount := strings.Cut(fields[2][1:], ",")
-	start, err := strconv.Atoi(startStr)
-	if err != nil || start < 0 {
-		return lineRange{}, false, bad
+	_, oldCount, err := parseHunkRange(fields[1][1:])
+	if err != nil {
+		return hunkHeader{}, bad
 	}
-	count := 1
+	start, count, err := parseHunkRange(fields[2][1:])
+	if err != nil {
+		return hunkHeader{}, bad
+	}
+	return hunkHeader{oldCount: oldCount, added: lineRange{start: start, end: start + count - 1}}, nil
+}
+
+// parseHunkRange reads "start[,count]".
+func parseHunkRange(s string) (start, count int, err error) {
+	startStr, countStr, hasCount := strings.Cut(s, ",")
+	if start, err = strconv.Atoi(startStr); err != nil || start < 0 {
+		return 0, 0, errors.New("bad start")
+	}
+	count = 1
 	if hasCount {
 		if count, err = strconv.Atoi(countStr); err != nil || count < 0 {
-			return lineRange{}, false, bad
+			return 0, 0, errors.New("bad count")
 		}
 	}
-	if count == 0 {
-		return lineRange{}, false, nil
-	}
-	return lineRange{start: start, end: start + count - 1}, true, nil
+	return start, count, nil
 }

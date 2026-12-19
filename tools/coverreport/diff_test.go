@@ -102,3 +102,31 @@ func TestGitDiffArgsRefusesOptionBase(t *testing.T) {
 		t.Fatalf("base not passed as the argument before --: %q", args)
 	}
 }
+
+// An added line whose text starts with "++ " shows as "+++ ..." in the diff
+// and must be read as a body line, not as the next file's header.
+func TestParseDiffBodyLooksLikeHeader(t *testing.T) {
+	src := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -3 +3,3 @@\n--- old\n+++ new\n+@@ not a hunk\n+x\n\\ No newline at end of file\n" +
+		"diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -0,0 +1 @@\n+y\n"
+	got, err := parseDiff(strings.NewReader(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (changedLines{"a.go": {{3, 5}}, "b.go": {{1, 1}}}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestParseDiffTruncatedHunk(t *testing.T) {
+	for name, src := range map[string]string{
+		"cut short":   "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,0 +1,3 @@\n+x\n",
+		"ends early":  "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,0 +1,3 @@\n+x\ndiff --git a/b.go b/b.go\n",
+		"bad old len": "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,x +1 @@\n+x\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseDiff(strings.NewReader(src)); err == nil {
+				t.Fatal("want an error")
+			}
+		})
+	}
+}

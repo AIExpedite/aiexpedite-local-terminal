@@ -72,7 +72,10 @@ func run(dir string, getenv func(string) string, stdout io.Writer) (err error) {
 		}
 	}()
 
-	p, err := readProfile(filepath.Join(dir, profilePath))
+	if !filepath.IsAbs(profilePath) {
+		profilePath = filepath.Join(dir, profilePath)
+	}
+	p, err := readProfile(profilePath)
 	if err != nil {
 		writeNoProfile(summary, platform, profilePath, testsPassed, err)
 		return fmt.Errorf("no coverage result: %w", err)
@@ -156,7 +159,11 @@ func writeNoProfile(w io.Writer, platform, profilePath string, testsPassed bool,
 // coverFunc returns `go tool cover -func` over the profile, run in dir so the
 // tool resolves the module's import paths and reads its source.
 func coverFunc(dir, profilePath string) (string, error) {
-	cmd := exec.Command("go", "tool", "cover", "-func="+profilePath)
+	abs, err := filepath.Abs(profilePath)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.Command("go", "tool", "cover", "-func="+abs)
 	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
