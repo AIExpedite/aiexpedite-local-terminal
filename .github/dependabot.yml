@@ -72,3 +72,14 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
         update-types: [minor, patch]
+  - package-ecosystem: gomod
+    directory: /tools/coverreport/testdata/fixture
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    groups:
+      gomod-minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
