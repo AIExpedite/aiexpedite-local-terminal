@@ -11,6 +11,9 @@
 *.dylib
 *.test
 *.out
+# ...except tools/coverreport's hand-written fixture profile. coverage.out at
+# the root, the profile CI writes, stays ignored.
+!tools/coverreport/testdata/**/*.out
 dist/
 
 # Local dev builds of the agent itself. These have no file extension, so the
