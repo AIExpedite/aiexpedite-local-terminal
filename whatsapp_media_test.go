@@ -1193,3 +1193,67 @@ func TestWhatsAppMediaMemoryBound(t *testing.T) {
 		t.Fatalf("holding %d after every job ended", h.w.holding)
 	}
 }
+
+// The loop wakes when a pause or a backoff ends, not at the next idle poll.
+func TestWhatsAppMediaWakesWhenPauseEnds(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	prevPoll, prevMin := whatsAppMediaIdlePoll, whatsAppMediaMinWake
+	whatsAppMediaIdlePoll, whatsAppMediaMinWake = time.Hour, time.Millisecond
+	t.Cleanup(func() { whatsAppMediaIdlePoll, whatsAppMediaMinWake = prevPoll, prevMin })
+
+	h := newMediaHarness(t, "lnk_media_wake")
+	if got := h.w.nextWake(); got != time.Hour {
+		t.Fatalf("idle wake %v", got)
+	}
+	// A row's backoff, and a pause, each shorten the sleep to their end.
+	msgID := h.addMedia("W1", waSourceLive, h.now, []byte("x"))
+	if err := h.ob.DeferMedia(msgID, 1, h.now.Add(20*time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.w.nextWake(); got != 20*time.Minute {
+		t.Fatalf("backoff wake %v", got)
+	}
+	h.w.mu.Lock()
+	h.w.pausedUntil = h.now.Add(5 * time.Minute)
+	h.w.mu.Unlock()
+	if got := h.w.nextWake(); got != 5*time.Minute {
+		t.Fatalf("pause wake %v", got)
+	}
+	h.w.mu.Lock()
+	h.w.pausedUntil = time.Time{}
+	h.w.mu.Unlock()
+	if err := h.ob.DeferMedia(msgID, 1, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// End to end on the real clock: a 429 with a short Retry-After is
+	// retried when it ends, well inside the hour-long idle poll.
+	h.w.now = time.Now
+	h.ackAll()
+	var grants int
+	h.tr.grant = func(req whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+		grants++
+		if grants == 1 {
+			return whatsAppMediaGrantResult{Status: 429, RetryAfter: 50 * time.Millisecond}
+		}
+		return okGrant(req)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { h.w.run(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if state, _, _, _ := h.row(msgID); state == whatsAppMediaRowDone {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("not retried after the Retry-After pause")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	h.oneOutcome(waMediaOutcomeStored, "")
+}

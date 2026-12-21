@@ -363,6 +363,8 @@ func ensureWhatsAppMediaSchema(db *sql.DB) error {
 	for _, stmt := range []string{
 		`CREATE INDEX IF NOT EXISTS media_queue ON media (state, priority, seq)`,
 		`CREATE INDEX IF NOT EXISTS media_history ON media (state, priority, wa_ts, seq)`,
+		// MediaNextDue: the earliest backoff still ahead.
+		`CREATE INDEX IF NOT EXISTS media_due ON media (state, next_at)`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
@@ -562,6 +564,22 @@ func (ob *whatsAppOutbox) MediaCandidates(now time.Time, budgetLeft int64, skip 
 		jobs = append(jobs, whatsAppMediaJob{MsgID: p.msgID, Seq: p.seq, Priority: p.prio, Attempt: p.attempt, Desc: d})
 	}
 	return jobs, nil
+}
+
+// MediaNextDue is when the earliest queued row's backoff after now ends, or
+// zero when none waits on one.
+func (ob *whatsAppOutbox) MediaNextDue(now time.Time) (time.Time, error) {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if ob.closed {
+		return time.Time{}, errWhatsAppOutboxClosed
+	}
+	var at sql.NullInt64
+	if err := ob.db.QueryRow(`SELECT MIN(next_at) FROM media WHERE state = ? AND next_at > ?`,
+		whatsAppMediaRowQueued, now.UnixMilli()).Scan(&at); err != nil || !at.Valid {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(at.Int64), nil
 }
 
 // MediaBudgetUsed is the bytes uploaded on the link's own initiative on the
@@ -767,19 +785,43 @@ func (w *whatsAppMediaWorker) kick() {
 }
 
 // run is the media loop: it starts what may start, then sleeps until kicked
-// (an ack, a request, a finished job) or the idle poll. It returns once ctx
-// ends and every job it started has returned.
+// (an ack, a request, a finished job), a pause or a row's backoff ends, or
+// the idle poll. It returns once ctx ends and every job it started has
+// returned.
 func (w *whatsAppMediaWorker) run(ctx context.Context) {
 	defer w.jobs.Wait()
 	for ctx.Err() == nil {
 		w.fill(ctx)
+		t := time.NewTimer(w.nextWake())
 		select {
 		case <-ctx.Done():
-			return
 		case <-w.wake:
-		case <-time.After(whatsAppMediaIdlePoll):
+		case <-t.C:
+		}
+		t.Stop()
+	}
+}
+
+// whatsAppMediaMinWake floors run's sleep, so nothing can make it spin.
+var whatsAppMediaMinWake = 100 * time.Millisecond
+
+// nextWake is how long run sleeps unless kicked: the idle poll, or less when
+// a pause (a 429's Retry-After, WHATSAPP_MEDIA_DISABLED, a store error) or a
+// queued row's backoff ends sooner.
+func (w *whatsAppMediaWorker) nextWake() time.Duration {
+	now := w.now()
+	wait := whatsAppMediaIdlePoll
+	w.mu.Lock()
+	if w.pausedUntil.After(now) {
+		wait = min(wait, w.pausedUntil.Sub(now))
+	}
+	w.mu.Unlock()
+	if ob := w.outbox(); ob != nil {
+		if at, err := ob.MediaNextDue(now); err == nil && !at.IsZero() {
+			wait = min(wait, at.Sub(now))
 		}
 	}
+	return max(wait, whatsAppMediaMinWake)
 }
 
 // runOnce starts what may start and waits for it (tests).
