@@ -507,6 +507,43 @@ func TestWhatsAppMediaIntegrity(t *testing.T) {
 	}
 }
 
+// A person's Try again raced this job: the cloud refuses attempt 1 as
+// staleAttempt before the attempt-2 command arrives. The descriptor stays
+// parked (not retried on its own), and the late command fetches it.
+func TestWhatsAppMediaStaleAttemptKeepsDescriptorForTheCommand(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_stale")
+	msgID := h.addMedia("R1", waSourceLive, h.now, []byte("photo"))
+	h.ackAll()
+	var asked []int
+	h.tr.grant = func(req whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+		asked = append(asked, req.Attempt)
+		if req.Attempt < 2 {
+			return whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalStaleAttempt}
+		}
+		return okGrant(req)
+	}
+	h.run()
+	if state, has, _, _ := h.row(msgID); !has || state != whatsAppMediaRowFailed {
+		t.Fatalf("after staleAttempt: state %q, descriptor %v", state, has)
+	}
+	if len(h.outcomes()) != 0 {
+		t.Fatal("a stale attempt reported an outcome")
+	}
+	if h.run() != 0 {
+		t.Fatal("a parked row ran again without a request")
+	}
+	if found, err := h.ob.RequestMedia(msgID, 2); err != nil || !found {
+		t.Fatalf("late command: found %v err %v", found, err)
+	}
+	h.run()
+	rec := h.oneOutcome(waMediaOutcomeStored, "")
+	if rec.Attempt != 2 || len(asked) != 2 || asked[1] != 2 {
+		t.Fatalf("stored attempt %d, grants asked %v", rec.Attempt, asked)
+	}
+}
+
 // Each grant refusal: an outcome, a drop, or a deferral.
 func TestWhatsAppMediaGrantRefusals(t *testing.T) {
 	cases := []struct {
@@ -518,7 +555,7 @@ func TestWhatsAppMediaGrantRefusals(t *testing.T) {
 		{"unsupportedType", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalUnsupportedType}, waMediaOutcomeUnsupported, false},
 		{"tooLarge", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalTooLarge}, waMediaOutcomeTooLarge, false},
 		{"revoked", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalRevoked}, "", false},
-		{"staleAttempt", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalStaleAttempt}, "", false},
+		{"staleAttempt", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalStaleAttempt}, "", true},
 		{"notMedia", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalNotMedia}, "", false},
 		{"unknown reason", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: "somethingNew"}, "", false},
 		{"message unknown", whatsAppMediaGrantResult{Status: 404, Code: waErrMediaMessageUnknown}, "", true},

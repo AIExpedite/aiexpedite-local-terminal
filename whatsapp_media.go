@@ -29,8 +29,9 @@
 //
 // The descriptor is deleted (its row kept as a tombstone, without it) after
 // stored, unavailable, tooLarge and unsupported, after a grant refused as
-// revoked / staleAttempt / notMedia, and on a revoke; it is kept after failed
-// and while an onDemand row waits for a request. The media key never leaves
+// revoked / notMedia, and on a revoke; it is kept after failed, after a grant
+// refused as staleAttempt (the newer attempt's command still needs it) and
+// while an onDemand row waits for a request. The media key never leaves
 // this computer. Logs carry the link id and counts only, never a JID, a path
 // or a file name.
 package main
@@ -274,6 +275,7 @@ const (
 	whatsAppGrantUnsupported                                 // outcome unsupported
 	whatsAppGrantTooLarge                                    // outcome tooLarge
 	whatsAppGrantDrop                                        // drop the descriptor, report nothing
+	whatsAppGrantStale                                       // a newer attempt is coming: keep, wait for its command
 	whatsAppGrantDisabled                                    // pause the whole queue
 	whatsAppGrantFenced                                      // the generation is fenced
 	whatsAppGrantRateLimited                                 // 429: wait Retry-After
@@ -298,6 +300,8 @@ func classifyWhatsAppMediaGrant(res whatsAppMediaGrantResult) whatsAppMediaGrant
 			return whatsAppGrantUnsupported
 		case waMediaRefusalTooLarge:
 			return whatsAppGrantTooLarge
+		case waMediaRefusalStaleAttempt:
+			return whatsAppGrantStale
 		}
 		return whatsAppGrantDrop
 	case res.Status == 409 && res.Code == waErrMediaDisabled:
@@ -666,6 +670,21 @@ func (ob *whatsAppOutbox) DeferMedia(msgID string, attempt int, nextAt time.Time
 	}
 	_, err = ob.db.Exec(`UPDATE media SET next_at = CASE WHEN attempt <= ? THEN ? ELSE next_at END, sealed = ? WHERE msg_id = ? AND sealed IS NOT NULL`,
 		attempt, at, sealed, msgID)
+	return err
+}
+
+// ParkMedia keeps a row's descriptor and takes it out of the queue until a
+// person's request (RequestMedia) moves it, unless a newer request already
+// moved the row past attempt. Nothing is reported.
+func (ob *whatsAppOutbox) ParkMedia(msgID string, attempt int) error {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if ob.closed {
+		return errWhatsAppOutboxClosed
+	}
+	defer ob.beginWrite()()
+	_, err := ob.db.Exec(`UPDATE media SET state = ?, next_at = 0 WHERE msg_id = ? AND sealed IS NOT NULL AND attempt <= ?`,
+		whatsAppMediaRowFailed, msgID, attempt)
 	return err
 }
 
@@ -1167,6 +1186,13 @@ func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, jo
 		case whatsAppGrantDrop:
 			w.drop(ob, job)
 			return
+		case whatsAppGrantStale:
+			// A person's Load / Try again moved the cloud past this attempt
+			// and its __whatsapp_media_fetch__ has not reached us yet. The
+			// descriptor is the only way to fetch the media: keep it, parked
+			// like a failed row, for that command (RequestMedia) to requeue.
+			w.park(ob, job)
+			return
 		case whatsAppGrantDisabled:
 			w.mu.Lock()
 			w.pausedUntil, w.probing = w.now().Add(whatsAppMediaDisabledPause), true
@@ -1267,6 +1293,13 @@ func (w *whatsAppMediaWorker) pause(d time.Duration) {
 		w.pausedUntil = until
 	}
 	w.mu.Unlock()
+}
+
+func (w *whatsAppMediaWorker) park(ob *whatsAppOutbox, job whatsAppMediaJob) {
+	if err := ob.ParkMedia(job.MsgID, job.Attempt); err != nil {
+		w.log("media descriptor not parked: " + err.Error())
+		w.pauseAfterStoreError()
+	}
 }
 
 func (w *whatsAppMediaWorker) drop(ob *whatsAppOutbox, job whatsAppMediaJob) {
