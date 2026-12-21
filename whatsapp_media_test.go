@@ -1257,3 +1257,41 @@ func TestWhatsAppMediaWakesWhenPauseEnds(t *testing.T) {
 	<-done
 	h.oneOutcome(waMediaOutcomeStored, "")
 }
+
+// A grant already expired (or about to) is asked for once more before the
+// PUT; a second expiring grant (a clock that is off) is used anyway.
+func TestWhatsAppMediaExpiringGrantIsRenewedOnce(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		expiresAt []time.Duration // per grant, from now; 0 = unknown
+		grants    int
+	}{
+		{"fresh", []time.Duration{15 * time.Minute}, 1},
+		{"unknown expiry", []time.Duration{0}, 1},
+		{"expired", []time.Duration{-time.Second, 15 * time.Minute}, 2},
+		{"inside the margin", []time.Duration{whatsAppMediaGrantExpiryMargin / 2, 15 * time.Minute}, 2},
+		{"expired twice", []time.Duration{-time.Second, -time.Second, 15 * time.Minute}, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			withWhatsAppTestEnv(t)
+			fastMediaTimings(t)
+			h := newMediaHarness(t, "lnk_media_expiry")
+			h.addMedia("E1", waSourceLive, h.now, []byte("x"))
+			h.ackAll()
+			n := 0
+			h.tr.grant = func(req whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+				g := okGrant(req)
+				if d := c.expiresAt[min(n, len(c.expiresAt)-1)]; d != 0 {
+					g.ExpiresAt = whatsAppMediaExpiresAt(h.now.Add(d).UnixMilli())
+				}
+				n++
+				return g
+			}
+			h.run()
+			if len(h.tr.grants) != c.grants || len(h.tr.puts) != 1 {
+				t.Fatalf("grants %d puts %d", len(h.tr.grants), len(h.tr.puts))
+			}
+			h.oneOutcome(waMediaOutcomeStored, "")
+		})
+	}
+}

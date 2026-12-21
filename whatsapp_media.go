@@ -157,6 +157,8 @@ var (
 	whatsAppMediaStoreErrorPause   = time.Minute
 	whatsAppMediaUnknownBackoffMin = time.Minute
 	whatsAppMediaUnknownBackoffMax = 6 * time.Hour
+	// A grant expiring within this is asked for again before its PUT.
+	whatsAppMediaGrantExpiryMargin = time.Minute
 	// A message the cloud still does not know after this many grants (it was
 	// refused at ingest, say) is given up: its descriptor is dropped.
 	whatsAppMediaUnknownMaxTries = 12
@@ -253,6 +255,12 @@ func (e *whatsAppMediaExpiresAt) UnmarshalJSON(raw []byte) error {
 		}
 	}
 	return nil
+}
+
+// expiring: the grant's URL is past, or within whatsAppMediaGrantExpiryMargin
+// of, its expiresAt. An unknown expiresAt (0) never is.
+func (res whatsAppMediaGrantResult) expiring(now time.Time) bool {
+	return res.ExpiresAt > 0 && now.Add(whatsAppMediaGrantExpiryMargin).UnixMilli() >= int64(res.ExpiresAt)
 }
 
 // whatsAppMediaGrantAction is what the worker does with a grant's answer.
@@ -1100,6 +1108,7 @@ func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, jo
 		V: 1, LinkID: w.linkID, Kind: waSyncKindMediaGrant, ChatJid: d.ChatJid, SenderJid: d.SenderJid,
 		WaMessageID: d.WaMessageID, Attempt: job.Attempt, Mimetype: mimetype, Bytes: int64(len(data)),
 	}
+	regranted := false
 	for try := 0; ; try++ {
 		req.Generation = w.generation()
 		res := tr.RequestMediaGrant(ctx, req)
@@ -1111,6 +1120,19 @@ func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, jo
 			w.mu.Lock()
 			w.probing, w.pausedUntil = false, time.Time{}
 			w.mu.Unlock()
+			if res.expiring(w.now()) {
+				if !regranted {
+					// A dead URL would only fail the PUT: ask once more (the
+					// same attempt; whatsapp-service reuses its record). Not a
+					// network retry.
+					regranted = true
+					try--
+					continue
+				}
+				// Expiring again at once: this computer's clock is off.
+				// Storage judges the URL by its own.
+				w.log("media grant reads as expiring twice; uploading anyway (clock skew?)")
+			}
 			status, err := tr.PutMedia(ctx, res.URL, res.Headers, data)
 			if ctx.Err() != nil {
 				return
