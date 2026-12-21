@@ -1,0 +1,834 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+/* ------------------------------- fakes ---------------------------------- */
+
+// fakeMediaClient serves bytes by direct path; a path in gone answers 410.
+type fakeMediaClient struct {
+	mu        sync.Mutex
+	files     map[string][]byte
+	gone      map[string]bool
+	fail      error // every download fails with it when set
+	downloads int
+	reuploads int
+	// answer is what the phone answers a re-upload request with: a new path,
+	// or "" for "could not".
+	answer string
+	silent bool // the phone never answers
+	worker *whatsAppMediaWorker
+}
+
+func (c *fakeMediaClient) DownloadMedia(_ context.Context, d *whatsAppMediaDescriptor) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.downloads++
+	if c.fail != nil {
+		return nil, c.fail
+	}
+	if c.gone[d.DirectPath] {
+		return nil, whatsmeow.ErrMediaDownloadFailedWith410
+	}
+	data, ok := c.files[d.DirectPath]
+	if !ok {
+		return nil, whatsmeow.ErrMediaDownloadFailedWith404
+	}
+	return bytes.Clone(data), nil
+}
+
+func (c *fakeMediaClient) RequestMediaReupload(_ context.Context, d *whatsAppMediaDescriptor) error {
+	c.mu.Lock()
+	c.reuploads++
+	answer, silent, w := c.answer, c.silent, c.worker
+	c.mu.Unlock()
+	if silent {
+		return nil
+	}
+	evt := &events.MediaRetry{MessageID: types.MessageID(d.WaMessageID)}
+	if answer == "" {
+		evt.Error = &events.MediaRetryError{Code: 2}
+	} else {
+		evt.Ciphertext = []byte(answer)
+	}
+	go w.onMediaRetry(evt)
+	return nil
+}
+
+func (c *fakeMediaClient) DecryptMediaRetry(evt *events.MediaRetry, _ []byte) (string, error) {
+	if evt.Error != nil {
+		return "", whatsmeow.ErrMediaNotAvailableOnPhone
+	}
+	return string(evt.Ciphertext), nil
+}
+
+// fakeMediaTransport answers grants with grant(req) and PUTs with putStatus.
+type fakeMediaTransport struct {
+	mu        sync.Mutex
+	grant     func(req whatsAppMediaGrantRequest) whatsAppMediaGrantResult
+	putStatus int
+	grants    []whatsAppMediaGrantRequest
+	puts      [][]byte
+	putHdrs   []map[string]string
+}
+
+func (t *fakeMediaTransport) RequestMediaGrant(_ context.Context, req whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+	t.mu.Lock()
+	t.grants = append(t.grants, req)
+	g := t.grant
+	t.mu.Unlock()
+	if g != nil {
+		return g(req)
+	}
+	return okGrant(req)
+}
+
+func okGrant(req whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+	return whatsAppMediaGrantResult{Status: 200, OK: true, URL: "https://storage.example/upload", ObjectName: "obj",
+		Headers: map[string]string{"Content-Type": req.Mimetype, "x-goog-if-generation-match": "0",
+			"x-goog-content-length-range": jsonInt(req.Bytes) + "," + jsonInt(req.Bytes)}}
+}
+
+func jsonInt(n int64) string { b, _ := json.Marshal(n); return string(b) }
+
+func (t *fakeMediaTransport) PutMedia(_ context.Context, _ string, headers map[string]string, body []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.puts = append(t.puts, bytes.Clone(body))
+	t.putHdrs = append(t.putHdrs, headers)
+	if t.putStatus == 0 {
+		return 200, nil
+	}
+	return t.putStatus, nil
+}
+
+/* ------------------------------- harness -------------------------------- */
+
+type mediaHarness struct {
+	t      *testing.T
+	ob     *whatsAppOutbox
+	w      *whatsAppMediaWorker
+	cli    *fakeMediaClient
+	tr     *fakeMediaTransport
+	now    time.Time
+	fenced int
+}
+
+func fastMediaTimings(t *testing.T) {
+	t.Helper()
+	prev := []time.Duration{whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout}
+	whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout = time.Millisecond, 2*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() {
+		whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout = prev[0], prev[1], prev[2]
+	})
+}
+
+// newMediaHarness opens linkID's outbox in the current test env and a worker
+// over it with fakes.
+func newMediaHarness(t *testing.T, linkID string) *mediaHarness {
+	t.Helper()
+	ob, _ := openTestOutbox(t, linkID)
+	t.Cleanup(func() { ob.Close() })
+	h := &mediaHarness{t: t, ob: ob, cli: &fakeMediaClient{files: map[string][]byte{}, gone: map[string]bool{}},
+		tr: &fakeMediaTransport{}, now: time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)}
+	w := newWhatsAppMediaWorker(linkID)
+	w.outbox = func() *whatsAppOutbox { return ob }
+	w.client = func() whatsAppMediaClient { return h.cli }
+	w.transport = func() whatsAppMediaTransport { return h.tr }
+	w.generation = func() int64 { return 4 }
+	w.fence = func() { h.fenced++ }
+	w.now = func() time.Time { return h.now }
+	h.cli.worker = w
+	h.w = w
+	return h
+}
+
+// addMedia queues a photo message with these bytes and returns its msgId.
+func (h *mediaHarness) addMedia(id, source string, ts time.Time, data []byte) string {
+	h.t.Helper()
+	sum := sha256.Sum256(data)
+	chat := "15550000002@s.whatsapp.net"
+	path := "/v/" + id
+	h.cli.files[path] = data
+	rec := whatsAppRecord{Kind: waRecordMessage, Op: waOpNew, ChatJid: chat, SenderJid: chat, WaMessageID: id,
+		WaTimestamp: ts.UnixMilli(), Source: source, Type: waTypeImage,
+		Media: &whatsAppMedia{Mimetype: "image/jpeg", Size: uint64(len(data)), Fetch: waMediaFetchAuto},
+		MediaDescriptor: &whatsAppMediaDescriptor{DirectPath: path, MediaKey: []byte("0123456789abcdef0123456789abcdef"),
+			FileSHA256: sum[:], FileLength: uint64(len(data)), Mimetype: "image/jpeg", Type: waTypeImage,
+			WaTimestamp: ts.UnixMilli(), Source: source, ChatJid: chat, SenderJid: chat, WaMessageID: id,
+			RawChat: chat, RawSender: chat}}
+	if err := h.ob.Append([]whatsAppRecord{rec}, source == waSourceHistory); err != nil {
+		h.t.Fatal(err)
+	}
+	return whatsAppMessageDocID(h.ob.linkID, chat, chat, id)
+}
+
+// ackAll acks everything queued (the cloud holds it).
+func (h *mediaHarness) ackAll() {
+	h.t.Helper()
+	h.ob.mu.Lock()
+	next := h.ob.next
+	h.ob.mu.Unlock()
+	if err := h.ob.Ack(next - 1); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *mediaHarness) run() int {
+	h.t.Helper()
+	return h.w.runOnce(context.Background())
+}
+
+// outcomes reads the op:media records queued in the outbox.
+func (h *mediaHarness) outcomes() []whatsAppRecord {
+	h.t.Helper()
+	batch, err := h.ob.Next()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var out []whatsAppRecord
+	if batch == nil {
+		return nil
+	}
+	for _, raw := range batch.Records {
+		var rec whatsAppRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			h.t.Fatal(err)
+		}
+		if rec.Op == waOpMedia {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// row reads a media row: its state and whether it still holds a descriptor.
+func (h *mediaHarness) row(msgID string) (state string, hasDescriptor bool, attempt int, nextAt int64) {
+	h.t.Helper()
+	var sealed []byte
+	err := h.ob.db.QueryRow(`SELECT state, sealed, attempt, next_at FROM media WHERE msg_id = ?`, msgID).Scan(&state, &sealed, &attempt, &nextAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, 0, 0
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return state, sealed != nil, attempt, nextAt
+}
+
+func (h *mediaHarness) oneOutcome(outcome, code string) whatsAppRecord {
+	h.t.Helper()
+	recs := h.outcomes()
+	if len(recs) != 1 || recs[0].Outcome != outcome || recs[0].ErrorCode != code {
+		h.t.Fatalf("outcomes = %+v, want one %s %s", recs, outcome, code)
+	}
+	return recs[0]
+}
+
+/* -------------------------------- tests --------------------------------- */
+
+// A row is picked only once the cloud holds its message; then it is stored:
+// grant, PUT with exactly the granted headers, op:media record, descriptor
+// gone.
+func TestWhatsAppMediaOnlyAckedRowsArePicked(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_ack")
+	data := []byte("jpeg bytes, decrypted")
+	msgID := h.addMedia("M1", waSourceLive, h.now, data)
+	if n := h.run(); n != 0 || len(h.tr.grants) != 0 {
+		t.Fatalf("an unacked row started: %d", n)
+	}
+	h.ackAll()
+	if n := h.run(); n != 1 {
+		t.Fatalf("started %d", n)
+	}
+	g := h.tr.grants[0]
+	if g.V != 1 || g.Kind != waSyncKindMediaGrant || g.LinkID != "lnk_media_ack" || g.Generation != 4 || g.WaMessageID != "M1" ||
+		g.ChatJid != "15550000002@s.whatsapp.net" || g.Attempt != 1 || g.Mimetype != "image/jpeg" || g.Bytes != int64(len(data)) {
+		t.Fatalf("grant = %+v", g)
+	}
+	if len(h.tr.puts) != 1 || !bytes.Equal(h.tr.puts[0], data) || h.tr.putHdrs[0]["x-goog-if-generation-match"] != "0" {
+		t.Fatalf("put = %v %v", h.tr.puts, h.tr.putHdrs)
+	}
+	rec := h.oneOutcome(waMediaOutcomeStored, "")
+	if rec.Kind != waRecordMessage || rec.Attempt != 1 || rec.Bytes != int64(len(data)) || rec.ChatJid != g.ChatJid || rec.SenderJid != g.SenderJid ||
+		rec.WaMessageID != "M1" || rec.WaTimestamp != h.now.UnixMilli() || rec.DeviceSeq == 0 {
+		t.Fatalf("record = %+v", rec)
+	}
+	if state, has, _, _ := h.row(msgID); state != whatsAppMediaRowDone || has {
+		t.Fatalf("row after stored: %s %v", state, has)
+	}
+	// Counted against today's budget.
+	if used, _ := h.ob.MediaBudgetUsed(h.now); used != int64(len(data)) {
+		t.Fatalf("budget = %d", used)
+	}
+	if h.run() != 0 {
+		t.Fatal("a settled row ran again")
+	}
+}
+
+// Live before history, history newest first; a request before both.
+func TestWhatsAppMediaOrder(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_order")
+	oldH := h.addMedia("H_OLD", waSourceHistory, h.now.Add(-20*24*time.Hour), []byte("a"))
+	newH := h.addMedia("H_NEW", waSourceHistory, h.now.Add(-1*24*time.Hour), []byte("b"))
+	live1 := h.addMedia("L1", waSourceLive, h.now, []byte("c"))
+	live2 := h.addMedia("L2", waSourceLive, h.now, []byte("d"))
+	h.ackAll()
+	order := func() []string {
+		jobs, err := h.ob.MediaCandidates(h.now, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, j := range jobs {
+			ids = append(ids, j.MsgID)
+		}
+		return ids
+	}
+	if got, want := strings.Join(order(), ","), strings.Join([]string{live1, live2, newH, oldH}, ","); got != want {
+		t.Fatalf("order\n got %s\nwant %s", got, want)
+	}
+	if found, err := h.ob.RequestMedia(oldH, 2); err != nil || !found {
+		t.Fatal(found, err)
+	}
+	if got := order(); got[0] != oldH {
+		t.Fatalf("a request does not run first: %v", got)
+	}
+	// Two at once at most.
+	if n := h.run(); n != 2 {
+		t.Fatalf("started %d at once", n)
+	}
+}
+
+// The daily budget stops the unrequested queue until the next UTC day; each
+// link has its own; a person's request passes it and does not spend it.
+func TestWhatsAppMediaDailyBudget(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	a := newMediaHarness(t, "lnk_media_budget_a")
+	b := newMediaHarness(t, "lnk_media_budget_b")
+	setUsed := func(h *mediaHarness, used int64) {
+		for k, v := range map[string]string{whatsAppMediaMetaBudgetDay: whatsAppUTCDay(h.now), whatsAppMediaMetaBudgetBytes: jsonInt(used)} {
+			if _, err := h.ob.db.Exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	setUsed(a, waMediaDailyBytesPerLink-5)
+	idA := a.addMedia("A1", waSourceLive, a.now, []byte("0123456789"))
+	idB := b.addMedia("B1", waSourceLive, b.now, []byte("0123456789"))
+	a.ackAll()
+	b.ackAll()
+	if n := a.run(); n != 0 {
+		t.Fatal("over-budget link started a row")
+	}
+	if n := b.run(); n != 1 || len(b.outcomes()) != 1 {
+		t.Fatal("the other link's budget is not its own")
+	}
+	// A request passes the budget and does not spend it.
+	idA2 := a.addMedia("A2", waSourceLive, a.now, []byte("xyz"))
+	a.ackAll()
+	if found, _ := a.ob.RequestMedia(idA2, 3); !found {
+		t.Fatal("request not applied")
+	}
+	if n := a.run(); n != 1 {
+		t.Fatalf("a request did not pass the budget: %d", n)
+	}
+	if recs := a.outcomes(); len(recs) != 1 || recs[0].Attempt != 3 || recs[0].Outcome != waMediaOutcomeStored {
+		t.Fatalf("requested outcome = %+v", recs)
+	}
+	if used, _ := a.ob.MediaBudgetUsed(a.now); used != waMediaDailyBytesPerLink-5 {
+		t.Fatalf("a request spent the budget: %d", used)
+	}
+	if state, _, _, _ := a.row(idA); state != whatsAppMediaRowQueued {
+		t.Fatalf("budgeted row: %s", state)
+	}
+	// The next UTC day resets it.
+	a.now = time.Date(2026, 12, 22, 0, 0, 1, 0, time.UTC)
+	if used, _ := a.ob.MediaBudgetUsed(a.now); used != 0 {
+		t.Fatalf("budget did not reset: %d", used)
+	}
+	if n := a.run(); n != 1 {
+		t.Fatal("the new day did not resume the queue")
+	}
+	if state, has, _, _ := a.row(idA); state != whatsAppMediaRowDone || has {
+		t.Fatalf("row after the new day: %s %v", state, has)
+	}
+	_ = idB
+}
+
+// A CDN 410 asks the phone once to re-upload; its new path is downloaded.
+func TestWhatsAppMediaReuploadSucceeds(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_reup")
+	data := []byte("photo")
+	msgID := h.addMedia("R1", waSourceHistory, h.now, data)
+	h.cli.gone["/v/R1"] = true
+	h.cli.files["/v/new"] = data
+	h.cli.answer = "/v/new"
+	h.ackAll()
+	h.run()
+	if h.cli.reuploads != 1 {
+		t.Fatalf("re-upload requests: %d", h.cli.reuploads)
+	}
+	h.oneOutcome(waMediaOutcomeStored, "")
+	if _, has, _, _ := h.row(msgID); has {
+		t.Fatal("descriptor kept after stored")
+	}
+}
+
+// The phone cannot re-upload (or never answers): unavailable, descriptor gone.
+func TestWhatsAppMediaReuploadFails(t *testing.T) {
+	for _, silent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "refused", true: "silent"}[silent], func(t *testing.T) {
+			withWhatsAppTestEnv(t)
+			fastMediaTimings(t)
+			h := newMediaHarness(t, "lnk_media_gone")
+			msgID := h.addMedia("G1", waSourceLive, h.now, []byte("x"))
+			h.cli.gone["/v/G1"] = true
+			h.cli.silent = silent
+			h.ackAll()
+			h.run()
+			if h.cli.reuploads != 1 {
+				t.Fatalf("re-upload requests: %d", h.cli.reuploads)
+			}
+			h.oneOutcome(waMediaOutcomeUnavailable, waErrMediaGone)
+			if state, has, _, _ := h.row(msgID); state != whatsAppMediaRowDone || has {
+				t.Fatalf("row: %s %v", state, has)
+			}
+		})
+	}
+}
+
+// Network trouble is retried three times, then failed; the descriptor stays
+// for a person's retry, and the row waits for one.
+func TestWhatsAppMediaRetriesThenFails(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_fail")
+	msgID := h.addMedia("F1", waSourceLive, h.now, []byte("x"))
+	h.cli.fail = errors.New("connection reset")
+	h.ackAll()
+	h.run()
+	if h.cli.downloads != 1+waMediaNetRetries {
+		t.Fatalf("downloads = %d", h.cli.downloads)
+	}
+	h.oneOutcome(waMediaOutcomeFailed, waErrMediaDownloadFailed)
+	if state, has, _, _ := h.row(msgID); state != whatsAppMediaRowFailed || !has {
+		t.Fatalf("row: %s %v", state, has)
+	}
+	if h.run() != 0 {
+		t.Fatal("a failed row ran again on its own")
+	}
+	// Try again: the request's attempt replaces the device's.
+	h.cli.fail = nil
+	h.w.request(msgID, 2)
+	h.run()
+	recs := h.outcomes()
+	if last := recs[len(recs)-1]; last.Outcome != waMediaOutcomeStored || last.Attempt != 2 {
+		t.Fatalf("retry = %+v", last)
+	}
+
+	// The upload side: 5xx grants and failed PUTs end failed too.
+	msg2 := h.addMedia("F2", waSourceLive, h.now, []byte("y"))
+	h.ackAll()
+	h.tr.grant = func(whatsAppMediaGrantRequest) whatsAppMediaGrantResult { return whatsAppMediaGrantResult{Status: 503} }
+	before := len(h.tr.grants)
+	h.run()
+	if got := len(h.tr.grants) - before; got != 1+waMediaNetRetries {
+		t.Fatalf("grants = %d", got)
+	}
+	recs = h.outcomes()
+	if last := recs[len(recs)-1]; last.Outcome != waMediaOutcomeFailed || last.ErrorCode != waErrMediaUploadFailed {
+		t.Fatalf("upload failure = %+v", last)
+	}
+	if _, has, _, _ := h.row(msg2); !has {
+		t.Fatal("descriptor dropped after failed")
+	}
+}
+
+// A corrupted download is an integrity failure, never uploaded.
+func TestWhatsAppMediaIntegrity(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_sha")
+	h.addMedia("S1", waSourceLive, h.now, []byte("original"))
+	h.cli.files["/v/S1"] = []byte("tampered")
+	h.ackAll()
+	h.run()
+	h.oneOutcome(waMediaOutcomeFailed, waErrMediaIntegrityFailed)
+	if len(h.tr.puts) != 0 {
+		t.Fatal("tampered bytes uploaded")
+	}
+}
+
+// Each grant refusal: an outcome, a drop, or a deferral.
+func TestWhatsAppMediaGrantRefusals(t *testing.T) {
+	cases := []struct {
+		name    string
+		res     whatsAppMediaGrantResult
+		outcome string // "" = nothing reported
+		kept    bool   // descriptor kept
+	}{
+		{"unsupportedType", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalUnsupportedType}, waMediaOutcomeUnsupported, false},
+		{"tooLarge", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalTooLarge}, waMediaOutcomeTooLarge, false},
+		{"revoked", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalRevoked}, "", false},
+		{"staleAttempt", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalStaleAttempt}, "", false},
+		{"notMedia", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: waMediaRefusalNotMedia}, "", false},
+		{"unknown reason", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaNotEligible, Reason: "somethingNew"}, "", false},
+		{"message unknown", whatsAppMediaGrantResult{Status: 404, Code: waErrMediaMessageUnknown}, "", true},
+		{"rate limited", whatsAppMediaGrantResult{Status: 429, RetryAfter: 30 * time.Second}, "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withWhatsAppTestEnv(t)
+			fastMediaTimings(t)
+			h := newMediaHarness(t, "lnk_media_refusal")
+			msgID := h.addMedia("Q1", waSourceLive, h.now, []byte("x"))
+			h.ackAll()
+			h.tr.grant = func(whatsAppMediaGrantRequest) whatsAppMediaGrantResult { return c.res }
+			h.run()
+			recs := h.outcomes()
+			if c.outcome == "" && len(recs) != 0 || c.outcome != "" && (len(recs) != 1 || recs[0].Outcome != c.outcome) {
+				t.Fatalf("outcomes = %+v", recs)
+			}
+			if _, has, _, _ := h.row(msgID); has != c.kept {
+				t.Fatalf("descriptor kept = %v", has)
+			}
+			if len(h.tr.puts) != 0 {
+				t.Fatal("uploaded without a grant")
+			}
+			if h.run() != 0 {
+				t.Fatal("ran again at once")
+			}
+		})
+	}
+	// 404: the row waits with backoff.
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_unknown")
+	msgID := h.addMedia("U1", waSourceLive, h.now, []byte("x"))
+	h.ackAll()
+	h.tr.grant = func(whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+		return whatsAppMediaGrantResult{Status: 404, Code: waErrMediaMessageUnknown}
+	}
+	h.run()
+	if _, _, _, nextAt := h.row(msgID); nextAt <= h.now.UnixMilli() {
+		t.Fatalf("no backoff: %d", nextAt)
+	}
+	h.now = h.now.Add(2 * whatsAppMediaUnknownBackoffMax)
+	h.tr.grant = nil
+	h.run()
+	h.oneOutcome(waMediaOutcomeStored, "")
+	// 409 LINK_FENCED fences, as every other kind.
+	withWhatsAppTestEnv(t)
+	h = newMediaHarness(t, "lnk_media_fenced")
+	h.addMedia("Z1", waSourceLive, h.now, []byte("x"))
+	h.ackAll()
+	h.tr.grant = func(whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+		return whatsAppMediaGrantResult{Status: 409, Code: waErrLinkFenced}
+	}
+	h.run()
+	if h.fenced != 1 || len(h.outcomes()) != 0 {
+		t.Fatalf("fenced = %d", h.fenced)
+	}
+}
+
+// WHATSAPP_MEDIA_DISABLED pauses the whole queue for an hour and keeps every
+// descriptor; then one row probes.
+func TestWhatsAppMediaDisabledPausesQueue(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_off")
+	ids := []string{
+		h.addMedia("D1", waSourceLive, h.now, []byte("1")),
+		h.addMedia("D2", waSourceLive, h.now, []byte("2")),
+		h.addMedia("D3", waSourceLive, h.now, []byte("3")),
+	}
+	h.ackAll()
+	h.tr.grant = func(whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+		return whatsAppMediaGrantResult{Status: 409, Code: waErrMediaDisabled}
+	}
+	h.run()
+	for _, id := range ids {
+		if state, has, _, _ := h.row(id); state != whatsAppMediaRowQueued || !has {
+			t.Fatalf("row changed: %s %v", state, has)
+		}
+	}
+	if len(h.outcomes()) != 0 {
+		t.Fatal("reported while disabled")
+	}
+	h.now = h.now.Add(59 * time.Minute)
+	if h.run() != 0 {
+		t.Fatal("ran during the pause")
+	}
+	h.now = h.now.Add(2 * time.Minute)
+	if n := h.run(); n != 1 {
+		t.Fatalf("probe started %d", n)
+	}
+	h.tr.grant = nil
+	h.now = h.now.Add(2 * time.Hour)
+	if n := h.run(); n != 1 {
+		t.Fatalf("second probe started %d", n)
+	}
+	if n := h.run(); n != 2 {
+		t.Fatalf("after a granted probe, started %d", n)
+	}
+}
+
+// A PUT answered 412 (the create-only object exists) is stored, not retried.
+func TestWhatsAppMediaPut412IsStored(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_412")
+	h.addMedia("P1", waSourceLive, h.now, []byte("x"))
+	h.ackAll()
+	h.tr.putStatus = 412
+	h.run()
+	if len(h.tr.puts) != 1 {
+		t.Fatalf("puts = %d", len(h.tr.puts))
+	}
+	h.oneOutcome(waMediaOutcomeStored, "")
+}
+
+// Plaintext never touches the disk: no temp file, nothing beside outbox.db,
+// and the bytes appear nowhere in the link directory.
+func TestWhatsAppMediaPlaintextNeverOnDisk(t *testing.T) {
+	_, root := withWhatsAppTestEnv(t)
+	tmp := t.TempDir()
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
+	t.Setenv("TMPDIR", tmp)
+	h := newMediaHarness(t, "lnk_media_disk")
+	data := []byte("PLAINTEXT-MARKER-" + strings.Repeat("z", 4096))
+	h.addMedia("K1", waSourceLive, h.now, data)
+	h.ackAll()
+	h.run()
+	h.oneOutcome(waMediaOutcomeStored, "")
+	if entries, _ := os.ReadDir(tmp); len(entries) != 0 {
+		t.Fatalf("temp files: %v", entries)
+	}
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if name := info.Name(); !strings.HasPrefix(name, whatsAppOutboxDBName) {
+			t.Errorf("unexpected file %s", name)
+		}
+		raw, _ := os.ReadFile(path)
+		if bytes.Contains(raw, []byte("PLAINTEXT-MARKER")) || bytes.Contains(raw, []byte("0123456789abcdef0123456789abcdef")) {
+			t.Errorf("plaintext or media key in %s", info.Name())
+		}
+		return nil
+	})
+}
+
+// A revoke, live or history, takes the descriptor off in its own append.
+func TestWhatsAppMediaRevokeDeletesDescriptor(t *testing.T) {
+	for _, history := range []bool{false, true} {
+		withWhatsAppTestEnv(t)
+		h := newMediaHarness(t, "lnk_media_revoke")
+		msgID := h.addMedia("V1", waSourceLive, h.now, []byte("x"))
+		chat := "15550000002@s.whatsapp.net"
+		revoke := whatsAppRecord{Kind: waRecordMessage, Op: waOpRevoke, ChatJid: chat, SenderJid: chat, WaMessageID: "V1", Source: waSourceLive}
+		if err := h.ob.Append([]whatsAppRecord{revoke}, history); err != nil {
+			t.Fatal(err)
+		}
+		if state, has, _, _ := h.row(msgID); state != whatsAppMediaRowDone || has {
+			t.Fatalf("history=%v: row after revoke: %s %v", history, state, has)
+		}
+		h.ackAll()
+		if h.run() != 0 {
+			t.Fatal("revoked media ran")
+		}
+		// A later copy of the message does not queue it again.
+		h.addMedia("V1", waSourceHistory, h.now, []byte("x"))
+		if _, has, _, _ := h.row(msgID); has {
+			t.Fatal("a later copy re-queued revoked media")
+		}
+		// A revoke landing while a job runs: the job reports nothing.
+		id2 := h.addMedia("V2", waSourceLive, h.now, []byte("y"))
+		h.ackAll()
+		jobs, _ := h.ob.MediaCandidates(h.now, true)
+		if err := h.ob.Append([]whatsAppRecord{{Kind: waRecordMessage, Op: waOpRevoke, ChatJid: chat, SenderJid: chat, WaMessageID: "V2"}}, false); err != nil {
+			t.Fatal(err)
+		}
+		before := len(h.outcomes())
+		for _, j := range jobs {
+			if j.MsgID == id2 {
+				h.w.process(context.Background(), h.ob, j)
+			}
+		}
+		if len(h.outcomes()) != before {
+			t.Fatal("revoked mid-job, still reported")
+		}
+	}
+}
+
+// A sealed descriptor opens only under its own link and message id.
+func TestWhatsAppMediaDescriptorAAD(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_aad")
+	msgID := h.addMedia("A1", waSourceLive, h.now, []byte("x"))
+	var sealed []byte
+	if err := h.ob.db.QueryRow(`SELECT sealed FROM media WHERE msg_id = ?`, msgID).Scan(&sealed); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := h.ob.openMedia(msgID, sealed); err != nil || d.WaMessageID != "A1" {
+		t.Fatalf("own row does not open: %v", err)
+	}
+	if _, err := h.ob.openMedia("someOtherMessage", sealed); err == nil {
+		t.Fatal("opened under another message id")
+	}
+	other := &whatsAppOutbox{linkID: "lnk_other", aead: h.ob.aead}
+	if _, err := other.openMedia(msgID, sealed); err == nil {
+		t.Fatal("opened under another link")
+	}
+	if bytes.Contains(sealed, []byte("0123456789abcdef")) || bytes.Contains(sealed, []byte("/v/A1")) {
+		t.Fatal("descriptor stored in the clear")
+	}
+}
+
+// A fetch for a message with no descriptor here is ignored and counted.
+func TestWhatsAppMediaUnknownRequestCounted(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_req")
+	h.w.request("nope", 2)
+	if !strings.Contains(h.w.counts(), "unknownRequests=1") {
+		t.Fatalf("counts = %s", h.w.counts())
+	}
+	if h.run() != 0 {
+		t.Fatal("ran something")
+	}
+}
+
+// A Rebase moves a queued message's media row with it.
+func TestWhatsAppMediaRebaseMovesRow(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_rebase")
+	msgID := h.addMedia("RB", waSourceLive, h.now, []byte("x"))
+	var before, after int64
+	_ = h.ob.db.QueryRow(`SELECT seq FROM media WHERE msg_id = ?`, msgID).Scan(&before)
+	if _, err := h.ob.Rebase(before + 100); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.ob.db.QueryRow(`SELECT seq FROM media WHERE msg_id = ?`, msgID).Scan(&after)
+	if after != before+101 {
+		t.Fatalf("media seq %d → %d", before, after)
+	}
+}
+
+// A grant's expiresAt: Unix milliseconds (what whatsapp-service sends), or an
+// ISO string; anything else reads as unknown.
+func TestWhatsAppMediaExpiresAtDecodes(t *testing.T) {
+	for raw, want := range map[string]int64{
+		`1800000000000`:              1800000000000,
+		`"2027-01-15T08:00:00.000Z"`: time.Date(2027, 1, 15, 8, 0, 0, 0, time.UTC).UnixMilli(),
+		`"soon"`:                     0,
+		`null`:                       0,
+		`{}`:                         0,
+	} {
+		var body struct {
+			ExpiresAt whatsAppMediaExpiresAt `json:"expiresAt"`
+		}
+		if err := json.Unmarshal([]byte(`{"expiresAt":`+raw+`}`), &body); err != nil || int64(body.ExpiresAt) != want {
+			t.Errorf("%s: %d %v, want %d", raw, body.ExpiresAt, err, want)
+		}
+	}
+}
+
+// The HTTP transport: the grant is a signed sync call with the contract body;
+// answers and refusals decode as whatsapp-service sends them; the PUT sends
+// exactly the granted headers and the bytes.
+func TestWhatsAppMediaHTTPTransport(t *testing.T) {
+	var gotBody map[string]any
+	var gotSig string
+	answers := []struct {
+		status int
+		body   string
+		header string
+	}{
+		{200, `{"ok":true,"url":"https://storage.example/u","objectName":"o","headers":{"Content-Type":"image/jpeg","x-goog-if-generation-match":"0","x-goog-content-length-range":"3,3"},"expiresAt":1800000000000}`, ""},
+		{409, `{"code":"WHATSAPP_MEDIA_NOT_ELIGIBLE","message":"m","reason":"tooLarge"}`, ""},
+		{409, `{"code":"WHATSAPP_MEDIA_DISABLED","message":"m"}`, ""},
+		{404, `{"code":"WHATSAPP_MEDIA_MESSAGE_UNKNOWN","message":"m"}`, ""},
+		{429, `{"code":"RATE_LIMITED"}`, "17"},
+		{200, `{"ok":true,"url":"http://plain.example/u"}`, ""},
+	}
+	i := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		gotSig = r.Header.Get(whatsAppSyncHeaderSig)
+		a := answers[i]
+		i++
+		if a.header != "" {
+			w.Header().Set("Retry-After", a.header)
+		}
+		w.WriteHeader(a.status)
+		_, _ = w.Write([]byte(a.body))
+	}))
+	defer srv.Close()
+	t.Setenv("TERMINAL_SERVICE_URL", strings.Replace(srv.URL, "127.0.0.1", "localhost", 1))
+	tr := newHTTPWhatsAppTransport(&Config{AgentID: "agent-1", CommandSecret: "secret"})
+	req := whatsAppMediaGrantRequest{V: 1, LinkID: "lnk_1", Generation: 2, Kind: waSyncKindMediaGrant, ChatJid: "c", SenderJid: "s",
+		WaMessageID: "w", Attempt: 1, Mimetype: "image/jpeg", Bytes: 3}
+
+	res := tr.RequestMediaGrant(context.Background(), req)
+	if res.Status != 200 || !res.OK || res.URL != "https://storage.example/u" || res.ObjectName != "o" || res.ExpiresAt != 1800000000000 ||
+		res.Headers["x-goog-content-length-range"] != "3,3" || classifyWhatsAppMediaGrant(res) != whatsAppGrantUpload {
+		t.Fatalf("grant = %+v", res)
+	}
+	if gotBody["kind"] != "mediaGrant" || gotBody["linkId"] != "lnk_1" || gotBody["bytes"] != float64(3) || gotSig == "" {
+		t.Fatalf("request body %v sig %q", gotBody, gotSig)
+	}
+	for _, want := range []whatsAppMediaGrantAction{whatsAppGrantTooLarge, whatsAppGrantDisabled, whatsAppGrantUnknown, whatsAppGrantRateLimited, whatsAppGrantRetry} {
+		res := tr.RequestMediaGrant(context.Background(), req)
+		if got := classifyWhatsAppMediaGrant(res); got != want {
+			t.Fatalf("answer %d: action %d, want %d (%+v)", i, got, want, res)
+		}
+		if want == whatsAppGrantRateLimited && res.RetryAfter != 17*time.Second {
+			t.Fatalf("Retry-After = %v", res.RetryAfter)
+		}
+	}
+
+	var putHdr http.Header
+	var putBody []byte
+	put := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		putHdr, putBody = r.Header.Clone(), nil
+		putBody, _ = io.ReadAll(r.Body)
+		if r.Method != http.MethodPut {
+			w.WriteHeader(405)
+			return
+		}
+		w.WriteHeader(412)
+	}))
+	defer put.Close()
+	status, err := tr.PutMedia(context.Background(), put.URL, map[string]string{"Content-Type": "image/jpeg",
+		"x-goog-if-generation-match": "0", "x-goog-content-length-range": "3,3"}, []byte("abc"))
+	if err != nil || status != 412 || string(putBody) != "abc" || putHdr.Get("X-Goog-If-Generation-Match") != "0" ||
+		putHdr.Get("Content-Type") != "image/jpeg" || putHdr.Get("X-Goog-Content-Length-Range") != "3,3" ||
+		putHdr.Get(whatsAppSyncHeaderSig) != "" {
+		t.Fatalf("put: %d %v %q %v", status, err, putBody, putHdr)
+	}
+}

@@ -7,8 +7,9 @@
 //
 // Coverage (shared-constants WHATSAPP_MESSAGE_TYPES): text and captions,
 // replies (quotedId), edits, deletes for everyone, reactions, group join /
-// leave notices, and media as METADATA ONLY (mimetype, size, duration, file
-// name) — never bytes, never a location's coordinates. Everything else
+// leave notices, and media as metadata (mimetype, size, duration, file name,
+// a photo's or video's dimensions) — never a location's coordinates.
+// Everything else
 // (polls, view-once, payments, …) is `unsupported`, so the thread still shows
 // that something arrived.
 //
@@ -19,9 +20,18 @@
 // therefore goes through the link's identity resolver
 // (whatsapp_identity.go), which hands back the identity first written for
 // them; groups pass through unchanged.
+//
+// Photos and videos. Bytes are downloaded only by the media worker
+// (whatsapp_media.go), never here. For an image or a video this file decides
+// `media.fetch` from the proto alone (the type's byte cap, the content-type
+// allowlist, the history window) and hands the worker a descriptor (direct
+// path, media key, hashes) on the record's MediaDescriptor, which is never
+// serialized: the outbox seals it into the link's `media` table in the same
+// transaction as the record. The media key never leaves this computer.
 package main
 
 import (
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,12 +86,109 @@ const (
 // (whatsAppEditTime), so a clock running ahead only keeps more formers.
 const whatsAppEditFormerWindow = whatsmeow.EditWindow + time.Hour
 
-// whatsAppMedia is media METADATA. Bytes are never downloaded.
+// whatsAppMedia is media METADATA, as the `op: new` record carries it. Bytes
+// are downloaded only by the media worker (whatsapp_media.go), and the keys to
+// them never leave this computer. Fetch is set for an image or a video only.
 type whatsAppMedia struct {
 	Mimetype    string `json:"mimetype,omitempty"`
 	Size        uint64 `json:"size,omitempty"`
 	DurationSec uint32 `json:"durationSec,omitempty"`
 	FileName    string `json:"fileName,omitempty"`
+	Width       uint32 `json:"width,omitempty"`
+	Height      uint32 `json:"height,omitempty"`
+	Fetch       string `json:"fetch,omitempty"`
+}
+
+// Media vocabulary and limits — pinned against shared-constants
+// (WHATSAPP_MEDIA_FETCH, WHATSAPP_MEDIA_LIMITS, WHATSAPP_MEDIA_CONTENT_TYPES)
+// by whatsapp_contract_test.go.
+const (
+	waMediaFetchAuto        = "auto"
+	waMediaFetchOnDemand    = "onDemand"
+	waMediaFetchTooLarge    = "tooLarge"
+	waMediaFetchUnsupported = "unsupported"
+
+	waMediaImageMaxBytes   = 16 * 1024 * 1024
+	waMediaVideoMaxBytes   = 64 * 1024 * 1024
+	waMediaHistoryAutoDays = 30
+)
+
+// whatsAppMediaContentTypes is WHATSAPP_MEDIA_CONTENT_TYPES.
+var whatsAppMediaContentTypes = map[string][]string{
+	waTypeImage: {"image/jpeg", "image/png", "image/webp", "image/gif"},
+	waTypeVideo: {"video/mp4", "video/3gpp", "video/quicktime"},
+}
+
+// whatsAppMediaContentTypePattern is normalizeWhatsAppMediaContentType's shape.
+var whatsAppMediaContentTypePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$`)
+
+// normalizeWhatsAppMediaContentType mirrors shared-constants: the bare,
+// lower-case type ("Video/MP4; codecs=avc1" → "video/mp4"), or "" when it is
+// not of the form a/b.
+func normalizeWhatsAppMediaContentType(v string) string {
+	bare, _, _ := strings.Cut(v, ";")
+	bare = strings.ToLower(strings.TrimSpace(bare))
+	if !whatsAppMediaContentTypePattern.MatchString(bare) {
+		return ""
+	}
+	return bare
+}
+
+// whatsAppMediaMaxBytes is the byte cap of a fetchable type, 0 for any other.
+func whatsAppMediaMaxBytes(typ string) uint64 {
+	switch typ {
+	case waTypeImage:
+		return waMediaImageMaxBytes
+	case waTypeVideo:
+		return waMediaVideoMaxBytes
+	}
+	return 0
+}
+
+// whatsAppMediaFetch decides a photo's or video's `fetch` before any
+// download: over the cap → tooLarge; a content type outside the allowlist →
+// unsupported; live, or history newer than the window → auto; older history →
+// onDemand.
+func whatsAppMediaFetch(typ, mimetype string, size uint64, source string, waTimestamp int64, now time.Time) string {
+	if size > whatsAppMediaMaxBytes(typ) {
+		return waMediaFetchTooLarge
+	}
+	if !slices.Contains(whatsAppMediaContentTypes[typ], normalizeWhatsAppMediaContentType(mimetype)) {
+		return waMediaFetchUnsupported
+	}
+	if source == waSourceHistory && waTimestamp < now.Add(-waMediaHistoryAutoDays*24*time.Hour).UnixMilli() {
+		return waMediaFetchOnDemand
+	}
+	return waMediaFetchAuto
+}
+
+// whatsAppMediaDescriptor is what the media worker needs to download, decrypt
+// and report one photo or video. It holds the media key: it is never
+// serialized into a record (MediaDescriptor is `json:"-"`), never logged, and
+// rests only sealed in the link's outbox.db (whatsapp_outbox.go, `media`).
+type whatsAppMediaDescriptor struct {
+	DirectPath    string `json:"directPath"`
+	MediaKey      []byte `json:"mediaKey"`
+	FileEncSHA256 []byte `json:"fileEncSHA256"`
+	FileSHA256    []byte `json:"fileSHA256"`
+	FileLength    uint64 `json:"fileLength"`
+	Mimetype      string `json:"mimetype"`
+	Type          string `json:"type"`
+	WaTimestamp   int64  `json:"waTimestamp"`
+	Source        string `json:"source"`
+	// The message's address as its records name it: the op:"media" record
+	// and the grant carry them.
+	ChatJid     string `json:"chatJid"`
+	SenderJid   string `json:"senderJid"`
+	WaMessageID string `json:"waMessageId"`
+	// The message as WhatsApp keys it, for asking the phone to re-upload
+	// (SendMediaRetryReceipt): the raw chat and sender, which the identity
+	// resolver may have rewritten above.
+	RawChat   string `json:"rawChat,omitempty"`
+	RawSender string `json:"rawSender,omitempty"`
+	FromMe    bool   `json:"fromMe,omitempty"`
+	// UnknownTries counts grants answered WHATSAPP_MEDIA_MESSAGE_UNKNOWN.
+	UnknownTries int `json:"unknownTries,omitempty"`
 }
 
 // whatsAppRecord is one batch record. DeviceSeq is assigned by the outbox.
@@ -125,6 +232,15 @@ type whatsAppRecord struct {
 	ReactorJid  string         `json:"reactorJid,omitempty"`
 	// Reaction is a pointer because "" (remove my reaction) is meaningful.
 	Reaction *string `json:"reaction,omitempty"`
+	// op:"media" (whatsapp_media.go): the attempt, its outcome, the bytes
+	// stored and, for failed / unavailable, why.
+	Attempt   int    `json:"attempt,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
+	Bytes     int64  `json:"bytes,omitempty"`
+	ErrorCode string `json:"errorCode,omitempty"`
+	// MediaDescriptor travels from normalization to the outbox only, which
+	// seals it beside the record. Never serialized.
+	MediaDescriptor *whatsAppMediaDescriptor `json:"-"`
 }
 
 // whatsAppIdentity is the link's identity resolver (whatsapp_identity.go).
@@ -342,7 +458,7 @@ func normalizeWhatsAppMessage(evt *events.Message, source string, nc whatsAppNor
 			if rec.EditVersion == 0 {
 				rec.EditVersion = base.WaTimestamp
 			}
-			text, _, _, _ := whatsAppContent(pm.GetEditedMessage())
+			text, _, _, _, _ := whatsAppContent(pm.GetEditedMessage())
 			rec.Text = clipWhatsAppText(text)
 			// Only the author edits: the target's author is this sender. The
 			// copies carry the new text, so they go only under formers that
@@ -426,15 +542,24 @@ func normalizeWhatsAppMessage(evt *events.Message, source string, nc whatsAppNor
 	if source == waSourceLive && !nc.ReconnectedAt.IsZero() && evt.Info.Timestamp.Before(nc.ReconnectedAt) {
 		rec.CatchUp = true
 	}
-	text, typ, media, quoted := whatsAppContent(msg)
+	text, typ, media, quoted, desc := whatsAppContent(msg)
 	if evt.IsViewOnce {
 		// View-once content is never stored, not even its caption.
-		text, typ, media = "", waTypeUnsupported, nil
+		text, typ, media, desc = "", waTypeUnsupported, nil, nil
 	}
 	rec.Text = clipWhatsAppText(text)
 	rec.Type = typ
 	rec.Media = media
 	rec.QuotedID = clipWhatsAppID(quoted)
+	if media != nil && (typ == waTypeImage || typ == waTypeVideo) {
+		media.Fetch = whatsAppMediaFetch(typ, media.Mimetype, media.Size, source, rec.WaTimestamp, nc.now())
+		if desc != nil && (media.Fetch == waMediaFetchAuto || media.Fetch == waMediaFetchOnDemand) {
+			desc.WaTimestamp, desc.Source = rec.WaTimestamp, source
+			desc.ChatJid, desc.SenderJid, desc.WaMessageID = rec.ChatJid, rec.SenderJid, rec.WaMessageID
+			desc.RawChat, desc.RawSender, desc.FromMe = evt.Info.Chat.String(), evt.Info.Sender.String(), evt.Info.IsFromMe
+			rec.MediaDescriptor = desc
+		}
+	}
 	return []whatsAppRecord{rec}
 }
 
@@ -511,50 +636,78 @@ func whatsAppTargetCopies(rec whatsAppRecord, chatFormers, authorFormers []types
 	return out
 }
 
-// whatsAppContent extracts (text/caption, type, media metadata, quoted id).
-func whatsAppContent(msg *waE2E.Message) (string, string, *whatsAppMedia, string) {
+// whatsAppContent extracts (text/caption, type, media metadata, quoted id) and,
+// for an image or a video, the descriptor the media worker downloads it by
+// (without the message's address, which the caller fills). Whether the
+// descriptor is kept is the caller's decision (whatsAppMediaFetch).
+func whatsAppContent(msg *waE2E.Message) (string, string, *whatsAppMedia, string, *whatsAppMediaDescriptor) {
 	if msg == nil {
-		return "", waTypeUnsupported, nil, ""
+		return "", waTypeUnsupported, nil, "", nil
 	}
 	if dwc := msg.GetDocumentWithCaptionMessage(); dwc != nil && dwc.GetMessage() != nil {
 		msg = dwc.GetMessage()
 	}
 	switch {
 	case msg.GetConversation() != "":
-		return msg.GetConversation(), waTypeText, nil, ""
+		return msg.GetConversation(), waTypeText, nil, "", nil
 	case msg.GetExtendedTextMessage() != nil:
 		m := msg.GetExtendedTextMessage()
-		return m.GetText(), waTypeText, nil, m.GetContextInfo().GetStanzaID()
+		return m.GetText(), waTypeText, nil, m.GetContextInfo().GetStanzaID(), nil
 	case msg.GetImageMessage() != nil:
 		m := msg.GetImageMessage()
-		return m.GetCaption(), waTypeImage, &whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength()}, m.GetContextInfo().GetStanzaID()
+		return m.GetCaption(), waTypeImage,
+			&whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength(), Width: m.GetWidth(), Height: m.GetHeight()},
+			m.GetContextInfo().GetStanzaID(), whatsAppDescriptorOf(m, waTypeImage, m.GetMimetype(), m.GetFileLength())
 	case msg.GetVideoMessage() != nil:
 		m := msg.GetVideoMessage()
-		return m.GetCaption(), waTypeVideo, &whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength(), DurationSec: m.GetSeconds()}, m.GetContextInfo().GetStanzaID()
+		return m.GetCaption(), waTypeVideo,
+			&whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength(), DurationSec: m.GetSeconds(), Width: m.GetWidth(), Height: m.GetHeight()},
+			m.GetContextInfo().GetStanzaID(), whatsAppDescriptorOf(m, waTypeVideo, m.GetMimetype(), m.GetFileLength())
 	case msg.GetAudioMessage() != nil:
 		m := msg.GetAudioMessage()
 		typ := waTypeAudio
 		if m.GetPTT() {
 			typ = waTypeVoiceNote
 		}
-		return "", typ, &whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength(), DurationSec: m.GetSeconds()}, m.GetContextInfo().GetStanzaID()
+		return "", typ, &whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength(), DurationSec: m.GetSeconds()}, m.GetContextInfo().GetStanzaID(), nil
 	case msg.GetDocumentMessage() != nil:
 		m := msg.GetDocumentMessage()
-		return m.GetCaption(), waTypeDocument, &whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength(), FileName: m.GetFileName()}, m.GetContextInfo().GetStanzaID()
+		return m.GetCaption(), waTypeDocument, &whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength(), FileName: m.GetFileName()}, m.GetContextInfo().GetStanzaID(), nil
 	case msg.GetStickerMessage() != nil:
 		m := msg.GetStickerMessage()
-		return "", waTypeSticker, &whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength()}, m.GetContextInfo().GetStanzaID()
+		return "", waTypeSticker, &whatsAppMedia{Mimetype: m.GetMimetype(), Size: m.GetFileLength()}, m.GetContextInfo().GetStanzaID(), nil
 	case msg.GetLocationMessage() != nil:
 		// Coordinates are not metadata: never stored.
-		return "", waTypeLocation, &whatsAppMedia{}, msg.GetLocationMessage().GetContextInfo().GetStanzaID()
+		return "", waTypeLocation, &whatsAppMedia{}, msg.GetLocationMessage().GetContextInfo().GetStanzaID(), nil
 	case msg.GetLiveLocationMessage() != nil:
-		return "", waTypeLocation, &whatsAppMedia{}, ""
+		return "", waTypeLocation, &whatsAppMedia{}, "", nil
 	case msg.GetContactMessage() != nil:
-		return "", waTypeContact, &whatsAppMedia{}, msg.GetContactMessage().GetContextInfo().GetStanzaID()
+		return "", waTypeContact, &whatsAppMedia{}, msg.GetContactMessage().GetContextInfo().GetStanzaID(), nil
 	case msg.GetContactsArrayMessage() != nil:
-		return "", waTypeContact, &whatsAppMedia{}, ""
+		return "", waTypeContact, &whatsAppMedia{}, "", nil
 	}
-	return "", waTypeUnsupported, nil, ""
+	return "", waTypeUnsupported, nil, "", nil
+}
+
+// whatsAppDownloadable is the part of an image or video proto a download needs.
+type whatsAppDownloadable interface {
+	GetDirectPath() string
+	GetMediaKey() []byte
+	GetFileSHA256() []byte
+	GetFileEncSHA256() []byte
+}
+
+// whatsAppDescriptorOf copies a photo's or video's download fields. Nil when
+// the proto carries no path or key: nothing could be downloaded.
+func whatsAppDescriptorOf(m whatsAppDownloadable, typ, mimetype string, length uint64) *whatsAppMediaDescriptor {
+	if m.GetDirectPath() == "" || len(m.GetMediaKey()) == 0 {
+		return nil
+	}
+	return &whatsAppMediaDescriptor{
+		DirectPath: m.GetDirectPath(), MediaKey: slices.Clone(m.GetMediaKey()),
+		FileEncSHA256: slices.Clone(m.GetFileEncSHA256()), FileSHA256: slices.Clone(m.GetFileSHA256()),
+		FileLength: length, Mimetype: mimetype, Type: typ,
+	}
 }
 
 // normalizeWhatsAppGroupInfo turns join / leave notices into system records.

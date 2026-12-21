@@ -22,12 +22,14 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 // whatsAppClient is what the supervisor needs from a WhatsApp client.
@@ -207,6 +209,58 @@ func (c *whatsmeowClient) SendText(ctx context.Context, to types.JID, text strin
 	return resp.Timestamp, nil
 }
 func (c *whatsmeowClient) Close() error { return c.db.Close() }
+
+// whatsmeowClient is the media worker's WhatsApp (whatsapp_media.go).
+var _ whatsAppMediaClient = (*whatsmeowClient)(nil)
+
+// DownloadMedia downloads and decrypts one photo or video into memory with
+// whatsmeow's Download, from the descriptor's fields.
+func (c *whatsmeowClient) DownloadMedia(ctx context.Context, d *whatsAppMediaDescriptor) ([]byte, error) {
+	switch d.Type {
+	case waTypeImage:
+		return c.cli.Download(ctx, &waE2E.ImageMessage{
+			DirectPath: proto.String(d.DirectPath), MediaKey: d.MediaKey, FileEncSHA256: d.FileEncSHA256,
+			FileSHA256: d.FileSHA256, FileLength: proto.Uint64(d.FileLength), Mimetype: proto.String(d.Mimetype),
+		})
+	case waTypeVideo:
+		return c.cli.Download(ctx, &waE2E.VideoMessage{
+			DirectPath: proto.String(d.DirectPath), MediaKey: d.MediaKey, FileEncSHA256: d.FileEncSHA256,
+			FileSHA256: d.FileSHA256, FileLength: proto.Uint64(d.FileLength), Mimetype: proto.String(d.Mimetype),
+		})
+	}
+	return nil, whatsmeow.ErrUnknownMediaType
+}
+
+// RequestMediaReupload sends a media retry receipt for the message as
+// WhatsApp keys it (its raw chat and sender).
+func (c *whatsmeowClient) RequestMediaReupload(ctx context.Context, d *whatsAppMediaDescriptor) error {
+	chat, err := types.ParseJID(d.RawChat)
+	if err != nil {
+		return err
+	}
+	sender, err := types.ParseJID(d.RawSender)
+	if err != nil {
+		return err
+	}
+	info := &types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsFromMe: d.FromMe, IsGroup: chat.Server == types.GroupServer},
+		ID:            types.MessageID(d.WaMessageID),
+	}
+	return c.cli.SendMediaRetryReceipt(ctx, info, d.MediaKey)
+}
+
+// DecryptMediaRetry reads the phone's answer: the new direct path, or an
+// error when it could not re-upload.
+func (c *whatsmeowClient) DecryptMediaRetry(evt *events.MediaRetry, mediaKey []byte) (string, error) {
+	notif, err := whatsmeow.DecryptMediaRetryNotification(evt, mediaKey)
+	if err != nil {
+		return "", err
+	}
+	if notif.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS || notif.GetDirectPath() == "" {
+		return "", errors.New("the phone could not re-upload the media")
+	}
+	return notif.GetDirectPath(), nil
+}
 
 // classifyWhatsAppSendError sorts SendText's error into the outcome reported
 // for it (whatsapp_send.go): nil is sent; a definite refusal is failed, with

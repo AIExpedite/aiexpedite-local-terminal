@@ -94,7 +94,7 @@ func TestWhatsAppContractPins(t *testing.T) {
 	// reads before terminal-service publishes a send, `contactNames` what
 	// isWhatsAppContactNamesCapable reads before it publishes the seed.
 	capability, _ := json.Marshal(currentWhatsAppCapability())
-	if whatsAppAgentProtocol != 2 || !strings.HasSuffix(string(capability), `,"protocol":2,"sendText":true,"contactNames":true}`) {
+	if whatsAppAgentProtocol != 2 || !strings.HasSuffix(string(capability), `,"protocol":2,"sendText":true,"contactNames":true,"media":true}`) {
 		t.Errorf("capabilities.whatsapp drifted: %s", capability)
 	}
 	// The sendResult report's keys (the whatsapp-service ingest reads them).
@@ -152,7 +152,7 @@ func TestWhatsAppSyncSignatureVectors(t *testing.T) {
 // applies the staleness rule itself (whatsapp_send_test.go).
 func TestWhatsAppCommandsAreOperationalDemand(t *testing.T) {
 	for _, c := range []string{whatsAppLinkStartCommand, whatsAppLinkCancelCommand, whatsAppUnlinkCommand, whatsAppResyncStateCommand, whatsAppSendTextCommand,
-		whatsAppKnownChatsCommand} {
+		whatsAppKnownChatsCommand, whatsAppMediaFetchCommand} {
 		if !isInternalDemandCommand(c) {
 			t.Errorf("%s must skip staleness / rate limits", c)
 		}
@@ -306,5 +306,129 @@ func TestWhatsAppNameEligibilityVectors(t *testing.T) {
 	}
 	if got, _ := eligibleWhatsAppName(strings.Repeat("🙂", 200)); len([]rune(got)) != 128 {
 		t.Errorf("clamp counts UTF-16 units: %d runes", len([]rune(got)))
+	}
+}
+
+// shared-constants "Media" (whatsapp.js) and the WHATSAPP_MEDIA_* error
+// codes: the command, the sync kind, the op, the fetch decisions, the cloud's
+// states, the outcomes, the grant refusal reasons, the limits and the
+// message document id. A rename on either side is an agent flag day.
+func TestWhatsAppMediaContractPins(t *testing.T) {
+	pins := [][2]string{
+		{whatsAppMediaFetchCommand, "__whatsapp_media_fetch__"}, // WHATSAPP_COMMAND_TYPES.MEDIA_FETCH
+		{waSyncKindMediaGrant, "mediaGrant"},                    // WHATSAPP_SYNC_KINDS.MEDIA_GRANT
+		{waOpMedia, "media"},                                    // WHATSAPP_MESSAGE_OPS.MEDIA
+		// WHATSAPP_MEDIA_FETCH
+		{waMediaFetchAuto, "auto"},
+		{waMediaFetchOnDemand, "onDemand"},
+		{waMediaFetchTooLarge, "tooLarge"},
+		{waMediaFetchUnsupported, "unsupported"},
+		// WHATSAPP_MEDIA_STATES
+		{waMediaStatePending, "pending"},
+		{waMediaStateNotFetched, "notFetched"},
+		{waMediaStateTooLarge, "tooLarge"},
+		{waMediaStateUnsupported, "unsupported"},
+		{waMediaStateStored, "stored"},
+		{waMediaStateUnavailable, "unavailable"},
+		{waMediaStateFailed, "failed"},
+		// WHATSAPP_MEDIA_OUTCOMES
+		{waMediaOutcomeStored, "stored"},
+		{waMediaOutcomeTooLarge, "tooLarge"},
+		{waMediaOutcomeUnsupported, "unsupported"},
+		{waMediaOutcomeUnavailable, "unavailable"},
+		{waMediaOutcomeFailed, "failed"},
+		// WHATSAPP_MEDIA_GRANT_REFUSAL_REASONS
+		{waMediaRefusalUnsupportedType, "unsupportedType"},
+		{waMediaRefusalTooLarge, "tooLarge"},
+		{waMediaRefusalRevoked, "revoked"},
+		{waMediaRefusalStaleAttempt, "staleAttempt"},
+		{waMediaRefusalNotMedia, "notMedia"},
+		// WHATSAPP_ERROR_CODES
+		{waErrMediaMessageUnknown, "WHATSAPP_MEDIA_MESSAGE_UNKNOWN"},
+		{waErrMediaNotEligible, "WHATSAPP_MEDIA_NOT_ELIGIBLE"},
+		{waErrMediaDisabled, "WHATSAPP_MEDIA_DISABLED"},
+		{waErrMediaDownloadFailed, "WHATSAPP_MEDIA_DOWNLOAD_FAILED"},
+		{waErrMediaUploadFailed, "WHATSAPP_MEDIA_UPLOAD_FAILED"},
+		{waErrMediaIntegrityFailed, "WHATSAPP_MEDIA_INTEGRITY_FAILED"},
+		{waErrMediaGone, "WHATSAPP_MEDIA_GONE"},
+		{whatsAppMediaIDPattern.String(), "^[A-Za-z0-9_-]{1,256}$"}, // MEDIA_ID_SEGMENT
+	}
+	for _, p := range pins {
+		if got, want := p[0], p[1]; got != want {
+			t.Errorf("pinned value drifted: %q != %q", got, want)
+		}
+	}
+	// WHATSAPP_MEDIA_LIMITS
+	if waMediaImageMaxBytes != 16*1024*1024 || waMediaVideoMaxBytes != 64*1024*1024 || waMediaHistoryAutoDays != 30 ||
+		waMediaDailyBytesPerLink != 2*1024*1024*1024 || waMediaConcurrentDownloads != 2 || waMediaMaxAttempt != 10000 {
+		t.Error("media limits drifted from WHATSAPP_MEDIA_LIMITS")
+	}
+	// WHATSAPP_MEDIA_CONTENT_TYPES
+	if got := strings.Join(whatsAppMediaContentTypes[waTypeImage], ","); got != "image/jpeg,image/png,image/webp,image/gif" {
+		t.Errorf("image content types drifted: %s", got)
+	}
+	if got := strings.Join(whatsAppMediaContentTypes[waTypeVideo], ","); got != "video/mp4,video/3gpp,video/quicktime" {
+		t.Errorf("video content types drifted: %s", got)
+	}
+	// normalizeWhatsAppMediaContentType mirrors shared-constants.
+	for in, want := range map[string]string{"Video/MP4; codecs=avc1": "video/mp4", " image/JPEG ": "image/jpeg", "jpeg": "", "": "", "a/b/c": ""} {
+		if got := normalizeWhatsAppMediaContentType(in); got != want {
+			t.Errorf("normalize(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// messageId(linkId, chatJid, senderJid, waMessageId): the vector of
+	// shared-constants and whatsapp-service.
+	if got := whatsAppMessageDocID("link-1", "15551234567@s.whatsapp.net", "15557654321@s.whatsapp.net", "3EB0C767D26A1B2E3F4A"); got != "r9ZApASFcfjTjZyjZE3_aNpxFcXOVzj07xpCPOGAX58" {
+		t.Errorf("message document id drifted: %s", got)
+	}
+	// The op:"media" record as whatsapp-service reads it.
+	rec := whatsAppRecord{Kind: waRecordMessage, Op: waOpMedia, DeviceSeq: 7, ChatJid: "1@s.whatsapp.net", SenderJid: "2@s.whatsapp.net",
+		WaMessageID: "3EB0", WaTimestamp: 5, Attempt: 2, Outcome: waMediaOutcomeStored, Bytes: 1234,
+		MediaDescriptor: &whatsAppMediaDescriptor{MediaKey: []byte("secret")}}
+	raw, _ := json.Marshal(rec)
+	if string(raw) != `{"kind":"message","op":"media","deviceSeq":7,"chatJid":"1@s.whatsapp.net","senderJid":"2@s.whatsapp.net","waMessageId":"3EB0","waTimestamp":5,"attempt":2,"outcome":"stored","bytes":1234}` {
+		t.Errorf("op:media record drifted: %s", raw)
+	}
+	rec.Outcome, rec.Bytes, rec.ErrorCode = waMediaOutcomeFailed, 0, waErrMediaDownloadFailed
+	raw, _ = json.Marshal(rec)
+	if !strings.HasSuffix(string(raw), `"attempt":2,"outcome":"failed","errorCode":"WHATSAPP_MEDIA_DOWNLOAD_FAILED"}`) {
+		t.Errorf("op:media failure drifted: %s", raw)
+	}
+	// The mediaGrant body.
+	raw, _ = json.Marshal(whatsAppMediaGrantRequest{V: 1, LinkID: "lnk_1", Generation: 3, Kind: waSyncKindMediaGrant, ChatJid: "c", SenderJid: "s",
+		WaMessageID: "w", Attempt: 1, Mimetype: "image/jpeg", Bytes: 10})
+	if string(raw) != `{"v":1,"linkId":"lnk_1","generation":3,"kind":"mediaGrant","chatJid":"c","senderJid":"s","waMessageId":"w","attempt":1,"mimetype":"image/jpeg","bytes":10}` {
+		t.Errorf("mediaGrant body drifted: %s", raw)
+	}
+	// The op:new media metadata (WHATSAPP_MEDIA_FIELDS minus the device-only ones).
+	raw, _ = json.Marshal(whatsAppMedia{Mimetype: "image/jpeg", Size: 1, Width: 2, Height: 3, Fetch: waMediaFetchAuto})
+	if string(raw) != `{"mimetype":"image/jpeg","size":1,"width":2,"height":3,"fetch":"auto"}` {
+		t.Errorf("media metadata drifted: %s", raw)
+	}
+}
+
+// A fetch command: one bounded JSON object, a link and a generation, a
+// document id of MEDIA_ID_SEGMENT's shape and an attempt from 1 to
+// MAX_ATTEMPT.
+func TestParseWhatsAppMediaFetchParams(t *testing.T) {
+	good := `{"linkId":"lnk_1","generation":2,"msgId":"r9ZApASFcfjTjZyjZE3_aNpxFcXOVzj07xpCPOGAX58","attempt":3,"later":1}`
+	p, err := parseWhatsAppMediaFetchParams(commandMsg{Args: []string{good}})
+	if err != nil || p.LinkID != "lnk_1" || p.Generation != 2 || p.MsgID != "r9ZApASFcfjTjZyjZE3_aNpxFcXOVzj07xpCPOGAX58" || p.Attempt != 3 {
+		t.Fatalf("parse: %+v %v", p, err)
+	}
+	for name, bad := range map[string][]string{
+		"no argument":  nil,
+		"not JSON":     {"nope"},
+		"too large":    {strings.Replace(good, `"later":1`, `"later":"`+strings.Repeat("x", whatsAppCommandParamsMaxBytes)+`"`, 1)},
+		"bad link":     {strings.Replace(good, `"lnk_1"`, `"../x"`, 1)},
+		"generation 0": {strings.Replace(good, `"generation":2`, `"generation":0`, 1)},
+		"msgId shape":  {strings.Replace(good, `"r9ZApASFcfjTjZyjZE3_aNpxFcXOVzj07xpCPOGAX58"`, `"a/b"`, 1)},
+		"msgId empty":  {strings.Replace(good, `"r9ZApASFcfjTjZyjZE3_aNpxFcXOVzj07xpCPOGAX58"`, `""`, 1)},
+		"attempt 0":    {strings.Replace(good, `"attempt":3`, `"attempt":0`, 1)},
+		"attempt high": {strings.Replace(good, `"attempt":3`, `"attempt":10001`, 1)},
+	} {
+		if _, err := parseWhatsAppMediaFetchParams(commandMsg{Args: bad}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

@@ -49,6 +49,13 @@
 // flushes what the deadline allows and leaves the session and the unflushed
 // outbox on disk for the next start.
 //
+// Media: each link's media worker (whatsapp_media.go) runs beside its
+// upload, heartbeat and names loops, is kicked after every ack (a message the
+// cloud now holds may be fetched), receives events.MediaRetry, and runs
+// __whatsapp_media_fetch__. A live or history revoke takes the target's
+// descriptor off in the outbox transaction that queues it
+// (writeMediaForRecordTx).
+//
 // Sends: a confirmed text (whatsapp_send.go) goes out at most once per
 // proposal, decided by the link's durable send ledger, and its result is
 // reported under the generation of the runner holding the link.
@@ -644,10 +651,56 @@ func (s *whatsAppSupervisor) finishResume(r *whatsAppLinkRunner, l whatsAppLocal
 
 func (s *whatsAppSupervisor) newRunner(linkID, workspaceID string, generation int64) *whatsAppLinkRunner {
 	ctx, cancel := context.WithCancel(s.ctx)
-	return &whatsAppLinkRunner{
+	r := &whatsAppLinkRunner{
 		sup: s, linkID: linkID, workspaceID: workspaceID, generation: generation,
 		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), namesWake: make(chan struct{}, 1), seenChats: map[string]bool{},
 		state: waStatePairing,
+	}
+	r.media = r.newMediaWorker()
+	return r
+}
+
+// newMediaWorker builds the link's media worker over the runner's stores,
+// client and transport, each read when used: the stores close and reopen
+// under it.
+func (r *whatsAppLinkRunner) newMediaWorker() *whatsAppMediaWorker {
+	w := newWhatsAppMediaWorker(r.linkID)
+	w.outbox = func() *whatsAppOutbox {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.outbox
+	}
+	w.client = func() whatsAppMediaClient {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if mc, ok := r.client.(whatsAppMediaClient); ok && r.client != nil && r.client.IsLoggedIn() {
+			return mc
+		}
+		return nil
+	}
+	w.transport = func() whatsAppMediaTransport {
+		if t, ok := r.sup.transport.(whatsAppMediaTransport); ok {
+			return t
+		}
+		return nil
+	}
+	w.generation = r.generationNow
+	w.fence = r.fence
+	w.kickUploader = r.kickUploader
+	return w
+}
+
+// kickMedia wakes the media worker.
+func (r *whatsAppLinkRunner) kickMedia() {
+	if r.media != nil {
+		r.media.kick()
+	}
+}
+
+// mediaLoop runs the link's media queue until the runner stops.
+func (r *whatsAppLinkRunner) mediaLoop() {
+	if r.media != nil {
+		r.media.run(r.ctx)
 	}
 }
 
@@ -1361,11 +1414,17 @@ type whatsAppCapability struct {
 	// (shared-constants isWhatsAppContactNamesCapable). Never omitempty, like
 	// SendText.
 	ContactNames bool `json:"contactNames"`
+	// Media: this build brings photos and videos into Cloud Storage and runs
+	// __whatsapp_media_fetch__ (whatsapp_media.go). terminal-service
+	// publishes the command only to a computer reporting it
+	// (shared-constants isWhatsAppMediaCapable). Never omitempty, like
+	// SendText.
+	Media bool `json:"media"`
 }
 
 func currentWhatsAppCapability() *whatsAppCapability {
 	return &whatsAppCapability{Supported: true, SecureStorage: whatsAppSecureStorageAvailable(), Protocol: whatsAppAgentProtocol,
-		SendText: true, ContactNames: true}
+		SendText: true, ContactNames: true, Media: true}
 }
 
 /* --------------------------------------------------------------------------
@@ -1432,6 +1491,8 @@ type whatsAppLinkRunner struct {
 	seenChats    map[string]bool
 	stopped      bool
 	loopsStarted bool
+	// media is the link's media worker (whatsapp_media.go).
+	media *whatsAppMediaWorker
 	// loops tracks the upload and heartbeat goroutines, so stop() can wait
 	// for them before the stores close: on Windows an outbox file still open
 	// in a query cannot be deleted.
@@ -1513,14 +1574,15 @@ func (r *whatsAppLinkRunner) startLoops() {
 		return
 	}
 	r.loopsStarted = true
-	r.loops.Add(3)
+	r.loops.Add(4)
 	r.mu.Unlock()
 	go func() { defer r.loops.Done(); r.uploadLoop() }()
 	go func() { defer r.loops.Done(); r.heartbeatLoop() }()
 	go func() { defer r.loops.Done(); r.namesLoop() }()
+	go func() { defer r.loops.Done(); r.mediaLoop() }()
 }
 
-// waitLoops waits (bounded) for the upload, heartbeat and names goroutines to exit
+// waitLoops waits (bounded) for the upload, heartbeat, names and media goroutines to exit
 // after the runner's context was cancelled.
 func (r *whatsAppLinkRunner) waitLoops() {
 	done := make(chan struct{})
@@ -1726,6 +1788,10 @@ func (r *whatsAppLinkRunner) handleEvent(raw any) {
 		r.onLiveMessage(evt)
 	case *events.GroupInfo:
 		r.appendLive(normalizeWhatsAppGroupInfo(evt, r.normalizeContext()))
+	case *events.MediaRetry:
+		if r.media != nil {
+			r.media.onMediaRetry(evt)
+		}
 	case *events.LoggedOut:
 		if evt.Reason == events.ConnectFailureUnknownLogout {
 			r.terminal(waStateError, waErrAccountRestricted)
@@ -2259,6 +2325,10 @@ func (r *whatsAppLinkRunner) uploadOnce(ctx context.Context) (whatsAppSyncResult
 			r.narrowLimit, r.narrowTo = 0, 0
 		}
 		r.mu.Unlock()
+		if ackErr == nil {
+			// Messages the cloud now holds may have media to bring in.
+			r.kickMedia()
+		}
 		// A failing Ack (a full disk, say) backs off rather than posting the
 		// same range again at once.
 		if acked < batch.SeqFrom || ackErr != nil {
@@ -2320,6 +2390,7 @@ func (r *whatsAppLinkRunner) rebaseBehindCloud(ob *whatsAppOutbox, batch *whatsA
 	// The narrowing (a 400's) named sequences that no longer exist.
 	r.narrowLimit, r.narrowTo = 0, 0
 	r.mu.Unlock()
+	r.kickMedia()
 	if moved == 0 {
 		return whatsAppUploadRetry
 	}

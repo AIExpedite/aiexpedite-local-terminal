@@ -77,7 +77,7 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			if caps.WhatsApp == nil || !caps.WhatsApp.Supported {
 				t.Fatalf("caps = %+v, want the WhatsApp capability reported", *caps)
 			}
-			waRaw, _ := json.Marshal(&whatsAppCapability{Supported: true, SecureStorage: caps.WhatsApp.SecureStorage, Protocol: 2, SendText: true, ContactNames: true})
+			waRaw, _ := json.Marshal(&whatsAppCapability{Supported: true, SecureStorage: caps.WhatsApp.SecureStorage, Protocol: 2, SendText: true, ContactNames: true, Media: true})
 			// browserControl's routes depend on the OS (applescript on macOS
 			// only); browser_contract_test.go pins both lists.
 			bcRaw, _ := json.Marshal(&browserControlCapability{Supported: true, Protocol: 3, Routes: browserRoutesFor(runtime.GOOS)})
@@ -100,7 +100,8 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// WhatsApp bridge, and its `protocol` (2) with sticky identities and
 			// the re-link carry-over, and its `sendText` with the confirmed
 			// send (whatsapp_send.go), and its `contactNames` with ranked chat
-			// names and the known-chats seed (whatsapp_names.go); `cliSessionDiscovery` with finding and
+			// names and the known-chats seed (whatsapp_names.go), and its `media`
+			// with photos and videos (whatsapp_media.go); `cliSessionDiscovery` with finding and
 			// adopting coding-agent sessions AI Expedite did not start, its
 			// `protocol` (2) with startedVia / lastVia, the partial scan kept at
 			// the deadline and the outside-writer frame naming the agent, and

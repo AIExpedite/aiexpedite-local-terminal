@@ -14,6 +14,10 @@
 // row copied between links or reordered fails to open. The same file holds the
 // link's identity table (whatsapp_identity.go) and its names table
 // (whatsapp_names_store.go), indexed by HMAC and sealed under the same key.
+// The `media` table (whatsapp_media.go) holds each photo's or video's
+// download descriptor, its media key included, sealed under the same key with
+// the AAD bound to the link and the message's document id; it is written in
+// the same transaction as the message's record.
 // The database file therefore holds only ciphertext —
 // message text and phone numbers never sit on disk in the clear outside
 // whatsmeow's own store.
@@ -191,6 +195,20 @@ func openWhatsAppOutbox(dir, linkID string) (ob *whatsAppOutbox, discarded bool,
 		db.Close()
 		return nil, false, err
 	}
+	// The media queue (whatsapp_media.go). sealed is NULL once the
+	// descriptor is gone (a settled outcome, a revoke): the row stays as a
+	// tombstone so a later copy of the message does not queue it again.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS media (
+		msg_id TEXT PRIMARY KEY,
+		seq INTEGER,
+		priority INTEGER,
+		state TEXT,
+		attempt INTEGER,
+		next_at INTEGER,
+		sealed BLOB)`); err != nil {
+		db.Close()
+		return nil, false, err
+	}
 	ob = &whatsAppOutbox{db: db, linkID: linkID}
 	if err := ob.loadCounters(); err != nil {
 		db.Close()
@@ -207,12 +225,18 @@ func openWhatsAppOutbox(dir, linkID string) (ob *whatsAppOutbox, discarded bool,
 		return nil, false, err
 	}
 
-	key, keyErr := loadOrCreateWhatsAppOutboxKey(linkID, ob.count == 0 && identityRows == 0 && nameRows == 0)
+	mediaRows, err := countWhatsAppMediaDescriptors(db)
+	if err != nil {
+		db.Close()
+		return nil, false, err
+	}
+
+	key, keyErr := loadOrCreateWhatsAppOutboxKey(linkID, ob.count == 0 && identityRows == 0 && nameRows == 0 && mediaRows == 0)
 	if errors.Is(keyErr, errWhatsAppKeyNotFound) {
 		// Rows exist but their key is gone: unreadable by construction. The
 		// send ledger is not sealed, and is kept: forgetting it would let a
 		// proposal already sent go out again.
-		for _, stmt := range []string{`DELETE FROM outbox`, `DELETE FROM identity`, `DELETE FROM names`,
+		for _, stmt := range []string{`DELETE FROM outbox`, `DELETE FROM identity`, `DELETE FROM names`, `DELETE FROM media`,
 			`DELETE FROM meta WHERE k LIKE 'names\_%' ESCAPE '\'`} {
 			if _, err := db.Exec(stmt); err != nil {
 				db.Close()
@@ -374,6 +398,10 @@ func (ob *whatsAppOutbox) Rebase(above int64) (int64, error) {
 		}
 		cursor = page[len(page)-1].seq - 1
 	}
+	// A queued message's media row names it by sequence: it moves with it.
+	if _, err := tx.Exec(`UPDATE media SET seq = seq + ? WHERE seq >= ?`, shift, minSeq.Int64); err != nil {
+		return 0, err
+	}
 	if _, err := tx.Exec(`INSERT INTO meta (k, v) VALUES ('next', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
 		strconv.FormatInt(next, 10)); err != nil {
 		return 0, err
@@ -476,6 +504,9 @@ func (ob *whatsAppOutbox) appendLocked(records []whatsAppRecord, history bool, w
 		clear(plain)
 		if _, err := tx.Exec(`INSERT INTO outbox (seq, history, size, nonce, payload) VALUES (?, ?, ?, ?, ?)`,
 			seq, boolToInt(history), len(sealed), nonce, sealed); err != nil {
+			return err
+		}
+		if err := ob.writeMediaForRecordTx(tx, &records[i]); err != nil {
 			return err
 		}
 		addedBytes += int64(len(sealed))
