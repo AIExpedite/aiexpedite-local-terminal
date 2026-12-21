@@ -25,11 +25,13 @@ import (
 
 /* ------------------------------- fakes ---------------------------------- */
 
-// fakeMediaClient serves bytes by direct path; a path in gone answers 410.
+// fakeMediaClient serves bytes by direct path; a path in gone answers 410
+// (or goneErr when set).
 type fakeMediaClient struct {
 	mu        sync.Mutex
 	files     map[string][]byte
 	gone      map[string]bool
+	goneErr   error
 	fail      error // every download fails with it when set
 	downloads int
 	reuploads int
@@ -59,6 +61,9 @@ func (c *fakeMediaClient) DownloadMedia(_ context.Context, d *whatsAppMediaDescr
 		return nil, c.fail
 	}
 	if c.gone[d.DirectPath] {
+		if c.goneErr != nil {
+			return nil, c.goneErr
+		}
 		return nil, whatsmeow.ErrMediaDownloadFailedWith410
 	}
 	data, ok := c.files[d.DirectPath]
@@ -391,24 +396,30 @@ func TestWhatsAppMediaDailyBudget(t *testing.T) {
 	_ = idB
 }
 
-// A CDN 410 asks the phone once to re-upload; its new path is downloaded.
+// A CDN 403 / 404 / 410 asks the phone once to re-upload; its new path is
+// downloaded.
 func TestWhatsAppMediaReuploadSucceeds(t *testing.T) {
-	withWhatsAppTestEnv(t)
-	fastMediaTimings(t)
-	h := newMediaHarness(t, "lnk_media_reup")
-	data := []byte("photo")
-	msgID := h.addMedia("R1", waSourceHistory, h.now, data)
-	h.cli.gone["/v/R1"] = true
-	h.cli.files["/v/new"] = data
-	h.cli.answer = "/v/new"
-	h.ackAll()
-	h.run()
-	if h.cli.reuploads != 1 {
-		t.Fatalf("re-upload requests: %d", h.cli.reuploads)
-	}
-	h.oneOutcome(waMediaOutcomeStored, "")
-	if _, has, _, _ := h.row(msgID); has {
-		t.Fatal("descriptor kept after stored")
+	for _, cdnErr := range []error{whatsmeow.ErrMediaDownloadFailedWith403, whatsmeow.ErrMediaDownloadFailedWith404, whatsmeow.ErrMediaDownloadFailedWith410} {
+		t.Run(cdnErr.Error(), func(t *testing.T) {
+			withWhatsAppTestEnv(t)
+			fastMediaTimings(t)
+			h := newMediaHarness(t, "lnk_media_reup")
+			data := []byte("photo")
+			msgID := h.addMedia("R1", waSourceHistory, h.now, data)
+			h.cli.gone["/v/R1"] = true
+			h.cli.goneErr = cdnErr
+			h.cli.files["/v/new"] = data
+			h.cli.answer = "/v/new"
+			h.ackAll()
+			h.run()
+			if h.cli.reuploads != 1 || h.cli.downloads != 2 {
+				t.Fatalf("re-upload requests %d, downloads %d", h.cli.reuploads, h.cli.downloads)
+			}
+			h.oneOutcome(waMediaOutcomeStored, "")
+			if _, has, _, _ := h.row(msgID); has {
+				t.Fatal("descriptor kept after stored")
+			}
+		})
 	}
 }
 

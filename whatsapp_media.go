@@ -21,7 +21,8 @@
 // most waMediaDailyBytesPerLink per UTC day (meta media_budget_day /
 // media_budget_bytes); a request is exempt.
 //
-// A CDN 404 / 410 asks the phone once to re-upload (a media retry receipt,
+// A CDN 403 / 404 / 410 (an expired or deleted direct path) asks the phone
+// once to re-upload (a media retry receipt,
 // answered by events.MediaRetry with a new direct path); without one the
 // outcome is unavailable. Network errors and 5xx answers are retried
 // waMediaNetRetries times with backoff, then the outcome is failed.
@@ -1010,7 +1011,7 @@ func (w *whatsAppMediaWorker) process(ctx context.Context, ob *whatsAppOutbox, j
 }
 
 // download brings the bytes into memory, asking the phone once to re-upload
-// on a CDN 404 / 410. ok is false when the job ended without bytes (settled,
+// on a CDN 403 / 404 / 410 (whatsmeow does not retry those). ok is false when the job ended without bytes (settled,
 // or cut short).
 func (w *whatsAppMediaWorker) download(ctx context.Context, ob *whatsAppOutbox, cli whatsAppMediaClient, job whatsAppMediaJob) ([]byte, bool) {
 	d := job.Desc
@@ -1024,7 +1025,8 @@ func (w *whatsAppMediaWorker) download(ctx context.Context, ob *whatsAppOutbox, 
 			return nil, false
 		}
 		switch {
-		case errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410):
+		case errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404),
+			errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410):
 			if reuploaded {
 				w.settle(ob, job, waMediaOutcomeUnavailable, 0, waErrMediaGone)
 				return nil, false
