@@ -494,6 +494,29 @@ func TestNormalizeMediaFetchDecision(t *testing.T) {
 		t.Fatalf("svg: %+v", r.Media)
 	}
 
+	// No direct path or no media key: nothing could download it, so it is
+	// unsupported (never auto, which would show "loading" until stale), for
+	// live and for old history alike.
+	noPath := mediaImage("image/jpeg", 10)
+	noPath.ImageMessage.DirectPath = nil
+	noKey := mediaImage("image/jpeg", 10)
+	noKey.ImageMessage.MediaKey = nil
+	oldNoKey := liveMsg(waPeer, waPeer, false, "H3", &waE2E.Message{VideoMessage: &waE2E.VideoMessage{Mimetype: proto.String("video/mp4"),
+		FileLength: proto.Uint64(10), DirectPath: proto.String("/v/x")}})
+	oldNoKey.Info.Timestamp = now.Add(-31 * 24 * time.Hour)
+	for name, c := range map[string]struct {
+		evt    *events.Message
+		source string
+	}{
+		"no path":            {liveMsg(waPeer, waPeer, false, "N1", noPath), waSourceLive},
+		"no key":             {liveMsg(waPeer, waPeer, false, "N2", noKey), waSourceLive},
+		"old history no key": {oldNoKey, waSourceHistory},
+	} {
+		if r := one(t, normalizeWhatsAppMessage(c.evt, c.source, nc)); r.Media.Fetch != waMediaFetchUnsupported || r.MediaDescriptor != nil {
+			t.Fatalf("%s: %+v %+v", name, r.Media, r.MediaDescriptor)
+		}
+	}
+
 	audio := &waE2E.Message{AudioMessage: &waE2E.AudioMessage{Mimetype: proto.String("audio/ogg"), DirectPath: proto.String("/v/a"), MediaKey: []byte("k")}}
 	sticker := &waE2E.Message{StickerMessage: &waE2E.StickerMessage{Mimetype: proto.String("image/webp"), DirectPath: proto.String("/v/s"), MediaKey: []byte("k")}}
 	for name, m := range map[string]*waE2E.Message{"audio": audio, "sticker": sticker} {

@@ -148,7 +148,8 @@ func whatsAppMediaMaxBytes(typ string) uint64 {
 // whatsAppMediaFetch decides a photo's or video's `fetch` before any
 // download: over the cap → tooLarge; a content type outside the allowlist →
 // unsupported; live, or history newer than the window → auto; older history →
-// onDemand.
+// onDemand. A proto with no direct path or media key is made unsupported by
+// the caller (normalizeWhatsAppMessage): it can never be downloaded.
 func whatsAppMediaFetch(typ, mimetype string, size uint64, source string, waTimestamp int64, now time.Time) string {
 	if size > whatsAppMediaMaxBytes(typ) {
 		return waMediaFetchTooLarge
@@ -553,7 +554,14 @@ func normalizeWhatsAppMessage(evt *events.Message, source string, nc whatsAppNor
 	rec.QuotedID = clipWhatsAppID(quoted)
 	if media != nil && (typ == waTypeImage || typ == waTypeVideo) {
 		media.Fetch = whatsAppMediaFetch(typ, media.Mimetype, media.Size, source, rec.WaTimestamp, nc.now())
-		if desc != nil && (media.Fetch == waMediaFetchAuto || media.Fetch == waMediaFetchOnDemand) {
+		switch {
+		case media.Fetch != waMediaFetchAuto && media.Fetch != waMediaFetchOnDemand:
+		case desc == nil:
+			// No direct path or media key: nothing here could ever download
+			// it. auto would leave the cloud showing "loading" until it went
+			// stale; unsupported shows "open WhatsApp to view" at once.
+			media.Fetch = waMediaFetchUnsupported
+		default:
 			desc.WaTimestamp, desc.Source = rec.WaTimestamp, source
 			desc.ChatJid, desc.SenderJid, desc.WaMessageID = rec.ChatJid, rec.SenderJid, rec.WaMessageID
 			desc.RawChat, desc.RawSender, desc.FromMe = evt.Info.Chat.String(), evt.Info.Sender.String(), evt.Info.IsFromMe
