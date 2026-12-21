@@ -47,8 +47,8 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -301,6 +301,57 @@ type whatsAppMediaJob struct {
 // worked on it.
 var errWhatsAppMediaRowGone = errors.New("whatsapp media row has no descriptor")
 
+// ensureWhatsAppMediaSchema creates the media table and its indexes, and adds
+// the columns a database written by an earlier build of this feature lacks.
+//
+// sealed is NULL once the descriptor is gone (a settled outcome, a revoke):
+// the row stays as a tombstone so a later copy of the message does not queue
+// it again. wa_ts (the message's timestamp, Unix seconds) and bytes (its
+// declared length) sit in the clear beside priority, state and seq so the
+// pick orders and filters in SQL and opens only the rows it chose; the cloud
+// holds both on the message already (waTimestamp, media.size). A row added
+// before the columns existed reads 0 for both: it sorts last in history and
+// passes the budget filter (its bytes are charged when it is stored).
+func ensureWhatsAppMediaSchema(db *sql.DB) error {
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS media (
+		msg_id TEXT PRIMARY KEY,
+		seq INTEGER,
+		priority INTEGER,
+		state TEXT,
+		attempt INTEGER,
+		next_at INTEGER,
+		sealed BLOB,
+		wa_ts INTEGER NOT NULL DEFAULT 0,
+		bytes INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		return err
+	}
+	cols, err := sqliteTableColumns(context.Background(), db, "media")
+	if err != nil {
+		return err
+	}
+	for _, col := range []string{"wa_ts", "bytes"} {
+		if cols[col] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE media ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	// The pick (MediaCandidates) walks queued rows in order and stops at its
+	// limit; tombstones accumulate, so it must not scan them. media_queue
+	// serves requested and live (by sequence), media_history history
+	// (newest first, read backwards).
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS media_queue ON media (state, priority, seq)`,
+		`CREATE INDEX IF NOT EXISTS media_history ON media (state, priority, wa_ts, seq)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func countWhatsAppMediaDescriptors(db *sql.DB) (int64, error) {
 	var n int64
 	err := db.QueryRow(`SELECT COUNT(*) FROM media WHERE sealed IS NOT NULL`).Scan(&n)
@@ -376,8 +427,8 @@ func (ob *whatsAppOutbox) writeMediaForRecordTx(tx *sql.Tx, rec *whatsAppRecord)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(`INSERT INTO media (msg_id, seq, priority, state, attempt, next_at, sealed) VALUES (?, ?, ?, ?, 1, 0, ?)
-			ON CONFLICT(msg_id) DO NOTHING`, msgID, rec.DeviceSeq, priority, state, sealed)
+		_, err = tx.Exec(`INSERT INTO media (msg_id, seq, priority, state, attempt, next_at, sealed, wa_ts, bytes) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?)
+			ON CONFLICT(msg_id) DO NOTHING`, msgID, rec.DeviceSeq, priority, state, sealed, rec.WaTimestamp/1000, int64(d.FileLength))
 		return err
 	case waOpRevoke:
 		msgID := whatsAppMessageDocID(ob.linkID, rec.ChatJid, rec.SenderJid, rec.WaMessageID)
@@ -404,15 +455,19 @@ func (ob *whatsAppOutbox) mediaAckedThroughLocked() (int64, error) {
 	return ob.next - 1, nil
 }
 
-// whatsAppMediaCandidateScan bounds the rows read per pick.
-const whatsAppMediaCandidateScan = 2000
+// whatsAppMediaCandidateLimit bounds the rows one pick reads and opens: a
+// few per download slot, so a row skipped for the budget or for memory
+// (fill) still leaves others to start.
+const whatsAppMediaCandidateLimit = 4 * waMediaConcurrentDownloads
 
-// MediaCandidates is the queued rows the worker may start now, in order:
-// requested, then live oldest first, then history newest first. Only rows
-// whose message the cloud holds, whose backoff passed; with budgeted false,
-// only requested rows. A row whose descriptor no longer opens is
-// tombstoned.
-func (ob *whatsAppOutbox) MediaCandidates(now time.Time, budgeted bool) ([]whatsAppMediaJob, error) {
+// MediaCandidates is up to limit queued rows the worker may start now, in
+// order: requested (by sequence), then live oldest first, then history
+// newest first. Only rows whose message the cloud holds and whose backoff
+// passed, none in skip (the rows already running); unrequested rows only
+// while budgetLeft is positive, and only those no larger than it. The order
+// and the filters are SQL over plain columns: only the rows returned are
+// opened. A row whose descriptor no longer opens is tombstoned.
+func (ob *whatsAppOutbox) MediaCandidates(now time.Time, budgetLeft int64, skip []string, limit int) ([]whatsAppMediaJob, error) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	if ob.closed {
@@ -422,51 +477,71 @@ func (ob *whatsAppOutbox) MediaCandidates(now time.Time, budgeted bool) ([]whats
 	if err != nil {
 		return nil, err
 	}
-	maxPriority := whatsAppMediaPriorityHistory
-	if !budgeted {
-		maxPriority = whatsAppMediaPriorityRequested
+	notIn := ""
+	if len(skip) > 0 {
+		notIn = ` AND msg_id NOT IN (?` + strings.Repeat(`, ?`, len(skip)-1) + `)`
 	}
-	rows, err := ob.db.Query(`SELECT msg_id, seq, priority, attempt, sealed FROM media
-		WHERE state = ? AND sealed IS NOT NULL AND seq <= ? AND next_at <= ? AND priority <= ?
-		ORDER BY priority, seq LIMIT ?`,
-		whatsAppMediaRowQueued, acked, now.UnixMilli(), maxPriority, whatsAppMediaCandidateScan)
-	if err != nil {
-		return nil, err
+	type pick struct {
+		msgID   string
+		seq     int64
+		prio    int
+		attempt int
+		sealed  []byte
 	}
-	var jobs []whatsAppMediaJob
-	var broken []string
-	for rows.Next() {
-		var j whatsAppMediaJob
-		var sealed []byte
-		if err := rows.Scan(&j.MsgID, &j.Seq, &j.Priority, &j.Attempt, &sealed); err != nil {
-			rows.Close()
+	var picked []pick
+	for _, q := range []struct {
+		priority int
+		budgeted bool
+		index    string
+		order    string
+	}{
+		{whatsAppMediaPriorityRequested, false, `media_queue`, `seq`},
+		{whatsAppMediaPriorityLive, true, `media_queue`, `seq`},
+		{whatsAppMediaPriorityHistory, true, `media_history`, `wa_ts DESC, seq DESC`},
+	} {
+		if len(picked) >= limit || (q.budgeted && budgetLeft <= 0) {
+			break
+		}
+		// INDEXED BY: the planner would otherwise take media_queue for its
+		// seq range and sort every queued history row.
+		query := `SELECT msg_id, seq, attempt, sealed FROM media INDEXED BY ` + q.index + `
+			WHERE state = ? AND priority = ? AND sealed IS NOT NULL AND seq <= ? AND next_at <= ?` + notIn
+		args := []any{whatsAppMediaRowQueued, q.priority, acked, now.UnixMilli()}
+		for _, id := range skip {
+			args = append(args, id)
+		}
+		if q.budgeted {
+			query += ` AND bytes <= ?`
+			args = append(args, budgetLeft)
+		}
+		query += ` ORDER BY ` + q.order + ` LIMIT ?`
+		args = append(args, limit-len(picked))
+		rows, err := ob.db.Query(query, args...)
+		if err != nil {
 			return nil, err
 		}
-		d, err := ob.openMedia(j.MsgID, sealed)
+		for rows.Next() {
+			p := pick{prio: q.priority}
+			if err := rows.Scan(&p.msgID, &p.seq, &p.attempt, &p.sealed); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			picked = append(picked, p)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	jobs := make([]whatsAppMediaJob, 0, len(picked))
+	for _, p := range picked {
+		d, err := ob.openMedia(p.msgID, p.sealed)
 		if err != nil {
-			broken = append(broken, j.MsgID)
+			_, _ = ob.db.Exec(`UPDATE media SET state = ?, sealed = NULL WHERE msg_id = ?`, whatsAppMediaRowDone, p.msgID)
 			continue
 		}
-		j.Desc = d
-		jobs = append(jobs, j)
+		jobs = append(jobs, whatsAppMediaJob{MsgID: p.msgID, Seq: p.seq, Priority: p.prio, Attempt: p.attempt, Desc: d})
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, id := range broken {
-		_, _ = ob.db.Exec(`UPDATE media SET state = ?, sealed = NULL WHERE msg_id = ?`, whatsAppMediaRowDone, id)
-	}
-	sort.SliceStable(jobs, func(a, b int) bool {
-		ja, jb := jobs[a], jobs[b]
-		if ja.Priority != jb.Priority {
-			return ja.Priority < jb.Priority
-		}
-		if ja.Priority == whatsAppMediaPriorityHistory && ja.Desc.WaTimestamp != jb.Desc.WaTimestamp {
-			return ja.Desc.WaTimestamp > jb.Desc.WaTimestamp
-		}
-		return ja.Seq < jb.Seq
-	})
 	return jobs, nil
 }
 
@@ -711,6 +786,10 @@ func (w *whatsAppMediaWorker) fill(ctx context.Context) int {
 	}
 	free := capacity - len(w.inflight)
 	reserved := w.reserved
+	running := make([]string, 0, len(w.inflight))
+	for id := range w.inflight {
+		running = append(running, id)
+	}
 	w.mu.Unlock()
 	if free <= 0 {
 		return 0
@@ -720,7 +799,7 @@ func (w *whatsAppMediaWorker) fill(ctx context.Context) int {
 		return 0
 	}
 	used += reserved
-	jobs, err := ob.MediaCandidates(now, used < waMediaDailyBytesPerLink)
+	jobs, err := ob.MediaCandidates(now, waMediaDailyBytesPerLink-used, running, whatsAppMediaCandidateLimit)
 	if err != nil {
 		return 0
 	}

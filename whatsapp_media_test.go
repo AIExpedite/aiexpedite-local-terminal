@@ -297,7 +297,7 @@ func TestWhatsAppMediaOrder(t *testing.T) {
 	live2 := h.addMedia("L2", waSourceLive, h.now, []byte("d"))
 	h.ackAll()
 	order := func() []string {
-		jobs, err := h.ob.MediaCandidates(h.now, true)
+		jobs, err := h.ob.MediaCandidates(h.now, waMediaDailyBytesPerLink, nil, whatsAppMediaCandidateLimit)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -669,7 +669,7 @@ func TestWhatsAppMediaRevokeDeletesDescriptor(t *testing.T) {
 		// A revoke landing while a job runs: the job reports nothing.
 		id2 := h.addMedia("V2", waSourceLive, h.now, []byte("y"))
 		h.ackAll()
-		jobs, _ := h.ob.MediaCandidates(h.now, true)
+		jobs, _ := h.ob.MediaCandidates(h.now, waMediaDailyBytesPerLink, nil, whatsAppMediaCandidateLimit)
 		if err := h.ob.Append([]whatsAppRecord{{Kind: waRecordMessage, Op: waOpRevoke, ChatJid: chat, SenderJid: chat, WaMessageID: "V2"}}, false); err != nil {
 			t.Fatal(err)
 		}
@@ -872,7 +872,7 @@ func TestWhatsAppMediaStoreErrorPausesQueue(t *testing.T) {
 	h := newMediaHarness(t, "lnk_media_storeerr")
 	h.addMedia("SE", waSourceLive, h.now, []byte("x"))
 	h.ackAll()
-	jobs, err := h.ob.MediaCandidates(h.now, true)
+	jobs, err := h.ob.MediaCandidates(h.now, waMediaDailyBytesPerLink, nil, whatsAppMediaCandidateLimit)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("candidates %d %v", len(jobs), err)
 	}
@@ -895,7 +895,7 @@ func TestWhatsAppMediaOfflineDefersInsteadOfFailing(t *testing.T) {
 	msgID := h.addMedia("OF", waSourceLive, h.now, []byte("x"))
 	h.ackAll()
 	h.w.client = func() whatsAppMediaClient { return nil } // WhatsApp dropped
-	jobs, _ := h.ob.MediaCandidates(h.now, true)
+	jobs, _ := h.ob.MediaCandidates(h.now, waMediaDailyBytesPerLink, nil, whatsAppMediaCandidateLimit)
 	if len(jobs) != 1 {
 		t.Fatalf("candidates = %d", len(jobs))
 	}
@@ -1001,5 +1001,126 @@ func TestRedactWhatsAppLogURLs(t *testing.T) {
 	}
 	if !strings.Contains(out, "https://mmg.whatsapp.net/[path]") {
 		t.Fatalf("host lost: %q", out)
+	}
+}
+
+// The pick orders and filters in SQL and opens only what it returns: history
+// newest first across the whole queue (not within a scan window), running rows
+// skipped, rows over the budget left skipped for smaller ones; requests pass
+// a spent budget.
+func TestWhatsAppMediaCandidatesSQL(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_pick")
+	var ids []string // oldest first
+	for i := 0; i < 3*whatsAppMediaCandidateLimit; i++ {
+		ids = append(ids, h.addMedia("H"+jsonInt(int64(i)), waSourceHistory, h.now.Add(-time.Duration(100-i)*time.Hour), []byte("x")))
+	}
+	big := h.addMedia("BIG", waSourceLive, h.now, bytes.Repeat([]byte("b"), 100))
+	h.ackAll()
+	pick := func(left int64, skip []string) []string {
+		t.Helper()
+		jobs, err := h.ob.MediaCandidates(h.now, left, skip, whatsAppMediaCandidateLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, j := range jobs {
+			if j.Desc == nil || j.Desc.WaMessageID == "" {
+				t.Fatalf("job %s not opened", j.MsgID)
+			}
+			got = append(got, j.MsgID)
+		}
+		return got
+	}
+	newest := func(n int) []string {
+		var out []string
+		for i := len(ids) - 1; i >= 0 && len(out) < n; i-- {
+			out = append(out, ids[i])
+		}
+		return out
+	}
+	want := append([]string{big}, newest(whatsAppMediaCandidateLimit-1)...)
+	if got := pick(waMediaDailyBytesPerLink, nil); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("pick\n got %v\nwant %v", got, want)
+	}
+	// Running rows are skipped; the window moves on.
+	if got := pick(waMediaDailyBytesPerLink, []string{big, ids[len(ids)-1]}); got[0] != ids[len(ids)-2] || len(got) != whatsAppMediaCandidateLimit {
+		t.Fatalf("skip: %v", got)
+	}
+	// 50 bytes left: the 100-byte live row waits, the 1-byte rows go.
+	if got := pick(50, nil); got[0] == big || len(got) != whatsAppMediaCandidateLimit {
+		t.Fatalf("budget filter: %v", got)
+	}
+	// Spent: only a request.
+	if got := pick(0, nil); len(got) != 0 {
+		t.Fatalf("spent budget picked %v", got)
+	}
+	if found, _ := h.ob.RequestMedia(ids[0], 2); !found {
+		t.Fatal("request not applied")
+	}
+	if got := pick(0, nil); len(got) != 1 || got[0] != ids[0] {
+		t.Fatalf("request under a spent budget: %v", got)
+	}
+	// Each priority's query walks an index, never a sort of every queued row.
+	for index, order := range map[string]string{"media_queue": "seq", "media_history": "wa_ts DESC, seq DESC"} {
+		rows, err := h.ob.db.Query(`EXPLAIN QUERY PLAN SELECT msg_id, seq, attempt, sealed FROM media INDEXED BY `+index+`
+			WHERE state = ? AND priority = ? AND sealed IS NOT NULL AND seq <= ? AND next_at <= ? AND msg_id NOT IN (?) AND bytes <= ?
+			ORDER BY `+order+` LIMIT ?`, whatsAppMediaRowQueued, 2, 1<<40, 1<<40, "x", 1<<40, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			_ = rows.Scan(&id, &parent, &notused, &detail)
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		if p := strings.Join(plan, "; "); !strings.Contains(p, "USING INDEX media_") || strings.Contains(p, "TEMP B-TREE") {
+			t.Fatalf("ORDER BY %s: plan %q", order, p)
+		}
+	}
+}
+
+// A media table from an earlier build (no wa_ts, no bytes) gains the columns
+// on open; its rows read 0 and keep working.
+func TestWhatsAppMediaSchemaMigrates(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	const linkID = "lnk_media_migrate"
+	dir, err := ensureWhatsAppLinkDir(linkID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := sql.Open("sqlite", filepath.Join(dir, whatsAppOutboxDBName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE media (msg_id TEXT PRIMARY KEY, seq INTEGER, priority INTEGER, state TEXT, attempt INTEGER, next_at INTEGER, sealed BLOB)`,
+		`CREATE INDEX media_queue ON media (state, priority, seq)`,
+		`INSERT INTO media VALUES ('tomb', 1, 1, 'done', 1, 0, NULL)`,
+	} {
+		if _, err := old.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old.Close()
+	h := newMediaHarness(t, linkID)
+	var waTS, n int64
+	if err := h.ob.db.QueryRow(`SELECT wa_ts, bytes FROM media WHERE msg_id = 'tomb'`).Scan(&waTS, &n); err != nil || waTS != 0 || n != 0 {
+		t.Fatalf("old row: %d %d %v", waTS, n, err)
+	}
+	// Idempotent: a second pass adds nothing and fails on nothing.
+	if err := ensureWhatsAppMediaSchema(h.ob.db); err != nil {
+		t.Fatal(err)
+	}
+	id := h.addMedia("MG", waSourceHistory, h.now, []byte("abc"))
+	if err := h.ob.db.QueryRow(`SELECT wa_ts, bytes FROM media WHERE msg_id = ?`, id).Scan(&waTS, &n); err != nil || waTS != h.now.Unix() || n != 3 {
+		t.Fatalf("new row: %d %d %v", waTS, n, err)
+	}
+	h.ackAll()
+	if h.run() != 1 {
+		t.Fatal("migrated table does not run")
 	}
 }

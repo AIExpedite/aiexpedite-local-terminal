@@ -195,23 +195,8 @@ func openWhatsAppOutbox(dir, linkID string) (ob *whatsAppOutbox, discarded bool,
 		db.Close()
 		return nil, false, err
 	}
-	// The media queue (whatsapp_media.go). sealed is NULL once the
-	// descriptor is gone (a settled outcome, a revoke): the row stays as a
-	// tombstone so a later copy of the message does not queue it again.
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS media (
-		msg_id TEXT PRIMARY KEY,
-		seq INTEGER,
-		priority INTEGER,
-		state TEXT,
-		attempt INTEGER,
-		next_at INTEGER,
-		sealed BLOB)`); err != nil {
-		db.Close()
-		return nil, false, err
-	}
-	// The worker's pick (MediaCandidates) reads queued rows by priority and
-	// sequence; tombstones accumulate, so it must not scan them.
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS media_queue ON media (state, priority, seq)`); err != nil {
+	// The media queue (whatsapp_media.go).
+	if err := ensureWhatsAppMediaSchema(db); err != nil {
 		db.Close()
 		return nil, false, err
 	}
