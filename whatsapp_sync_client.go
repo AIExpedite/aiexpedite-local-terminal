@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -161,8 +162,28 @@ func (t *httpWhatsAppTransport) BoundLinks(ctx context.Context) ([]whatsAppBound
 const whatsAppMediaPutTimeout = 10 * time.Minute
 
 // whatsAppMediaPutClient carries the PUTs. No agent credentials ride on it:
-// the signed URL is the whole authorization.
-var whatsAppMediaPutClient = &http.Client{Timeout: whatsAppMediaPutTimeout}
+// the signed URL is the whole authorization. A redirect is never followed:
+// the bytes go to the granted host or nowhere.
+var whatsAppMediaPutClient = &http.Client{
+	Timeout:       whatsAppMediaPutTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// whatsAppMediaUploadHost is the only host a grant may send the bytes to:
+// Cloud Storage's V4 signed URLs (path style, or a bucket's virtual host).
+// A var so tests point it at their server.
+var whatsAppMediaUploadHost = "storage.googleapis.com"
+
+// whatsAppMediaUploadURLAllowed: https, no credentials in the URL, and the
+// Cloud Storage host. A grant naming anything else is not used.
+func whatsAppMediaUploadURLAllowed(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	host := u.Hostname()
+	return host == whatsAppMediaUploadHost || strings.HasSuffix(host, "."+whatsAppMediaUploadHost)
+}
 
 // The HTTP transport is the media worker's network (whatsapp_media.go).
 var _ whatsAppMediaTransport = (*httpWhatsAppTransport)(nil)
@@ -201,7 +222,7 @@ func (t *httpWhatsAppTransport) RequestMediaGrant(ctx context.Context, grant wha
 	_ = json.NewDecoder(io.LimitReader(resp.Body, whatsAppSyncResponseLimit)).Decode(&answer)
 	res.OK, res.URL, res.ObjectName, res.Headers, res.ExpiresAt = answer.OK, answer.URL, answer.ObjectName, answer.Headers, answer.ExpiresAt
 	res.Code, res.Reason = answer.Code, answer.Reason
-	if res.Status/100 == 2 && (!answer.OK || !strings.HasPrefix(answer.URL, "https://")) {
+	if res.Status/100 == 2 && (!answer.OK || !whatsAppMediaUploadURLAllowed(answer.URL)) {
 		// Not a grant this agent can use: retried like a server error.
 		res.Status, res.URL = http.StatusBadGateway, ""
 	}

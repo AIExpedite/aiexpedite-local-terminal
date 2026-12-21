@@ -209,6 +209,12 @@ func openWhatsAppOutbox(dir, linkID string) (ob *whatsAppOutbox, discarded bool,
 		db.Close()
 		return nil, false, err
 	}
+	// The worker's pick (MediaCandidates) reads queued rows by priority and
+	// sequence; tombstones accumulate, so it must not scan them.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS media_queue ON media (state, priority, seq)`); err != nil {
+		db.Close()
+		return nil, false, err
+	}
 	ob = &whatsAppOutbox{db: db, linkID: linkID}
 	if err := ob.loadCounters(); err != nil {
 		db.Close()

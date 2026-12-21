@@ -135,6 +135,7 @@ var (
 	whatsAppMediaRateLimitPause    = time.Minute
 	whatsAppMediaIdlePoll          = time.Minute
 	whatsAppMediaNotConnectedDefer = time.Minute
+	whatsAppMediaStoreErrorPause   = time.Minute
 	whatsAppMediaUnknownBackoffMin = time.Minute
 	whatsAppMediaUnknownBackoffMax = 6 * time.Hour
 	// A message the cloud still does not know after this many grants (it was
@@ -500,8 +501,8 @@ func (ob *whatsAppOutbox) mediaBudgetUsedLocked(query func(string, ...any) *sql.
 }
 
 // RequestMedia is a person's request (__whatsapp_media_fetch__): the row
-// takes the request's attempt and goes to the front of the queue, budget or
-// not. found is false for a message with no descriptor here.
+// takes the request's attempt (never a lower one) and goes to the front of
+// the queue, budget or not. found is false for a message with no descriptor here.
 func (ob *whatsAppOutbox) RequestMedia(msgID string, attempt int) (found bool, err error) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
@@ -509,7 +510,9 @@ func (ob *whatsAppOutbox) RequestMedia(msgID string, attempt int) (found bool, e
 		return false, errWhatsAppOutboxClosed
 	}
 	defer ob.beginWrite()()
-	res, err := ob.db.Exec(`UPDATE media SET attempt = ?, priority = ?, state = ?, next_at = 0 WHERE msg_id = ? AND sealed IS NOT NULL`,
+	// MAX: a late or replayed command never lowers the attempt (whatsapp-service
+	// would refuse the lower one as staleAttempt, and the descriptor would go).
+	res, err := ob.db.Exec(`UPDATE media SET attempt = MAX(attempt, ?), priority = ?, state = ?, next_at = 0 WHERE msg_id = ? AND sealed IS NOT NULL`,
 		attempt, whatsAppMediaPriorityRequested, whatsAppMediaRowQueued, msgID)
 	if err != nil {
 		return false, err
@@ -519,8 +522,9 @@ func (ob *whatsAppOutbox) RequestMedia(msgID string, attempt int) (found bool, e
 }
 
 // DeferMedia moves a row's next try to nextAt, re-sealing its descriptor
-// when d is set (a new direct path, a count).
-func (ob *whatsAppOutbox) DeferMedia(msgID string, nextAt time.Time, d *whatsAppMediaDescriptor) error {
+// when d is set (a new direct path, a count). A row a newer request moved
+// past attempt keeps its own next try.
+func (ob *whatsAppOutbox) DeferMedia(msgID string, attempt int, nextAt time.Time, d *whatsAppMediaDescriptor) error {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	if ob.closed {
@@ -532,26 +536,28 @@ func (ob *whatsAppOutbox) DeferMedia(msgID string, nextAt time.Time, d *whatsApp
 		at = nextAt.UnixMilli()
 	}
 	if d == nil {
-		_, err := ob.db.Exec(`UPDATE media SET next_at = ? WHERE msg_id = ? AND sealed IS NOT NULL`, at, msgID)
+		_, err := ob.db.Exec(`UPDATE media SET next_at = ? WHERE msg_id = ? AND sealed IS NOT NULL AND attempt <= ?`, at, msgID, attempt)
 		return err
 	}
 	sealed, err := ob.sealMedia(msgID, d)
 	if err != nil {
 		return err
 	}
-	_, err = ob.db.Exec(`UPDATE media SET next_at = ?, sealed = ? WHERE msg_id = ? AND sealed IS NOT NULL`, at, sealed, msgID)
+	_, err = ob.db.Exec(`UPDATE media SET next_at = CASE WHEN attempt <= ? THEN ? ELSE next_at END, sealed = ? WHERE msg_id = ? AND sealed IS NOT NULL`,
+		attempt, at, sealed, msgID)
 	return err
 }
 
-// DropMedia deletes a row's descriptor and reports nothing.
-func (ob *whatsAppOutbox) DropMedia(msgID string) error {
+// DropMedia deletes a row's descriptor and reports nothing, unless a newer
+// request moved the row past attempt (that request's job decides).
+func (ob *whatsAppOutbox) DropMedia(msgID string, attempt int) error {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	if ob.closed {
 		return errWhatsAppOutboxClosed
 	}
 	defer ob.beginWrite()()
-	_, err := ob.db.Exec(`UPDATE media SET state = ?, sealed = NULL WHERE msg_id = ?`, whatsAppMediaRowDone, msgID)
+	_, err := ob.db.Exec(`UPDATE media SET state = ?, sealed = NULL WHERE msg_id = ? AND attempt <= ?`, whatsAppMediaRowDone, msgID, attempt)
 	return err
 }
 
@@ -721,17 +727,23 @@ func (w *whatsAppMediaWorker) fill(ctx context.Context) int {
 	started := 0
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, j := range jobs {
+	for i, j := range jobs {
 		if started >= free {
+			// Candidates not started do not keep their media keys in memory.
+			for _, rest := range jobs[i:] {
+				clear(rest.Desc.MediaKey)
+			}
 			break
 		}
 		if w.inflight[j.MsgID] {
+			clear(j.Desc.MediaKey)
 			continue
 		}
 		var reserve int64
 		if j.Priority != whatsAppMediaPriorityRequested {
 			reserve = int64(j.Desc.FileLength)
 			if used+reserve > waMediaDailyBytesPerLink {
+				clear(j.Desc.MediaKey)
 				continue // waits for the next UTC day (or a request)
 			}
 			used += reserve
@@ -818,7 +830,7 @@ func (w *whatsAppMediaWorker) process(ctx context.Context, ob *whatsAppOutbox, j
 	}
 	cli := w.client()
 	if cli == nil {
-		_ = ob.DeferMedia(job.MsgID, w.now().Add(whatsAppMediaNotConnectedDefer), nil)
+		w.deferRow(ob, job, w.now().Add(whatsAppMediaNotConnectedDefer), nil)
 		return
 	}
 	data, ok := w.download(ctx, ob, cli, job)
@@ -869,16 +881,25 @@ func (w *whatsAppMediaWorker) download(ctx context.Context, ob *whatsAppOutbox, 
 			}
 			d.DirectPath = path
 			// The new path outlives this run: a later retry starts from it.
-			_ = ob.DeferMedia(job.MsgID, time.Time{}, d)
+			w.deferRow(ob, job, time.Time{}, d)
 			try = -1
 			continue
+		case errors.Is(err, errWhatsAppMediaDownloadTooLarge):
+			// More bytes than the message declared: its length lied. With no
+			// declared length, more than the type's cap.
+			if d.FileLength > 0 {
+				w.settle(ob, job, waMediaOutcomeFailed, 0, waErrMediaIntegrityFailed)
+			} else {
+				w.settle(ob, job, waMediaOutcomeTooLarge, 0, "")
+			}
+			return nil, false
 		case errors.Is(err, whatsmeow.ErrInvalidMediaSHA256), errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256),
 			errors.Is(err, whatsmeow.ErrInvalidMediaHMAC), errors.Is(err, whatsmeow.ErrTooShortFile):
 			w.settle(ob, job, waMediaOutcomeFailed, 0, waErrMediaIntegrityFailed)
 			return nil, false
 		}
 		if try >= waMediaNetRetries {
-			w.settle(ob, job, waMediaOutcomeFailed, 0, waErrMediaDownloadFailed)
+			w.failOrDefer(ob, job, waErrMediaDownloadFailed)
 			return nil, false
 		}
 		if !whatsAppMediaSleep(ctx, backoffWithJitter(try, whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax)) {
@@ -960,8 +981,7 @@ func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, jo
 				w.drop(ob, job)
 				return
 			}
-			_ = ob.DeferMedia(job.MsgID,
-				w.now().Add(backoffWithJitter(d.UnknownTries-1, whatsAppMediaUnknownBackoffMin, whatsAppMediaUnknownBackoffMax)), d)
+			w.deferRow(ob, job, w.now().Add(backoffWithJitter(d.UnknownTries-1, whatsAppMediaUnknownBackoffMin, whatsAppMediaUnknownBackoffMax)), d)
 			return
 		case whatsAppGrantUnsupported:
 			w.settle(ob, job, waMediaOutcomeUnsupported, 0, "")
@@ -998,18 +1018,29 @@ func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, jo
 			w.mu.Unlock()
 			return
 		case whatsAppGrantAuthPaused:
-			_ = ob.DeferMedia(job.MsgID, w.now().Add(whatsAppAuthPause), nil)
+			w.deferRow(ob, job, w.now().Add(whatsAppAuthPause), nil)
 			return
 		}
 		// A transport error, a 5xx, or a PUT that did not land.
 		if try >= waMediaNetRetries {
-			w.settle(ob, job, waMediaOutcomeFailed, 0, waErrMediaUploadFailed)
+			w.failOrDefer(ob, job, waErrMediaUploadFailed)
 			return
 		}
 		if !whatsAppMediaSleep(ctx, backoffWithJitter(try, whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax)) {
 			return
 		}
 	}
+}
+
+// failOrDefer ends a job whose network retries ran out: failed, unless
+// WhatsApp is no longer connected (the computer went offline, say), when the
+// row waits for the connection instead of failing every queued photo.
+func (w *whatsAppMediaWorker) failOrDefer(ob *whatsAppOutbox, job whatsAppMediaJob, code string) {
+	if w.client() == nil {
+		w.deferRow(ob, job, w.now().Add(whatsAppMediaNotConnectedDefer), nil)
+		return
+	}
+	w.settle(ob, job, waMediaOutcomeFailed, 0, code)
 }
 
 func (w *whatsAppMediaWorker) settle(ob *whatsAppOutbox, job whatsAppMediaJob, outcome string, size int64, code string) {
@@ -1023,6 +1054,7 @@ func (w *whatsAppMediaWorker) settleBudget(ob *whatsAppOutbox, job whatsAppMedia
 	}
 	if err != nil {
 		w.log("media outcome not stored: " + err.Error())
+		w.pauseAfterStoreError()
 		return
 	}
 	w.mu.Lock()
@@ -1040,9 +1072,31 @@ func (w *whatsAppMediaWorker) settleBudget(ob *whatsAppOutbox, job whatsAppMedia
 	}
 }
 
+// deferRow moves the job's row to its next try. A row that cannot be moved
+// (the store refuses a write) would be picked again at once: the queue
+// pauses instead.
+func (w *whatsAppMediaWorker) deferRow(ob *whatsAppOutbox, job whatsAppMediaJob, at time.Time, d *whatsAppMediaDescriptor) {
+	if err := ob.DeferMedia(job.MsgID, job.Attempt, at, d); err != nil {
+		w.log("media retry not stored: " + err.Error())
+		w.pauseAfterStoreError()
+	}
+}
+
+// pauseAfterStoreError pauses the queue after a failed write to the outbox:
+// the row is unchanged and would otherwise be downloaded again at once, in a
+// loop, while the disk stays full.
+func (w *whatsAppMediaWorker) pauseAfterStoreError() {
+	w.mu.Lock()
+	if until := w.now().Add(whatsAppMediaStoreErrorPause); until.After(w.pausedUntil) {
+		w.pausedUntil = until
+	}
+	w.mu.Unlock()
+}
+
 func (w *whatsAppMediaWorker) drop(ob *whatsAppOutbox, job whatsAppMediaJob) {
-	if err := ob.DropMedia(job.MsgID); err != nil {
+	if err := ob.DropMedia(job.MsgID, job.Attempt); err != nil {
 		w.log("media descriptor not dropped: " + err.Error())
+		w.pauseAfterStoreError()
 		return
 	}
 	w.mu.Lock()

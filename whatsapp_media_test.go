@@ -103,7 +103,7 @@ func (t *fakeMediaTransport) RequestMediaGrant(_ context.Context, req whatsAppMe
 }
 
 func okGrant(req whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
-	return whatsAppMediaGrantResult{Status: 200, OK: true, URL: "https://storage.example/upload", ObjectName: "obj",
+	return whatsAppMediaGrantResult{Status: 200, OK: true, URL: "https://storage.googleapis.com/upload", ObjectName: "obj",
 		Headers: map[string]string{"Content-Type": req.Mimetype, "x-goog-if-generation-match": "0",
 			"x-goog-content-length-range": jsonInt(req.Bytes) + "," + jsonInt(req.Bytes)}}
 }
@@ -768,7 +768,7 @@ func TestWhatsAppMediaHTTPTransport(t *testing.T) {
 		body   string
 		header string
 	}{
-		{200, `{"ok":true,"url":"https://storage.example/u","objectName":"o","headers":{"Content-Type":"image/jpeg","x-goog-if-generation-match":"0","x-goog-content-length-range":"3,3"},"expiresAt":1800000000000}`, ""},
+		{200, `{"ok":true,"url":"https://storage.googleapis.com/u","objectName":"o","headers":{"Content-Type":"image/jpeg","x-goog-if-generation-match":"0","x-goog-content-length-range":"3,3"},"expiresAt":1800000000000}`, ""},
 		{409, `{"code":"WHATSAPP_MEDIA_NOT_ELIGIBLE","message":"m","reason":"tooLarge"}`, ""},
 		{409, `{"code":"WHATSAPP_MEDIA_DISABLED","message":"m"}`, ""},
 		{404, `{"code":"WHATSAPP_MEDIA_MESSAGE_UNKNOWN","message":"m"}`, ""},
@@ -795,7 +795,7 @@ func TestWhatsAppMediaHTTPTransport(t *testing.T) {
 		WaMessageID: "w", Attempt: 1, Mimetype: "image/jpeg", Bytes: 3}
 
 	res := tr.RequestMediaGrant(context.Background(), req)
-	if res.Status != 200 || !res.OK || res.URL != "https://storage.example/u" || res.ObjectName != "o" || res.ExpiresAt != 1800000000000 ||
+	if res.Status != 200 || !res.OK || res.URL != "https://storage.googleapis.com/u" || res.ObjectName != "o" || res.ExpiresAt != 1800000000000 ||
 		res.Headers["x-goog-content-length-range"] != "3,3" || classifyWhatsAppMediaGrant(res) != whatsAppGrantUpload {
 		t.Fatalf("grant = %+v", res)
 	}
@@ -830,5 +830,176 @@ func TestWhatsAppMediaHTTPTransport(t *testing.T) {
 		putHdr.Get("Content-Type") != "image/jpeg" || putHdr.Get("X-Goog-Content-Length-Range") != "3,3" ||
 		putHdr.Get(whatsAppSyncHeaderSig) != "" {
 		t.Fatalf("put: %d %v %q %v", status, err, putBody, putHdr)
+	}
+}
+
+// A late or replayed fetch never lowers a row's attempt, and a refusal for an
+// older attempt does not drop the descriptor a newer request still needs.
+func TestWhatsAppMediaAttemptNeverMovesBack(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	h := newMediaHarness(t, "lnk_media_attempt")
+	msgID := h.addMedia("AT", waSourceLive, h.now, []byte("x"))
+	h.w.request(msgID, 3)
+	h.w.request(msgID, 2)
+	if _, _, attempt, _ := h.row(msgID); attempt != 3 {
+		t.Fatalf("attempt = %d, want 3", attempt)
+	}
+	if err := h.ob.DropMedia(msgID, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, has, _, _ := h.row(msgID); !has {
+		t.Fatal("an older attempt's refusal dropped the descriptor")
+	}
+	if err := h.ob.DeferMedia(msgID, 2, h.now.Add(time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, nextAt := h.row(msgID); nextAt != 0 {
+		t.Fatalf("an older attempt deferred the request: next_at %d", nextAt)
+	}
+	if err := h.ob.DropMedia(msgID, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, has, _, _ := h.row(msgID); has {
+		t.Fatal("descriptor kept")
+	}
+}
+
+// A write the outbox refuses pauses the queue rather than picking the same
+// row again at once.
+func TestWhatsAppMediaStoreErrorPausesQueue(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_storeerr")
+	h.addMedia("SE", waSourceLive, h.now, []byte("x"))
+	h.ackAll()
+	jobs, err := h.ob.MediaCandidates(h.now, true)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("candidates %d %v", len(jobs), err)
+	}
+	h.ob.Close()
+	h.w.settle(h.ob, jobs[0], waMediaOutcomeStored, 1, "")
+	h.w.mu.Lock()
+	paused := h.w.pausedUntil.After(h.now)
+	h.w.mu.Unlock()
+	if !paused {
+		t.Fatal("queue not paused after a failed outcome write")
+	}
+}
+
+// Network retries that run out while WhatsApp is disconnected defer the row
+// instead of reporting failed.
+func TestWhatsAppMediaOfflineDefersInsteadOfFailing(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_offline")
+	msgID := h.addMedia("OF", waSourceLive, h.now, []byte("x"))
+	h.ackAll()
+	h.w.client = func() whatsAppMediaClient { return nil } // WhatsApp dropped
+	jobs, _ := h.ob.MediaCandidates(h.now, true)
+	if len(jobs) != 1 {
+		t.Fatalf("candidates = %d", len(jobs))
+	}
+	h.w.failOrDefer(h.ob, jobs[0], waErrMediaDownloadFailed)
+	if recs := h.outcomes(); len(recs) != 0 {
+		t.Fatalf("outcomes = %+v", recs)
+	}
+	if state, has, _, nextAt := h.row(msgID); state != whatsAppMediaRowQueued || !has || nextAt <= h.now.UnixMilli() {
+		t.Fatalf("row: %s %v %d", state, has, nextAt)
+	}
+}
+
+// The bounded media transport refuses a declared Content-Length above the
+// request's limit and stops a body that runs past it; without a limit it
+// passes through.
+func TestWhatsAppBoundedMediaTransport(t *testing.T) {
+	big := bytes.Repeat([]byte("z"), 4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chunked" {
+			w.(http.Flusher).Flush() // no Content-Length
+		}
+		_, _ = w.Write(big)
+	}))
+	defer srv.Close()
+	cl := &http.Client{Transport: whatsAppBoundedMediaTransport{base: http.DefaultTransport}}
+	get := func(path string, limit int64) ([]byte, error) {
+		ctx := context.Background()
+		if limit > 0 {
+			ctx = context.WithValue(ctx, whatsAppMediaDownloadLimitKey{}, limit)
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
+		resp, err := cl.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		return io.ReadAll(resp.Body)
+	}
+	for _, path := range []string{"/sized", "/chunked"} {
+		if _, err := get(path, 100); !errors.Is(err, errWhatsAppMediaDownloadTooLarge) {
+			t.Fatalf("%s over the limit: %v", path, err)
+		}
+		if data, err := get(path, int64(len(big))); err != nil || len(data) != len(big) {
+			t.Fatalf("%s at the limit: %d %v", path, len(data), err)
+		}
+		if data, err := get(path, 0); err != nil || len(data) != len(big) {
+			t.Fatalf("%s unbounded: %d %v", path, len(data), err)
+		}
+	}
+	d := &whatsAppMediaDescriptor{Type: waTypeImage, FileLength: 1000}
+	if got := whatsAppMediaDownloadLimit(d); got != 1032 {
+		t.Fatalf("limit = %d", got)
+	}
+	d.FileLength = 0
+	if got := whatsAppMediaDownloadLimit(d); got != waMediaImageMaxBytes+32 {
+		t.Fatalf("limit without a length = %d", got)
+	}
+}
+
+// A body over its bound is an integrity failure (the declared length lied),
+// never buffered further or uploaded.
+func TestWhatsAppMediaOversizedDownload(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_oversize")
+	h.addMedia("OV", waSourceLive, h.now, []byte("x"))
+	h.ackAll()
+	h.cli.fail = errWhatsAppMediaDownloadTooLarge
+	h.run()
+	h.oneOutcome(waMediaOutcomeFailed, waErrMediaIntegrityFailed)
+	if h.cli.downloads != 1 || len(h.tr.puts) != 0 {
+		t.Fatalf("downloads %d puts %d", h.cli.downloads, len(h.tr.puts))
+	}
+}
+
+// A grant naming anything but Cloud Storage over https is not used.
+func TestWhatsAppMediaUploadURLAllowed(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"https://storage.googleapis.com/b/o?X-Goog-Signature=s": true,
+		"https://bucket.storage.googleapis.com/o":               true,
+		"http://storage.googleapis.com/b/o":                     false,
+		"https://storage.googleapis.com.evil.example/o":         false,
+		"https://evilstorage.googleapis.com/o":                  false,
+		"https://user:pw@storage.googleapis.com/o":              false,
+		"https://example.com/o":                                 false,
+		"":                                                      false,
+	} {
+		if got := whatsAppMediaUploadURLAllowed(raw); got != want {
+			t.Errorf("%q: %v, want %v", raw, got, want)
+		}
+	}
+}
+
+// Logs never carry a URL's path or query (a CDN direct path with its
+// signature, a signed upload URL).
+func TestRedactWhatsAppLogURLs(t *testing.T) {
+	in := `Failed to download media: Get "https://mmg.whatsapp.net/v/t62.7118-24/123_456.enc?ccb=11-4&oh=01_Q5Aa&oe=6789&hash=abc": EOF`
+	out := redactWhatsAppLog(in)
+	for _, leak := range []string{"/v/t62", "oh=01_Q5Aa", "hash=abc", "123_456"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("leaked %q in %q", leak, out)
+		}
+	}
+	if !strings.Contains(out, "https://mmg.whatsapp.net/[path]") {
+		t.Fatalf("host lost: %q", out)
 	}
 }
