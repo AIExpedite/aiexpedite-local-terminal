@@ -1295,3 +1295,37 @@ func TestWhatsAppMediaExpiringGrantIsRenewedOnce(t *testing.T) {
 		})
 	}
 }
+
+// A 401 / 403 grant pauses the whole queue, as the uploader does, rather
+// than asking again for every other row; the rows keep their descriptors.
+func TestWhatsAppMediaAuthRefusalPausesQueue(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_auth")
+	ids := []string{
+		h.addMedia("AU1", waSourceLive, h.now, []byte("1")),
+		h.addMedia("AU2", waSourceLive, h.now, []byte("2")),
+		h.addMedia("AU3", waSourceLive, h.now, []byte("3")),
+	}
+	h.ackAll()
+	h.tr.grant = func(whatsAppMediaGrantRequest) whatsAppMediaGrantResult { return whatsAppMediaGrantResult{Status: 401} }
+	h.run()
+	if n := h.run(); n != 0 {
+		t.Fatalf("started %d during the pause", n)
+	}
+	if len(h.tr.grants) != waMediaConcurrentDownloads {
+		t.Fatalf("grants = %d, want only the first fill's", len(h.tr.grants))
+	}
+	for _, id := range ids {
+		if state, has, _, _ := h.row(id); state != whatsAppMediaRowQueued || !has {
+			t.Fatalf("row changed: %s %v", state, has)
+		}
+	}
+	h.tr.grant = nil
+	h.now = h.now.Add(whatsAppAuthPause + time.Second)
+	h.run()
+	h.run()
+	if recs := h.outcomes(); len(recs) != 3 {
+		t.Fatalf("after the pause: %d outcomes", len(recs))
+	}
+}

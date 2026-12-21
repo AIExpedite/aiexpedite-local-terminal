@@ -765,7 +765,8 @@ type whatsAppMediaWorker struct {
 	// holding is the whatsAppMediaBoundBytes of the running jobs
 	// (whatsAppMediaMemoryBytes bounds it).
 	holding int64
-	// pausedUntil: a 429 or WHATSAPP_MEDIA_DISABLED. probing: after a
+	// pausedUntil: a 429, a 401 / 403, a store error or
+	// WHATSAPP_MEDIA_DISABLED. probing: after a
 	// disabled pause, one row at a time until a grant succeeds.
 	pausedUntil time.Time
 	probing     bool
@@ -1183,14 +1184,12 @@ func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, jo
 			if wait <= 0 {
 				wait = whatsAppMediaRateLimitPause
 			}
-			w.mu.Lock()
-			if until := w.now().Add(wait); until.After(w.pausedUntil) {
-				w.pausedUntil = until
-			}
-			w.mu.Unlock()
+			w.pause(wait)
 			return
 		case whatsAppGrantAuthPaused:
-			w.deferRow(ob, job, w.now().Add(whatsAppAuthPause), nil)
+			// The whole queue, as the uploader pauses: the next row would
+			// only be refused too.
+			w.pause(whatsAppAuthPause)
 			return
 		}
 		// A transport error, a 5xx, or a PUT that did not land.
@@ -1257,9 +1256,12 @@ func (w *whatsAppMediaWorker) deferRow(ob *whatsAppOutbox, job whatsAppMediaJob,
 // pauseAfterStoreError pauses the queue after a failed write to the outbox:
 // the row is unchanged and would otherwise be downloaded again at once, in a
 // loop, while the disk stays full.
-func (w *whatsAppMediaWorker) pauseAfterStoreError() {
+func (w *whatsAppMediaWorker) pauseAfterStoreError() { w.pause(whatsAppMediaStoreErrorPause) }
+
+// pause stops new jobs for d (never shortening a longer pause).
+func (w *whatsAppMediaWorker) pause(d time.Duration) {
 	w.mu.Lock()
-	if until := w.now().Add(whatsAppMediaStoreErrorPause); until.After(w.pausedUntil) {
+	if until := w.now().Add(d); until.After(w.pausedUntil) {
 		w.pausedUntil = until
 	}
 	w.mu.Unlock()
