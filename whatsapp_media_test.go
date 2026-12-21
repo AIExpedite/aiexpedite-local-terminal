@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,9 +38,20 @@ type fakeMediaClient struct {
 	answer string
 	silent bool // the phone never answers
 	worker *whatsAppMediaWorker
+	// block, when set, holds every download until it is closed; started
+	// lists the paths whose download began.
+	block   chan struct{}
+	started []string
 }
 
 func (c *fakeMediaClient) DownloadMedia(_ context.Context, d *whatsAppMediaDescriptor) ([]byte, error) {
+	c.mu.Lock()
+	c.started = append(c.started, d.DirectPath)
+	block := c.block
+	c.mu.Unlock()
+	if block != nil {
+		<-block
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.downloads++
@@ -1122,5 +1134,62 @@ func TestWhatsAppMediaSchemaMigrates(t *testing.T) {
 	h.ackAll()
 	if h.run() != 1 {
 		t.Fatal("migrated table does not run")
+	}
+}
+
+// Downloads in flight never hold more than one capped video and one capped
+// photo: a second large video waits for the first, a photo runs beside it.
+func TestWhatsAppMediaMemoryBound(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_memory")
+	chat := "15550000002@s.whatsapp.net"
+	add := func(id, typ, mimetype string, declared uint64) {
+		t.Helper()
+		data := []byte(id)
+		sum := sha256.Sum256(data)
+		h.cli.files["/v/"+id] = data
+		rec := whatsAppRecord{Kind: waRecordMessage, Op: waOpNew, ChatJid: chat, SenderJid: chat, WaMessageID: id,
+			WaTimestamp: h.now.UnixMilli(), Source: waSourceLive, Type: typ,
+			Media: &whatsAppMedia{Mimetype: mimetype, Size: declared, Fetch: waMediaFetchAuto},
+			MediaDescriptor: &whatsAppMediaDescriptor{DirectPath: "/v/" + id, MediaKey: []byte("0123456789abcdef0123456789abcdef"),
+				FileSHA256: sum[:], FileLength: declared, Mimetype: mimetype, Type: typ, WaTimestamp: h.now.UnixMilli(),
+				Source: waSourceLive, ChatJid: chat, SenderJid: chat, WaMessageID: id}}
+		if err := h.ob.Append([]whatsAppRecord{rec}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("V1", waTypeVideo, "video/mp4", waMediaVideoMaxBytes)
+	add("V2", waTypeVideo, "video/mp4", waMediaVideoMaxBytes-1)
+	add("P1", waTypeImage, "image/jpeg", waMediaImageMaxBytes)
+	h.ackAll()
+	h.cli.block = make(chan struct{})
+	if n := h.w.fill(context.Background()); n != 2 {
+		t.Fatalf("started %d", n)
+	}
+	h.w.mu.Lock()
+	holding := h.w.holding
+	h.w.mu.Unlock()
+	if holding != whatsAppMediaMemoryBytes {
+		t.Fatalf("holding %d, want one video and one photo (%d)", holding, int64(whatsAppMediaMemoryBytes))
+	}
+	close(h.cli.block)
+	h.w.jobs.Wait()
+	h.cli.mu.Lock()
+	first := append([]string(nil), h.cli.started...)
+	h.cli.mu.Unlock()
+	if len(first) != 2 || !slices.Contains(first, "/v/V1") || !slices.Contains(first, "/v/P1") {
+		t.Fatalf("first downloads %v, want V1 and P1", first)
+	}
+	// The second video starts once the first ended; nothing is held after.
+	h.run()
+	h.cli.mu.Lock()
+	started := append([]string(nil), h.cli.started...)
+	h.cli.mu.Unlock()
+	if len(started) != 3 || started[2] != "/v/V2" {
+		t.Fatalf("downloads %v", started)
+	}
+	if h.w.holding != 0 {
+		t.Fatalf("holding %d after every job ended", h.w.holding)
 	}
 }

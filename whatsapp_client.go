@@ -244,14 +244,11 @@ var errWhatsAppMediaDownloadTooLarge = errors.New("whatsapp media download excee
 type whatsAppMediaDownloadLimitKey struct{}
 
 // whatsAppMediaDownloadLimit bounds the encrypted body of one download: the
-// declared length (never above the type's cap), plus AES-CBC padding and the
-// 10-byte MAC. A sender's message cannot make the agent buffer more.
+// declared length (never above the type's cap, whatsAppMediaBoundBytes), plus
+// AES-CBC padding and the 10-byte MAC. A sender's message cannot make the
+// agent buffer more.
 func whatsAppMediaDownloadLimit(d *whatsAppMediaDescriptor) int64 {
-	n := whatsAppMediaMaxBytes(d.Type)
-	if d.FileLength > 0 && d.FileLength < n {
-		n = d.FileLength
-	}
-	return int64(n) + 32
+	return whatsAppMediaBoundBytes(d) + 32
 }
 
 // whatsAppBoundedMediaTransport is whatsmeow's media HTTP transport with the

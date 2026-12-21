@@ -123,6 +123,25 @@ const (
 	whatsAppMediaMetaBudgetBytes = "media_budget_bytes"
 )
 
+// whatsAppMediaMemoryBytes bounds the bytes the downloads in flight may hold:
+// the sum of their whatsAppMediaBoundBytes stays at or under one video at its
+// cap plus one photo at its cap. A download holds its encrypted body and its
+// decrypted copy at once, so the worker's peak is about twice this (160 MiB)
+// rather than two capped videos' 256 MiB. A photo always fits beside any one
+// video, so skipping a row that does not fit never starves it: it starts once
+// the other video ends.
+const whatsAppMediaMemoryBytes = waMediaVideoMaxBytes + waMediaImageMaxBytes
+
+// whatsAppMediaBoundBytes is the most one download may bring in: its
+// declared length, never above its type's cap (the cap when none is declared).
+func whatsAppMediaBoundBytes(d *whatsAppMediaDescriptor) int64 {
+	n := whatsAppMediaMaxBytes(d.Type)
+	if d.FileLength > 0 && d.FileLength < n {
+		n = d.FileLength
+	}
+	return int64(n)
+}
+
 // Network retries before the outcome is failed.
 const waMediaNetRetries = 3
 
@@ -717,6 +736,9 @@ type whatsAppMediaWorker struct {
 	inflight map[string]bool
 	// reserved is the budget the running unrequested jobs will use.
 	reserved int64
+	// holding is the whatsAppMediaBoundBytes of the running jobs
+	// (whatsAppMediaMemoryBytes bounds it).
+	holding int64
 	// pausedUntil: a 429 or WHATSAPP_MEDIA_DISABLED. probing: after a
 	// disabled pause, one row at a time until a grant succeeds.
 	pausedUntil time.Time
@@ -825,21 +847,28 @@ func (w *whatsAppMediaWorker) fill(ctx context.Context) int {
 				clear(j.Desc.MediaKey)
 				continue // waits for the next UTC day (or a request)
 			}
-			used += reserve
 		}
+		hold := whatsAppMediaBoundBytes(j.Desc)
+		if len(w.inflight) > 0 && w.holding+hold > whatsAppMediaMemoryBytes {
+			clear(j.Desc.MediaKey)
+			continue // waits for memory: a smaller row may go first
+		}
+		used += reserve
 		w.inflight[j.MsgID] = true
 		w.reserved += reserve
+		w.holding += hold
 		started++
 		w.jobs.Add(1)
-		go func(j whatsAppMediaJob, reserve int64) {
+		go func(j whatsAppMediaJob, reserve, hold int64) {
 			defer w.jobs.Done()
 			w.process(ctx, ob, j)
 			w.mu.Lock()
 			delete(w.inflight, j.MsgID)
 			w.reserved -= reserve
+			w.holding -= hold
 			w.mu.Unlock()
 			w.kick()
-		}(j, reserve)
+		}(j, reserve, hold)
 	}
 	return started
 }
