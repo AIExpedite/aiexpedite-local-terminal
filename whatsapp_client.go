@@ -254,7 +254,9 @@ func whatsAppMediaDownloadLimit(d *whatsAppMediaDescriptor) int64 {
 // whatsAppBoundedMediaTransport is whatsmeow's media HTTP transport with the
 // limit DownloadMedia puts on the request context enforced: a larger
 // Content-Length is refused before any read, and a body read past the limit
-// fails. Requests without a limit (none today) pass through.
+// fails. Both fail on the body's first read, never in RoundTrip: net/http
+// would wrap a RoundTrip error in a *url.Error, a net.Error whatsmeow retries
+// five times with backoff. Requests without a limit (none today) pass through.
 type whatsAppBoundedMediaTransport struct{ base http.RoundTripper }
 
 func (t whatsAppBoundedMediaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -266,11 +268,11 @@ func (t whatsAppBoundedMediaTransport) RoundTrip(req *http.Request) (*http.Respo
 	if !ok || limit <= 0 {
 		return resp, nil
 	}
+	left := limit
 	if resp.ContentLength > limit {
-		_ = resp.Body.Close()
-		return nil, errWhatsAppMediaDownloadTooLarge
+		left = -1 // refused before any byte is read
 	}
-	resp.Body = &whatsAppLimitedBody{rc: resp.Body, left: limit}
+	resp.Body = &whatsAppLimitedBody{rc: resp.Body, left: left}
 	return resp, nil
 }
 

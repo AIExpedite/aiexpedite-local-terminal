@@ -952,7 +952,9 @@ func TestWhatsAppBoundedMediaTransport(t *testing.T) {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
 		resp, err := cl.Do(req)
 		if err != nil {
-			return nil, err
+			// A RoundTrip error would reach whatsmeow as a net.Error, which
+			// it retries: the bound must fail on the body instead.
+			t.Fatalf("%s: request failed: %v", path, err)
 		}
 		defer resp.Body.Close()
 		return io.ReadAll(resp.Body)
