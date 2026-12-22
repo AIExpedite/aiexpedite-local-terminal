@@ -298,6 +298,9 @@ jobs:
           expect "$RAN_SHARDS" --events test-results/go-test-events-windows.json test-results/junit-windows.xml
           bash .github/scripts/check-test-reports.sh "${reports[@]}"
 
+      # overwrite: a re-run of this job replaces the earlier attempt's
+      # artifact (same name, same workflow run) instead of failing on it, so
+      # the reader gets the latest attempt's results.
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -306,3 +309,4 @@ jobs:
           path: test-results/
           if-no-files-found: warn
           retention-days: 14
+          overwrite: true
