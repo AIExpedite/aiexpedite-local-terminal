@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -387,12 +386,10 @@ func TestClaudeModelsFallBackToHelpThenToTheAliases(t *testing.T) {
 }
 
 func TestRunCLIAgentModelProbeFeedsStdin(t *testing.T) {
-	sort, err := exec.LookPath("sort")
-	if err != nil {
-		t.Skip("no sort command")
-	}
-	out, ok := runCLIAgentModelProbe(withCLIAgentModelProbeStdin(context.Background(), "b\na\n"), sort, os.Environ())
-	if !ok || strings.Join(strings.Fields(out), "") != "ab" {
+	// The mock echoes its input, read to the end, and fails without one.
+	env := setEnvVar(os.Environ(), mockCLIEnvVar, "codex-reads-stdin")
+	out, ok := runCLIAgentModelProbe(withCLIAgentModelProbeStdin(context.Background(), "the question\n"), os.Args[0], env)
+	if !ok || !strings.Contains(out, "echo: the question") {
 		t.Fatalf("ok=%v out=%q, want the input the command was given", ok, out)
 	}
 }
