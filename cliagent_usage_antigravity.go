@@ -248,3 +248,18 @@ func (p antigravityUsageParser) ParseContext(ctx context.Context, home string, d
 	}
 	return usage, true
 }
+
+// currentAntigravityAccountFingerprint is the account ParseContext names when
+// no language server is up to name one.
+func currentAntigravityAccountFingerprint(home string) string {
+	var cfg antigravityConfig
+	if !readJSONFile(expandHome(home, filepath.Join(".gemini", "antigravity-cli", "settings.json")), &cfg) {
+		readJSONFile(expandHome(home, filepath.Join(".agy", "config.json")), &cfg)
+	}
+	fingerprint := fingerprintAccount("antigravity", firstNonEmpty(cfg.Email, cfg.Account))
+	if cached, ok := loadAntigravityQuotaSnapshotByProducer(); ok &&
+		(fingerprint == "" || antigravityProducerAttests(cached, time.Now())) {
+		return cached.AccountFingerprint
+	}
+	return fingerprint
+}

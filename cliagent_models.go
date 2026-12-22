@@ -91,6 +91,8 @@ type cliAgentModelDiscovery struct {
 	DefaultModel string
 	// FetchedAt is when the CLI answered.
 	FetchedAt time.Time
+	// AccountFingerprint is who was signed in then, "" when nobody could tell.
+	AccountFingerprint string
 }
 
 const (
@@ -475,6 +477,16 @@ func lookupCLIAgentModelDiscoveryEntry(agentID string, detected detectedCLIAgent
 // keyring token, so a warm cache must not turn it into a no-op, and the list it
 // returns is the freshest there is.
 func refreshCLIAgentModelDiscovery(ctx context.Context, agentID string, detected detectedCLIAgent, home string, now time.Time) (cliAgentModelDiscovery, bool) {
+	return refreshCLIAgentModelDiscoveryFor(ctx, "", agentID, detected, home, now)
+}
+
+// refreshCLIAgentModelDiscoveryFor is the same refresh for a caller that wants
+// one account's list ("" = whoever is signed in). Unless that account is still
+// the one signed in before and after the probe, it answers and stores nothing.
+func refreshCLIAgentModelDiscoveryFor(ctx context.Context, accountFingerprint, agentID string, detected detectedCLIAgent, home string, now time.Time) (cliAgentModelDiscovery, bool) {
+	if accountFingerprint != "" && cliAgentModelAccountNow(agentID, home, accountFingerprint) != accountFingerprint {
+		return cliAgentModelDiscovery{}, false
+	}
 	key := cliAgentModelProbeCacheKey(agentID, detected)
 	cliAgentModelProbeMu.Lock()
 	generation := cliAgentModelProbeGeneration
@@ -486,6 +498,11 @@ func refreshCLIAgentModelDiscovery(ctx context.Context, agentID string, detected
 		// happened to run out of time, so leave the slot empty and let the
 		// next gather ask again.
 		return result, ok
+	}
+	// The files can lag behind a sign-in; a probe that names its account does not.
+	result.AccountFingerprint = firstNonEmpty(result.AccountFingerprint, cliAgentModelAccountNow(agentID, home, accountFingerprint))
+	if accountFingerprint != "" && result.AccountFingerprint != accountFingerprint {
+		return cliAgentModelDiscovery{}, false
 	}
 	if ok && result.FetchedAt.IsZero() {
 		result.FetchedAt = now
@@ -531,7 +548,9 @@ func discoverCLIAgentModels(ctx context.Context, agentID string, detected detect
 		if !ok {
 			return cliAgentModelDiscovery{}, false
 		}
-		return parseAntigravityModelList(out)
+		discovery, ok := parseAntigravityModelList(out)
+		discovery.AccountFingerprint = child.accountFingerprint()
+		return discovery, ok
 	case "grok":
 		return discoverGrokModels(ctx, detected, home)
 	case "musecode":

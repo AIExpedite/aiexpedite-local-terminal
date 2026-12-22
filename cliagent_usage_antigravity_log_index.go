@@ -718,8 +718,9 @@ func antigravityLegacyLogMtimes(dir string, names []string, fresh bool) []antigr
 // discovery, the Refresh click's live probe). Its logs are never runs to
 // refresh for.
 type antigravityOwnChild struct {
-	bases  []string
-	before map[string]struct{}
+	bases   []string
+	started time.Time
+	before  map[string]struct{}
 	// appendable holds the pre-start size of each existing log named for the
 	// second the child began in: agy names a log for the second its first run
 	// started, so the child may append its block to one of these instead of
@@ -742,9 +743,9 @@ type antigravityOwnBlock struct {
 // immediately, so a start failure, an early return or a panic releases it.
 func beginAntigravityOwnChild(home string) *antigravityOwnChild {
 	child := &antigravityOwnChild{
-		bases: antigravityQuotaBases(home), before: map[string]struct{}{}, appendable: map[string]int64{},
+		bases: antigravityQuotaBases(home), started: time.Now(), before: map[string]struct{}{}, appendable: map[string]int64{},
 	}
-	second := time.Now().Truncate(time.Second)
+	second := child.started.Truncate(time.Second)
 	for _, base := range child.bases {
 		names, _ := antigravityListLogNames(base)
 		for _, n := range names {
@@ -773,6 +774,19 @@ func (c *antigravityOwnChild) setPID(pid int) {
 	lockAntigravityLogIndex()
 	antigravityLogIndex.ownPIDs = antigravityPushPID(antigravityLogIndex.ownPIDs, known)
 	unlockAntigravityLogIndex()
+}
+
+// accountFingerprint is the login the child's own log says it used, "" when it
+// does not say. The login is kept in the OS keyring, which only another process
+// can read.
+func (c *antigravityOwnChild) accountFingerprint() string {
+	for _, base := range c.bases {
+		if block, found := antigravityPIDBlock(base, int(c.pid.Load()), c.started); found {
+			email, _ := antigravityBlockEvidence(block, c.started)
+			return fingerprintAccount("antigravity", email)
+		}
+	}
+	return ""
 }
 
 // done releases the running count and claims the child's logs: up to

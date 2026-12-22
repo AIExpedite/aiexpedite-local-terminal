@@ -38,6 +38,33 @@ func attachInRefresh(t *testing.T, agentID string, detected detectedCLIAgent, us
 	attachCLIAgentModelDiscoveryBudgeted(ctx, newCLIAgentDiscoveryBudget(ctx), reserve, agentID, detected, usage, "", now)
 }
 
+// stubModelAccount makes *signedIn the account agy lists models for.
+func stubModelAccount(t *testing.T, signedIn *string) {
+	t.Helper()
+	prev := cliAgentModelAccounts
+	cliAgentModelAccounts = map[string]func(string) string{"antigravity": func(string) string { return *signedIn }}
+	t.Cleanup(func() { cliAgentModelAccounts = prev })
+}
+
+// refreshAgyModelsFor runs the background pass for a list queued for account.
+func refreshAgyModelsFor(t *testing.T, account, home string) {
+	t.Helper()
+	queueCLIAgentModelRefresh("antigravity", agyForModels, account, home)
+	startCLIAgentModelRefresh()
+	waitModelRefresh(t)
+}
+
+// agyModelsSavedFor: "" asks whether any list is saved.
+func agyModelsSavedFor(account string) bool {
+	_, ok := lastGoodCLIAgentModels("antigravity", agyForModels, &cliAgentUsage{AccountFingerprint: account}, time.Now())
+	return ok
+}
+
+func agyModelsCached() bool {
+	_, _, cached := lookupCLIAgentModelDiscoveryEntry("antigravity", agyForModels, time.Now())
+	return cached
+}
+
 func waitModelRefresh(t *testing.T) {
 	t.Helper()
 	cliAgentModelRefresh.mu.Lock()
@@ -143,7 +170,7 @@ func TestLastGoodCLIAgentModelsOnlyForTheSameInstall(t *testing.T) {
 	}
 }
 
-// The probe cache does not know the account, so it can still hold account A's
+// The probe cache is not kept per account, so it can still hold account A's
 // list after a switch to B. That list must not be saved as B's.
 func TestLastGoodListIsNotRelabelledAfterAnAccountSwitch(t *testing.T) {
 	stubModelProbe(t, func(context.Context, []string) (string, bool) { return realAntigravityModels, true })
@@ -159,16 +186,196 @@ func TestLastGoodListIsNotRelabelledAfterAnAccountSwitch(t *testing.T) {
 // The background pass asks while A is signed in; B is by the next refresh.
 func TestBackgroundAnswerIsFiledUnderTheAccountItWasAskedFor(t *testing.T) {
 	stubModelProbe(t, func(context.Context, []string) (string, bool) { return realAntigravityModels, true })
-	a, b := &cliAgentUsage{AccountFingerprint: "a"}, &cliAgentUsage{AccountFingerprint: "b"}
-	attachInRefresh(t, "antigravity", agyForModels, a, time.Now())
+	signedIn := "a"
+	stubModelAccount(t, &signedIn)
+	attachInRefresh(t, "antigravity", agyForModels, &cliAgentUsage{AccountFingerprint: "a"}, time.Now())
 	startCLIAgentModelRefresh()
 	waitModelRefresh(t)
-	attachInRefresh(t, "antigravity", agyForModels, b, time.Now())
-	if _, ok := lastGoodCLIAgentModels("antigravity", agyForModels, a, time.Now()); !ok {
+	signedIn = "b"
+	attachInRefresh(t, "antigravity", agyForModels, &cliAgentUsage{AccountFingerprint: "b"}, time.Now())
+	if !agyModelsSavedFor("a") {
 		t.Error("account A's answer was not saved for A")
 	}
-	if _, ok := lastGoodCLIAgentModels("antigravity", agyForModels, b, time.Now()); ok {
+	if agyModelsSavedFor("b") {
 		t.Error("account A's answer was saved for account B")
+	}
+}
+
+// Queued for A, but A was not signed in all the way from the question to the
+// answer: nobody can say whose list it is.
+func TestBackgroundAnswerIsDroppedAfterAnAccountSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		whenAsked, whenAnswered string
+		asked, failed           bool
+	}{
+		{name: "someone else before it was asked", whenAsked: "b", whenAnswered: "b"},
+		{name: "someone else before it answered", whenAsked: "a", whenAnswered: "b", asked: true},
+		{name: "someone else before it failed", whenAsked: "a", whenAnswered: "b", asked: true, failed: true},
+		{name: "unreadable before it was asked"},
+		{name: "unreadable before it answered", whenAsked: "a", asked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked, signedIn := false, tc.whenAsked
+			stubModelProbe(t, func(context.Context, []string) (string, bool) {
+				asked, signedIn = true, tc.whenAnswered
+				return realAntigravityModels, !tc.failed
+			})
+			stubModelAccount(t, &signedIn)
+			refreshAgyModelsFor(t, "a", "")
+			if asked != tc.asked {
+				t.Errorf("asked = %v, want %v", asked, tc.asked)
+			}
+			if agyModelsSavedFor("") {
+				t.Error("the list was saved")
+			}
+			if agyModelsCached() {
+				t.Error("the outcome was left in the probe cache")
+			}
+		})
+	}
+}
+
+// A card that names no account is not a change of account. The list is then
+// filed under whoever gave it, as far as that can be read.
+func TestBackgroundAnswerForAnUnnamedAccountIsKept(t *testing.T) {
+	for _, signedIn := range []string{"", "b"} {
+		stubModelProbe(t, func(context.Context, []string) (string, bool) { return realAntigravityModels, true })
+		stubModelAccount(t, &signedIn)
+		refreshAgyModelsFor(t, "", "")
+		if !agyModelsSavedFor("b") {
+			t.Errorf("signed in as %q: the list was not saved", signedIn)
+		}
+		if agyModelsSavedFor("a") != (signedIn == "") {
+			t.Errorf("signed in as %q: saved for account A = %v", signedIn, agyModelsSavedFor("a"))
+		}
+	}
+}
+
+// agy keeps its login in the OS keyring, so its card can name A for a while
+// after B signed in. The run's own log says whom it listed the models for.
+func TestAntigravityListIsWhoseItsOwnLogSays(t *testing.T) {
+	a, b := fingerprintAccount("antigravity", "a@example.com"), fingerprintAccount("antigravity", "b@example.com")
+	h := helperIsolateLogIndex(t)
+	ranAs, signedIn, next := "b@example.com", a, a
+	stubModelProbe(t, func(ctx context.Context, _ []string) (string, bool) {
+		processStartHookFrom(ctx)(60701)
+		h.write(t, helperLogName(time.Now()), helperPIDBlock(60701)+"authenticated successfully as "+ranAs+"\n", time.Now(), false)
+		signedIn = next
+		return realAntigravityModels, true
+	})
+	stubModelAccount(t, &signedIn)
+
+	refreshAgyModelsFor(t, a, h.home)
+	if agyModelsSavedFor("") || agyModelsCached() {
+		t.Fatal("account B's list was kept for account A")
+	}
+	// A refresh with the time to ask still shows what agy accepts now.
+	attach := func(account string) *cliAgentUsage {
+		usage := &cliAgentUsage{AccountFingerprint: account}
+		attachCLIAgentModelDiscovery(context.Background(), "antigravity", agyForModels, usage, h.home, time.Now())
+		return usage
+	}
+	if usage := attach(a); len(usage.Models) == 0 || agyModelsSavedFor("") {
+		t.Fatalf("models = %v, saved = %v; want them shown but not saved as account A's", usage.Models, agyModelsSavedFor(""))
+	}
+	if attach(b); !agyModelsSavedFor(b) || agyModelsSavedFor(a) {
+		t.Fatal("the list was not saved for account B once its card named it")
+	}
+
+	// Someone else signing in right after the run does not take the list over.
+	resetCLIAgentModelProbeCache()
+	ranAs, next = "a@example.com", b
+	refreshAgyModelsFor(t, a, h.home)
+	if !agyModelsSavedFor(a) || agyModelsSavedFor(b) {
+		t.Fatal("account A's list was not saved as A's")
+	}
+}
+
+// Claude Code answers the same whoever is signed in, and its account cannot be
+// read without a child process.
+func TestBackgroundRefreshKeepsAListThatIsEveryones(t *testing.T) {
+	stubModelProbe(t, func(context.Context, []string) (string, bool) { return claudeInitializeAnswer(t), true })
+	claude := detectedCLIAgent{Detected: true, Path: "/fake/claude", Version: "2.1.354"}
+	queueCLIAgentModelRefresh("claudeCode", claude, "a", "")
+	startCLIAgentModelRefresh()
+	waitModelRefresh(t)
+	if _, ok := lastGoodCLIAgentModels("claudeCode", claude, &cliAgentUsage{AccountFingerprint: "a"}, time.Now()); !ok {
+		t.Fatal("the list was dropped")
+	}
+}
+
+func TestEveryCLIAskedInTheBackgroundSaysWhoseListItGives(t *testing.T) {
+	stubModelProbe(t, func(context.Context, []string) (string, bool) { return "", false })
+	for _, parser := range cliAgentUsageRegistry() {
+		attachCLIAgentModelDiscoveryBudgeted(context.Background(), &cliAgentDiscoveryBudget{}, 0,
+			parser.Provider(), detectedCLIAgent{Detected: true, Path: "/fake/cli"}, &cliAgentUsage{}, "", time.Now())
+	}
+	cliAgentModelRefresh.mu.Lock()
+	defer cliAgentModelRefresh.mu.Unlock()
+	if len(cliAgentModelRefresh.pending) == 0 {
+		t.Fatal("no CLI was queued")
+	}
+	for agentID := range cliAgentModelRefresh.pending {
+		if _, ok := cliAgentModelAccounts[agentID]; !ok {
+			t.Errorf("cliAgentModelAccounts does not say whose list %s gives", agentID)
+		}
+	}
+}
+
+// The pass compares these accounts with the one on the CLI's usage card, so
+// both must name a login the same way.
+func TestModelAccountsAreTheOnesTheUsageCardsName(t *testing.T) {
+	agySettings := func(t *testing.T, home string) {
+		helperWriteJSON(t, filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), map[string]any{"email": "a@example.com"})
+	}
+	agyReading := func(storedLogin bool) func(*testing.T, string) {
+		return func(t *testing.T, _ string) {
+			helperWriteJSON(t, antigravityQuotaCachePath(), antigravityQuotaSnapshot{
+				ObservedAt: time.Now().UTC().Format(time.RFC3339), StoredLoginRead: storedLogin,
+				Account: "b@example.com", AccountFingerprint: fingerprintAccount("antigravity", "b@example.com"),
+				Buckets: []antigravityQuotaBucket{{Group: "Gemini Models", Window: "weekly", RemainingFraction: 0.4, ResetTime: "2126-08-14T00:00:00Z"}},
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		parser cliAgentUsageParser
+		signIn []func(*testing.T, string)
+	}{
+		{"antigravity, named by its settings", antigravityUsageParser{}, []func(*testing.T, string){agySettings}},
+		{"antigravity, named by its last reading", antigravityUsageParser{}, []func(*testing.T, string){agyReading(false)}},
+		{"antigravity, settings older than the stored login", antigravityUsageParser{}, []func(*testing.T, string){agySettings, agyReading(true)}},
+		{"antigravity, another account's reading", antigravityUsageParser{}, []func(*testing.T, string){agySettings, agyReading(false)}},
+		{"antigravity, legacy config", antigravityUsageParser{}, []func(*testing.T, string){func(t *testing.T, home string) {
+			helperWriteJSON(t, filepath.Join(home, ".agy", "config.json"), map[string]any{"account": "a@example.com"})
+		}}},
+		{"grok", grokUsageParser{}, []func(*testing.T, string){func(t *testing.T, home string) {
+			helperWriteJSON(t, filepath.Join(home, ".grok", "auth.json"), map[string]any{"user_id": "acct-1"})
+		}}},
+		{"grok in GROK_HOME", grokUsageParser{}, []func(*testing.T, string){func(t *testing.T, home string) {
+			helperWriteJSON(t, filepath.Join(home, ".grok", "auth.json"), map[string]any{"user_id": "acct-1"})
+			t.Setenv("GROK_HOME", helperGrokHomeWithAccount(t, "acct-2"))
+		}}},
+		{"muse code", museCodeUsageParser{}, []func(*testing.T, string){func(t *testing.T, home string) {
+			writeMuseConfig(t, home, "auth.json", museAuthFixture)
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateMuseCode(t)
+			t.Setenv("GROK_HOME", "")
+			home := helperIsolateLogIndex(t).home
+			for _, signIn := range tc.signIn {
+				signIn(t, home)
+			}
+			usage, ok := tc.parser.Parse(home, detectedCLIAgent{Detected: true}, time.Now())
+			if !ok || usage.AccountFingerprint == "" {
+				t.Fatal("the usage card names no account")
+			}
+			if got := cliAgentModelAccountNow(tc.parser.Provider(), home, ""); got != usage.AccountFingerprint {
+				t.Errorf("model list account = %q, usage card = %q", got, usage.AccountFingerprint)
+			}
+		})
 	}
 }
 

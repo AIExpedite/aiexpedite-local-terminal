@@ -56,9 +56,13 @@ func readLastGoodCLIAgentModelsLocked() map[string]lastGoodCLIAgentModelList {
 }
 
 // rememberCLIAgentModels saves a list a CLI just answered with, under the
-// account it was asked for. An answer that is already saved is left alone: the
-// probe cache can outlive a change of account.
+// account it was asked for, unless it answered for someone else. An answer that
+// is already saved is left alone: the probe cache can outlive a change of
+// account.
 func rememberCLIAgentModels(agentID string, detected detectedCLIAgent, accountFingerprint string, discovery cliAgentModelDiscovery) {
+	if knownAndDifferent(discovery.AccountFingerprint, accountFingerprint) {
+		return
+	}
 	lastGoodCLIAgentModelsMu.Lock()
 	defer lastGoodCLIAgentModelsMu.Unlock()
 	lists := readLastGoodCLIAgentModelsLocked()
@@ -69,7 +73,7 @@ func rememberCLIAgentModels(agentID string, detected detectedCLIAgent, accountFi
 	models := boundedModelDetails(discovery.Models)
 	lists[key] = lastGoodCLIAgentModelList{
 		Version:            detected.Version,
-		AccountFingerprint: accountFingerprint,
+		AccountFingerprint: firstNonEmpty(accountFingerprint, discovery.AccountFingerprint),
 		FetchedAtMs:        fetchedAtMs,
 		Exhaustive:         discovery.Exhaustive && len(models) == len(discovery.Models),
 		DefaultModel:       discovery.DefaultModel,
@@ -106,6 +110,31 @@ func lastGoodCLIAgentModels(agentID string, detected detectedCLIAgent, usage *cl
 // knownAndDifferent: a version or account nobody could read is not a change.
 func knownAndDifferent(a, b string) bool {
 	return a != "" && b != "" && a != b
+}
+
+// cliAgentModelAccounts reads the fingerprint of the account each CLI lists
+// models for now, as its usage card carries it, from files alone: no child
+// process, no request. nil says the list is the same for everyone. The
+// background pass does not ask a CLI missing here once its card names an
+// account. Tests replace it.
+var cliAgentModelAccounts = map[string]func(home string) string{
+	"antigravity": currentAntigravityAccountFingerprint,
+	"claudecode":  nil, // --bare uses no login
+	"grok":        func(home string) string { return grokAccountFingerprintFor(grokModelsHomeBase(home)) },
+	"musecode":    func(string) string { return currentMuseCodeAccountFingerprint() },
+}
+
+// cliAgentModelAccountNow is the fingerprint of the account agentID lists models
+// for now, "" when nobody can tell. A list that is everyone's is also `wanted`'s.
+func cliAgentModelAccountNow(agentID, home, wanted string) string {
+	read, listed := cliAgentModelAccounts[strings.ToLower(agentID)]
+	if read != nil {
+		return read(home)
+	}
+	if listed {
+		return wanted
+	}
+	return ""
 }
 
 /* --------------------------------------------------------------------------
@@ -176,7 +205,7 @@ func startCLIAgentModelRefresh() {
 				continue
 			}
 			safeLiveProbe(func() string {
-				answer, ok := refreshCLIAgentModelDiscovery(ctx, item.agentID, item.detected, item.home, time.Now())
+				answer, ok := refreshCLIAgentModelDiscoveryFor(ctx, item.accountFingerprint, item.agentID, item.detected, item.home, time.Now())
 				if ok && len(answer.Models) > 0 {
 					// Saved now, not by the next refresh: someone else may be
 					// signed in by then.
