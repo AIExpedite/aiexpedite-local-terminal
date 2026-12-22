@@ -22,6 +22,15 @@
 // counts, failing top-level test names, one error category per failure and the
 // suite's own teardown line, with paths and sk- tokens redacted.
 //
+// -json <file> also writes the run's results as `go test -json` events, for
+// CI to turn into a JUnit report (gotestsum --raw-command). It holds the same
+// redacted top-level names, each test's result and seconds, and for a
+// failure only a fixed line ("--- FAIL: Name (Ns)" or "testshards:
+// timeout(Name)"), never the shard's log: the log may hold paths, tokens and
+// whatever a failing test dumped, and CI publishes the file. It is written
+// whatever the result, and a file that cannot be written never changes the
+// exit code.
+//
 //	go run ./tools/testshards -ceiling 20m
 package main
 
@@ -77,6 +86,8 @@ type config struct {
 	// cacheFile holds per-test durations from the previous run; empty skips
 	// reading and writing them.
 	cacheFile string
+	// jsonFile receives the run's test events; empty writes none.
+	jsonFile string
 }
 
 func defaultShards() int {
@@ -99,6 +110,7 @@ func main() {
 	flag.BoolVar(&cfg.race, "race", false, "build the test binary with the race detector")
 	flag.StringVar(&cfg.run, "run", "", "run only tests matching this regular expression")
 	flag.BoolVar(&cfg.keep, "keep", false, "keep the run folder and the raw shard logs")
+	flag.StringVar(&cfg.jsonFile, "json", "", "write go test -json events (top-level tests, fixed failure text) to this file")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		cfg.dir = flag.Arg(0)
@@ -107,16 +119,40 @@ func main() {
 }
 
 // run runs the suite and returns the exit code: 0 only when every shard
-// exited 0 and every listed test ran exactly once.
+// exited 0 and every listed test ran exactly once. With cfg.jsonFile it
+// also writes the test events, on every path, refusals included.
 func run(cfg config, w io.Writer) int {
 	start := time.Now()
-	deadline := start.Add(cfg.ceiling)
+	code, r := runShards(cfg, w, start)
+	var results []shardResult
+	if r != nil {
+		results = r.results
+	}
+	// One figure for the report and the closing line, so they agree.
+	elapsed := time.Since(start)
+	if cfg.jsonFile != "" {
+		writeReport(cfg, w, results, code, elapsed)
+	}
+	if r != nil {
+		status := "ok"
+		if code != 0 {
+			status = "FAIL"
+		}
+		fmt.Fprintf(w, "testshards: %s elapsed=%s\n", status, formatSeconds(elapsed))
+	}
+	return code
+}
+
+// runShards is run without the report and the closing line. It returns the
+// runner, holding the shards it ran, or nil when it refused before making
+// one.
+func runShards(cfg config, w io.Writer, start time.Time) (int, *runner) {
 	var filter *regexp.Regexp
 	if cfg.run != "" {
 		re, err := regexp.Compile(cfg.run)
 		if err != nil {
 			fmt.Fprintln(w, "testshards: error: bad -run expression")
-			return 2
+			return 2, nil
 		}
 		filter = re
 	}
@@ -126,23 +162,31 @@ func run(cfg config, w io.Writer) int {
 	// No shard could get a positive timeout: refuse before compiling.
 	if cfg.ceiling <= cfg.teardownMargin {
 		fmt.Fprintln(w, "testshards: FAIL error: ceiling-too-short")
-		return 1
+		return 1, nil
 	}
 
 	root, err := os.MkdirTemp("", runFolderPrefix)
 	if err != nil {
 		fmt.Fprintln(w, "testshards: FAIL error: run-folder-unavailable")
-		return 1
+		return 1, nil
 	}
-	r := &runner{cfg: cfg, root: root, deadline: deadline, w: w}
+	r := &runner{cfg: cfg, root: root, deadline: start.Add(cfg.ceiling), w: w}
 	code := r.run(filter)
 	r.finish()
-	status := "ok"
-	if code != 0 {
-		status = "FAIL"
+	return code, r
+}
+
+// writeReport writes the event file. A report that cannot be written prints
+// one fixed line, no path, and leaves the exit code as it is: CI's check step
+// is where a missing report shows.
+func writeReport(cfg config, w io.Writer, results []shardResult, code int, elapsed time.Duration) {
+	pkg, err := packagePath(cfg.dir)
+	if err == nil {
+		err = writeEvents(cfg.jsonFile, pkg, results, code, elapsed, time.Now())
 	}
-	fmt.Fprintf(w, "testshards: %s elapsed=%s\n", status, formatSeconds(time.Since(start)))
-	return code
+	if err != nil {
+		fmt.Fprintln(w, "testshards: test report not written")
+	}
 }
 
 type runner struct {
@@ -153,6 +197,8 @@ type runner struct {
 	// untornShards counts the shards that left their sandbox as found:
 	// nothing may delete under it.
 	untornShards int
+	// results holds every shard's run, once they have all ended.
+	results []shardResult
 }
 
 // backstopLead is how long before the ceiling the backstop fires.
@@ -213,6 +259,7 @@ func (r *runner) run(filter *regexp.Regexp) int {
 		}()
 	}
 	wg.Wait()
+	r.results = results
 
 	code := 0
 	measured := map[string]float64{}
@@ -224,7 +271,7 @@ func (r *runner) run(filter *regexp.Regexp) int {
 		if res.sandboxKept() {
 			r.untornShards++
 		}
-		for name, d := range res.output.durations {
+		for name, d := range res.output.durations() {
 			measured[name] = d
 		}
 	}
@@ -491,16 +538,5 @@ func saveDurations(path string, listed []string, saved, measured map[string]floa
 	if err != nil {
 		return
 	}
-	if os.MkdirAll(filepath.Dir(path), 0o755) != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "durations-*.json")
-	if err != nil {
-		return
-	}
-	_, werr := tmp.Write(raw)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil || os.Rename(tmp.Name(), path) != nil {
-		_ = os.Remove(tmp.Name())
-	}
+	_ = writeFileAtomic(path, raw)
 }
