@@ -256,6 +256,23 @@ func TestRunCLIUpdate_SmokeClasses(t *testing.T) {
 	}
 }
 
+func TestRunCLIUpdate_ASlowFirstStartIsNotABrokenVersion(t *testing.T) {
+	b := newUpdateBench(t)
+	provider := cliSmokeProviders["codex"]
+	probe, silent := provider.probeVersion, 6
+	provider.probeVersion = func(p string) string {
+		if b.version() == "1.2.0" && silent > 0 {
+			silent--
+			return ""
+		}
+		return probe(p)
+	}
+	cliSmokeProviders["codex"] = provider
+	if got := runCLIUpdate(context.Background(), []string{"codex", "1.2.0"}); got.Outcome != "updated" || b.installs() != 1 {
+		t.Fatalf("got %+v, installs %d", got, b.installs())
+	}
+}
+
 func brewBench(t *testing.T, current string) *updateBench {
 	t.Helper()
 	b := newUpdateBench(t)

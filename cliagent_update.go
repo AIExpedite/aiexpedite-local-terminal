@@ -172,7 +172,14 @@ func runCLIUpdate(ctx context.Context, args []string) (result cliUpdateResult) {
 	}
 	result.ToVersion = target
 
-	from := probeInstalledCLIVersion(provider)
+	// Asked three times: on a busy computer a healthy CLI can miss one probe.
+	from := ""
+	for try := 0; try < 3 && from == ""; try++ {
+		if try > 0 {
+			cliUpdateProbeSleep()
+		}
+		from = probeInstalledCLIVersion(provider)
+	}
 	if from == "" {
 		return refuse(cliUpdateDiagBinaryMissing)
 	}
@@ -283,16 +290,29 @@ func probeInstalledCLIVersion(provider cliSmokeProvider) string {
 	return cliVersionIn(provider.probeVersion(launcher))
 }
 
-// awaitCLIVersion probes until the CLI reports want, three times at most: a
-// virus scanner can hold a new binary for a moment.
+// How often awaitCLIVersion asks: a CLI that answers with another version, and
+// one that gives no answer at all.
+const (
+	cliUpdateMismatchTries = 3
+	cliUpdateSilentTries   = 15
+)
+
+// awaitCLIVersion probes until the CLI reports want. Silence gets more patience
+// than a wrong answer: the first start of a new 200 MB binary is scanned by the
+// OS and, on a busy computer, can outlast several probes. Reading that as a
+// broken version would undo a good update.
 func awaitCLIVersion(provider cliSmokeProvider, want string) string {
-	version := ""
-	for try := 0; try < 3; try++ {
+	version, mismatches := "", 0
+	for try := 0; try < cliUpdateSilentTries && mismatches < cliUpdateMismatchTries; try++ {
 		if try > 0 {
 			cliUpdateProbeSleep()
 		}
-		if version = probeInstalledCLIVersion(provider); version == want {
+		version = probeInstalledCLIVersion(provider)
+		if version == want {
 			break
+		}
+		if version != "" {
+			mismatches++
 		}
 	}
 	return version
