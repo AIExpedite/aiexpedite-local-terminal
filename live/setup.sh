@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Installs the second-newest version, and writes LIVE_FROM / LIVE_TO.
 set -eo pipefail
+addpath() { [ -n "$NOPATH" ] && return 0; if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$1" >> "$GITHUB_PATH"; else echo "$1" >> "$GITHUB_PATH"; fi; }
 case $CLI in
   claudeCode) pkg=@anthropic-ai/claude-code; wid=Anthropic.ClaudeCode; cask=claude-code@latest;;
   codex) pkg=@openai/codex; wid=OpenAI.Codex; cask=codex;;
@@ -26,15 +27,15 @@ native-claudeCode)
   if [ "$RUNNER_OS" = Windows ]; then
     pwsh -c "& ([scriptblock]::Create((irm https://claude.ai/install.ps1))) $FROM"
   else curl -fsSL https://claude.ai/install.sh | bash -s "$FROM"; fi
-  echo "$HOME/.local/bin" >> "$GITHUB_PATH";;
+  addpath "$HOME/.local/bin";;
 native-grok)
   if [ "$RUNNER_OS" = Windows ]; then
     pwsh -c "& ([scriptblock]::Create((irm https://x.ai/cli/install.ps1))) -Version $FROM"
   else curl -fsSL https://x.ai/cli/install.sh | bash -s "$FROM"; fi
-  echo "$HOME/.grok/bin" >> "$GITHUB_PATH"; cat ~/.grok/config.toml || true;;
+  addpath "$HOME/.grok/bin"; cat ~/.grok/config.toml || true;;
 native-opencode)
   curl -fsSL https://opencode.ai/install | bash -s -- --version "$FROM"
-  echo "$HOME/.opencode/bin" >> "$GITHUB_PATH";;
+  addpath "$HOME/.opencode/bin";;
 winget-*)
   winget --version
   winget show --id $wid --exact --versions --source winget --accept-source-agreements --disable-interactivity | tee v.txt
@@ -55,9 +56,17 @@ brew-*)
     v=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' old.rb | head -1); [ "$v" != "$TO" ] && break
   done
   FROM=$v; echo "brew from=$FROM to=$TO sha=$sha"
+  # A formula's dependencies come from the API first: the one-file tap has none.
+  if [ "$CLI" = opencode ]; then
+    for d in $(sed -nE 's/^ *depends_on "([^"]+)".*/\1/p' old.rb); do
+      mkdir -p deps; first=${d:0:1}; [ "${d:0:3}" = lib ] && first=lib
+      curl -fsSL "https://raw.githubusercontent.com/Homebrew/$repo/$sha/Formula/$first/$d.rb" -o deps/$d.rb && echo "dep $d"
+    done
+  fi
   t="$(brew --repository)/Library/Taps/homebrew/$repo"; mkdir -p "$t/$(dirname $f)"; cp old.rb "$t/$f"
+  for d in deps/*.rb; do [ -e "$d" ] || continue; b=$(basename $d); l=${b:0:1}; [ "${b:0:3}" = lib ] && l=lib; mkdir -p "$t/Formula/$l"; cp $d "$t/Formula/$l/$b"; done
   git -C "$t" init -q; git -C "$t" add -A; git -C "$t" -c user.name=t -c user.email=t@t commit -qm t
-  HOMEBREW_NO_INSTALL_FROM_API=1 HOMEBREW_NO_AUTO_UPDATE=1 brew install $kind $tok
+  HOMEBREW_NO_INSTALL_FROM_API=1 HOMEBREW_NO_AUTO_UPDATE=1 brew install $kind $([ $CLI = opencode ] && echo --ignore-dependencies) $tok
   rm -rf "$t";;
 esac
 { echo "LIVE_FROM=$FROM"; echo "LIVE_TO=$TO"; } >> "$GITHUB_ENV"

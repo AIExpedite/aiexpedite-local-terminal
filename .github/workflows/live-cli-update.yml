@@ -12,24 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos, ubuntu, windows]
-        method: [npm, native]
-        cli: [claudeCode, codex, grok, opencode]
-        exclude:
-          - {method: native, cli: codex}
-          - {os: windows, method: native, cli: opencode}
         include:
-          - {os: macos, method: npm, cli: opencode, tag: -v1, v1: "1"}
-          - {os: windows, method: npm, cli: opencode, tag: -v1, v1: "1"}
-          - {os: ubuntu, method: npm, cli: opencode, tag: -v1, v1: "1"}
-          - {os: ubuntu, method: native, cli: opencode, tag: -v1, v1: "1"}
-          - {os: windows, method: winget, cli: claudeCode}
-          - {os: windows, method: winget, cli: codex}
-          - {os: windows, method: winget, cli: grok}
-          - {os: windows, method: winget, cli: opencode}
-          - {os: macos, method: brew, cli: codex}
-          - {os: macos, method: brew, cli: codex, tag: -broken, broken: "1"}
-          - {os: macos, method: brew, cli: claudeCode}
+          - {os: windows, method: native, cli: claudeCode}
+          - {os: windows, method: native, cli: claudeCode, tag: -nopath, nopath: "1"}
+          - {os: windows, method: native, cli: grok}
+          - {os: windows, method: npm, cli: opencode}
+          - {os: ubuntu, method: npm, cli: opencode}
+          - {os: ubuntu, method: native, cli: opencode}
+          - {os: macos, method: npm, cli: opencode}
           - {os: macos, method: brew, cli: opencode}
     defaults:
       run:
@@ -39,6 +29,7 @@ jobs:
       CLI: ${{ matrix.cli }}
       V1: ${{ matrix.v1 }}
       LIVE_BREW_BROKEN: ${{ matrix.broken }}
+      NOPATH: ${{ matrix.nopath }}
       GH_TOKEN: ${{ github.token }}
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     steps:

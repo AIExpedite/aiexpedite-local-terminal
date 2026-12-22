@@ -65,6 +65,9 @@ func init() {
 	check("still-recognised", ok && after.method == method, cliUpdateResult{CliID: cli, Method: after.method})
 	if cli == "grok" {
 		grokAfter, _ := os.ReadFile(cliUpdateHost().homeFile(grokConfigRel))
+		if string(grokAfter) != string(grokBefore) {
+			fmt.Printf("LIVE config before %q\nLIVE config after  %q\n", grokBefore, grokAfter)
+		}
 		check("grok-config-kept", string(grokAfter) == string(grokBefore), cliUpdateResult{CliID: cli})
 	}
 	if _, err := os.Stat(savedOpenCodeCopy(after.real)); cli == "opencode" && err == nil {
