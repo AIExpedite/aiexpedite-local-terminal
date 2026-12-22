@@ -292,6 +292,22 @@ func TestAntigravityListIsWhoseItsOwnLogSays(t *testing.T) {
 	}
 }
 
+// The probe cache is not kept per account: for a while after a switch to B it
+// still gives A's list, which must not rule out a model B has.
+func TestCachedListIsCompleteOnlyForItsOwnAccount(t *testing.T) {
+	stubModelProbe(t, func(context.Context, []string) (string, bool) { return realAntigravityModels, true })
+	signedIn := "a"
+	stubModelAccount(t, &signedIn)
+	refreshAgyModelsFor(t, "a", "")
+	for account, complete := range map[string]bool{"a": true, "b": false, "": true} {
+		usage := &cliAgentUsage{AccountFingerprint: account}
+		attachInRefresh(t, "antigravity", agyForModels, usage, time.Now())
+		if len(usage.Models) == 0 || *usage.ModelsExhaustive != complete {
+			t.Errorf("card of account %q: models = %v, want them with complete = %v", account, usage.Models, complete)
+		}
+	}
+}
+
 // Claude Code answers the same whoever is signed in, and its account cannot be
 // read without a child process.
 func TestBackgroundRefreshKeepsAListThatIsEveryones(t *testing.T) {

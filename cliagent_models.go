@@ -363,7 +363,10 @@ func attachCLIAgentModelDiscoveryBudgeted(ctx context.Context, budget *cliAgentD
 	// Bounding that changed the catalog — a row past the cap or an id the
 	// detail row cannot carry — means the published list is not everything
 	// the CLI reported, so it cannot claim to be everything the CLI accepts.
-	usage.ModelsExhaustive = authBoolPtr(discovery.Exhaustive && len(details) == len(discovery.Models))
+	// Nor can another account's list, which the probe cache still gives for a
+	// while after a switch.
+	usage.ModelsExhaustive = authBoolPtr(discovery.Exhaustive && len(details) == len(discovery.Models) &&
+		!knownAndDifferent(discovery.AccountFingerprint, usage.AccountFingerprint))
 	if len(usage.Models) == 0 {
 		// From the BOUNDED details, not the raw discovery: canonicalProvider
 		// rejects the whole provider when `models` exceeds the same cap, so a
