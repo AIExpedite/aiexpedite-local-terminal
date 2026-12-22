@@ -67,6 +67,10 @@ func TestShortRefreshKeepsTheListAndRenewsItInTheBackground(t *testing.T) {
 	if len(first.ModelDetails) == 0 || !reflect.DeepEqual(later.ModelDetails, first.ModelDetails) || !*later.ModelsExhaustive {
 		t.Fatalf("models = %v, want the last good list %v", later.Models, first.Models)
 	}
+	// Nor when the refresh could spare the time: a list it already has costs none.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	attachCLIAgentModelDiscovery(ctx, "antigravity", agyForModels, &cliAgentUsage{}, "", time.Now())
 	if calls != 1 {
 		t.Fatalf("probes = %d, want none inside the refresh's deadline", calls)
 	}

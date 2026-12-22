@@ -35,8 +35,8 @@
 // Every probe is best-effort and bounded: after a missing file, an unparseable
 // answer or a timeout the snapshot carries the last good list
 // (cliagent_models_last_good.go), and without one the backend falls back to the
-// catalog document. Results are cached per binary so
-// the periodic machine-info gather does not spawn a CLI every cycle.
+// catalog document. Results are cached per binary so the periodic machine-info
+// gather does not spawn a CLI every cycle.
 package main
 
 import (
