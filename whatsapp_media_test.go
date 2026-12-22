@@ -44,15 +44,25 @@ type fakeMediaClient struct {
 	// lists the paths whose download began.
 	block   chan struct{}
 	started []string
+	// stall, when set, makes every download hang until its context ends, as
+	// a CDN that never sends headers or body.
+	stall bool
 }
 
-func (c *fakeMediaClient) DownloadMedia(_ context.Context, d *whatsAppMediaDescriptor) ([]byte, error) {
+func (c *fakeMediaClient) DownloadMedia(ctx context.Context, d *whatsAppMediaDescriptor) ([]byte, error) {
 	c.mu.Lock()
 	c.started = append(c.started, d.DirectPath)
-	block := c.block
+	block, stall := c.block, c.stall
 	c.mu.Unlock()
 	if block != nil {
 		<-block
+	}
+	if stall {
+		<-ctx.Done()
+		c.mu.Lock()
+		c.downloads++
+		c.mu.Unlock()
+		return nil, ctx.Err()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -152,10 +162,10 @@ type mediaHarness struct {
 
 func fastMediaTimings(t *testing.T) {
 	t.Helper()
-	prev := []time.Duration{whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout}
-	whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout = time.Millisecond, 2*time.Millisecond, 300*time.Millisecond
+	prev := []time.Duration{whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout, whatsAppMediaDownloadTimeout}
+	whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout, whatsAppMediaDownloadTimeout = time.Millisecond, 2*time.Millisecond, 300*time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() {
-		whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout = prev[0], prev[1], prev[2]
+		whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax, whatsAppMediaReuploadTimeout, whatsAppMediaDownloadTimeout = prev[0], prev[1], prev[2], prev[3]
 	})
 }
 
@@ -443,6 +453,25 @@ func TestWhatsAppMediaReuploadFails(t *testing.T) {
 				t.Fatalf("row: %s %v", state, has)
 			}
 		})
+	}
+}
+
+// A download the CDN stalls on ends at its deadline and goes the way of
+// network trouble: retried, then failed, freeing the worker slot.
+func TestWhatsAppMediaStalledDownloadTimesOut(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_stall")
+	msgID := h.addMedia("S1", waSourceLive, h.now, []byte("x"))
+	h.cli.stall = true
+	h.ackAll()
+	h.run()
+	if h.cli.downloads != 1+waMediaNetRetries {
+		t.Fatalf("downloads = %d", h.cli.downloads)
+	}
+	h.oneOutcome(waMediaOutcomeFailed, waErrMediaDownloadFailed)
+	if state, has, _, _ := h.row(msgID); state != whatsAppMediaRowFailed || !has {
+		t.Fatalf("row: %s %v", state, has)
 	}
 }
 

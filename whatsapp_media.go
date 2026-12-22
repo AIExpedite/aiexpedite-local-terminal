@@ -149,9 +149,15 @@ const waMediaNetRetries = 3
 
 // Timings. Vars so tests run them fast.
 var (
-	whatsAppMediaRetryBackoffMin   = 2 * time.Second
-	whatsAppMediaRetryBackoffMax   = 1 * time.Minute
-	whatsAppMediaReuploadTimeout   = 60 * time.Second
+	whatsAppMediaRetryBackoffMin = 2 * time.Second
+	whatsAppMediaRetryBackoffMax = 1 * time.Minute
+	whatsAppMediaReuploadTimeout = 60 * time.Second
+	// whatsAppMediaDownloadTimeout bounds one DownloadMedia call (whatsmeow's
+	// own retries included), so a CDN that stalls on headers or the body
+	// frees its worker slot and reaches the retry / failure handling instead
+	// of holding the slot until the runner stops. Generous: a 64 MiB video
+	// on a slow line.
+	whatsAppMediaDownloadTimeout   = 10 * time.Minute
 	whatsAppMediaDisabledPause     = time.Hour
 	whatsAppMediaRateLimitPause    = time.Minute
 	whatsAppMediaIdlePoll          = time.Minute
@@ -1049,7 +1055,9 @@ func (w *whatsAppMediaWorker) download(ctx context.Context, ob *whatsAppOutbox, 
 	d := job.Desc
 	reuploaded := false
 	for try := 0; ; try++ {
-		data, err := cli.DownloadMedia(ctx, d)
+		dctx, cancel := context.WithTimeout(ctx, whatsAppMediaDownloadTimeout)
+		data, err := cli.DownloadMedia(dctx, d)
+		cancel()
 		if err == nil {
 			return data, true
 		}
