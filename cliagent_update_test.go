@@ -450,8 +450,16 @@ func TestHandleCLIUpdateCommand_FailedPublishIsRetriedWithoutASecondInstall(t *t
 		return nil
 	})
 	cmd := updateCmd("a", "codex", "1.2.0")
+	if isKnownCLIUpdate(cmd) {
+		t.Fatal("an update never seen would skip the staleness gate")
+	}
 	if handleCLIUpdateCommand(context.Background(), nil, cmd, signedCfg) == nil {
 		t.Fatal("a lost answer was acknowledged")
+	}
+	other := cmd
+	other.Command = "git"
+	if !isKnownCLIUpdate(cmd) || isKnownCLIUpdate(other) || isKnownCLIUpdate(updateCmd("b", "codex", "1.2.0")) {
+		t.Fatal("only the redelivery of this update may pass the staleness gate late")
 	}
 	fail = false
 	if err := handleCLIUpdateCommand(context.Background(), nil, cmd, signedCfg); err != nil || b.installs() != 1 {

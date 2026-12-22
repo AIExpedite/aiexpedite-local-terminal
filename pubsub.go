@@ -2466,9 +2466,11 @@ func runPubSubConnection(cfg *Config) error {
 		// block the loop until its timeout. See isInternalDemandCommand.
 		//
 		// Follow-up protocol messages keep their own (longer) window for the
-		// reason commandMaxAgeSec documents.
+		// reason commandMaxAgeSec documents. A redelivered CLI update this app
+		// has already started is let through whatever its age: it installs
+		// nothing, and its answer still has to arrive.
 		maxAgeSec := commandMaxAgeSec(cmd)
-		if !isInternalDemandCommand(cmd.Command) && isCommandStaleAfter(cmd.Ts, maxAgeSec, commandMaxFutureSkewSec(cmd)) {
+		if !isInternalDemandCommand(cmd.Command) && !isKnownCLIUpdate(cmd) && isCommandStaleAfter(cmd.Ts, maxAgeSec, commandMaxFutureSkewSec(cmd)) {
 			ageSec := (time.Now().UnixMilli() - cmd.Ts) / 1000
 			busy, slots := pubsubReceiveOccupancy()
 			fmt.Printf("%s[aiexpedite] Stale command rejected (age: %ds, max: %ds, receive slots busy: %d of %d)%s\n",

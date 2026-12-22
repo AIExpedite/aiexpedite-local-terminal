@@ -348,7 +348,8 @@ type cliUpdateRun struct {
 }
 
 // cliUpdateRemembered bounds the answers kept for a redelivery. In memory only:
-// after an app restart a redelivered command is past its delivery window.
+// after an app restart a redelivery is an unknown command, refused once it is
+// past its delivery window.
 const cliUpdateRemembered = 16
 
 var (
@@ -378,6 +379,20 @@ func beginCLIUpdate(id string) (run *cliUpdateRun, mine bool) {
 		cliUpdateOrder = cliUpdateOrder[1:]
 	}
 	return run, true
+}
+
+// isKnownCLIUpdate reports whether this is a redelivery of an update this app
+// has started. An install easily outlasts the delivery window, so if its answer
+// could not be published, the redelivery that asks for it again is always late.
+// It can only wait for the run or repeat its answer, never start one. The
+// signature is still checked after this.
+func isKnownCLIUpdate(cmd commandMsg) bool {
+	if cmd.Command != cliUpdateCommand {
+		return false
+	}
+	cliUpdateMu.Lock()
+	defer cliUpdateMu.Unlock()
+	return cliUpdateRuns[cmd.ID] != nil
 }
 
 func endCLIUpdate(run *cliUpdateRun, result cliUpdateResult, publishErr error) {
