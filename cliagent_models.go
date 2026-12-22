@@ -21,23 +21,29 @@
 //     `~/.grok/models_cache.json`, whose per-model `reasoning_efforts` menu is
 //     what the TUI's `/model` picker shows. The list gives the order and the
 //     default, the cache gives label, scale and default level.
-//   - Claude Code has no list command (`claude model list` starts a session).
-//     Its aliases are what a device can report, and the scale comes from the
-//     `--effort <level>` line of `claude --help`. The list is NOT exhaustive —
-//     full ids are accepted too — so the resolver must not veto on it.
+//   - Claude Code has no list command (`claude model list` starts a session),
+//     but it answers a local `initialize` question over stdin with what each
+//     alias resolves to and the scale it takes, without a login, the network or
+//     a model turn. A build that does not know the question reports the aliases
+//     with the scale of the `--effort <level>` line of `claude --help`. The list
+//     is NOT exhaustive — other full ids are accepted too — so the resolver must
+//     not veto on it.
 //   - OpenCode already enumerates through `opencode models` (the readiness probe
 //     in cliagent_usage_opencode.go); its ids are re-shaped here so every agent
 //     reports the same structure.
 //
-// Every probe is best-effort and bounded: a missing file, an unparseable
-// answer or a timeout leaves the snapshot without model details, and the
-// backend falls back to the catalog document. Results are cached per binary so
+// Every probe is best-effort and bounded: after a missing file, an unparseable
+// answer or a timeout the snapshot carries the last good list
+// (cliagent_models_last_good.go), and without one the backend falls back to the
+// catalog document. Results are cached per binary so
 // the periodic machine-info gather does not spawn a CLI every cycle.
 package main
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -83,6 +89,8 @@ type cliAgentModelDiscovery struct {
 	Exhaustive bool
 	// DefaultModel is the model the CLI marks as its own default, when it does.
 	DefaultModel string
+	// FetchedAt is when the CLI answered.
+	FetchedAt time.Time
 }
 
 const (
@@ -92,11 +100,14 @@ const (
 	// cliAgentModelProbeTimeout caps one list command. `agy models` fetches
 	// its list from the network; the others answer from disk or a socket.
 	cliAgentModelProbeTimeout = 20 * time.Second
+	// cliAgentModelProbeWaitDelay bounds the wait for output pipes a killed
+	// command's own children still hold (a Windows .cmd shim's node process).
+	cliAgentModelProbeWaitDelay = 2 * time.Second
 	// cliAgentModelProbeGatherBudget caps one probe when the gather it runs
 	// in is itself bounded (GatherCLIAgentUsageOnly: every provider under
 	// one 10s deadline). Small enough that the slowest provider's list can
 	// never starve the providers behind it; a probe that runs out is
-	// inconclusive and uncached, so the next periodic gather asks again.
+	// inconclusive and uncached, and the background refresh asks again.
 	cliAgentModelProbeGatherBudget = 2 * time.Second
 	// cliAgentModelDiscoveryGatherBudget is what ONE bounded gather may spend
 	// on model probes across every provider it polls. The per-probe cap alone
@@ -169,14 +180,25 @@ var (
 	cliAgentModelProbeRunner = runCLIAgentModelProbe
 )
 
-// resetCLIAgentModelProbeCache empties the cache (tests, and a forced usage
-// refresh, which wants the CLI's current answer rather than a half-hour-old one)
-// and invalidates every probe still in flight.
-func resetCLIAgentModelProbeCache() {
+// expireCLIAgentModelProbeCache empties the cache for a forced usage refresh,
+// which wants the CLI's current answer rather than a half-hour-old one, and
+// invalidates every probe still in flight. The last good lists stay: a CLI that
+// fails to answer the forced refresh keeps its models.
+func expireCLIAgentModelProbeCache() {
 	cliAgentModelProbeMu.Lock()
 	cliAgentModelProbeCache = map[string]cliAgentModelProbeEntry{}
 	cliAgentModelProbeGeneration++
 	cliAgentModelProbeMu.Unlock()
+}
+
+// resetCLIAgentModelProbeCache also forgets the last good lists and the queued
+// background refresh. Tests only.
+func resetCLIAgentModelProbeCache() {
+	pauseCLIAgentModelRefresh(context.Background())()
+	expireCLIAgentModelProbeCache()
+	lastGoodCLIAgentModelsMu.Lock()
+	_ = os.Remove(lastGoodCLIAgentModelsPath())
+	lastGoodCLIAgentModelsMu.Unlock()
 }
 
 // attachCLIAgentModelDiscovery adds the model list and effort scales to one
@@ -190,8 +212,8 @@ func resetCLIAgentModelProbeCache() {
 // deadline, so a probe is handed the smallest of three slices: the per-probe
 // cap, what this gather-wide budget has left, and what the parent keeps beyond
 // the reserve for the providers still to be polled. A probe that cannot be
-// afforded is skipped — the cache still answers — instead of leaving the next
-// provider an expired context. A nil budget is an unbounded gather (the
+// afforded is skipped — the background refresh asks later — instead of leaving
+// the next provider an expired context. A nil budget is an unbounded gather (the
 // periodic machine-info path), where a probe keeps its own full timeout.
 type cliAgentDiscoveryBudget struct {
 	mu        sync.Mutex
@@ -214,7 +236,7 @@ func newCLIAgentDiscoveryBudget(ctx context.Context) *cliAgentDiscoveryBudget {
 // parent must keep for the providers still to be polled after this one (see
 // cliAgentUsageGatherReservesAfter). ok=false means the gather cannot afford a
 // probe now (the budget is spent, or the parent has no more than the reserve
-// left) and the caller must answer from cache only. The release function must
+// left) and the caller must answer without one. The release function must
 // be called when the probe is done; it charges the time actually spent, not
 // the slice allotted, so a fast answer costs little.
 func (b *cliAgentDiscoveryBudget) probeContext(ctx context.Context, reserve time.Duration) (probeCtx context.Context, release func(), ok bool) {
@@ -259,8 +281,17 @@ func attachCLIAgentModelDiscoveryBudgeted(ctx context.Context, budget *cliAgentD
 	}
 	if strings.EqualFold(agentID, "opencode") {
 		// OpenCode enumerated through its readiness probe; re-shape only.
-		if len(usage.Models) == 0 {
-			return
+		listed := len(usage.Models) > 0
+		if !listed {
+			lastGood, ok := lastGoodCLIAgentModels(agentID, detected, usage, now)
+			if !ok {
+				return
+			}
+			logKeptCLIAgentModels(agentID, lastGood)
+			for _, model := range lastGood.Models {
+				usage.Models = append(usage.Models, model.ID)
+			}
+			usage.Model = firstNonEmpty(usage.Model, openCodeSingleModel(usage.Models))
 		}
 		// The legacy `models` list has its own receipt bound (2048 bytes per
 		// id); an id past it is dropped from BOTH lists rather than left to
@@ -290,19 +321,39 @@ func attachCLIAgentModelDiscoveryBudgeted(ctx context.Context, budget *cliAgentD
 		// receipt cap, or lose an id no detail row can carry.) An exhaustive
 		// claim would let routing veto a model the session runs.
 		usage.ModelsExhaustive = authBoolPtr(false)
+		if listed {
+			rememberCLIAgentModels(agentID, detected, usage, cliAgentModelDiscovery{Models: usage.ModelDetails, FetchedAt: now})
+		}
 		return
 	}
-	var discovery cliAgentModelDiscovery
-	var ok bool
-	if probeCtx, release, affordable := budget.probeContext(ctx, reserve); affordable {
-		discovery, ok = cachedCLIAgentModelDiscovery(probeCtx, agentID, detected, home, now)
-		release()
-	} else {
-		// The gather cannot afford a probe: a cached answer still serves; a
-		// cold cache reports nothing and the next gather asks again.
-		discovery, ok = lookupCLIAgentModelDiscoveryCache(agentID, detected, now)
+	if strings.EqualFold(agentID, "codex") {
+		// Codex's list is two local files: there is nothing to ration.
+		budget = nil
 	}
-	if !ok || len(discovery.Models) == 0 {
+	lastGood, haveLastGood := lastGoodCLIAgentModels(agentID, detected, usage, now)
+	discovery, ok, cached := lookupCLIAgentModelDiscoveryEntry(agentID, detected, now)
+	if !cached {
+		if budget == nil || !haveLastGood {
+			if probeCtx, release, affordable := budget.probeContext(ctx, reserve); affordable {
+				discovery, ok = refreshCLIAgentModelDiscovery(probeCtx, agentID, detected, home, now)
+				release()
+			}
+		}
+		if !ok && budget != nil {
+			queueCLIAgentModelRefresh(agentID, detected, home)
+		}
+	}
+	switch {
+	case ok && len(discovery.Models) > 0:
+		rememberCLIAgentModels(agentID, detected, usage, discovery)
+	case haveLastGood:
+		logKeptCLIAgentModels(agentID, lastGood)
+		discovery = lastGood
+	case strings.EqualFold(agentID, "claudecode"):
+		// The aliases are accepted by every build; only their scale is unknown.
+		discovery = cliAgentModelDiscovery{Models: claudeModelAliases}
+	default:
+		fmt.Printf("%s[cli-usage] %s: no model list to report%s\n", colorYellow, agentID, colorReset)
 		return
 	}
 	details := boundedModelDetails(annotateModelPoolsFromUsage(discovery.Models, usage.Metrics))
@@ -335,6 +386,11 @@ func attachCLIAgentModelDiscoveryBudgeted(ctx context.Context, budget *cliAgentD
 	if usage.Model == "" && discovery.DefaultModel != "" && bounded(discovery.DefaultModel, cliUsageMaxModelDetailIDLength) {
 		usage.Model = discovery.DefaultModel
 	}
+}
+
+func logKeptCLIAgentModels(agentID string, lastGood cliAgentModelDiscovery) {
+	fmt.Printf("%s[cli-usage] %s: no new answer yet, kept the model list from %s%s\n",
+		colorCyan, agentID, lastGood.FetchedAt.Format(time.RFC3339), colorReset)
 }
 
 // annotateModelPoolsFromUsage sets `Pool` on every discovered model the usage
@@ -393,14 +449,6 @@ func cliAgentModelProbeCacheKey(agentID string, detected detectedCLIAgent) strin
 	return key
 }
 
-// lookupCLIAgentModelDiscoveryCache answers from the probe cache alone. The
-// second result is false when there is no live entry — the caller decides
-// whether it may probe.
-func lookupCLIAgentModelDiscoveryCache(agentID string, detected detectedCLIAgent, now time.Time) (cliAgentModelDiscovery, bool) {
-	result, ok, _ := lookupCLIAgentModelDiscoveryEntry(agentID, detected, now)
-	return result, ok
-}
-
 func cachedCLIAgentModelDiscovery(ctx context.Context, agentID string, detected detectedCLIAgent, home string, now time.Time) (cliAgentModelDiscovery, bool) {
 	if result, ok, cached := lookupCLIAgentModelDiscoveryEntry(agentID, detected, now); cached {
 		return result, ok
@@ -438,6 +486,9 @@ func refreshCLIAgentModelDiscovery(ctx context.Context, agentID string, detected
 		// happened to run out of time, so leave the slot empty and let the
 		// next gather ask again.
 		return result, ok
+	}
+	if ok && result.FetchedAt.IsZero() {
+		result.FetchedAt = now
 	}
 	cliAgentModelProbeMu.Lock()
 	// A reset while this probe ran means a forced refresh wants a FRESH
@@ -486,13 +537,16 @@ func discoverCLIAgentModels(ctx context.Context, agentID string, detected detect
 	case "musecode":
 		return discoverMuseCodeModels(ctx, detected)
 	case "claudecode":
-		out, ok := cliAgentModelProbeRunner(ctx, detected.Path, os.Environ(), "--help")
-		if !ok {
-			return cliAgentModelDiscovery{}, false
-		}
-		return claudeModelDiscovery(out), true
+		return discoverClaudeModels(ctx, detected)
 	}
 	return cliAgentModelDiscovery{}, false
+}
+
+type cliAgentModelProbeStdinKey struct{}
+
+// withCLIAgentModelProbeStdin hands a probe the input its command reads.
+func withCLIAgentModelProbeStdin(ctx context.Context, input string) context.Context {
+	return context.WithValue(ctx, cliAgentModelProbeStdinKey{}, input)
 }
 
 // runCLIAgentModelProbe runs `<executable> <args…>` with a short timeout and
@@ -517,6 +571,10 @@ func runCLIAgentModelProbe(ctx context.Context, executable string, env []string,
 	cmd := exec.CommandContext(probeCtx, executable, args...)
 	hideWindow(cmd)
 	cmd.Env = env
+	cmd.WaitDelay = cliAgentModelProbeWaitDelay
+	if input, ok := ctx.Value(cliAgentModelProbeStdinKey{}).(string); ok {
+		cmd.Stdin = strings.NewReader(input)
+	}
 	// Start / hook / Wait rather than CombinedOutput, so a caller that attached
 	// a process-start hook (withProcessStartHook) learns the child's PID.
 	var out bytes.Buffer
@@ -526,7 +584,8 @@ func runCLIAgentModelProbe(ctx context.Context, executable string, env []string,
 		return "", false
 	}
 	processStartHookFrom(ctx)(cmd.Process.Pid)
-	if err := cmd.Wait(); err != nil {
+	// ErrWaitDelay: the command itself exited cleanly and answered.
+	if err := cmd.Wait(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return "", false
 	}
 	return out.String(), true
@@ -1158,8 +1217,102 @@ func parseGrokModelList(output string) (cliAgentModelDiscovery, bool) {
 }
 
 /* --------------------------------------------------------------------------
-   Claude Code — aliases + the scale from `claude --help`
+   Claude Code — its own answer about the aliases, else `claude --help`
    -------------------------------------------------------------------------- */
+
+const (
+	claudeModelsRequestID = "aix-models"
+	claudeModelsQuestion  = `{"type":"control_request","request_id":"` + claudeModelsRequestID + `","request":{"subtype":"initialize"}}` + "\n"
+)
+
+// claudeModelsArgs starts a session that only answers control requests: it is
+// sent no prompt and ends with its input. Never add `--model`: the CLI repeats
+// any id back as a valid one.
+var claudeModelsArgs = []string{
+	"--bare", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+}
+
+func discoverClaudeModels(ctx context.Context, detected detectedCLIAgent) (cliAgentModelDiscovery, bool) {
+	// The environment a real session gets, so the answer honours the same
+	// model overrides.
+	env, _ := sanitizeClaudeChildEnv(detected.Path, os.Environ())
+	if out, ok := cliAgentModelProbeRunner(withCLIAgentModelProbeStdin(ctx, claudeModelsQuestion), detected.Path, env, claudeModelsArgs...); ok {
+		if discovery, ok := parseClaudeModels(out); ok {
+			return discovery, true
+		}
+	}
+	out, ok := cliAgentModelProbeRunner(ctx, detected.Path, os.Environ(), "--help")
+	if !ok {
+		return cliAgentModelDiscovery{}, false
+	}
+	return claudeModelDiscovery(out), true
+}
+
+type claudeModelRow struct {
+	Value                 string   `json:"value"`
+	ResolvedModel         string   `json:"resolvedModel"`
+	DisplayName           string   `json:"displayName"`
+	Description           string   `json:"description"`
+	SupportsEffort        bool     `json:"supportsEffort"`
+	SupportedEffortLevels []string `json:"supportedEffortLevels"`
+}
+
+// parseClaudeModels reads the answer to claudeModelsQuestion: the aliases with
+// their scales, then one row per model they resolve to. Rows for anything but
+// an alias are skipped; without a login `default` is not this account's.
+func parseClaudeModels(output string) (cliAgentModelDiscovery, bool) {
+	rows := map[string]claudeModelRow{}
+	namesEfforts := false
+	for _, line := range strings.Split(output, "\n") {
+		var frame struct {
+			Response struct {
+				RequestID string `json:"request_id"`
+				Response  struct {
+					Models []claudeModelRow `json:"models"`
+				} `json:"response"`
+			} `json:"response"`
+		}
+		if json.Unmarshal([]byte(line), &frame) != nil || frame.Response.RequestID != claudeModelsRequestID {
+			continue
+		}
+		for _, row := range frame.Response.Response.Models {
+			rows[row.Value] = row
+			namesEfforts = namesEfforts || row.SupportsEffort
+		}
+	}
+	var out cliAgentModelDiscovery
+	var resolved []cliAgentModelDetail
+	for _, alias := range claudeModelAliases {
+		detail := alias
+		if row, ok := rows[alias.ID]; ok {
+			for _, level := range row.SupportedEffortLevels {
+				if effort, ok := normalizeEffortToken(level); ok {
+					detail.Efforts = appendEffort(detail.Efforts, effort)
+				}
+			}
+			// A build that names no scale at all has not said "takes none".
+			detail.NoEffort = namesEfforts && !row.SupportsEffort
+			if id := strings.TrimSpace(row.ResolvedModel); id != "" && id != alias.ID && !containsModelID(resolved, id) {
+				version := detail
+				version.ID, version.Label = id, claudeModelVersionLabel(row)
+				resolved = append(resolved, boundedModelDetail(version))
+			}
+		}
+		out.Models = append(out.Models, detail)
+	}
+	out.Models = append(out.Models, resolved...)
+	return out, len(resolved) > 0
+}
+
+// claudeModelVersionLabel is the version name a description opens with ("Opus
+// 5.6 · For complex work…"), or "" when it opens with anything else.
+func claudeModelVersionLabel(row claudeModelRow) string {
+	name, _, _ := strings.Cut(row.Description, " · ")
+	if row.DisplayName == "" || !strings.HasPrefix(name, row.DisplayName+" ") {
+		return ""
+	}
+	return strings.TrimSpace(name)
+}
 
 var claudeHelpEffortScale = regexp.MustCompile(`--effort\s+<[^>]*>[^\n]*\n?[^\n(]*\(([a-z,\s]+)\)`)
 

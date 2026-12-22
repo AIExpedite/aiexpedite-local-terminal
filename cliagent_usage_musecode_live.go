@@ -631,7 +631,7 @@ func loadMuseCodeModelsCache(version, accountKey string, now time.Time) (discove
 	defer museCodeModelsCacheMu.Unlock()
 	var file museCodeModelsCacheFile
 	if !readBoundedJSONFile(museCodeModelsCachePath(), &file) || len(file.Models) == 0 ||
-		file.Version != version || file.AccountKey != accountKey {
+		knownAndDifferent(file.Version, version) || file.AccountKey != accountKey {
 		return cliAgentModelDiscovery{}, false, false
 	}
 	age := now.Sub(time.UnixMilli(file.FetchedAtMs))
@@ -639,6 +639,7 @@ func loadMuseCodeModelsCache(version, accountKey string, now time.Time) (discove
 		Models:       file.Models,
 		Exhaustive:   file.Exhaustive,
 		DefaultModel: file.DefaultModel,
+		FetchedAt:    time.UnixMilli(file.FetchedAtMs),
 	}, age >= 0 && age < museCodeModelsCacheMaxAge, true
 }
 
@@ -652,6 +653,8 @@ func discoverMuseCodeModels(ctx context.Context, detected detectedCLIAgent) (cli
 	if haveSaved && fresh {
 		return saved, true
 	}
+	ctx, cancel := context.WithTimeout(ctx, cliAgentModelProbeTimeout)
+	defer cancel()
 	launcher := strings.TrimSpace(detected.Path)
 	if launcher == "" {
 		launcher = resolveMuseCodeExecutable()

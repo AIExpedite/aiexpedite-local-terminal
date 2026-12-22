@@ -71,6 +71,9 @@ func TestAttachCLIAgentModelDiscovery_ReportsPoolOnTheSnapshot(t *testing.T) {
 	t.Cleanup(resetCLIAgentModelProbeCache)
 	prev := cliAgentModelProbeRunner
 	cliAgentModelProbeRunner = func(_ context.Context, _ string, _ []string, args ...string) (string, bool) {
+		if len(args) > 0 && args[0] == claudeModelsArgs[0] {
+			return "", false
+		}
 		if len(args) != 1 || args[0] != "--help" {
 			t.Fatalf("unexpected probe args %v", args)
 		}

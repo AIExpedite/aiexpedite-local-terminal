@@ -1928,6 +1928,7 @@ func handleCLIUsageRefreshCommand(ctx context.Context, topic *pubsub.Publisher, 
 		return err
 	}
 	published, publishedUsage = true, normalizedUsage
+	startCLIAgentModelRefresh()
 	return nil
 }
 
