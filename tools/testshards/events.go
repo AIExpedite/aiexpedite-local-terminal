@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -67,7 +68,7 @@ func buildEvents(pkg string, results []shardResult, code int, elapsed time.Durat
 	if code != 0 {
 		action = "fail"
 	}
-	add(action, "", seconds(elapsed.Round(100*time.Millisecond).Seconds()), "")
+	add(action, "", seconds(roundedSeconds(elapsed)), "")
 	return events
 }
 
@@ -87,11 +88,17 @@ func writeEvents(path, pkg string, results []shardResult, code int, elapsed time
 	return writeFileAtomic(path, buf.Bytes())
 }
 
+// packagePathTimeout bounds go list, which runs after the shards: a hung go
+// command must not hold the runner past its ceiling.
+const packagePathTimeout = 30 * time.Second
+
 // packagePath is the import path of the package in dir, as go list prints
 // it. There is no fallback: a report whose Package varied between runs
 // would split one test's history in two.
 func packagePath(dir string) (string, error) {
-	cmd := exec.Command("go", "list", "-f", "{{.ImportPath}}")
+	ctx, cancel := context.WithTimeout(context.Background(), packagePathTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "list", "-f", "{{.ImportPath}}")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {

@@ -270,9 +270,11 @@ jobs:
               || echo "::warning title=Test report::converting $events to JUnit failed"
           fi
 
-      # Each expected report exists and holds test cases (the Windows shard
-      # report also matches its events). Fails the job only when every test
-      # step succeeded; after a test failure it only warns.
+      # Each report of a test step that ran exists and holds test cases (the
+      # Windows shard report also matches its events). A step skipped after
+      # an earlier failure wrote no report and is not expected to. Fails the
+      # job only when every test step succeeded; after a failure it only
+      # warns.
       - name: Check test reports
         if: always()
         shell: bash
@@ -281,13 +283,19 @@ jobs:
             ${{ (runner.os == 'Linux' && steps.test.outcome == 'success' && steps.whatsapp.outcome == 'success')
             || (runner.os == 'macOS' && steps.macos.outcome == 'success')
             || (runner.os == 'Windows' && steps.tools.outcome == 'success' && steps.shards.outcome == 'success') }}
+          RAN_TEST: ${{ steps.test.outcome != 'skipped' }}
+          RAN_WHATSAPP: ${{ steps.whatsapp.outcome != 'skipped' }}
+          RAN_MACOS: ${{ steps.macos.outcome != 'skipped' }}
+          RAN_TOOLS: ${{ steps.tools.outcome != 'skipped' }}
+          RAN_SHARDS: ${{ steps.shards.outcome != 'skipped' }}
         run: |
-          case "$RUNNER_OS" in
-            Linux) reports=(test-results/junit-linux.xml test-results/junit-linux-whatsapp.xml) ;;
-            macOS) reports=(test-results/junit-macos.xml) ;;
-            Windows) reports=(test-results/junit-windows-tools.xml
-              --events test-results/go-test-events-windows.json test-results/junit-windows.xml) ;;
-          esac
+          reports=()
+          expect() { if [ "$1" = true ]; then shift; reports+=("$@"); fi; }
+          expect "$RAN_TEST" test-results/junit-linux.xml
+          expect "$RAN_WHATSAPP" test-results/junit-linux-whatsapp.xml
+          expect "$RAN_MACOS" test-results/junit-macos.xml
+          expect "$RAN_TOOLS" test-results/junit-windows-tools.xml
+          expect "$RAN_SHARDS" --events test-results/go-test-events-windows.json test-results/junit-windows.xml
           bash .github/scripts/check-test-reports.sh "${reports[@]}"
 
       - name: Upload test results

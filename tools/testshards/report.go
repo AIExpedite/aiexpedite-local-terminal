@@ -260,6 +260,12 @@ func writeShardSummary(w io.Writer, r shardResult, shards int) {
 	}
 }
 
+// roundedSeconds is d in seconds to a tenth, the precision the runner
+// reports wall time in.
+func roundedSeconds(d time.Duration) float64 {
+	return d.Round(100 * time.Millisecond).Seconds()
+}
+
 func formatSeconds(d time.Duration) string {
-	return strconv.FormatFloat(d.Round(100*time.Millisecond).Seconds(), 'f', -1, 64) + "s"
+	return strconv.FormatFloat(roundedSeconds(d), 'f', -1, 64) + "s"
 }
