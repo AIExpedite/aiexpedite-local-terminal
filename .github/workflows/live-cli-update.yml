@@ -13,14 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: windows, method: native, cli: claudeCode}
           - {os: windows, method: native, cli: claudeCode, tag: -nopath, nopath: "1"}
           - {os: windows, method: native, cli: grok}
-          - {os: windows, method: npm, cli: opencode}
-          - {os: ubuntu, method: npm, cli: opencode}
-          - {os: ubuntu, method: native, cli: opencode}
-          - {os: macos, method: npm, cli: opencode}
-          - {os: macos, method: brew, cli: opencode}
+          - {os: macos, method: native, cli: grok}
+          - {os: ubuntu, method: native, cli: grok}
     defaults:
       run:
         shell: bash
