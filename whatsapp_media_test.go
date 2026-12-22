@@ -539,8 +539,12 @@ func TestWhatsAppMediaStaleAttemptKeepsDescriptorForTheCommand(t *testing.T) {
 	}
 	h.run()
 	rec := h.oneOutcome(waMediaOutcomeStored, "")
+	// One grant per attempt: the one asked before the download serves the PUT.
 	if rec.Attempt != 2 || len(asked) != 2 || asked[1] != 2 {
 		t.Fatalf("stored attempt %d, grants asked %v", rec.Attempt, asked)
+	}
+	if h.cli.downloads != 1 {
+		t.Fatalf("downloads = %d, want only attempt 2's", h.cli.downloads)
 	}
 }
 
@@ -579,6 +583,9 @@ func TestWhatsAppMediaGrantRefusals(t *testing.T) {
 			}
 			if len(h.tr.puts) != 0 {
 				t.Fatal("uploaded without a grant")
+			}
+			if h.cli.downloads != 0 {
+				t.Fatal("downloaded before a grant")
 			}
 			if h.run() != 0 {
 				t.Fatal("ran again at once")
@@ -638,6 +645,10 @@ func TestWhatsAppMediaDisabledPausesQueue(t *testing.T) {
 	}
 	if len(h.outcomes()) != 0 {
 		t.Fatal("reported while disabled")
+	}
+	// The grant is asked for before the download: media off costs no bytes.
+	if h.cli.downloads != 0 {
+		t.Fatalf("downloaded %d while media is off", h.cli.downloads)
 	}
 	h.now = h.now.Add(59 * time.Minute)
 	if h.run() != 0 {

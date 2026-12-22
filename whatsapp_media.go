@@ -1012,6 +1012,19 @@ func (w *whatsAppMediaWorker) process(ctx context.Context, ob *whatsAppOutbox, j
 		w.deferRow(ob, job, w.now().Add(whatsAppMediaNotConnectedDefer), nil)
 		return
 	}
+	// With the length declared, ask for the grant before downloading: a
+	// refusal (media off in the cloud, a revoke, a newer attempt, a fenced
+	// link) then costs no download, and the hourly probe while media is off
+	// moves no bytes. The same grant serves the PUT (the bytes must match the
+	// declared length anyway).
+	var pre *whatsAppMediaPreGrant
+	if d.FileLength > 0 {
+		res, ok := w.grant(ctx, ob, job, mimetype, int64(d.FileLength))
+		if !ok {
+			return
+		}
+		pre = &whatsAppMediaPreGrant{res: res, size: int64(d.FileLength)}
+	}
 	data, ok := w.download(ctx, ob, cli, job)
 	if !ok {
 		return
@@ -1026,7 +1039,7 @@ func (w *whatsAppMediaWorker) process(ctx context.Context, ob *whatsAppOutbox, j
 		w.settle(ob, job, waMediaOutcomeFailed, 0, waErrMediaIntegrityFailed)
 		return
 	}
-	w.upload(ctx, ob, job, mimetype, data)
+	w.upload(ctx, ob, job, mimetype, data, pre)
 }
 
 // download brings the bytes into memory, asking the phone once to re-upload
@@ -1122,83 +1135,58 @@ func (w *whatsAppMediaWorker) reupload(ctx context.Context, cli whatsAppMediaCli
 	}
 }
 
-// upload asks for a grant and PUTs the bytes, retrying network trouble.
-func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, job whatsAppMediaJob, mimetype string, data []byte) {
+// grant asks for the job's upload grant for size bytes until one is given
+// (ok) or the job ends: a refusal settles, parks, drops or defers the row, or
+// pauses the queue, and network trouble is retried waMediaNetRetries times.
+func (w *whatsAppMediaWorker) grant(ctx context.Context, ob *whatsAppOutbox, job whatsAppMediaJob, mimetype string, size int64) (whatsAppMediaGrantResult, bool) {
 	d := job.Desc
 	tr := w.transport()
 	req := whatsAppMediaGrantRequest{
 		V: 1, LinkID: w.linkID, Kind: waSyncKindMediaGrant, ChatJid: d.ChatJid, SenderJid: d.SenderJid,
-		WaMessageID: d.WaMessageID, Attempt: job.Attempt, Mimetype: mimetype, Bytes: int64(len(data)),
+		WaMessageID: d.WaMessageID, Attempt: job.Attempt, Mimetype: mimetype, Bytes: size,
 	}
-	regranted := false
 	for try := 0; ; try++ {
 		req.Generation = w.generation()
 		res := tr.RequestMediaGrant(ctx, req)
 		if ctx.Err() != nil {
-			return
+			return res, false
 		}
 		switch classifyWhatsAppMediaGrant(res) {
 		case whatsAppGrantUpload:
 			w.mu.Lock()
 			w.probing, w.pausedUntil = false, time.Time{}
 			w.mu.Unlock()
-			if res.expiring(w.now()) {
-				if !regranted {
-					// A dead URL would only fail the PUT: ask once more (the
-					// same attempt; whatsapp-service reuses its record). Not a
-					// network retry.
-					regranted = true
-					try--
-					continue
-				}
-				// Expiring again at once: this computer's clock is off.
-				// Storage judges the URL by its own.
-				w.log("media grant reads as expiring twice; uploading anyway (clock skew?)")
-			}
-			status, err := tr.PutMedia(ctx, res.URL, res.Headers, data)
-			if ctx.Err() != nil {
-				return
-			}
-			// 412: the create-only object exists (an earlier PUT of this
-			// attempt landed); the cloud confirms by its metadata.
-			if err == nil && (status/100 == 2 || status == http.StatusPreconditionFailed) {
-				var budget int64
-				if job.Priority != whatsAppMediaPriorityRequested {
-					budget = int64(len(data))
-				}
-				w.settleBudget(ob, job, waMediaOutcomeStored, int64(len(data)), "", budget)
-				return
-			}
+			return res, true
 		case whatsAppGrantUnknown:
 			d.UnknownTries++
 			if d.UnknownTries >= whatsAppMediaUnknownMaxTries {
 				w.drop(ob, job)
-				return
+				return res, false
 			}
 			w.deferRow(ob, job, w.now().Add(backoffWithJitter(d.UnknownTries-1, whatsAppMediaUnknownBackoffMin, whatsAppMediaUnknownBackoffMax)), d)
-			return
+			return res, false
 		case whatsAppGrantUnsupported:
 			w.settle(ob, job, waMediaOutcomeUnsupported, 0, "")
-			return
+			return res, false
 		case whatsAppGrantTooLarge:
 			w.settle(ob, job, waMediaOutcomeTooLarge, 0, "")
-			return
+			return res, false
 		case whatsAppGrantDrop:
 			w.drop(ob, job)
-			return
+			return res, false
 		case whatsAppGrantStale:
 			// A person's Load / Try again moved the cloud past this attempt
 			// and its __whatsapp_media_fetch__ has not reached us yet. The
 			// descriptor is the only way to fetch the media: keep it, parked
 			// like a failed row, for that command (RequestMedia) to requeue.
 			w.park(ob, job)
-			return
+			return res, false
 		case whatsAppGrantDisabled:
 			w.mu.Lock()
 			w.pausedUntil, w.probing = w.now().Add(whatsAppMediaDisabledPause), true
 			w.mu.Unlock()
 			w.log("media is off in the cloud; the queue pauses")
-			return
+			return res, false
 		case whatsAppGrantFenced:
 			w.mu.Lock()
 			w.fenced = true
@@ -1206,21 +1194,87 @@ func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, jo
 			if w.fence != nil {
 				w.fence()
 			}
-			return
+			return res, false
 		case whatsAppGrantRateLimited:
 			wait := res.RetryAfter
 			if wait <= 0 {
 				wait = whatsAppMediaRateLimitPause
 			}
 			w.pause(wait)
-			return
+			return res, false
 		case whatsAppGrantAuthPaused:
 			// The whole queue, as the uploader pauses: the next row would
 			// only be refused too.
 			w.pause(whatsAppAuthPause)
+			return res, false
+		}
+		// A transport error or a 5xx.
+		if try >= waMediaNetRetries {
+			w.failOrDefer(ob, job, waErrMediaUploadFailed)
+			return res, false
+		}
+		if !whatsAppMediaSleep(ctx, backoffWithJitter(try, whatsAppMediaRetryBackoffMin, whatsAppMediaRetryBackoffMax)) {
+			return res, false
+		}
+	}
+}
+
+// whatsAppMediaPreGrant is a grant asked for before the download, for the
+// declared length.
+type whatsAppMediaPreGrant struct {
+	res  whatsAppMediaGrantResult
+	size int64
+}
+
+// upload PUTs the bytes under a grant (pre, asked before the download, when
+// set), retrying a PUT that did not land under a new grant.
+func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, job whatsAppMediaJob, mimetype string, data []byte, pre *whatsAppMediaPreGrant) {
+	tr := w.transport()
+	size := int64(len(data))
+	regranted := false
+	for try := 0; ; try++ {
+		var res whatsAppMediaGrantResult
+		if pre != nil && pre.size == size {
+			res, pre = pre.res, nil
+		} else {
+			pre = nil
+			var ok bool
+			if res, ok = w.grant(ctx, ob, job, mimetype, size); !ok {
+				return
+			}
+		}
+		if res.expiring(w.now()) {
+			if !regranted {
+				// A dead URL would only fail the PUT: ask once more (the
+				// same attempt; whatsapp-service reuses its record). Not a
+				// network retry.
+				regranted = true
+				var ok bool
+				if res, ok = w.grant(ctx, ob, job, mimetype, size); !ok {
+					return
+				}
+			}
+			if res.expiring(w.now()) {
+				// Expiring again at once: this computer's clock is off.
+				// Storage judges the URL by its own.
+				w.log("media grant reads as expiring twice; uploading anyway (clock skew?)")
+			}
+		}
+		status, err := tr.PutMedia(ctx, res.URL, res.Headers, data)
+		if ctx.Err() != nil {
 			return
 		}
-		// A transport error, a 5xx, or a PUT that did not land.
+		// 412: the create-only object exists (an earlier PUT of this
+		// attempt landed); the cloud confirms by its metadata.
+		if err == nil && (status/100 == 2 || status == http.StatusPreconditionFailed) {
+			var budget int64
+			if job.Priority != whatsAppMediaPriorityRequested {
+				budget = size
+			}
+			w.settleBudget(ob, job, waMediaOutcomeStored, size, "", budget)
+			return
+		}
+		// A PUT that did not land.
 		if try >= waMediaNetRetries {
 			w.failOrDefer(ob, job, waErrMediaUploadFailed)
 			return
