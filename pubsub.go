@@ -6804,6 +6804,12 @@ func resolveClaudePath() string {
 		}
 	}
 
+	// The vendor's own installer. On Windows it leaves its directory off PATH
+	// and asks the person to add it, so a working install can be missing there.
+	if path := resolveInstallerBinary("claude", filepath.Join(homeDir, ".local", "bin")); path != "" {
+		return path
+	}
+
 	// Fallback to just "claude" and hope it's in PATH
 	return "claude"
 }
