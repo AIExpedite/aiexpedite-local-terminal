@@ -625,21 +625,24 @@ func saveMuseCodeModelsCache(version, accountKey string, discovery cliAgentModel
 }
 
 // loadMuseCodeModelsCache returns the saved list for this installed version
-// and account, and whether it is still fresh.
+// and account, and whether it is still fresh. Only a fresh list may say that it
+// names every model.
 func loadMuseCodeModelsCache(version, accountKey string, now time.Time) (discovery cliAgentModelDiscovery, fresh, ok bool) {
 	museCodeModelsCacheMu.Lock()
 	defer museCodeModelsCacheMu.Unlock()
 	var file museCodeModelsCacheFile
 	if !readBoundedJSONFile(museCodeModelsCachePath(), &file) || len(file.Models) == 0 ||
-		file.Version != version || file.AccountKey != accountKey {
+		knownAndDifferent(file.Version, version) || file.AccountKey != accountKey {
 		return cliAgentModelDiscovery{}, false, false
 	}
 	age := now.Sub(time.UnixMilli(file.FetchedAtMs))
+	fresh = age >= 0 && age < museCodeModelsCacheMaxAge
 	return cliAgentModelDiscovery{
 		Models:       file.Models,
-		Exhaustive:   file.Exhaustive,
+		Exhaustive:   file.Exhaustive && fresh,
 		DefaultModel: file.DefaultModel,
-	}, age >= 0 && age < museCodeModelsCacheMaxAge, true
+		FetchedAt:    time.UnixMilli(file.FetchedAtMs),
+	}, fresh, true
 }
 
 // discoverMuseCodeModels answers from the saved list while it is fresh, asks
@@ -652,6 +655,8 @@ func discoverMuseCodeModels(ctx context.Context, detected detectedCLIAgent) (cli
 	if haveSaved && fresh {
 		return saved, true
 	}
+	ctx, cancel := context.WithTimeout(ctx, cliAgentModelProbeTimeout)
+	defer cancel()
 	launcher := strings.TrimSpace(detected.Path)
 	if launcher == "" {
 		launcher = resolveMuseCodeExecutable()

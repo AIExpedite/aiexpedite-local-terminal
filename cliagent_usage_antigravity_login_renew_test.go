@@ -195,7 +195,7 @@ func TestRenewAntigravityStoredLogin_RefreshesTheModelCache(t *testing.T) {
 	detected, _ := antigravityLoginRenewDetectedFn()
 
 	renewAntigravityStoredLogin(context.Background(), time.Now())
-	if got, ok := lookupCLIAgentModelDiscoveryCache("antigravity", detected, time.Now()); !ok || len(got.Models) == 0 {
+	if got, ok, _ := lookupCLIAgentModelDiscoveryEntry("antigravity", detected, time.Now()); !ok || len(got.Models) == 0 {
 		t.Fatalf("models=%v ok=%v, want the renewal's list cached", got.Models, ok)
 	}
 
@@ -203,7 +203,7 @@ func TestRenewAntigravityStoredLogin_RefreshesTheModelCache(t *testing.T) {
 	resetCLIAgentModelProbeCache()
 	resetMidProbe = true
 	renewAntigravityStoredLogin(context.Background(), time.Now())
-	if _, ok := lookupCLIAgentModelDiscoveryCache("antigravity", detected, time.Now()); ok {
+	if _, ok, _ := lookupCLIAgentModelDiscoveryEntry("antigravity", detected, time.Now()); ok {
 		t.Error("a list from before a mid-probe reset was stored")
 	}
 }

@@ -216,7 +216,8 @@ func runCLIUsageLiveProbesOnce(parent context.Context) map[string]string {
 	}
 	// Model lists are part of the same click: the bounded gather gives a list
 	// probe two seconds, which `agy models` (a network fetch) never finishes in.
-	resetCLIAgentModelProbeCache()
+	defer pauseCLIAgentModelRefresh(ctx)()
+	expireCLIAgentModelProbeCache()
 	if agent, ok := detected["grok"]; ok && agent.Detected {
 		// Both children can renew the SAME rotating login: the billing probe
 		// runs `grok models` against the real home on an expired token or a

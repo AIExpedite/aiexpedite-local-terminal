@@ -129,7 +129,7 @@ func TestAttachCLIAgentModelDiscoveryServesTheCacheWhenItCannotProbe(t *testing.
 	// discovery as a whole — not one probe — is what the budget bounds.
 	third := &cliAgentUsage{Provider: "claudecode"}
 	attachCLIAgentModelDiscoveryBudgeted(context.Background(), spent, cliAgentModelDiscoveryGatherReserve, "claudecode", detectedCLIAgent{Detected: true, Path: "/bin/claude", Version: "2.0.0"}, third, "", now)
-	if probes != 1 || len(third.ModelDetails) != 0 {
-		t.Fatalf("a second provider on the same spent budget must not probe either: probes=%d details=%d", probes, len(third.ModelDetails))
+	if probes != 1 {
+		t.Fatalf("a second provider on the same spent budget must not probe either: probes=%d", probes)
 	}
 }
