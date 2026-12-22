@@ -227,9 +227,12 @@ func tomlCLIValue(text, key string) string {
 	return ""
 }
 
+// withoutAutoUpdateLines compares what is left of the file. Line endings do not
+// count: Grok's Windows installer writes CRLF and its updater writes the file
+// back with LF.
 func withoutAutoUpdateLines(text string) string {
 	var kept []string
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		if name, _, found := strings.Cut(line, "="); found && strings.TrimSpace(name) == "auto_update" {
 			continue
 		}

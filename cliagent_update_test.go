@@ -598,6 +598,40 @@ func TestKeepGrokAutoUpdate(t *testing.T) {
 	}
 }
 
+// Seen on Windows: the installer wrote CRLF, `grok update` wrote LF back.
+func TestKeepGrokAutoUpdate_WindowsLineEndings(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "config.toml")
+	before := "[cli]\r\ninstaller = \"internal\"\r\n"
+	_ = os.WriteFile(config, []byte(before), 0o600)
+	restore := keepGrokAutoUpdate(cliInstall{cliID: "grok", method: cliInstallNative}, config)
+	_ = os.WriteFile(config, []byte("[cli]\ninstaller = \"internal\"\nauto_update = false\n"), 0o600)
+	restore()
+	if got, _ := os.ReadFile(config); string(got) != before {
+		t.Fatalf("config is %q, want %q", got, before)
+	}
+}
+
+// Seen on Windows: the vendor's installer leaves its directory off PATH.
+func TestResolveClaudePath_FindsTheInstallerCopyOffPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("PATH", t.TempDir())
+	if got := resolveClaudePath(); got != "claude" {
+		t.Fatalf("with no install: %q", got)
+	}
+	name := "claude"
+	if runtime.GOOS == "windows" {
+		name = "claude.exe"
+	}
+	want := filepath.Join(home, ".local", "bin", name)
+	_ = os.MkdirAll(filepath.Dir(want), 0o755)
+	_ = os.WriteFile(want, []byte("stub"), 0o755)
+	if got := resolveClaudePath(); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestOpenCodeCopy_ComesBackAsItWas(t *testing.T) {
 	real := filepath.Join(t.TempDir(), "opencode")
 	_ = os.WriteFile(real, []byte("old"), 0o755)
