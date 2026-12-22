@@ -11,6 +11,20 @@ name: ci
 # and, on a pull request, as notices on changed lines no test executes. There
 # is no threshold: the report describes coverage and never fails on a figure.
 #
+# Every job also publishes its per-test results, uploaded even when tests fail
+# as one artifact per system, test-results-<Linux|macOS|Windows>: a JUnit
+# report (junit-*.xml, which the test optimization reader reads) and the
+# go test -json events it was made from (go-test-events-*.json), under
+# test-results/. Linux and macOS run go test through a pinned gotestsum
+# (tools/gotestsum/go.mod), which keeps go test's own console format and
+# passes its exit code through. On Windows the shard runner writes the events
+# itself (-json) and gotestsum converts them; that report holds top-level
+# tests only, and a failure carries a fixed line ("--- FAIL: Name (Ns)" or
+# "testshards: timeout(Name)"), never the test's log, by design: the runner
+# never publishes raw shard output. "Check test reports" proves each report
+# exists and holds test cases; it fails the job only when the tests passed,
+# and never decides the test verdict.
+#
 # Kept as a separate workflow from release-* because:
 #   - Different trigger (PR/push vs main-only push / workflow_dispatch)
 #   - Different runner needs (no signing, no self-hosted)
@@ -62,7 +76,9 @@ jobs:
         with:
           go-version: "1.26"
           cache: true
-          cache-dependency-path: go.sum
+          cache-dependency-path: |
+            go.sum
+            tools/gotestsum/go.sum
 
       # Linux needs the systray dev headers for `go build` / `go test` to
       # link the CGO-backed `getlantern/systray` dep. macOS + Windows ship
@@ -76,6 +92,15 @@ jobs:
 
       - name: go mod download
         run: go mod download
+
+      # gotestsum, at the version tools/gotestsum/go.mod pins, built once and
+      # put on PATH. Its own module, so the app's go.mod never changes for it.
+      - name: Prepare test reporting
+        shell: bash
+        run: |
+          mkdir -p test-results "$RUNNER_TEMP/bin"
+          go build -C tools/gotestsum -o "$RUNNER_TEMP/bin/" gotest.tools/gotestsum
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       # gofmt drift is the cheapest signal — fail fast before spending
       # cycles on test execution. Skip on Windows because path separators
@@ -118,10 +143,19 @@ jobs:
       # safe under -race). It measures what builds on Linux only; the
       # _windows.go and _darwin.go files, and any //go:build that rules Linux
       # out, are not in it. The report below lists them.
+      #
+      # gotestsum runs go test once (-json added), prints go test's own
+      # format (standard-quiet), writes the reports and exits with go test's
+      # exit code.
       - name: go test
         id: test
         if: runner.os == 'Linux'
-        run: go test -race -timeout 18m -coverprofile=coverage.out -covermode=atomic ./...
+        run: >-
+          gotestsum --format standard-quiet
+          --jsonfile test-results/go-test-events-linux.json
+          --junitfile test-results/junit-linux.xml
+          --junitfile-testcase-classname relative
+          -- -race -timeout 18m -coverprofile=coverage.out -covermode=atomic ./...
 
       # The WhatsApp tests again on one CPU. Their harness hands work between
       # goroutines, and one P holds open the ordering windows that a loaded
@@ -129,9 +163,18 @@ jobs:
       # event before the goroutine it races has run fails here far more often
       # than once in many suites. No -race: the step above covers data
       # races, this one is about scheduling order.
+      #
+      # -count 2 makes its report hold each test twice: two executions, as
+      # they ran, not a retry.
       - name: go test WhatsApp (one CPU)
+        id: whatsapp
         if: runner.os == 'Linux'
-        run: go test -run 'WhatsApp' -cpu 1 -count 2 -timeout 5m .
+        run: >-
+          gotestsum --format standard-quiet
+          --jsonfile test-results/go-test-events-linux-whatsapp.json
+          --junitfile test-results/junit-linux-whatsapp.xml
+          --junitfile-testcase-classname relative
+          -- -run 'WhatsApp' -cpu 1 -count 2 -timeout 5m .
 
       # After every Linux test step, so a fault in the report cannot skip one.
       # Reports even when the tests failed (labelled incomplete), so a red run
@@ -170,8 +213,14 @@ jobs:
       # macOS keeps the plain serial suite. -timeout 18m so Go's own dump
       # lands inside the 20-minute validation ceiling.
       - name: go test (no race)
+        id: macos
         if: runner.os == 'macOS'
-        run: go test -timeout 18m ./...
+        run: >-
+          gotestsum --format standard-quiet
+          --jsonfile test-results/go-test-events-macos.json
+          --junitfile test-results/junit-macos.xml
+          --junitfile-testcase-classname relative
+          -- -timeout 18m ./...
 
       # Windows runs the root package through the shard runner. Serially it
       # took ~600s on windows-latest and 801s of the 1,200s ceiling on a
@@ -184,10 +233,68 @@ jobs:
       # the runner's conservative default (NumCPU/4) is a single serial
       # shard. Two shards halve the wall time; more would crowd the suite's
       # 10-100 ms timeouts on 4 cores.
+      #
+      # bash, not pwsh, for gotestsum: its "--" must reach it as written.
       - name: go test tools (Windows)
+        id: tools
         if: runner.os == 'Windows'
-        run: go test -timeout 5m ./tools/...
+        shell: bash
+        run: >-
+          gotestsum --format standard-quiet
+          --jsonfile test-results/go-test-events-windows-tools.json
+          --junitfile test-results/junit-windows-tools.xml
+          --junitfile-testcase-classname relative
+          -- -timeout 5m ./tools/...
 
+      # -json writes the run's go test -json events: top-level tests only,
+      # fixed failure text, whatever the result. It never changes the exit
+      # code.
       - name: go test via shard runner (Windows)
+        id: shards
         if: runner.os == 'Windows'
-        run: go run ./tools/testshards -ceiling 18m -shards 2
+        run: go run ./tools/testshards -ceiling 18m -shards 2 -json test-results/go-test-events-windows.json
+
+      # gotestsum reads the events file as if go test had printed it (cat
+      # exits 0, so this never fails on a test result). A conversion fault is
+      # a warning here and a missing report in the check below, never a
+      # second red step.
+      - name: Convert shard results to JUnit (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: |
+          events=test-results/go-test-events-windows.json
+          if [ -f "$events" ]; then
+            gotestsum --junitfile test-results/junit-windows.xml \
+              --junitfile-testcase-classname relative \
+              --raw-command -- cat "$events" \
+              || echo "::warning title=Test report::converting $events to JUnit failed"
+          fi
+
+      # Each expected report exists and holds test cases (the Windows shard
+      # report also matches its events). Fails the job only when every test
+      # step succeeded; after a test failure it only warns.
+      - name: Check test reports
+        if: always()
+        shell: bash
+        env:
+          TESTS_PASSED: >-
+            ${{ (runner.os == 'Linux' && steps.test.outcome == 'success' && steps.whatsapp.outcome == 'success')
+            || (runner.os == 'macOS' && steps.macos.outcome == 'success')
+            || (runner.os == 'Windows' && steps.tools.outcome == 'success' && steps.shards.outcome == 'success') }}
+        run: |
+          case "$RUNNER_OS" in
+            Linux) reports=(test-results/junit-linux.xml test-results/junit-linux-whatsapp.xml) ;;
+            macOS) reports=(test-results/junit-macos.xml) ;;
+            Windows) reports=(test-results/junit-windows-tools.xml
+              --events test-results/go-test-events-windows.json test-results/junit-windows.xml) ;;
+          esac
+          bash .github/scripts/check-test-reports.sh "${reports[@]}"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ runner.os }}
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 14

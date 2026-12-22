@@ -23,11 +23,41 @@ func TestReport_PassingShard(t *testing.T) {
 	if !r.ok() || r.categories() != nil {
 		t.Fatalf("a passing shard reads as failed: %v", r.categories())
 	}
-	if r.output.passed != 1 || r.output.skipped != 1 {
-		t.Fatalf("counts pass=%d skip=%d, want 1 and 1 (subtests not counted)", r.output.passed, r.output.skipped)
+	want := []testResult{{name: "TestA", action: "pass", seconds: 0.5}, {name: "TestB", action: "skip", seconds: 0.01}}
+	if !reflect.DeepEqual(r.output.results, want) {
+		t.Fatalf("results = %+v, want %+v (subtests absent)", r.output.results, want)
 	}
-	if want := map[string]float64{"TestA": 0.5, "TestB": 0.01}; !reflect.DeepEqual(r.output.durations, want) {
-		t.Fatalf("durations = %v, want %v", r.output.durations, want)
+	if r.output.passed() != 1 || r.output.skipped() != 1 || r.output.failed() != nil {
+		t.Fatalf("counts pass=%d skip=%d fail=%v, want 1, 1 and none (subtests not counted)", r.output.passed(), r.output.skipped(), r.output.failed())
+	}
+	if want := map[string]float64{"TestA": 0.5, "TestB": 0.01}; !reflect.DeepEqual(r.output.durations(), want) {
+		t.Fatalf("durations = %v, want %v", r.output.durations(), want)
+	}
+}
+
+// The per-test results behind the assertion and timeout categories: the
+// failure is recorded once, in order, and the test the panic named, which
+// has no result line, is not among them.
+func TestReport_ResultsOfFailingShards(t *testing.T) {
+	assertion := shardFrom([]string{"TestA"}, 1,
+		"=== RUN   TestA\n=== RUN   TestA/sub\n    --- FAIL: TestA/sub (0.00s)\n--- FAIL: TestA (0.25s)\nFAIL\n"+passingTeardown)
+	if want := []testResult{{name: "TestA", action: "fail", seconds: 0.25}}; !reflect.DeepEqual(assertion.output.results, want) {
+		t.Errorf("assertion: results = %+v, want %+v", assertion.output.results, want)
+	}
+	if got := assertion.output.failed(); !reflect.DeepEqual(got, []string{"TestA"}) {
+		t.Errorf("assertion: failed = %v, want [TestA]", got)
+	}
+
+	timeout := shardFrom([]string{"TestA", "TestSlow", "TestC"}, 2,
+		"=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestSlow\npanic: test timed out after 40s\n\trunning tests:\n\t\tTestSlow (40s)\n")
+	if want := []testResult{{name: "TestA", action: "pass", seconds: 0}}; !reflect.DeepEqual(timeout.output.results, want) {
+		t.Errorf("timeout: results = %+v, want %+v", timeout.output.results, want)
+	}
+	if timeout.output.timedOut != "TestSlow" || timeout.output.timedOutSeconds != 40 {
+		t.Errorf("timeout: timedOut = %q after %vs, want TestSlow after 40s", timeout.output.timedOut, timeout.output.timedOutSeconds)
+	}
+	if timeout.output.passed() != 1 || timeout.output.failed() != nil {
+		t.Errorf("timeout: pass=%d fail=%v, want 1 and none", timeout.output.passed(), timeout.output.failed())
 	}
 }
 

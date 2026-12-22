@@ -83,3 +83,15 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
         update-types: [minor, patch]
+  # The gotestsum CI runs the tests through (ci.yml), pinned in its own module.
+  - package-ecosystem: gomod
+    directory: /tools/gotestsum
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    groups:
+      gomod-minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]

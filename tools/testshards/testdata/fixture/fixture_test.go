@@ -55,7 +55,14 @@ func reportTemp(t *testing.T) {
 }
 
 func TestFixture01(t *testing.T) { reportTemp(t) }
-func TestFixture02(t *testing.T) { reportTemp(t) }
+
+// TestFixture02 fails, when asked.
+func TestFixture02(t *testing.T) {
+	reportTemp(t)
+	if os.Getenv("FIXTURE_FAIL") == "1" {
+		t.Fatal("asked to fail")
+	}
+}
 func TestFixture03(t *testing.T) { reportTemp(t) }
 func TestFixture04(t *testing.T) { reportTemp(t) }
 func TestFixture05(t *testing.T) { reportTemp(t) }

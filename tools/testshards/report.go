@@ -41,20 +41,31 @@ func redactName(s string) string {
 var (
 	runLinePattern    = regexp.MustCompile(`=== RUN\s+([A-Za-z]\w*)\s*$`)
 	resultLinePattern = regexp.MustCompile(`--- (PASS|FAIL|SKIP): ([A-Za-z]\w*) \((\d+(?:\.\d+)?)s\)`)
-	runningTestLine   = regexp.MustCompile(`^\s+([A-Za-z]\w*)(?:/\S*)? \(`)
+	runningTestLine   = regexp.MustCompile(`^\s+([A-Za-z]\w*)(?:/\S*)? \(([^)\s]*)`)
 	survivorsPattern  = regexp.MustCompile(`\bsurvivors=(\d+)`)
 	shardListErrLine  = regexp.MustCompile(`^test shard: (shard-list-[a-z]+)\s*$`)
 )
 
+// testResult is one top-level test's result line: its name, how it ended
+// and the seconds Go reported for it.
+type testResult struct {
+	name string
+	// action is test2json's word for the result: pass, fail or skip.
+	action  string
+	seconds float64
+}
+
 // shardOutput is what the runner reads from one shard's output.
 type shardOutput struct {
-	ran       map[string]bool
-	passed    int
-	skipped   int
-	failed    []string
-	durations map[string]float64
-	// timedOut is the test Go's -test.timeout panic named as running.
-	timedOut string
+	ran map[string]bool
+	// results holds the top-level result lines in the order they appeared;
+	// the counts, failures and durations are all read from it, so the
+	// console summary and the event file cannot disagree.
+	results []testResult
+	// timedOut is the test Go's -test.timeout panic named as running, and
+	// timedOutSeconds how long that line says it had run (0 if unreadable).
+	timedOut        string
+	timedOutSeconds float64
 	// teardown is the suite's "suite teardown:" line, as printed.
 	teardown string
 	// shardListErr is the category TestMain exited 2 with.
@@ -62,7 +73,7 @@ type shardOutput struct {
 }
 
 func parseShardOutput(r io.Reader) shardOutput {
-	out := shardOutput{ran: map[string]bool{}, durations: map[string]float64{}}
+	out := shardOutput{ran: map[string]bool{}}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	inTimeout := false
@@ -72,17 +83,9 @@ func parseShardOutput(r io.Reader) shardOutput {
 			out.ran[m[1]] = true
 		}
 		if m := resultLinePattern.FindStringSubmatch(line); m != nil {
-			switch m[1] {
-			case "PASS":
-				out.passed++
-			case "SKIP":
-				out.skipped++
-			case "FAIL":
-				out.failed = append(out.failed, m[2])
-			}
-			if d, err := strconv.ParseFloat(m[3], 64); err == nil {
-				out.durations[m[2]] = d
-			}
+			// The pattern only admits a number, so the parse cannot fail.
+			d, _ := strconv.ParseFloat(m[3], 64)
+			out.results = append(out.results, testResult{name: m[2], action: strings.ToLower(m[1]), seconds: d})
 		}
 		trimmed := strings.TrimSpace(line)
 		switch {
@@ -91,6 +94,9 @@ func parseShardOutput(r io.Reader) shardOutput {
 		case inTimeout && out.timedOut == "":
 			if m := runningTestLine.FindStringSubmatch(line); m != nil {
 				out.timedOut = m[1]
+				if d, err := time.ParseDuration(m[2]); err == nil {
+					out.timedOutSeconds = d.Seconds()
+				}
 			}
 		}
 		if strings.HasPrefix(trimmed, "suite teardown:") {
@@ -101,6 +107,39 @@ func parseShardOutput(r io.Reader) shardOutput {
 		}
 	}
 	return out
+}
+
+func (o shardOutput) count(action string) int {
+	n := 0
+	for _, r := range o.results {
+		if r.action == action {
+			n++
+		}
+	}
+	return n
+}
+
+func (o shardOutput) passed() int  { return o.count("pass") }
+func (o shardOutput) skipped() int { return o.count("skip") }
+
+// failed lists the failing tests' names in the order they failed.
+func (o shardOutput) failed() []string {
+	var names []string
+	for _, r := range o.results {
+		if r.action == "fail" {
+			names = append(names, r.name)
+		}
+	}
+	return names
+}
+
+// durations maps each test with a result line to its seconds.
+func (o shardOutput) durations() map[string]float64 {
+	d := make(map[string]float64, len(o.results))
+	for _, r := range o.results {
+		d[r.name] = r.seconds
+	}
+	return d
 }
 
 // shardResult is one shard's run: its list, how it ended and what it printed.
@@ -174,7 +213,7 @@ func (r shardResult) categories() []string {
 	if r.output.shardListErr != "" {
 		cats = append(cats, r.output.shardListErr)
 	}
-	if len(r.output.failed) > 0 {
+	if len(r.output.failed()) > 0 {
 		cats = append(cats, "assertion")
 	}
 	if r.teardownOverran() {
@@ -205,9 +244,9 @@ func writeShardSummary(w io.Writer, r shardResult, shards int) {
 		status = "FAIL"
 	}
 	fmt.Fprintf(w, "shard %d/%d: %s tests=%d pass=%d fail=%d skip=%d elapsed=%s exit=%d\n",
-		r.index+1, shards, status, len(r.tests), r.output.passed, len(r.output.failed), r.output.skipped,
+		r.index+1, shards, status, len(r.tests), r.output.passed(), len(r.output.failed()), r.output.skipped(),
 		formatSeconds(r.elapsed), r.exitCode)
-	for _, name := range r.output.failed {
+	for _, name := range r.output.failed() {
 		fmt.Fprintf(w, "  FAIL %s: assertion\n", redactName(name))
 	}
 	if cats := r.categories(); len(cats) > 0 {

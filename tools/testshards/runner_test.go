@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -128,8 +130,9 @@ func TestRunner_TimeoutNamesTheTestEndsBeforeTheCeilingAndKeepsTheRoot(t *testin
 		t.Skip("waits out a 45s ceiling")
 	}
 	const ceiling = 45 * time.Second
+	events := filepath.Join(t.TempDir(), "events.json")
 	run := runFixture(t, config{shards: 2, ceiling: ceiling, teardownMargin: 5 * time.Second,
-		run: "^(TestFixture01|TestFixtureSleepsPastCeiling)$"},
+		run: "^(TestFixture01|TestFixtureSleepsPastCeiling)$", jsonFile: events},
 		map[string]string{"FIXTURE_SLEEP": "1"})
 	if run.code != 1 {
 		t.Fatalf("exit = %d, want 1; summary:\n%s", run.code, run.out)
@@ -148,6 +151,114 @@ func TestRunner_TimeoutNamesTheTestEndsBeforeTheCeilingAndKeepsTheRoot(t *testin
 	assertNoPathPrinted(t, run)
 	if left := runFolders(t, run.temp); len(left) != 1 {
 		t.Fatalf("run folders left = %d, want the timed-out run's kept", len(left))
+	}
+
+	// The report names the timed-out test as a failure, with the fixed line.
+	got := readEvents(t, events)
+	assertEventsSafe(t, events, run.temp)
+	want := map[string]string{"TestFixture01": "pass", "TestFixtureSleepsPastCeiling": "fail", "": "fail"}
+	if results := eventResults(got); !reflect.DeepEqual(results, want) {
+		t.Fatalf("results = %v, want %v", results, want)
+	}
+	if !hasOutput(got, "TestFixtureSleepsPastCeiling", "testshards: timeout(TestFixtureSleepsPastCeiling)\n") {
+		t.Fatalf("no timeout output for the timed-out test: %+v", got)
+	}
+}
+
+// eventResults maps each test (the package as "") to its result action.
+func eventResults(events []testEvent) map[string]string {
+	out := map[string]string{}
+	for _, e := range events {
+		switch e.Action {
+		case "pass", "fail", "skip":
+			out[e.Test] = e.Action
+		}
+	}
+	return out
+}
+
+// hasOutput: an output event of test starts with prefix.
+func hasOutput(events []testEvent, test, prefix string) bool {
+	for _, e := range events {
+		if e.Action == "output" && e.Test == test && strings.HasPrefix(e.Output, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// fixedOutput is every Output the runner may write: its own result lines.
+var fixedOutput = regexp.MustCompile(`^(--- FAIL: \w+ \(\d+\.\d\ds\)|testshards: timeout\(\w+\))\n$`)
+
+// assertEventsSafe: the file names no part of the run's TEMP and carries no
+// Output but the runner's two fixed forms.
+func assertEventsSafe(t *testing.T, path, temp string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{temp, filepath.ToSlash(temp), strings.ReplaceAll(temp, `\`, `\\`)} {
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("event file holds the run's TEMP path (%q)", leak)
+		}
+	}
+	for _, e := range readEvents(t, path) {
+		if e.Output != "" && !fixedOutput.MatchString(e.Output) {
+			t.Errorf("event file holds output beyond the fixed forms: %q", e.Output)
+		}
+	}
+}
+
+// The event file is written on a passing and on a failing run, and -json
+// never changes the exit code.
+func TestRunner_WritesTestEventsWhetherItPassesOrFails(t *testing.T) {
+	cfg := config{shards: 3, ceiling: 60 * time.Second, teardownMargin: 10 * time.Second}
+
+	passing := cfg
+	passing.jsonFile = filepath.Join(t.TempDir(), "results", "events.json")
+	run := runFixture(t, passing, nil)
+	if run.code != 0 {
+		t.Fatalf("exit = %d, want 0; summary:\n%s", run.code, run.out)
+	}
+	events := readEvents(t, passing.jsonFile)
+	assertEventsSafe(t, passing.jsonFile, run.temp)
+	results := eventResults(events)
+	if len(results) != 12 || results[""] != "pass" {
+		t.Fatalf("results = %v, want 11 tests and the package, all pass", results)
+	}
+	runs := 0
+	for _, e := range events {
+		if e.Package != "fixture" {
+			t.Fatalf("Package = %q, want fixture", e.Package)
+		}
+		if e.Action == "run" {
+			runs++
+		}
+		if e.Test != "" && e.Action != "run" && e.Action != "pass" {
+			t.Fatalf("passing run wrote %+v", e)
+		}
+	}
+	if last := events[len(events)-1]; runs != 11 || last.Test != "" || last.Action != "pass" {
+		t.Fatalf("runs = %d and last event %+v, want 11 and the package pass", runs, last)
+	}
+
+	failing := cfg
+	env := map[string]string{"FIXTURE_FAIL": "1"}
+	plain := runFixture(t, failing, env)
+	failing.jsonFile = filepath.Join(t.TempDir(), "events.json")
+	run = runFixture(t, failing, env)
+	if run.code != 1 || run.code != plain.code {
+		t.Fatalf("exit = %d with -json, %d without; want 1 both; summary:\n%s", run.code, plain.code, run.out)
+	}
+	events = readEvents(t, failing.jsonFile)
+	assertEventsSafe(t, failing.jsonFile, run.temp)
+	results = eventResults(events)
+	if results["TestFixture02"] != "fail" || results[""] != "fail" || results["TestFixture01"] != "pass" || len(results) != 12 {
+		t.Fatalf("results = %v, want TestFixture02 and the package failed, the rest passed", results)
+	}
+	if !hasOutput(events, "TestFixture02", "--- FAIL: TestFixture02 (") {
+		t.Fatalf("no fixed failure line for TestFixture02: %+v", events)
 	}
 }
 

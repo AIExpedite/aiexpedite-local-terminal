@@ -72,6 +72,9 @@ nul
 *.cov
 coverage/
 
+# Test reports CI writes and uploads (ci.yml); local runs leave them too.
+test-results/
+
 # Code-signing artifacts — attestation certs, public keys, issued certs.
 # These are regenerable (attestation chain) or specific to a given YubiKey
 # (issued cert). Never commit.
