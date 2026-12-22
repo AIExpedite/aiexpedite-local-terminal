@@ -125,9 +125,11 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// rename to trash and its reaper (worktree_trash.go);
 			// `permissionModes` with the signed coding-agent permission level
 			// (permission_modes.go): off and the built-in levels here, as no
-			// config is loaded and no driver CLI qualifies.
+			// config is loaded and no driver CLI qualifies; `cliUpdate` with
+			// the signed move of one CLI to an exact version
+			// (cliagent_update.go), empty because TestMain pins it.
 			scopedBusy := scopedBusyOnThisBuild()
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"cliUpdate":{"version":1,"agents":{}},"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})

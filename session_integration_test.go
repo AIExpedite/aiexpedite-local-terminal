@@ -194,6 +194,15 @@ func TestMain(m *testing.M) {
 	// refresh, a too-old START) and race the next test's seams. The cases
 	// that exercise the trigger pin it (systemInfo_acp_test.go).
 	scheduleACPDriversRefresh = func() {}
+	// …and no test looks at how the developer's CLIs are installed, or starts a
+	// package manager or a vendor installer; the cases that need either pin
+	// their own (cliagent_update_test.go).
+	currentCLIUpdateCapability = func() *cliUpdateCapability {
+		return &cliUpdateCapability{Version: cliUpdateCapabilityVersion, Agents: map[string]cliUpdateAgentCapability{}}
+	}
+	runCLIUpdateCommand = func(context.Context, cliUpdateCall) cliUpdateReply {
+		return cliUpdateReply{err: fmt.Errorf("installers are disabled in tests")}
+	}
 	// …and Muse Code's MSP driver reads as not installed, so no gather spawns
 	// the developer's own `muse` for its schema; the cases that need a Muse
 	// pin one (pinMSPDriverBinary).
