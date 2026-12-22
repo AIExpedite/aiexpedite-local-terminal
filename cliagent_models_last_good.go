@@ -55,10 +55,10 @@ func readLastGoodCLIAgentModelsLocked() map[string]lastGoodCLIAgentModelList {
 	return lists
 }
 
-// rememberCLIAgentModels saves a list a CLI just answered with. An answer that
-// is already saved is left alone: it was written under the account it was
-// fetched for, and the probe cache can outlive a change of account.
-func rememberCLIAgentModels(agentID string, detected detectedCLIAgent, usage *cliAgentUsage, discovery cliAgentModelDiscovery) {
+// rememberCLIAgentModels saves a list a CLI just answered with, under the
+// account it was asked for. An answer that is already saved is left alone: the
+// probe cache can outlive a change of account.
+func rememberCLIAgentModels(agentID string, detected detectedCLIAgent, accountFingerprint string, discovery cliAgentModelDiscovery) {
 	lastGoodCLIAgentModelsMu.Lock()
 	defer lastGoodCLIAgentModelsMu.Unlock()
 	lists := readLastGoodCLIAgentModelsLocked()
@@ -69,7 +69,7 @@ func rememberCLIAgentModels(agentID string, detected detectedCLIAgent, usage *cl
 	models := boundedModelDetails(discovery.Models)
 	lists[key] = lastGoodCLIAgentModelList{
 		Version:            detected.Version,
-		AccountFingerprint: usage.AccountFingerprint,
+		AccountFingerprint: accountFingerprint,
 		FetchedAtMs:        fetchedAtMs,
 		Exhaustive:         discovery.Exhaustive && len(models) == len(discovery.Models),
 		DefaultModel:       discovery.DefaultModel,
@@ -113,9 +113,10 @@ func knownAndDifferent(a, b string) bool {
    -------------------------------------------------------------------------- */
 
 type cliAgentModelRefreshItem struct {
-	agentID  string
-	detected detectedCLIAgent
-	home     string
+	agentID            string
+	detected           detectedCLIAgent
+	accountFingerprint string
+	home               string
 }
 
 // cliAgentModelRefresh is the one background pass. It asks one CLI at a time,
@@ -132,14 +133,16 @@ var cliAgentModelRefresh struct {
 
 // queueCLIAgentModelRefresh notes an agent whose list a bounded refresh could
 // not renew. startCLIAgentModelRefresh asks it once that refresh is published.
-func queueCLIAgentModelRefresh(agentID string, detected detectedCLIAgent, home string) {
+func queueCLIAgentModelRefresh(agentID string, detected detectedCLIAgent, accountFingerprint, home string) {
 	r := &cliAgentModelRefresh
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pending == nil {
 		r.pending = map[string]cliAgentModelRefreshItem{}
 	}
-	r.pending[strings.ToLower(agentID)] = cliAgentModelRefreshItem{agentID: agentID, detected: detected, home: home}
+	r.pending[strings.ToLower(agentID)] = cliAgentModelRefreshItem{
+		agentID: agentID, detected: detected, accountFingerprint: accountFingerprint, home: home,
+	}
 }
 
 // startCLIAgentModelRefresh starts the pass for the queued agents. An agent it
@@ -173,7 +176,12 @@ func startCLIAgentModelRefresh() {
 				continue
 			}
 			safeLiveProbe(func() string {
-				refreshCLIAgentModelDiscovery(ctx, item.agentID, item.detected, item.home, time.Now())
+				answer, ok := refreshCLIAgentModelDiscovery(ctx, item.agentID, item.detected, item.home, time.Now())
+				if ok && len(answer.Models) > 0 {
+					// Saved now, not by the next refresh: someone else may be
+					// signed in by then.
+					rememberCLIAgentModels(item.agentID, item.detected, item.accountFingerprint, answer)
+				}
 				return ""
 			})
 		}

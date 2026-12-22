@@ -625,7 +625,8 @@ func saveMuseCodeModelsCache(version, accountKey string, discovery cliAgentModel
 }
 
 // loadMuseCodeModelsCache returns the saved list for this installed version
-// and account, and whether it is still fresh.
+// and account, and whether it is still fresh. Only a fresh list may say that it
+// names every model.
 func loadMuseCodeModelsCache(version, accountKey string, now time.Time) (discovery cliAgentModelDiscovery, fresh, ok bool) {
 	museCodeModelsCacheMu.Lock()
 	defer museCodeModelsCacheMu.Unlock()
@@ -635,12 +636,13 @@ func loadMuseCodeModelsCache(version, accountKey string, now time.Time) (discove
 		return cliAgentModelDiscovery{}, false, false
 	}
 	age := now.Sub(time.UnixMilli(file.FetchedAtMs))
+	fresh = age >= 0 && age < museCodeModelsCacheMaxAge
 	return cliAgentModelDiscovery{
 		Models:       file.Models,
-		Exhaustive:   file.Exhaustive,
+		Exhaustive:   file.Exhaustive && fresh,
 		DefaultModel: file.DefaultModel,
 		FetchedAt:    time.UnixMilli(file.FetchedAtMs),
-	}, age >= 0 && age < museCodeModelsCacheMaxAge, true
+	}, fresh, true
 }
 
 // discoverMuseCodeModels answers from the saved list while it is fresh, asks

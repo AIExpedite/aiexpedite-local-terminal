@@ -118,7 +118,7 @@ func TestLastGoodCLIAgentModelsOnlyForTheSameInstall(t *testing.T) {
 	resetCLIAgentModelProbeCache()
 	t.Cleanup(resetCLIAgentModelProbeCache)
 	now := time.Now()
-	rememberCLIAgentModels("antigravity", agyForModels, &cliAgentUsage{AccountFingerprint: "a"},
+	rememberCLIAgentModels("antigravity", agyForModels, "a",
 		cliAgentModelDiscovery{Models: []cliAgentModelDetail{{ID: "m"}}, FetchedAt: now})
 	for _, tc := range []struct {
 		name, version, account string
@@ -154,6 +154,22 @@ func TestLastGoodListIsNotRelabelledAfterAnAccountSwitch(t *testing.T) {
 	attachCLIAgentModelDiscovery(context.Background(), "antigravity", agyForModels, b, "", now.Add(time.Minute))
 	if _, ok := lastGoodCLIAgentModels("antigravity", agyForModels, b, now.Add(time.Minute)); ok {
 		t.Fatal("account A's list was saved for account B")
+	}
+}
+
+// The background pass asks while A is signed in; B is by the next refresh.
+func TestBackgroundAnswerIsFiledUnderTheAccountItWasAskedFor(t *testing.T) {
+	stubModelProbe(t, func(context.Context, []string) (string, bool) { return realAntigravityModels, true })
+	a, b := &cliAgentUsage{AccountFingerprint: "a"}, &cliAgentUsage{AccountFingerprint: "b"}
+	attachInRefresh(t, "antigravity", agyForModels, a, time.Now())
+	startCLIAgentModelRefresh()
+	waitModelRefresh(t)
+	attachInRefresh(t, "antigravity", agyForModels, b, time.Now())
+	if _, ok := lastGoodCLIAgentModels("antigravity", agyForModels, a, time.Now()); !ok {
+		t.Error("account A's answer was not saved for A")
+	}
+	if _, ok := lastGoodCLIAgentModels("antigravity", agyForModels, b, time.Now()); ok {
+		t.Error("account A's answer was saved for account B")
 	}
 }
 
@@ -213,7 +229,7 @@ func TestRefreshClickStopsTheBackgroundRefresh(t *testing.T) {
 	stubLiveProbes(t)
 	attachCLIAgentModelDiscovery(context.Background(), "antigravity", agyForModels, &cliAgentUsage{}, "", time.Now())
 	block = true
-	queueCLIAgentModelRefresh("antigravity", agyForModels, "")
+	queueCLIAgentModelRefresh("antigravity", agyForModels, "", "")
 	startCLIAgentModelRefresh()
 	<-started
 
@@ -221,7 +237,7 @@ func TestRefreshClickStopsTheBackgroundRefresh(t *testing.T) {
 		if !ended {
 			t.Error("the click started agy while the background child was running")
 		}
-		queueCLIAgentModelRefresh("antigravity", agyForModels, "")
+		queueCLIAgentModelRefresh("antigravity", agyForModels, "", "")
 		startCLIAgentModelRefresh()
 		cliAgentModelRefresh.mu.Lock()
 		defer cliAgentModelRefresh.mu.Unlock()
@@ -251,7 +267,7 @@ func TestUsageRefreshStartsTheBackgroundRefreshOncePublished(t *testing.T) {
 	prevGather := gatherCLIUsageForRefresh
 	t.Cleanup(func() { gatherCLIUsageForRefresh = prevGather })
 	gatherCLIUsageForRefresh = func(context.Context) ([]cliAgentUsage, []cliAgentUsageError) {
-		queueCLIAgentModelRefresh("antigravity", agyForModels, "")
+		queueCLIAgentModelRefresh("antigravity", agyForModels, "", "")
 		return []cliAgentUsage{{Provider: "antigravity", CollectedAt: "now"}}, nil
 	}
 	stubRefreshPublish(t, func(resultMsg) bool {
@@ -393,6 +409,23 @@ func TestMuseCodeModelQuestionHasATimeLimit(t *testing.T) {
 	discoverMuseCodeModels(context.Background(), detectedCLIAgent{Detected: true, Path: "/fake/muse"})
 	if !bounded {
 		t.Fatal("a muse host that never answers would hold up the whole gather")
+	}
+}
+
+// An old list is still shown when `muse serve` cannot answer, but it may no
+// longer rule a model out.
+func TestOnlyAFreshMuseCodeListIsComplete(t *testing.T) {
+	isolateMuseCode(t)
+	saved := time.Now()
+	saveMuseCodeModelsCache("1.4.0", "account", cliAgentModelDiscovery{Models: []cliAgentModelDetail{{ID: "m"}}, Exhaustive: true}, saved)
+	for _, c := range []struct {
+		at       time.Time
+		complete bool
+	}{{saved, true}, {saved.Add(museCodeModelsCacheMaxAge), false}} {
+		list, fresh, ok := loadMuseCodeModelsCache("1.4.0", "account", c.at)
+		if !ok || len(list.Models) != 1 || list.Exhaustive != c.complete || fresh != c.complete {
+			t.Errorf("after %s: list = %+v, fresh = %v, ok = %v", c.at.Sub(saved), list, fresh, ok)
+		}
 	}
 }
 

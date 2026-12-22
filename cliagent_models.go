@@ -322,7 +322,7 @@ func attachCLIAgentModelDiscoveryBudgeted(ctx context.Context, budget *cliAgentD
 		// claim would let routing veto a model the session runs.
 		usage.ModelsExhaustive = authBoolPtr(false)
 		if listed {
-			rememberCLIAgentModels(agentID, detected, usage, cliAgentModelDiscovery{Models: usage.ModelDetails, FetchedAt: now})
+			rememberCLIAgentModels(agentID, detected, usage.AccountFingerprint, cliAgentModelDiscovery{Models: usage.ModelDetails, FetchedAt: now})
 		}
 		return
 	}
@@ -340,12 +340,12 @@ func attachCLIAgentModelDiscoveryBudgeted(ctx context.Context, budget *cliAgentD
 			}
 		}
 		if !ok && budget != nil {
-			queueCLIAgentModelRefresh(agentID, detected, home)
+			queueCLIAgentModelRefresh(agentID, detected, usage.AccountFingerprint, home)
 		}
 	}
 	switch {
 	case ok && len(discovery.Models) > 0:
-		rememberCLIAgentModels(agentID, detected, usage, discovery)
+		rememberCLIAgentModels(agentID, detected, usage.AccountFingerprint, discovery)
 	case haveLastGood:
 		logKeptCLIAgentModels(agentID, lastGood)
 		discovery = lastGood
