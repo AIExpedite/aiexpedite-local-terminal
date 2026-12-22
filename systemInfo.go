@@ -308,6 +308,11 @@ type capabilitiesInfo struct {
 	// only to a computer reporting this block: an older agent computes a
 	// canonical without it and would reject the start as a bad signature.
 	PermissionModes *permissionModesCapability `json:"permissionModes,omitempty"`
+	// CLIUpdate (shared-constants CLI_UPDATE_CAPABILITY,
+	// cliagent_update_capability.go): the installed CLIs this computer can move
+	// to one exact version with the signed `__cli_update__`, and how each is
+	// installed. Re-read with the drivers after every CLI usage refresh.
+	CLIUpdate *cliUpdateCapability `json:"cliUpdate,omitempty"`
 	// BrowserControl (shared-constants BROWSER_CONTROL_CAPABILITY_KEY,
 	// isBrowserControlCapable): this build runs the `__browser__` built-in
 	// (browser_*.go) at `protocol`, over the listed routes (devtools
@@ -482,6 +487,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		MSPDrivers:               mspDrivers,
 		SessionEffortChange:      newSessionEffortChangeCapability(),
 		PermissionModes:          newPermissionModesCapability(shutdownConfig),
+		CLIUpdate:                currentCLIUpdateCapability(),
 	}
 }
 

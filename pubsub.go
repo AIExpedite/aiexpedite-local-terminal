@@ -332,7 +332,7 @@ func staleCommandRejectionMessage(ageSec int64, maxAgeSec, busySlots, receiveSlo
 // what that fence already allows. Past this window the broker has expired the
 // attempt itself, so the generic rejection is harmless again.
 //
-// A worktree built-in (isWorktreeDeviceCommand) carrying a signed
+// A worktree built-in or a CLI update (honoursSignedDeliveryWindow) carrying a signed
 // `deliveryExpiresAt` later than its ts gets that window instead:
 // terminal-service sets it to the time it will wait for the answer, so a frame
 // that reached this device late — receive slots busy, a short connectivity gap
@@ -342,13 +342,13 @@ func staleCommandRejectionMessage(ageSec int64, maxAgeSec, busySlots, receiveSlo
 //
 // The gate runs before verifySignature, so a tampered `deliveryExpiresAt`
 // passes it — and then fails the signature as `unauthorized`. That holds
-// because worktree commands never run unsigned (worktree_dispatch.go refuses
-// them when CommandSecret is empty).
+// because none of these commands runs unsigned (worktree_dispatch.go and
+// handleCLIUpdateCommand refuse them when CommandSecret is empty).
 func commandMaxAgeSec(cmd commandMsg) int {
 	if isFollowUpProtocolCommand(cmd) {
 		return int((followUpAttemptWindow + followUpSkewMargin).Seconds())
 	}
-	if isWorktreeDeviceCommand(cmd.Command) && cmd.DeliveryExpiresAt > cmd.Ts {
+	if honoursSignedDeliveryWindow(cmd.Command) && cmd.DeliveryExpiresAt > cmd.Ts {
 		window := time.Duration(cmd.DeliveryExpiresAt-cmd.Ts) * time.Millisecond
 		if window > maxSignedCommandWindow {
 			window = maxSignedCommandWindow
@@ -356,6 +356,13 @@ func commandMaxAgeSec(cmd commandMsg) int {
 		return int(window / time.Second)
 	}
 	return maxCommandAgeSec
+}
+
+// honoursSignedDeliveryWindow names the commands whose signed
+// `deliveryExpiresAt` sets their age window: the worktree built-ins, and the
+// CLI update, which must not run hours late while somebody works.
+func honoursSignedDeliveryWindow(command string) bool {
+	return isWorktreeDeviceCommand(command) || command == cliUpdateCommand
 }
 
 // maxSignedCommandWindow bounds a signed `deliveryExpiresAt` window, whatever
@@ -369,7 +376,7 @@ const maxSignedCommandWindow = 10 * time.Minute
 // ts, so it tolerates only the clock skew those fences already allow
 // (followUpSkewMargin) — independently of the longer age window above.
 //
-// A worktree built-in's signed `deliveryExpiresAt` is the second case where the
+// A signed `deliveryExpiresAt` (honoursSignedDeliveryWindow) is the second case where the
 // two are independent: it lengthens how OLD the frame may be, never how far in
 // the future its ts may sit, which stays at the generic 60 seconds.
 func commandMaxFutureSkewSec(cmd commandMsg) int {
@@ -1247,9 +1254,9 @@ type commandMsg struct {
 	Signature   string   `json:"signature,omitempty"` // HMAC-SHA256 signature of command
 	TimeoutMs   int64    `json:"timeoutMs,omitempty"` // Execution timeout in milliseconds (default: 120000)
 	// DeliveryExpiresAt (epoch ms) is the end of the window in which a worktree
-	// built-in may still start, set by terminal-service to the time it waits
+	// built-in or a CLI update may still start, set by terminal-service to the time it waits
 	// for the answer. SIGNED (see signaturePayload.DeliveryExpiresAt) and
-	// honoured only on worktree built-ins, capped at maxSignedCommandWindow
+	// honoured only on those (honoursSignedDeliveryWindow), capped at maxSignedCommandWindow
 	// (commandMaxAgeSec). Not `expiresAt`: that tag is the follow-up
 	// protocol's unsigned attempt expiry (FollowUpAttemptExpiresAt).
 	DeliveryExpiresAt int64 `json:"deliveryExpiresAt,omitempty"`
@@ -1524,6 +1531,9 @@ type resultMsg struct {
 	// Echoes RefreshID so the maintenance flow can correlate the response with
 	// its pending request.
 	Smoke *cliSmokeResult `json:"smoke,omitempty"`
+	// __cli_update_result__ payload, under the same rule: only what
+	// cliUpdateResult can hold (cliagent_update.go).
+	Update *cliUpdateResult `json:"update,omitempty"`
 
 	// Structured terminal error code. Kept separate from Output so consumers
 	// never infer GROK_NOT_AUTHENTICATED from free-form CLI text.
@@ -2456,9 +2466,11 @@ func runPubSubConnection(cfg *Config) error {
 		// block the loop until its timeout. See isInternalDemandCommand.
 		//
 		// Follow-up protocol messages keep their own (longer) window for the
-		// reason commandMaxAgeSec documents.
+		// reason commandMaxAgeSec documents. A redelivered CLI update this app
+		// has already started is let through whatever its age: it installs
+		// nothing, and its answer still has to arrive.
 		maxAgeSec := commandMaxAgeSec(cmd)
-		if !isInternalDemandCommand(cmd.Command) && isCommandStaleAfter(cmd.Ts, maxAgeSec, commandMaxFutureSkewSec(cmd)) {
+		if !isInternalDemandCommand(cmd.Command) && !isKnownCLIUpdate(cmd) && isCommandStaleAfter(cmd.Ts, maxAgeSec, commandMaxFutureSkewSec(cmd)) {
 			ageSec := (time.Now().UnixMilli() - cmd.Ts) / 1000
 			busy, slots := pubsubReceiveOccupancy()
 			fmt.Printf("%s[aiexpedite] Stale command rejected (age: %ds, max: %ds, receive slots busy: %d of %d)%s\n",
@@ -2729,6 +2741,20 @@ func runPubSubConnection(cfg *Config) error {
 			// publishes a correlated result; nack on publish failure so
 			// Pub/Sub redelivers rather than orphaning the pending marker.
 			if err := handleCLISmokeCommand(ctx, topic, cmd, cfg); err != nil {
+				m.Nack()
+			} else {
+				m.Ack()
+			}
+			return
+		}
+
+		if cmd.Command == cliUpdateCommand {
+			// Move one CLI to an exact version (cliagent_update.go). Not a
+			// demand command: it changes the computer, so it is subject to
+			// the staleness gate, the rate limit and the drain like any work
+			// start. It always publishes one correlated result; nack only
+			// when that publish failed.
+			if err := handleCLIUpdateCommand(ctx, topic, cmd, cfg); err != nil {
 				m.Nack()
 			} else {
 				m.Ack()
@@ -6776,6 +6802,12 @@ func resolveClaudePath() string {
 				return claudePath
 			}
 		}
+	}
+
+	// The vendor's own installer. On Windows it leaves its directory off PATH
+	// and asks the person to add it, so a working install can be missing there.
+	if path := resolveInstallerBinary("claude", filepath.Join(homeDir, ".local", "bin")); path != "" {
+		return path
 	}
 
 	// Fallback to just "claude" and hope it's in PATH

@@ -732,6 +732,8 @@ func refreshACPDriversCapability() bool {
 	// The installed `claude` decides the effort-change list too, and is
 	// re-read here with the drivers' CLIs.
 	effortCaps := newSessionEffortChangeCapability()
+	// So does how each CLI is installed, which a reinstall can change.
+	updateCaps := currentCLIUpdateCapability()
 	machineInfoMu.Lock()
 	// The chat path's built-in level follows the drivers (permission_modes.go).
 	permCaps := newPermissionModesCapability(shutdownConfig)
@@ -739,7 +741,8 @@ func refreshACPDriversCapability() bool {
 		(sameACPDrivers(machineInfoCache.Capabilities.ACPDrivers, caps) &&
 			sameACPDrivers(machineInfoCache.Capabilities.MSPDrivers, mspCaps) &&
 			sameACPDrivers(machineInfoCache.Capabilities.SessionEffortChange, effortCaps) &&
-			samePermissionModesCapability(machineInfoCache.Capabilities.PermissionModes, permCaps)) {
+			samePermissionModesCapability(machineInfoCache.Capabilities.PermissionModes, permCaps) &&
+			sameCLIUpdateCapability(machineInfoCache.Capabilities.CLIUpdate, updateCaps)) {
 		machineInfoMu.Unlock()
 		return false
 	}
@@ -749,6 +752,7 @@ func refreshACPDriversCapability() bool {
 	updatedCaps.MSPDrivers = mspCaps
 	updatedCaps.SessionEffortChange = effortCaps
 	updatedCaps.PermissionModes = permCaps
+	updatedCaps.CLIUpdate = updateCaps
 	updated.Capabilities = &updatedCaps
 	machineInfoCache = &updated
 	machineInfoMu.Unlock()

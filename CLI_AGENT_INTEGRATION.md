@@ -2809,3 +2809,38 @@ characters (`cliSessionModelValue`, the shape of shared-constants
 `CLI_MODEL_ID_PATTERN`) or one lower-case word of at most 16 letters
 (`cliSessionEffortValue`); anything else is left out, never cut to fit. No
 message text is decoded for it, and nothing about it is logged.
+
+---
+
+# Moving a CLI to an exact version (`__cli_update__`)
+
+terminal-service sends `__cli_update__` with `[cliAgentId, version]` at night,
+to versions already approved. Code: [cliagent_update.go](cliagent_update.go)
+(the flow), [cliagent_update_methods.go](cliagent_update_methods.go) (how a CLI
+is installed, and the commands), [cliagent_update_exec.go](cliagent_update_exec.go)
+(running them), [cliagent_update_capability.go](cliagent_update_capability.go)
+(`capabilities.cliUpdate`). The words on the wire are shared-constants
+`parallelRuns/cliVersions.js`.
+
+It runs only signed, only inside its signed `deliveryExpiresAt` window (60
+seconds without one), one at a time, and never while this app is draining for
+its own update or runs a session of that CLI.
+
+| Method | CLIs | Command | Way back |
+| --- | --- | --- | --- |
+| `native` | Claude Code | `claude install <v>` | `claude install --force <old>`; without `--force` it reports success and keeps the newer version |
+| `native` | Grok Build | `grok update --version <v>` | the same, with the old version. Both turn `auto_update` off in `~/.grok/config.toml`; the app puts that line back |
+| `native` | OpenCode (not Windows) | `opencode upgrade <v> --method curl` | a copy of the old file, saved before the update |
+| `npm` | Claude Code, Codex, OpenCode (`@opencode/cli` or `opencode-ai`, whichever is installed), Grok Build | `npm install -g --prefix <prefix> <pkg>@<v>` with the npm that owns the prefix | the same, with the old version |
+| `brew` | Claude Code, Codex (casks), OpenCode (formula), from Homebrew's own taps | `brew upgrade` of that one package, only when `brew info` says its current version is the one asked for | none: `failed` / `rollback_unavailable` |
+| `winget` | all four | `winget upgrade --id <id> --exact --version <v>` | `winget install … --version <old> --force` |
+
+Refused as `unsupported_install`: Codex from its vendor's standalone installer
+(`codex update` takes no version), pnpm / bun / yarn / volta installs, a copy
+managed by the vendor's desktop app, a root-owned npm prefix, and any layout
+the rules do not name. Antigravity and Muse Code document no command for an
+exact version.
+
+After the install the CLI must report the exact version, then complete the
+`__cli_smoke__` turn. A smoke that fails for the login, the provider or this
+app keeps the new version; one that shows a broken CLI puts the old one back.
