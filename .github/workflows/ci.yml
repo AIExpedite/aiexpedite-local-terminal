@@ -93,7 +93,7 @@ jobs:
       # link the CGO-backed `getlantern/systray` dep. macOS + Windows ship
       # equivalents in the SDK so no extra install needed.
       - name: Install Linux build deps
-        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        uses: awalsh128/cache-apt-pkgs-action@e2386ded6683564b40299d8b8e2ecd74275cd899 # v2.1.0
         with:
           packages: gcc pkg-config libayatana-appindicator3-dev
           version: 1.0
@@ -191,7 +191,7 @@ jobs:
 
       # The systray headers, as in test-linux.
       - name: Install Linux build deps
-        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        uses: awalsh128/cache-apt-pkgs-action@e2386ded6683564b40299d8b8e2ecd74275cd899 # v2.1.0
         with:
           packages: gcc pkg-config libayatana-appindicator3-dev
           version: 1.0
