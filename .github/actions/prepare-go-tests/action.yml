@@ -1,0 +1,38 @@
+name: Prepare Go tests
+description: >-
+  Sets up Go with its module and build cache, downloads the modules and puts
+  gotestsum on PATH. The caller checks out first: a local action is read from
+  the checkout.
+
+inputs:
+  cache-dependency-path:
+    description: >-
+      The files the cache key is made from. Jobs that build different things
+      name different files: the first job to finish saves the cache of a key,
+      and the others would then restore one that lacks what they build.
+    default: |
+      go.sum
+      tools/gotestsum/go.sum
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: "1.26"
+        cache: true
+        cache-dependency-path: ${{ inputs.cache-dependency-path }}
+
+    - name: go mod download
+      shell: bash
+      run: go mod download
+
+    # gotestsum, at the version tools/gotestsum/go.mod pins, built once and
+    # put on PATH. Its own module, so the app's go.mod never changes for it.
+    - name: Prepare test reporting
+      shell: bash
+      run: |
+        mkdir -p test-results "$RUNNER_TEMP/bin"
+        go build -C tools/gotestsum -o "$RUNNER_TEMP/bin/" gotest.tools/gotestsum
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"

@@ -7,9 +7,10 @@
 # release notes, so reviewers see exactly what changed before merging.
 version: 2
 updates:
-  # Updates for `uses:` references in `.github/workflows/*.yml`.
+  # Updates for `uses:` references in `.github/workflows/*.yml` ("/") and in
+  # the composite actions, which "/" does not reach.
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories: ["/", "/.github/actions/*"]
     schedule:
       interval: "weekly"
       day: "monday"
