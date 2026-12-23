@@ -87,6 +87,19 @@ func museRunReadings() []museCodeUsageLiveCache {
 	return readMuseCodeUsageLiveFileLocked().Readings
 }
 
+// requireNoMusePlanForEitherAccount parses the card signed in as each fixture
+// account and leaves museOtherAuthFixture signed in.
+func requireNoMusePlanForEitherAccount(t *testing.T, home string) {
+	t.Helper()
+	for _, auth := range []string{museAuthFixture, museOtherAuthFixture} {
+		writeMuseConfig(t, home, "auth.json", auth)
+		usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, museRunUsageAsOf.Add(time.Minute))
+		if usage.Plan != "" {
+			t.Fatalf("%s shows plan %q from a run that belongs to neither account", usage.Account, usage.Plan)
+		}
+	}
+}
+
 // A tool-heavy Chat turn prints more than the manager's bounded diagnostic
 // prefix before its run.usage record. The record is still read, so the turn
 // updates the card rather than leaving it stale for a Refresh to spend
@@ -117,6 +130,9 @@ func TestMuseCodeChatTurn_ATurnLongerThanTheDiagnosticPrefixStillUpdatesTheCard(
 	usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, museRunUsageAsOf.Add(time.Minute))
 	if weekly := usage.Metrics[1]; weekly.Unknown || *weekly.Consumed != 99 {
 		t.Fatalf("card=%#v", usage.Metrics)
+	}
+	if usage.Plan != museRunTierName {
+		t.Fatalf("plan=%q", usage.Plan)
 	}
 }
 
@@ -158,6 +174,7 @@ func TestMuseCodeChatTurn_ALoginSwitchMidTurnSavesTheReadingForNeitherAccount(t 
 	if readings := museRunReadings(); len(readings) != 0 {
 		t.Fatalf("a reading from a turn launched as one account and read after a switch was saved: %#v", readings)
 	}
+	requireNoMusePlanForEitherAccount(t, home)
 	usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, museRunUsageAsOf.Add(time.Minute))
 	if !usage.Metrics[0].Unknown || !usage.Metrics[1].Unknown {
 		t.Fatalf("the new account's card shows a quota it never read: %#v", usage.Metrics)
@@ -221,6 +238,9 @@ func TestMuseCodeSession_ALongRunsAllowanceIsFiledUnderTheAccountItWasSpawnedWit
 	if !ok || got.Window.UsedPercent != 0 || got.Weekly.UsedPercent != 99 {
 		t.Fatalf("the session run's allowance did not reach the card: ok=%v reading=%#v", ok, got)
 	}
+	if usage, _ := (museCodeUsageParser{}).Parse(home, detectedCLIAgent{Detected: true}, museRunUsageAsOf.Add(time.Minute)); usage.Plan != museRunTierName {
+		t.Fatalf("plan=%q", usage.Plan)
+	}
 }
 
 // A login switch while a session_start run is going saves its reading for
@@ -247,6 +267,7 @@ func TestMuseCodeSession_ALoginSwitchMidRunSavesTheReadingForNeitherAccount(t *t
 	if readings := museRunReadings(); len(readings) != 0 {
 		t.Fatalf("a reading from a run spawned as one account and read after a switch was saved: %#v", readings)
 	}
+	requireNoMusePlanForEitherAccount(t, home)
 
 	// The control: a run spawned as the new account files its reading.
 	t.Setenv("OPENCODE_STUB_STDOUT", museStubStdout(museRunUsageWith(10, 50, museRunUsageAsOf.Add(time.Minute)), museCompletedRecord("done")))

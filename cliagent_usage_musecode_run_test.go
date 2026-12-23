@@ -24,6 +24,18 @@ func museRunUsageWith(windowPct, weeklyPct int, asOf time.Time) string {
 	return strings.Replace(r, `"as_of_ms":1794151407390`, `"as_of_ms":`+strconv.FormatInt(asOf.UnixMilli(), 10), 1)
 }
 
+// museRunTierName is the tier name museRunUsageRecord carries.
+const museRunTierName = "Muse Code Power Usage"
+
+// museRunTierMember is that record's tier, spelled as the record has it.
+const museRunTierMember = `"tier":"` + museRunTierName + `",`
+
+// museWithRunTier is record with member (`"tier":…,`, or "" for none) in place
+// of its tier.
+func museWithRunTier(record, member string) string {
+	return strings.Replace(record, museRunTierMember, member, 1)
+}
+
 // isolateMuseCodeHome is isolateMuseCode with the home folder pointed at the
 // same temp dir, so the account a capture keys its reading to (the CURRENT
 // login, read from the home folder) is the one the parser reads for.
@@ -46,6 +58,53 @@ func TestParseMuseCodeRunUsageLine_TheRecordMusePrints(t *testing.T) {
 	}
 	if r.Window.WindowDurationMins != 0 {
 		t.Fatalf("the record names no window length; got %d", r.Window.WindowDurationMins)
+	}
+	if r.TierName != museRunTierName {
+		t.Fatalf("tierName=%q", r.TierName)
+	}
+}
+
+// A tier that is not a readable name — or that sits under another key — leaves
+// the name empty and the quota beside it intact.
+func TestParseMuseCodeRunUsageLine_AnUnreadableTierKeepsTheQuota(t *testing.T) {
+	for name, member := range map[string]string{
+		"missing":            ``,
+		"null":               `"tier":null,`,
+		"blank":              `"tier":"  ",`,
+		"number":             `"tier":27681631238169137,`,
+		"object":             `"tier":{"name":"Muse Code Power Usage"},`,
+		"digits only":        `"tier":"27681631238169137",`,
+		"control characters": `"tier":"Muse\u0007Power",`,
+		"line break":         `"tier":"Muse\nPower",`,
+		"invalid UTF-8":      "\"tier\":\"Muse \xff Power\",",
+		"too long":           `"tier":"` + strings.Repeat("Muse Pro", museCodeTierNameMaxBytes/8) + `s",`,
+		"renamed key":        `"subscription_tier":"Muse Code Power Usage",`,
+	} {
+		r, ok := parseMuseCodeRunUsageLine(museWithRunTier(museRunUsageRecord, member), museRunUsageAsOf)
+		if !ok || r.Window.ResetsAtMs != 1794169407000 || r.Weekly.UsedPercent != 99 {
+			t.Errorf("%s: the tier cost the quota reading: ok=%v reading=%#v", name, ok, r)
+		}
+		if r.TierName != "" {
+			t.Errorf("%s: tierName=%q, want none", name, r.TierName)
+		}
+	}
+}
+
+func TestMuseCodeTierName_KeepsANameVerbatim(t *testing.T) {
+	longest := strings.Repeat("Muse Pro", museCodeTierNameMaxBytes/8) // spaced: an unbroken run reads as a token
+	for value, want := range map[string]string{
+		museRunTierName:              museRunTierName,
+		"  Muse Code Max 20x\t":      "Muse Code Max 20x",
+		"Énergie":                    "Énergie",
+		longest:                      longest,
+		longest + "a":                "",
+		"20-40":                      "",
+		"api_key=abc":                "",
+		"token: abcdefghijklmnopqrs": "",
+	} {
+		if got := museCodeTierName(value); got != want {
+			t.Errorf("museCodeTierName(%q)=%q, want %q", value, got, want)
+		}
 	}
 }
 
@@ -110,6 +169,19 @@ func TestCaptureMuseCodeRunUsage_TheCardShowsTheRunsAllowance(t *testing.T) {
 	if usage.DataSource != "muse usage/read" {
 		t.Fatalf("dataSource=%q", usage.DataSource)
 	}
+	if usage.Plan != museRunTierName {
+		t.Fatalf("plan=%q", usage.Plan)
+	}
+
+	// A plan change: the next run's name replaces the old one as sent.
+	later := now.Add(time.Minute)
+	renamed := museWithRunTier(museRunUsageWith(1, 98, later), `"tier":"Muse Code Max",`)
+	if !newMuseCodeRunUsageCapture().Line(renamed, later) {
+		t.Fatal("capture must keep the later run's reading")
+	}
+	if usage, _ = (museCodeUsageParser{}).Parse(home, detectedCLIAgent{Detected: true}, later); usage.Plan != "Muse Code Max" {
+		t.Fatalf("plan=%q after the tier was renamed", usage.Plan)
+	}
 }
 
 // A reading is the signed-in account's: another account's run reading is
@@ -143,6 +215,7 @@ func TestCaptureMuseCodeRunUsage_NeverReplacesANewerReading(t *testing.T) {
 	}
 	probe.Window.WindowDurationMins = 240
 	probe.AccountKey = key
+	probe.TierName = "Muse Code Max"
 	if !saveMuseCodeUsageLive(probe) {
 		t.Fatal("save")
 	}
@@ -158,6 +231,9 @@ func TestCaptureMuseCodeRunUsage_NeverReplacesANewerReading(t *testing.T) {
 	// The same instant is not newer either.
 	if newMuseCodeRunUsageCapture().Line(museRunUsageWith(5, 50, base.Add(10*time.Minute)), base.Add(11*time.Minute)) {
 		t.Fatal("a reading observed at the same instant replaced the stored one")
+	}
+	if got, _ = loadMuseCodeUsageLive(key); got.TierName != "Muse Code Max" || got.Weekly.UsedPercent != 140 {
+		t.Fatalf("a rejected reading changed the stored one: %#v", got)
 	}
 
 	// A later run replaces it, and keeps the window length the probe learned.

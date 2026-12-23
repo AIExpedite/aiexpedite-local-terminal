@@ -2670,6 +2670,30 @@ filled by two readers:
   account: a click inside that window, a run's reading included, keeps the
   cached reading.
 
+## Subscription tier (plan)
+
+Both readers also keep the account's subscription tier as the reading's
+`tierName`, which the parser publishes as `plan`:
+
+- **A name, not an id.** A run's `allowance.tier` is a name (`Muse Code Power
+  Usage`); the MSP schema calls the same field a "tier id, verbatim" and it has
+  held a bare number. `museCodeTierName` accepts either surface's value only
+  when it reads as a name: a string of at most 128 bytes with a letter, no
+  control characters and no secret shape. Anything else is dropped, never
+  logged, and the quota beside it is still saved. Names are kept verbatim;
+  there is no table of plan names.
+- **Carry-forward.** A reading without a name keeps the same account's last
+  one, so a Refresh that returns an id does not clear the plan. After a plan
+  change the old name can stay until Muse Code next reports a name, normally on
+  the next run.
+- **Keychain exception.** Every keychain login shares the cache key `device`,
+  so a kept name could be a previous account's. Under that key nothing is
+  carried forward: a reading without a name clears the plan until the next run.
+
+The tier adds no hint, probe or model call, and the hint carries no tier.
+Pinned by the tests named below and
+[cliagent_usage_musecode_redaction_test.go](cliagent_usage_musecode_redaction_test.go).
+
 ## Propagation to terminal-service
 
 `museCode` is a usage-hint provider (`cliagent_usage_propagate.go`, mirrored by

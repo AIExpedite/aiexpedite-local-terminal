@@ -12,6 +12,8 @@
 //     Code keeps these only in memory and on no disk file, so without a
 //     reading both metrics are reported Unknown — the card draws dashed bars
 //     that say the limit exists but is unobserved, rather than no bars at all.
+//   - Plan: the subscription tier's name, from that same reading
+//     (museCodeTierName). Empty when Muse Code has reported no readable name.
 //   - Usage generation: the cache's capture generation, once this process has
 //     committed a reading, so the backend can tell a hint it already applied
 //     (cliagent_usage_propagate.go).
@@ -39,11 +41,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -60,6 +65,10 @@ const museCodeConfigFileMaxBytes = 256 * 1024
 // museCodeUsageProvider is Muse Code's provider id on the card and in usage
 // hints (shared-constants CLI_AGENT_IDS.MUSE_CODE).
 const museCodeUsageProvider = "museCode"
+
+// museCodeTierNameMaxBytes bounds a tier name, well inside the 256 bytes the
+// signed receipt allows a plan (canonicalProvider).
+const museCodeTierNameMaxBytes = 128
 
 type museCodeUsageParser struct{}
 
@@ -127,6 +136,9 @@ func (p museCodeUsageParser) ParseContext(ctx context.Context, home string, dete
 	view, ok := loadMuseCodeUsageLiveView(museCodeUsageAccountKey(usage.AccountFingerprint))
 	if ok {
 		usage.DataSource = "muse usage/read"
+		// Checked again on the way out: a value edited into the cache could
+		// otherwise break the receipt's bounds for every provider in it.
+		usage.Plan = museCodeTierName(view.reading.TierName)
 	}
 	usage.Metrics = museCodeUsageMetrics(view.reading, ok, now)
 	if g := museCodePublishableGeneration(view, ok); g != nil {
@@ -134,6 +146,38 @@ func (p museCodeUsageParser) ParseContext(ctx context.Context, home string, dete
 		observeCLIUsageGeneration(ctx, museCodeUsageProvider, usage.UsageGeneration)
 	}
 	return usage, true
+}
+
+// museCodeTierName returns the subscription tier's name as Muse Code spells it,
+// or "" when value is not a name to show as the plan. Muse Code sends a name in
+// a run's record ("Muse Code Power Usage") but its MSP field is a "tier id,
+// verbatim" and has held a bare number, so a value without a letter is an id.
+// An oversized value is refused rather than cut (a cut name is a wrong name),
+// and so is one either of the repo's secret redactors would change: they know
+// different shapes.
+func museCodeTierName(value string) string {
+	name := strings.TrimSpace(value)
+	if len(name) > museCodeTierNameMaxBytes ||
+		!strings.ContainsFunc(name, unicode.IsLetter) ||
+		strings.ContainsFunc(name, unicode.IsControl) ||
+		// U+FFFD is what the JSON decoder leaves of invalid UTF-8; ContainsRune
+		// matches raw invalid bytes too.
+		strings.ContainsRune(name, utf8.RuneError) ||
+		redactAgentSecrets(redactSensitiveData(name)) != name {
+		return ""
+	}
+	return name
+}
+
+// museCodeTierNameFromJSON is museCodeTierName for a payload's `tier` member.
+// Payloads decode it as raw JSON, so a missing or unexpectedly typed tier reads
+// as "" and never fails the quota beside it.
+func museCodeTierNameFromJSON(raw json.RawMessage) string {
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return museCodeTierName(value)
 }
 
 // museCodePublishableGeneration is the generation a parse publishes with the

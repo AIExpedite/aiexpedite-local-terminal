@@ -527,7 +527,7 @@ func TestMuseCodeMSPEndKillsTheHostTreeWhenItIgnoresEOF(t *testing.T) {
 /* --- what the host's frames tell the device --- */
 
 func museUsageChangedFrame(observedAt time.Time) string {
-	return `{"jsonrpc":"2.0","method":"usage/changed","params":{"window":{"usedPercent":12,"windowDurationMins":300,"resetsAtMs":` +
+	return `{"jsonrpc":"2.0","method":"usage/changed","params":{"tier":"Muse Code Power Usage","window":{"usedPercent":12,"windowDurationMins":300,"resetsAtMs":` +
 		strconv.FormatInt(observedAt.Add(time.Hour).UnixMilli(), 10) + `},"weekly":{"usedPercent":40,"resetsAtMs":` +
 		strconv.FormatInt(observedAt.Add(24*time.Hour).UnixMilli(), 10) + `},"observedAtMs":` + strconv.FormatInt(observedAt.UnixMilli(), 10) + `}}`
 }
@@ -545,11 +545,17 @@ func TestTheMuseCodeMSPObserverKeepsTheQuotaUnderTheLaunchAccount(t *testing.T) 
 	if !ok || got.ObservedAtMs != at.UnixMilli() || got.Window.UsedPercent != 12 || got.Weekly.UsedPercent != 40 {
 		t.Fatalf("reading %+v ok=%v", got, ok)
 	}
+	if usage, _ := (museCodeUsageParser{}).Parse(home, detectedCLIAgent{Detected: true}, at); usage.Plan != "Muse Code Power Usage" {
+		t.Fatalf("plan=%q", usage.Plan)
+	}
 	// Another account signed in since the launch: nothing is filed.
 	writeMuseConfig(t, home, "auth.json", strings.Replace(museAuthFixture, "Dev@Example.com", "other@example.com", 1))
 	observe(museUsageChangedFrame(at.Add(30 * time.Second)))
 	if again, _ := loadMuseCodeUsageLive(key); again.ObservedAtMs != at.UnixMilli() {
 		t.Fatal("a reading was filed under the launch account after a login switch")
+	}
+	if usage, _ := (museCodeUsageParser{}).Parse(home, detectedCLIAgent{Detected: true}, at); usage.Plan != "" {
+		t.Fatalf("the new account shows the launch account's plan %q", usage.Plan)
 	}
 }
 

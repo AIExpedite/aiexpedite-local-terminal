@@ -344,7 +344,7 @@ func TestMuseCodeUsageGeneration_ASchemaTwoFileWithoutAGenerationStillLoads(t *t
 		museCacheReadingJSON(museOtherAccountKey(), now.Add(-2*time.Minute), now.Add(time.Hour), now.Add(72*time.Hour))))
 
 	got, ok := loadMuseCodeUsageLive(museDevAccountKey())
-	if !ok || got.Window.UsedPercent != 12 || got.Weekly.UsedPercent != 40 {
+	if !ok || got.Window.UsedPercent != 12 || got.Weekly.UsedPercent != 40 || got.TierName != "" {
 		t.Fatalf("reading = %#v ok=%t", got, ok)
 	}
 	usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, now)
@@ -594,4 +594,99 @@ func TestMuseCodeUsageHint_StartupRecoverySkipsWhatRendersNoNumber(t *testing.T)
 			t.Fatalf("cache generation = %+v, want it unmoved at {9315,1}", g)
 		}
 	})
+}
+
+/* ------------------------------ Plan (tier) -------------------------------- */
+
+// A committed run reaches the backend as one hint without the tier, and the
+// signed refresh it asks for carries the plan beside the hinted generation.
+func TestMuseCodePlan_TheHintedRefreshSignsThePlan(t *testing.T) {
+	home, rec, cfg := museHintFixture(t, 9316)
+	writeMuseConfig(t, home, "auth.json", museAuthFixture)
+	startCLIUsagePropagator(cfg)
+	cliUsagePropagator.rotating.Wait()
+
+	now := time.Now()
+	if !newMuseCodeRunUsageCapture().Line(museRunRecordNow(3, 40, now), now) {
+		t.Fatal("the run's reading must be kept")
+	}
+	hints := waitHints(t, rec, 1, cliUsageHintSpacing/2)
+	if len(hints) != 1 || hints[0].hint.Generation != 1 {
+		t.Fatalf("hints = %+v, want exactly one, for generation 1", hints)
+	}
+	if payload := string(mustJSON(t, hints[0].hint)); strings.Contains(payload, "Muse Code") || strings.Contains(strings.ToLower(payload), "tier") {
+		t.Fatalf("the hint carries the tier: %s", payload)
+	}
+
+	usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, now)
+	body, _, _, err := canonicalCLIUsageRefreshReceipt("r1", now.UnixMilli(), true, []cliAgentUsage{*usage}, nil)
+	if err != nil {
+		t.Fatalf("canonical receipt: %v", err)
+	}
+	if !strings.Contains(string(body), `"plan":"`+museRunTierName+`"`) {
+		t.Fatalf("the receipt does not carry the plan: %s", body)
+	}
+	if usage.UsageGeneration == nil || *usage.UsageGeneration != gen(9316, 1) ||
+		!strings.Contains(string(body), string(mustJSON(t, usage.UsageGeneration))) {
+		t.Fatalf("the receipt does not carry the hinted generation %+v: %s", usage.UsageGeneration, body)
+	}
+
+	sign := func(plan string) string {
+		t.Helper()
+		agent := *usage
+		agent.Plan = plan
+		signature, _, _, err := signCLIUsageRefreshReceipt("secret", "r1", now.UnixMilli(), true, []cliAgentUsage{agent}, nil)
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return signature
+	}
+	if sign(museRunTierName) == sign("Muse Code Max") {
+		t.Fatal("the receipt's signature does not cover the plan")
+	}
+}
+
+// The plan outlives an update: the next process moves the cache onto its own
+// epoch with the name intact, publishes it, and keeps it through a reading
+// that names none.
+func TestMuseCodePlan_SurvivesARestartAndALaterReadingWithoutATier(t *testing.T) {
+	home, _, _ := museHintFixture(t, 9317)
+	writeMuseConfig(t, home, "auth.json", museAuthFixture)
+	now := time.Now()
+	if !newMuseCodeRunUsageCapture().Line(museRunRecordNow(3, 40, now), now) {
+		t.Fatal("the run's reading must be kept")
+	}
+
+	withCodexGenerationEpoch(t, 9318) // the updated app starts
+	resetMuseCodeUsageGeneration()
+	if g := museCodeRecoveryGeneration(now); g == nil || *g != gen(9318, 1) {
+		t.Fatalf("recovered %+v, want {9318,1}", g)
+	}
+	expect := func(counter int64) {
+		t.Helper()
+		usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, now)
+		if usage.Plan != museRunTierName || usage.UsageGeneration == nil || *usage.UsageGeneration != gen(9318, counter) {
+			t.Fatalf("plan=%q generation=%+v, want %q under {9318,%d}", usage.Plan, usage.UsageGeneration, museRunTierName, counter)
+		}
+	}
+	expect(1)
+
+	later := now.Add(time.Second)
+	if !newMuseCodeRunUsageCapture().Line(museWithRunTier(museRunRecordNow(4, 41, later), ``), later) {
+		t.Fatal("the later reading must be kept")
+	}
+	expect(2)
+}
+
+// Both windows have reset: the figures are Unknown, the plan is still known.
+func TestMuseCodePlan_IsPublishedWithExpiredWindows(t *testing.T) {
+	home, _, _ := museHintFixture(t, 9319)
+	writeMuseConfig(t, home, "auth.json", museAuthFixture)
+	if !newMuseCodeRunUsageCapture().Line(museRunUsageRecord, museRunUsageAsOf) {
+		t.Fatal("the run's reading must be kept")
+	}
+	usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, museRunUsageAsOf.Add(30*24*time.Hour))
+	if usage.Plan != museRunTierName || !usage.Metrics[0].Unknown || !usage.Metrics[1].Unknown {
+		t.Fatalf("plan=%q metrics=%#v", usage.Plan, usage.Metrics)
+	}
 }

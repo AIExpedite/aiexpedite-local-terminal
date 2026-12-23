@@ -78,7 +78,11 @@ const (
 type museCodeUsageLiveCache struct {
 	AccountKey   string `json:"accountKey"`
 	ObservedAtMs int64  `json:"observedAtMs"`
-	Window       struct {
+	// TierName is the subscription tier's name (museCodeTierName), "" when
+	// none is known. Not spelled `tier`, the provider's key, so a raw payload
+	// can never fill it unchecked. Additive, so the schema stays 2.
+	TierName string `json:"tierName,omitempty"`
+	Window   struct {
 		UsedPercent        int   `json:"usedPercent"`
 		WindowDurationMins int   `json:"windowDurationMins"`
 		ResetsAtMs         int64 `json:"resetsAtMs"`
@@ -150,10 +154,17 @@ func museCodeUsageAccountKey(fingerprint string) string {
 // parseMuseCodeSubscriptionUsage validates an MSP SubscriptionUsage payload
 // (`usage/read`'s `usage` member, or `usage/changed` params).
 func parseMuseCodeSubscriptionUsage(raw json.RawMessage) (museCodeUsageLiveCache, bool) {
-	var out museCodeUsageLiveCache
-	if len(raw) == 0 || json.Unmarshal(raw, &out) != nil {
+	var payload struct {
+		museCodeUsageLiveCache
+		Tier json.RawMessage `json:"tier"`
+		// Shadows the cache's own key: the provider never sets TierName directly.
+		TierName json.RawMessage `json:"tierName"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &payload) != nil {
 		return museCodeUsageLiveCache{}, false
 	}
+	out := payload.museCodeUsageLiveCache
+	out.TierName = museCodeTierNameFromJSON(payload.Tier)
 	if out.ObservedAtMs <= 0 || out.Window.ResetsAtMs <= 0 || out.Weekly.ResetsAtMs <= 0 ||
 		out.Window.WindowDurationMins <= 0 || out.Window.UsedPercent < 0 || out.Weekly.UsedPercent < 0 {
 		return museCodeUsageLiveCache{}, false
@@ -202,9 +213,15 @@ func noteMuseCodeUsageCommitted(generation cliUsageGeneration, committed bool) {
 }
 
 // writeMuseCodeUsageLiveLocked writes `file` with `entry` replacing its
-// account's reading, newest first, capped, under the next generation. Caller
-// holds museCodeUsageLiveCacheMu.
+// account's reading, newest first, capped, under the next generation. An entry
+// without a tier name keeps the one its account's reading had: a host that
+// answers with a tier id says nothing about the name a run reported. Not under
+// museCodeUnknownAccountKey, which every keychain login shares — the kept name
+// could be a previous account's. Caller holds museCodeUsageLiveCacheMu.
 func writeMuseCodeUsageLiveLocked(file museCodeUsageLiveFile, entry museCodeUsageLiveCache) (cliUsageGeneration, bool) {
+	if previous, ok := file.readingFor(entry.AccountKey); ok && entry.TierName == "" && entry.AccountKey != museCodeUnknownAccountKey {
+		entry.TierName = museCodeTierName(previous.TierName)
+	}
 	kept := []museCodeUsageLiveCache{entry}
 	for _, r := range file.Readings {
 		if r.AccountKey != entry.AccountKey && r.AccountKey != "" {
