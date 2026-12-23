@@ -150,8 +150,13 @@ func TestReadProfilesErrors(t *testing.T) {
 	if _, err := readProfiles(paths); err == nil || !strings.Contains(err.Error(), "differs") {
 		t.Errorf("different modes: err = %v", err)
 	}
-	if _, err := readProfiles([]string{paths[0], paths[0] + ".missing"}); err == nil {
-		t.Error("a missing file: want an error")
+	// The error names the file at fault, once.
+	missing := paths[0] + ".missing"
+	malformed := writeProfiles(t, "not a profile\n")[0]
+	for _, bad := range []string{missing, malformed} {
+		if _, err := readProfiles([]string{paths[0], bad}); err == nil || strings.Count(err.Error(), bad) != 1 {
+			t.Errorf("%s: err = %v, want one that names it once", filepath.Base(bad), err)
+		}
 	}
 }
 

@@ -54,7 +54,11 @@ func readProfile(path string) (*profile, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return parseProfile(f)
+	p, err := parseProfile(f)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return p, nil
 }
 
 // readProfiles reads the profiles at paths into one, as if a single run had
@@ -66,7 +70,7 @@ func readProfiles(paths []string) (*profile, error) {
 	for i, path := range paths {
 		p, err := readProfile(path)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, err
 		}
 		if i == 0 {
 			combined.mode = p.mode
