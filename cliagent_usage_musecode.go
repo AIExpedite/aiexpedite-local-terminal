@@ -153,7 +153,8 @@ func (p museCodeUsageParser) ParseContext(ctx context.Context, home string, dete
 // a run's record ("Muse Code Power Usage") but its MSP field is a "tier id,
 // verbatim" and has held a bare number, so a value without a letter is an id.
 // An oversized value is refused rather than cut (a cut name is a wrong name),
-// and so is one shaped like a secret.
+// and so is one either of the repo's secret redactors would change: they know
+// different shapes.
 func museCodeTierName(value string) string {
 	name := strings.TrimSpace(value)
 	if len(name) > museCodeTierNameMaxBytes ||
@@ -162,7 +163,7 @@ func museCodeTierName(value string) string {
 		// U+FFFD is what the JSON decoder leaves of invalid UTF-8; ContainsRune
 		// matches raw invalid bytes too.
 		strings.ContainsRune(name, utf8.RuneError) ||
-		redactAgentSecrets(name) != name {
+		redactAgentSecrets(redactSensitiveData(name)) != name {
 		return ""
 	}
 	return name

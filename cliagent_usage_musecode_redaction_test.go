@@ -18,10 +18,13 @@ import (
 // museSecretBlob is an opaque run long enough to read as a token.
 var museSecretBlob = "tierblobsentinel" + strings.Repeat("Ab1_", 20)
 
+// museAWSKeyID is AWS's documented example access key id.
+const museAWSKeyID = "AKIAIOSFODNN7EXAMPLE"
+
 // museRedactionForbidden is every planted value, and every raw payload key that
 // would show a record was stored or sent whole. SECRET is museAuthFixture's.
 var museRedactionForbidden = []string{
-	"SECRET", "credential-sentinel", "prompt-sentinel", "tierblobsentinel", "27681631238169137",
+	"SECRET", "credential-sentinel", "prompt-sentinel", "tierblobsentinel", museAWSKeyID, "27681631238169137",
 	"access_token", "api_key", "prompt", "allowance", "used_percent", "as_of_ms", "payload_type", `"tier"`,
 }
 
@@ -57,6 +60,11 @@ func TestMuseCodeTierCapture_CarriesOnlyTheAcceptedName(t *testing.T) {
 		"a token pair":    {"token: credential-sentinel-value", ""},
 		"an oauth url":    {"https://example.com/oauth?code=credential-sentinel", ""},
 		"an opaque blob":  {museSecretBlob, ""},
+		"a bare bearer":   {"Bearer credential-sentinel", ""},
+		"a password pair": {"password=credential-sentinel", ""},
+		"url credentials": {"https://dev:credential-sentinel@example.com", ""},
+		"a github token":  {"ghp_tierblobsentinel" + strings.Repeat("a1", 12), ""},
+		"an aws key id":   {museAWSKeyID, ""},
 	}
 	for surface, capture := range surfaces {
 		for name, tier := range tiers {

@@ -88,8 +88,8 @@ type museCodeRunUsageLine struct {
 // parseMuseCodeRunUsageLine reads one stdout line. ok=false for anything that
 // is not a complete `run.usage` allowance: both figures present and not
 // negative, both reset times set. A missing or unreadable tier only leaves
-// TierName empty. WindowDurationMins is the record's own, or 0
-// when it names none (the caller fills it).
+// TierName empty. WindowDurationMins is the record's own, or 0 when it names
+// none (the caller fills it).
 func parseMuseCodeRunUsageLine(line string, now time.Time) (museCodeUsageLiveCache, bool) {
 	line = strings.TrimSpace(line)
 	// Cheap pre-filter: a run prints dozens of records and only this one counts.
