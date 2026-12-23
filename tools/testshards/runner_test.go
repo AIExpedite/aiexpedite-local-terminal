@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -42,7 +43,9 @@ func runFixture(t *testing.T, cfg config, env map[string]string) fixtureRun {
 		t.Setenv(k, v)
 	}
 	cfg.dir = dir
-	cfg.cacheFile = filepath.Join(t.TempDir(), "durations.json")
+	if cfg.cacheFile == "" {
+		cfg.cacheFile = filepath.Join(t.TempDir(), "durations.json")
+	}
 	var buf bytes.Buffer
 	start := time.Now()
 	code := run(cfg, &buf)
@@ -259,6 +262,127 @@ func TestRunner_WritesTestEventsWhetherItPassesOrFails(t *testing.T) {
 	}
 	if !hasOutput(events, "TestFixture02", "--- FAIL: TestFixture02 (") {
 		t.Fatalf("no fixed failure line for TestFixture02: %+v", events)
+	}
+}
+
+// fixtureTests is how many tests the fixture suite lists.
+const fixtureTests = 11
+
+// Every part runs, and together they run each fixture test exactly once. A
+// computer's saved durations, which would move the split, are neither used
+// nor written.
+func TestRunner_PartsTogetherRunEveryTestOnceIgnoringSavedDurations(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "durations.json")
+	const saved = `{"seconds":{"TestFixture01":1000}}`
+	if err := os.WriteFile(cache, []byte(saved), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ran := map[string]int{}
+	for i, tests := range []int{4, 3, 4} {
+		part := fmt.Sprintf("%d/3", i+1)
+		events := filepath.Join(t.TempDir(), "events.json")
+		run := runFixture(t, config{shards: 2, ceiling: 60 * time.Second, teardownMargin: 10 * time.Second,
+			part: part, jsonFile: events, cacheFile: cache}, nil)
+		if run.code != 0 {
+			t.Fatalf("part %s: exit = %d, want 0; summary:\n%s", part, run.code, run.out)
+		}
+		// Even by count: the saved 1000 s of the first test would leave it
+		// alone in the first part.
+		for _, want := range []string{
+			fmt.Sprintf("part=%s tests=%d of %d\n", part, tests, fixtureTests),
+			fmt.Sprintf("tests=%d shards=2", tests),
+		} {
+			if !strings.Contains(run.out, want) {
+				t.Errorf("part %s: summary missing %q:\n%s", part, want, run.out)
+			}
+		}
+		for _, e := range readEvents(t, events) {
+			if e.Test != "" && e.Action == "pass" {
+				ran[e.Test]++
+			}
+		}
+	}
+	if len(ran) != fixtureTests {
+		t.Errorf("the parts ran %d tests, want %d", len(ran), fixtureTests)
+	}
+	for name, n := range ran {
+		if n != 1 {
+			t.Errorf("%s ran %d times", name, n)
+		}
+	}
+	if raw, err := os.ReadFile(cache); err != nil || string(raw) != saved {
+		t.Errorf("a part changed the saved durations: %s (err %v)", raw, err)
+	}
+}
+
+// -plan writes the part's list, balanced by the weights file, and starts no
+// test.
+func TestRunner_PlanWritesTheListAndRunsNoTest(t *testing.T) {
+	weights := filepath.Join(t.TempDir(), "weights.json")
+	if err := os.WriteFile(weights, []byte(`{"default":1,"seconds":{"TestFixture01":10}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report := t.TempDir()
+	plan := filepath.Join(t.TempDir(), "tests.txt")
+	run := runFixture(t, config{ceiling: 60 * time.Second, teardownMargin: 10 * time.Second,
+		cover: true, part: "1/2", weightsFile: weights, planFile: plan},
+		map[string]string{"FIXTURE_REPORT_DIR": report})
+	if run.code != 0 {
+		t.Fatalf("exit = %d, want 0; summary:\n%s", run.code, run.out)
+	}
+	raw, err := os.ReadFile(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "TestFixture01\n" {
+		t.Errorf("plan = %q, want the one heavy test", raw)
+	}
+	if ran, err := os.ReadDir(report); err != nil || len(ran) != 0 {
+		t.Errorf("%d tests ran (err %v), want none", len(ran), err)
+	}
+	assertNoPathPrinted(t, run)
+	if left := runFolders(t, run.temp); len(left) != 0 {
+		t.Errorf("planning left %d run folder(s)", len(left))
+	}
+}
+
+// Anything that could make a job run the wrong share fails it: there is no
+// fallback to the whole suite or to a split by count.
+func TestRunner_RefusesABadPartOrWeights(t *testing.T) {
+	malformed := filepath.Join(t.TempDir(), "weights.json")
+	if err := os.WriteFile(malformed, []byte(`{"seconds":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan := filepath.Join(t.TempDir(), "tests.txt")
+	for name, tc := range map[string]struct {
+		cfg  config
+		want string
+	}{
+		"index 0":              {config{part: "0/2"}, "bad -part"},
+		"index past the total": {config{part: "3/2"}, "bad -part"},
+		"no total":             {config{part: "1"}, "bad -part"},
+		"not numbers":          {config{part: "a/b"}, "bad -part"},
+		"trailing text":        {config{part: "1/2x"}, "bad -part"},
+		"weights without part": {config{weightsFile: malformed}, "need -part"},
+		"plan without part":    {config{planFile: plan}, "need -part"},
+		"plan with a report":   {config{part: "1/2", planFile: plan, jsonFile: filepath.Join(t.TempDir(), "e.json")}, "no -json report"},
+		"missing weights":      {config{part: "1/2", weightsFile: malformed + ".missing"}, "weights-unreadable"},
+		"malformed weights":    {config{part: "1/2", weightsFile: malformed}, "weights-malformed"},
+		"more parts than tests": {config{part: "1/12", planFile: plan},
+			"more-parts-than-tests"},
+		"no test left by -run": {config{part: "1/2", run: "^TestNoSuch$", planFile: plan},
+			"more-parts-than-tests"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.cfg.ceiling, tc.cfg.teardownMargin = 60*time.Second, 10*time.Second
+			run := runFixture(t, tc.cfg, nil)
+			if run.code == 0 || !strings.Contains(run.out, tc.want) {
+				t.Fatalf("exit = %d, want a failure with %q; summary:\n%s", run.code, tc.want, run.out)
+			}
+			if _, err := os.Stat(plan); err == nil {
+				t.Fatal("a refused run wrote a plan")
+			}
+		})
 	}
 }
 

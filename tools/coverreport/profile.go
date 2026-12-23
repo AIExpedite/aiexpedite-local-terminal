@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -53,7 +54,56 @@ func readProfile(path string) (*profile, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return parseProfile(f)
+	p, err := parseProfile(f)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return p, nil
+}
+
+// readProfiles reads the profiles at paths into one, as if a single run had
+// written it: a block several of them list counts once, executed when any
+// copy ran. Every file must be readable, and all must share one mode, since
+// set counts cannot be added to the others.
+func readProfiles(paths []string) (*profile, error) {
+	combined := &profile{blocks: map[string][]block{}}
+	for i, path := range paths {
+		p, err := readProfile(path)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			combined.mode = p.mode
+		} else if p.mode != combined.mode {
+			return nil, fmt.Errorf("%s: mode %q differs from %q", path, p.mode, combined.mode)
+		}
+		for file, bs := range p.blocks {
+			combined.blocks[file] = append(combined.blocks[file], bs...)
+		}
+	}
+	if err := combined.merge(); err != nil {
+		return nil, err
+	}
+	return combined, nil
+}
+
+// writeFile writes the profile to path in the format go test writes: one
+// mode line, then the blocks, sorted by file and position.
+func (p *profile) writeFile(path string) error {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "mode: %s\n", p.mode)
+	files := make([]string, 0, len(p.blocks))
+	for file := range p.blocks {
+		files = append(files, file)
+	}
+	sort.Strings(files)
+	for _, file := range files {
+		for _, b := range p.blocks[file] {
+			fmt.Fprintf(&buf, "%s:%d.%d,%d.%d %d %d\n",
+				file, b.startLine, b.startCol, b.endLine, b.endCol, b.numStmts, b.count)
+		}
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
 
 func parseProfile(r io.Reader) (*profile, error) {
@@ -96,14 +146,22 @@ func parseProfile(r io.Reader) (*profile, error) {
 	if lineNo == 0 {
 		return nil, errors.New("profile is empty")
 	}
+	if err := p.merge(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// merge sorts every file's blocks and folds repeats into one (mergeBlocks).
+func (p *profile) merge() error {
 	for file, bs := range p.blocks {
 		merged, err := mergeBlocks(bs, p.mode)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", file, err)
+			return fmt.Errorf("%s: %w", file, err)
 		}
 		p.blocks[file] = merged
 	}
-	return p, nil
+	return nil
 }
 
 // parseBlockLine parses "file:a.b,c.d n count". The file name may itself hold

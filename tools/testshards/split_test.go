@@ -40,6 +40,33 @@ func TestSplit_EveryNameInExactlyOneShardInOrder(t *testing.T) {
 	}
 }
 
+// Parts, then processes within a part: together they hold every name once
+// and in order, however the weights fall.
+func TestSplit_PartsThenProcessesHoldEveryNameOnceInOrder(t *testing.T) {
+	names := testNames(101)
+	rng := rand.New(rand.NewPCG(3, 4))
+	durations := map[string]float64{}
+	for _, n := range names[:60] {
+		durations[n] = rng.Float64() * 20
+	}
+	weight := durationWeights(durations, names, 0.02)
+	for total := 1; total <= 6; total++ {
+		for procs := 1; procs <= 3; procs++ {
+			parts := splitContiguous(names, weight, total)
+			if len(parts) != total {
+				t.Fatalf("total=%d: %d parts", total, len(parts))
+			}
+			var all [][]string
+			for _, p := range parts {
+				all = append(all, splitContiguous(p, weight, procs)...)
+			}
+			if !reflect.DeepEqual(flatten(all), names) {
+				t.Fatalf("total=%d procs=%d: the processes do not hold every name once, in order", total, procs)
+			}
+		}
+	}
+}
+
 func TestSplit_CoverageCheckCatchesALostOrRepeatedName(t *testing.T) {
 	names := testNames(4)
 	if coversExactlyOnce(names, [][]string{names[:2], names[3:]}) {
@@ -73,7 +100,7 @@ func TestSplit_MeasuredShapeWeightsBalanceWithinTenPercent(t *testing.T) {
 			durations[n] = 1 + rng.Float64()*10
 		}
 	}
-	weight := durationWeights(durations, names)
+	weight := durationWeights(durations, names, 0)
 	total := 0.0
 	for _, n := range names {
 		total += weight(n)
@@ -123,15 +150,19 @@ func TestSplit_FewerTestsThanShardsLeavesNoShardEmpty(t *testing.T) {
 
 func TestSplit_UnknownNameGetsTheMedianWeight(t *testing.T) {
 	durations := map[string]float64{"TestA": 1, "TestB": 3, "TestC": 10, "TestGone": 100}
-	weight := durationWeights(durations, []string{"TestA", "TestB", "TestC", "TestNew"})
+	weight := durationWeights(durations, []string{"TestA", "TestB", "TestC", "TestNew"}, 0)
 	if got := weight("TestNew"); got != 3 {
 		t.Fatalf("unknown name weighs %v, want the median 3", got)
 	}
 	if got := weight("TestC"); got != 10 {
 		t.Fatalf("known name weighs %v, want 10", got)
 	}
+	// A weights file's default replaces the median.
+	if got := durationWeights(durations, []string{"TestA", "TestNew"}, 0.25)("TestNew"); got != 0.25 {
+		t.Fatalf("unknown name weighs %v, want the given default 0.25", got)
+	}
 	// Nothing known: every name weighs the same, an even split by count.
-	even := durationWeights(nil, []string{"TestA", "TestB"})
+	even := durationWeights(nil, []string{"TestA", "TestB"}, 0)
 	if even("TestA") != even("TestB") {
 		t.Fatal("with no durations the split must be even by count")
 	}
