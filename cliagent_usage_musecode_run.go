@@ -41,7 +41,8 @@
 //     and hold its Refresh off for five minutes, so it is dropped instead.
 //
 // What it never does: overwrite a newer reading (a Refresh probe or a later
-// run), make a model call, or read anything but the allowance numbers.
+// run), make a model call, or read anything but the allowance's figures, times
+// and tier name (museCodeTierName).
 package main
 
 import (
@@ -69,6 +70,7 @@ type museCodeRunUsageLine struct {
 	PayloadType string `json:"payload_type"`
 	Payload     struct {
 		Allowance *struct {
+			Tier   json.RawMessage `json:"tier"`
 			Window struct {
 				UsedPercent        *int  `json:"used_percent"`
 				ResetsAtMs         int64 `json:"resets_at_ms"`
@@ -85,7 +87,8 @@ type museCodeRunUsageLine struct {
 
 // parseMuseCodeRunUsageLine reads one stdout line. ok=false for anything that
 // is not a complete `run.usage` allowance: both figures present and not
-// negative, both reset times set. WindowDurationMins is the record's own, or 0
+// negative, both reset times set. A missing or unreadable tier only leaves
+// TierName empty. WindowDurationMins is the record's own, or 0
 // when it names none (the caller fills it).
 func parseMuseCodeRunUsageLine(line string, now time.Time) (museCodeUsageLiveCache, bool) {
 	line = strings.TrimSpace(line)
@@ -110,6 +113,7 @@ func parseMuseCodeRunUsageLine(line string, now time.Time) (museCodeUsageLiveCac
 	}
 	var out museCodeUsageLiveCache
 	out.ObservedAtMs = observed
+	out.TierName = museCodeTierNameFromJSON(a.Tier)
 	out.Window.UsedPercent = *a.Window.UsedPercent
 	out.Window.ResetsAtMs = a.Window.ResetsAtMs
 	out.Window.WindowDurationMins = a.Window.WindowDurationMins
