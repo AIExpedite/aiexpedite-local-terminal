@@ -183,10 +183,10 @@ type acpResultTypes struct{ Started, Message, Stderr, Error, Ended string }
 // OpenCode and Antigravity profiles ignore them.
 type ACPStartOptions struct {
 	// TimeoutMs is the backend-requested per-session deadline. 0 means
-	// "no deadline" and the session lives until the 6h stale GC, End(),
+	// "no deadline" and the session lives until it is idle for 6h, End(),
 	// orchestrator-driven cancellation, or the child's natural exit. Values
-	// above acpFamilyMaxLifetime are clamped to it — a runaway orchestrator
-	// can't request a longer session than our GC would tolerate anyway.
+	// above acpFamilyMaxLifetime are clamped to it, so a runaway orchestrator
+	// can't request a longer deadline.
 	TimeoutMs int64
 
 	// AllowAPIKeyFallback (Grok), when false, strips XAI_API_KEY from the
@@ -686,10 +686,9 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 	trackSessionProcess(id, proc)
 	launchedVersion := confirmCliLaunchVersion(launch.executable, launch.version, launch.versionKey)
 
-	// Clamp the requested timeout at our stale-GC ceiling. A misbehaving
-	// orchestrator that requests TimeoutMs > acpFamilyMaxLifetime would
-	// otherwise outlive the GC anyway; clamping makes the effective deadline
-	// predictable and keeps the timer firing meaningful.
+	// Clamp the requested deadline. It counts from the start, unlike the idle
+	// limit of the same length, so a misbehaving orchestrator cannot ask for a
+	// deadline that never meaningfully fires.
 	timeoutMs := opts.TimeoutMs
 	if timeoutMs < 0 {
 		timeoutMs = 0
@@ -1117,8 +1116,8 @@ func (m *ACPManager) ActiveCount() int {
 	return len(m.sessions)
 }
 
-// CleanupStale runs periodically to end sessions idle for longer than maxAge. Call as
-// a goroutine: `go m.CleanupStale(acpFamilyMaxLifetime)`. Without this, an
+// CleanupStale runs periodically to end sessions idle for longer than maxAge.
+// Call as a goroutine: `go m.CleanupStale(acpFamilyMaxLifetime)`. Without this, an
 // orchestrator crash that drops the END would leak children indefinitely.
 func (m *ACPManager) CleanupStale(maxAge time.Duration) {
 	ticker := time.NewTicker(acpFamilyCleanupInterval)

@@ -964,8 +964,8 @@ against the root captured at start (TOCTOU symlink-swap protection).
 that — on fire — publishes a typed `grok_acp_error` (`"timed out after Xms"`)
 and kills the child; [`waitForExit`](grok_acp.go) then publishes the
 terminal `grok_acp_ended`. Requested values above `grokACPMaxLifetime`
-(6 h, same as the stale GC) are clamped so a misbehaving orchestrator
-can't request a longer session than our GC tolerates.
+(6 h) are clamped so a misbehaving orchestrator can't request a longer
+deadline.
 
 ## Lifecycle
 

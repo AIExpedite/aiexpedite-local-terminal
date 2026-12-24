@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -60,10 +61,18 @@ func TestProcessRegistry_TouchNeverCreatesAnEntry(t *testing.T) {
 // The cleanup scan vouches for a live session's process, but not for one that
 // is being stopped or has already exited.
 func TestCleanupScanTouchesOnlyLiveSessions(t *testing.T) {
+	// PIDs no operating system hands out, added to the real registry under its
+	// own lock: an exit watcher of an earlier test may still be using it.
 	const livePID, stoppedPID, exitedPID = 1<<30 + 1, 1<<30 + 2, 1<<30 + 3
-	prev := globalProcessRegistry
-	globalProcessRegistry = newAgedRegistry(registryEntryMaxAge+time.Hour, livePID, stoppedPID, exitedPID)
-	t.Cleanup(func() { globalProcessRegistry = prev })
+	aged := newAgedRegistry(registryEntryMaxAge+time.Hour, livePID, stoppedPID, exitedPID)
+	globalProcessRegistry.mu.Lock()
+	maps.Copy(globalProcessRegistry.entries, aged.entries)
+	globalProcessRegistry.mu.Unlock()
+	t.Cleanup(func() {
+		for pid := range aged.entries {
+			globalProcessRegistry.Deregister(pid)
+		}
+	})
 
 	m := NewClaudeNativeManager(nil)
 	add := func(id string, pid int) *ClaudeNativeSession {
@@ -82,7 +91,13 @@ func TestCleanupScanTouchesOnlyLiveSessions(t *testing.T) {
 
 	m.endStaleSessions(6 * time.Hour)
 
-	if got := globalProcessRegistry.GetAll(); !slices.Equal(got, []int{livePID}) {
-		t.Errorf("registered after the scan: %v, want only the live session's %d", got, livePID)
+	registered := globalProcessRegistry.GetSnapshot()
+	for name, tc := range map[string]struct {
+		pid  int
+		want bool
+	}{"live": {livePID, true}, "stopped": {stoppedPID, false}, "exited": {exitedPID, false}} {
+		if _, got := registered[tc.pid]; got != tc.want {
+			t.Errorf("%s session registered after the scan = %v, want %v", name, got, tc.want)
+		}
 	}
 }

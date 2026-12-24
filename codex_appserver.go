@@ -937,8 +937,8 @@ func (m *CodexAppServerManager) ActiveCount() int {
 	return len(m.sessions)
 }
 
-// CleanupStale runs periodically to end sessions idle for longer than maxAge. Call as
-// a goroutine: `go m.CleanupStale(codexAppServerMaxLifetime)`. Without this,
+// CleanupStale runs periodically to end sessions idle for longer than maxAge.
+// Call as a goroutine: `go m.CleanupStale(codexAppServerMaxLifetime)`. Without this,
 // an orchestrator crash that drops the `codex_appserver_end` signal would
 // leak codex children indefinitely — each child holds an OpenAI auth session
 // and keeps billing until the OS reaps the process. Mirrors

@@ -118,6 +118,11 @@ func TestIdleLimit_EveryManager(t *testing.T) {
 				if got := ended(); got != tc.want {
 					t.Errorf("ended = %v, want %v", got, tc.want)
 				}
+				// Every End records the stop, so output that arrives late
+				// cannot postpone the retry of an unconfirmed one.
+				if got := l.stopRequested(); got != tc.want {
+					t.Errorf("stop requested = %v, want %v", got, tc.want)
+				}
 			})
 		}
 	}
@@ -239,6 +244,63 @@ func TestGenericSession_OutputThatCountsAsActivity(t *testing.T) {
 				t.Errorf("active = %v, want %v", active, tc.wantActive)
 			}
 		})
+	}
+}
+
+// The JSON-RPC managers count a frame they send and a frame the child prints.
+func TestJSONRPCSessions_FramesThatCountAsActivity(t *testing.T) {
+	const (
+		request = `{"jsonrpc":"2.0","id":1,"method":"mock/request"}`
+		answer  = `{"jsonrpc":"2.0","id":1,"result":{}}`
+	)
+	drop := func(resultMsg) {}
+	for _, mgr := range []struct {
+		name string
+		// add registers a session whose child prints stdout, and returns its
+		// lifetime, its reader and its sender.
+		add       func(stdout string) (l *sessionLifetime, read func(), send func() error)
+		idleFrame string
+	}{
+		{"codex app-server", func(stdout string) (*sessionLifetime, func(), func() error) {
+			m := NewCodexAppServerManager(nil)
+			s := &CodexAppServerSession{ID: "s", status: "running", Stdin: nopWriteCloser{},
+				Stdout: io.NopCloser(strings.NewReader(stdout)), Stderr: io.NopCloser(strings.NewReader("")),
+				done: make(chan struct{}), streamDone: make(chan struct{})}
+			m.sessions["s"] = s
+			return &s.sessionLifetime, func() { m.readStream(s, drop) }, func() error { return m.Send("s", request) }
+		}, `{"method":"remoteControl/status/changed","params":{}}`},
+		{"acp family", func(stdout string) (*sessionLifetime, func(), func() error) {
+			m := NewGrokACPManager(nil)
+			s := &ACPSession{ID: "s", status: "running", Stdin: nopWriteCloser{},
+				Stdout: io.NopCloser(strings.NewReader(stdout)), Stderr: io.NopCloser(strings.NewReader("")),
+				done: make(chan struct{}), streamDone: make(chan struct{}), firstFrame: make(chan struct{})}
+			m.sessions["s"] = s
+			return &s.sessionLifetime, func() { m.readStream(s, drop) }, func() error { return m.Send("s", request) }
+		}, `{"jsonrpc":"2.0","method":"usage/changed","params":{}}`},
+	} {
+		for _, tc := range []struct {
+			name, stdout string
+			send, want   bool
+		}{
+			{"frame sent", "", true, true},
+			{"frame printed", answer + "\n", false, true},
+			{"idle frame printed", mgr.idleFrame + "\n", false, false},
+		} {
+			t.Run(mgr.name+"/"+tc.name, func(t *testing.T) {
+				l, read, send := mgr.add(tc.stdout)
+				l.setIdle(7 * time.Hour)
+				if tc.send {
+					if err := send(); err != nil {
+						t.Fatalf("Send: %v", err)
+					}
+				} else {
+					read()
+				}
+				if got := l.idleFor(time.Time{}) < testIdleLimit; got != tc.want {
+					t.Errorf("counted as activity = %v, want %v", got, tc.want)
+				}
+			})
+		}
 	}
 }
 

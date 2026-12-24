@@ -1567,8 +1567,8 @@ func (m *oneShotNativeManager) CleanupStale(maxAge time.Duration) {
 	}
 }
 
-// endStaleSessions ends sessions idle for longer than maxAge and publishes ended itself:
-// sessions are logical, so no process exit will.
+// endStaleSessions ends sessions idle for longer than maxAge and publishes
+// ended itself: sessions are logical, so no process exit will.
 func (m *oneShotNativeManager) endStaleSessions(maxAge time.Duration) {
 	endIdleSessions(&m.mu, m.sessions, maxAge,
 		func(s *oneShotNativeSession) (time.Time, int) { return s.StartedAt, 0 },
