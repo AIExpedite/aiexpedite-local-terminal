@@ -782,8 +782,11 @@ type whatsAppMediaWorker struct {
 	generation   func() int64
 	fence        func()
 	kickUploader func()
-	now          func() time.Time
-	wake         chan struct{}
+	// cloudPaused: the user disconnected this computer from the cloud. The
+	// runner's context may outlive that click (requestCloudPause).
+	cloudPaused func() bool
+	now         func() time.Time
+	wake        chan struct{}
 
 	mu       sync.Mutex
 	inflight map[string]bool
@@ -819,6 +822,13 @@ func (w *whatsAppMediaWorker) kick() {
 	case w.wake <- struct{}{}:
 	default:
 	}
+}
+
+// halted reports that no new network stage (grant, download, re-upload
+// request, PUT) may start: ctx ended, or the user disconnected from the
+// cloud. The job then ends without an outcome and its row stays queued.
+func (w *whatsAppMediaWorker) halted(ctx context.Context) bool {
+	return ctx.Err() != nil || (w.cloudPaused != nil && w.cloudPaused())
 }
 
 // run is the media loop: it starts what may start, then sleeps until kicked
@@ -872,7 +882,7 @@ func (w *whatsAppMediaWorker) runOnce(ctx context.Context) int {
 // many it started.
 func (w *whatsAppMediaWorker) fill(ctx context.Context) int {
 	ob := w.outbox()
-	if ob == nil || w.transport == nil || w.transport() == nil {
+	if ob == nil || w.transport == nil || w.transport() == nil || w.halted(ctx) {
 		return 0
 	}
 	now := w.now()
@@ -1057,6 +1067,9 @@ func (w *whatsAppMediaWorker) download(ctx context.Context, ob *whatsAppOutbox, 
 	d := job.Desc
 	reuploaded := false
 	for try := 0; ; try++ {
+		if w.halted(ctx) {
+			return nil, false
+		}
 		dctx, cancel := context.WithTimeout(ctx, whatsAppMediaDownloadTimeout)
 		data, err := cli.DownloadMedia(dctx, d)
 		cancel()
@@ -1071,6 +1084,9 @@ func (w *whatsAppMediaWorker) download(ctx context.Context, ob *whatsAppOutbox, 
 			errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410):
 			if reuploaded {
 				w.settle(ob, job, waMediaOutcomeUnavailable, 0, waErrMediaGone)
+				return nil, false
+			}
+			if w.halted(ctx) {
 				return nil, false
 			}
 			reuploaded = true
@@ -1156,6 +1172,9 @@ func (w *whatsAppMediaWorker) grant(ctx context.Context, ob *whatsAppOutbox, job
 		WaMessageID: d.WaMessageID, Attempt: job.Attempt, Mimetype: mimetype, Bytes: size,
 	}
 	for try := 0; ; try++ {
+		if w.halted(ctx) {
+			return whatsAppMediaGrantResult{}, false
+		}
 		req.Generation = w.generation()
 		res := tr.RequestMediaGrant(ctx, req)
 		if ctx.Err() != nil {
@@ -1274,6 +1293,9 @@ func (w *whatsAppMediaWorker) upload(ctx context.Context, ob *whatsAppOutbox, jo
 				// Storage judges the URL by its own.
 				w.log("media grant reads as expiring twice; uploading anyway (clock skew?)")
 			}
+		}
+		if w.halted(ctx) {
+			return
 		}
 		status, err := tr.PutMedia(ctx, res.URL, res.Headers, data)
 		if ctx.Err() != nil {

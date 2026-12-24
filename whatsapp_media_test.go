@@ -1525,3 +1525,76 @@ func TestWhatsAppMediaGrantKeepsAnotherJobsPause(t *testing.T) {
 		})
 	}
 }
+
+// "Disconnect from cloud" marks the supervisor paused before the runners
+// stop: no new network stage starts after the click, and the row stays
+// queued, with no outcome, until the reconnect.
+func TestWhatsAppMediaCloudPauseStopsNextStage(t *testing.T) {
+	photo := []byte("photo")
+	for _, tc := range []struct {
+		name string
+		// arrange makes the click land during a stage of the job.
+		arrange                               func(h *mediaHarness, click func())
+		started, grants, downloads, reuploads int
+	}{
+		{"before the job", func(_ *mediaHarness, click func()) { click() }, 0, 0, 0, 0},
+		{"during the grant", func(h *mediaHarness, click func()) {
+			h.tr.grant = func(req whatsAppMediaGrantRequest) whatsAppMediaGrantResult { click(); return okGrant(req) }
+		}, 1, 1, 0, 0},
+		{"during a grant that fails", func(h *mediaHarness, click func()) {
+			h.tr.grant = func(whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+				click()
+				return whatsAppMediaGrantResult{Status: 503}
+			}
+		}, 1, 1, 0, 0},
+		{"during the download", func(h *mediaHarness, click func()) {
+			h.w.client = func() whatsAppMediaClient { return clickOnDownload{h.cli, click} }
+		}, 1, 1, 1, 0},
+		{"during a download that is gone", func(h *mediaHarness, click func()) {
+			h.cli.gone["/v/CP1"] = true
+			h.w.client = func() whatsAppMediaClient { return clickOnDownload{h.cli, click} }
+		}, 1, 1, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withWhatsAppTestEnv(t)
+			fastMediaTimings(t)
+			h := newMediaHarness(t, "lnk_media_cloud_pause")
+			var paused atomic.Bool
+			h.w.cloudPaused = paused.Load
+			id := h.addMedia("CP1", waSourceLive, h.now, photo)
+			h.ackAll()
+			tc.arrange(h, func() { paused.Store(true) })
+			if n := h.run(); n != tc.started {
+				t.Fatalf("started %d, want %d", n, tc.started)
+			}
+			if g, d, r := len(h.tr.grants), h.cli.downloads, h.cli.reuploads; g != tc.grants || d != tc.downloads || r != tc.reuploads || len(h.tr.puts) != 0 {
+				t.Fatalf("grants=%d downloads=%d reuploads=%d puts=%d", g, d, r, len(h.tr.puts))
+			}
+			if recs := h.outcomes(); len(recs) != 0 {
+				t.Fatalf("an outcome was reported while disconnected: %+v", recs)
+			}
+			if state, has, _, _ := h.row(id); state != whatsAppMediaRowQueued || !has {
+				t.Fatalf("row = %q, descriptor %v; want it queued", state, has)
+			}
+
+			// Reconnected: the same row goes through.
+			paused.Store(false)
+			h.tr.grant = nil
+			delete(h.cli.gone, "/v/CP1")
+			h.w.client = func() whatsAppMediaClient { return h.cli }
+			h.run()
+			h.oneOutcome(waMediaOutcomeStored, "")
+		})
+	}
+}
+
+// clickOnDownload runs click while a download is in flight.
+type clickOnDownload struct {
+	*fakeMediaClient
+	click func()
+}
+
+func (c clickOnDownload) DownloadMedia(ctx context.Context, d *whatsAppMediaDescriptor) ([]byte, error) {
+	c.click()
+	return c.fakeMediaClient.DownloadMedia(ctx, d)
+}

@@ -344,6 +344,10 @@ func (s *whatsAppSupervisor) setCloudConnectedLocked(connected bool) {
 	}
 	s.paused = false
 	local := append([]whatsAppLocalLink(nil), s.pausedLinks...)
+	for _, r := range s.links {
+		// Still running after an eager pause: its media queue sat idle.
+		r.kickMedia()
+	}
 	s.mu.Unlock()
 	logWhatsApp("-", "reconnected to cloud; resuming links")
 	for _, l := range local {
@@ -687,6 +691,7 @@ func (r *whatsAppLinkRunner) newMediaWorker() *whatsAppMediaWorker {
 	w.generation = r.generationNow
 	w.fence = r.fence
 	w.kickUploader = r.kickUploader
+	w.cloudPaused = r.sup.isPaused
 	return w
 }
 
