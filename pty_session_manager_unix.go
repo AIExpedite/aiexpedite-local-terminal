@@ -80,6 +80,7 @@ func (sm *SessionManager) startPTYSession(id, command string, cliArgs []string,
 		publishFn:      publishFn,
 	}
 
+	session.noteActivity()
 	sm.sessions[id] = session
 	if proc.Process != nil {
 		globalProcessRegistry.Register(proc.Process.Pid, "session:"+id)
@@ -126,6 +127,7 @@ func (sm *SessionManager) readPTYStream(session *CLISession, publishFn PublishFu
 		for {
 			nr, rerr := ptmx.Read(buf)
 			if nr > 0 {
+				session.noteActivity()
 				chunk := make([]byte, nr)
 				copy(chunk, buf[:nr])
 				select {

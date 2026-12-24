@@ -116,10 +116,12 @@ const (
 	// response with the exit notification.
 	acpFamilyStreamDrainTimeout = 30 * time.Second
 
-	// acpFamilyMaxLifetime caps how long a session may stay open before
-	// CleanupStale ends it. Matches SessionManager's 6 h ceiling so an
-	// orchestrator crash can't leak children indefinitely (each child holds a
-	// signed-in CLI and may keep billing).
+	// acpFamilyMaxLifetime caps how long a session may go without activity
+	// before CleanupStale ends it (session_lifetime.go). A session in use has no
+	// age limit. Matches SessionManager's 6 h limit so an orchestrator crash
+	// can't leak children indefinitely (each child holds a signed-in CLI and may
+	// keep billing). It is also the ceiling a requested per-session TimeoutMs,
+	// which counts from the start, is clamped to.
 	acpFamilyMaxLifetime = 6 * time.Hour
 
 	// acpFamilyCleanupInterval is how often the stale cleanup goroutine scans
@@ -438,6 +440,9 @@ type ACPSession struct {
 	// terminalPublishState reserves this session's ID while its ended frame
 	// is in flight — see end_confirm.go.
 	terminalPublishState
+	// sessionLifetime holds the last activity (the idle limit counts from it)
+	// and whether End stopped this session — see session_lifetime.go.
+	sessionLifetime
 }
 
 // Status returns the current lifecycle status under the session mutex so
@@ -728,6 +733,7 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 		bindArm(session)
 	}
 
+	session.noteActivity()
 	m.sessions[id] = session
 
 	if proc.Process != nil {
@@ -921,6 +927,7 @@ func (m *ACPManager) sendAccepting(id string, payload string, accept func() erro
 		session.fence.release(fenceCheck)
 		return err
 	}
+	session.noteActivity()
 	// The live follow-up tracker (relay_follow_up_jsonrpc.go) reads the frame
 	// before it reaches the child and learns, on return, whether it did.
 	sent := session.liveFollowUps.outbound(trimmed)
@@ -973,6 +980,10 @@ func (m *ACPManager) sendAccepting(id string, payload string, accept func() erro
 	return nil
 }
 
+// acpFamilyGracefulShutdownWait is the wait End enforces at each step — a test
+// seam like claudeNativeStdinWriteBudget.
+var acpFamilyGracefulShutdownWait = acpFamilyGracefulShutdownTimeout
+
 // End shuts down a session. First it closes stdin (ACP's documented exit
 // path). If the process is still alive after acpFamilyGracefulShutdownTimeout
 // we interrupt it, and if that also fails we SIGKILL.
@@ -1024,6 +1035,7 @@ func (m *ACPManager) End(id string) error {
 	fmt.Printf("%s%s Ending session %s gracefully...%s\n",
 		colorYellow, p.logTag, id, colorReset)
 
+	session.requestStop()
 	session.closeStdin()
 
 	// forceKillConfirmed kills the child (its whole tree, for a profile that
@@ -1050,7 +1062,7 @@ func (m *ACPManager) End(id string) error {
 
 	select {
 	case <-processExited:
-	case <-time.After(acpFamilyGracefulShutdownTimeout):
+	case <-time.After(acpFamilyGracefulShutdownWait):
 		if p.killProcessTree {
 			// No interrupt: a host that ignored its closed stdin is ended
 			// with everything it runs.
@@ -1066,7 +1078,7 @@ func (m *ACPManager) End(id string) error {
 		_ = interruptProcess(session.Process)
 		select {
 		case <-processExited:
-		case <-time.After(acpFamilyGracefulShutdownTimeout):
+		case <-time.After(acpFamilyGracefulShutdownWait):
 			if err := forceKillConfirmed(); err != nil {
 				return err
 			}
@@ -1105,7 +1117,7 @@ func (m *ACPManager) ActiveCount() int {
 	return len(m.sessions)
 }
 
-// CleanupStale runs periodically to end sessions that exceed maxAge. Call as
+// CleanupStale runs periodically to end sessions idle for longer than maxAge. Call as
 // a goroutine: `go m.CleanupStale(acpFamilyMaxLifetime)`. Without this, an
 // orchestrator crash that drops the END would leak children indefinitely.
 func (m *ACPManager) CleanupStale(maxAge time.Duration) {
@@ -1122,24 +1134,19 @@ func (m *ACPManager) CleanupStale(maxAge time.Duration) {
 	}
 }
 
-// endStaleSessions ends any session whose StartedAt is older than maxAge.
+// endStaleSessions ends any session idle for longer than maxAge.
 // Split out from CleanupStale so it can be unit-tested without driving the
 // ticker.
 func (m *ACPManager) endStaleSessions(maxAge time.Duration) {
-	m.mu.RLock()
-	var staleIDs []string
-	for id, session := range m.sessions {
-		if time.Since(session.StartedAt) > maxAge {
-			staleIDs = append(staleIDs, id)
-		}
-	}
-	m.mu.RUnlock()
-
-	for _, id := range staleIDs {
-		fmt.Printf("%s%s Cleaning up stale session %s (exceeded %v)%s\n",
-			colorYellow, m.profile.logTag, id, maxAge, colorReset)
-		_ = m.End(id)
-	}
+	endIdleSessions(&m.mu, m.sessions, maxAge,
+		func(s *ACPSession) (time.Time, int) {
+			return s.StartedAt, liveSessionPID(s.Process, processExitSignal(s.processExited, s.done))
+		},
+		func(id string, _ *ACPSession, idle time.Duration) {
+			fmt.Printf("%s%s Cleaning up stale session %s (idle for %v)%s\n",
+				colorYellow, m.profile.logTag, id, idle, colorReset)
+			_ = m.End(id)
+		})
 }
 
 // ShutdownAll ends every active session. Called during agent shutdown so
@@ -1357,6 +1364,7 @@ func (m *ACPManager) readStream(session *ACPSession, publishFn PublishFunc) {
 			if trimmed == "" {
 				continue
 			}
+			session.noteOutput(trimmed)
 
 			if len(trimmed) > acpFamilyMaxFrameSize {
 				merger.close()
@@ -1528,6 +1536,7 @@ func (m *ACPManager) waitForExit(session *ACPSession, publishFn PublishFunc) {
 	// race fix intact.
 	state, _ := session.Process.Process.Wait()
 	closeProcessExited(session.processExited)
+	stoppedByAgent := session.stopRequested()
 
 	// Flip status to "ended" and record exitCode BEFORE the stream-drain wait.
 	// The deadline timer's AfterFunc gates its publish+Kill on
@@ -1607,19 +1616,20 @@ func (m *ACPManager) waitForExit(session *ACPSession, publishFn PublishFunc) {
 	// removal). Publish it only while the ID is still THIS session's, atomically
 	// re-reserving an already-unclaimed ID against Start's registration.
 	if !publishTerminalIfCurrent(&m.mu, m.sessions, session.ID, session, &session.terminalPublishState, publishFn, resultMsg{
-		ID:           session.ID,
-		WorkspaceID:  session.WorkspaceID,
-		UID:          session.UID,
-		Output:       p.endedOutput(exit),
-		Status:       "success",
-		Ts:           time.Now().UnixMilli(),
-		Version:      Version,
-		Type:         p.resultTypes.Ended,
-		SessionID:    session.ID,
-		ExitCode:     exit,
-		Seq:          int(seq),
-		Files:        uploadedFiles,
-		UploadErrors: uploadErrors,
+		ID:             session.ID,
+		WorkspaceID:    session.WorkspaceID,
+		UID:            session.UID,
+		Output:         p.endedOutput(exit),
+		Status:         "success",
+		Ts:             time.Now().UnixMilli(),
+		Version:        Version,
+		Type:           p.resultTypes.Ended,
+		SessionID:      session.ID,
+		ExitCode:       exit,
+		StoppedByAgent: stoppedByAgent,
+		Seq:            int(seq),
+		Files:          uploadedFiles,
+		UploadErrors:   uploadErrors,
 	}, func() { m.removeSessionIfSame(session.ID, session) }) {
 		fmt.Printf("%s%s Suppressed stale %s for %s — the ID now belongs to a replacement session%s\n",
 			colorYellow, p.logTag, p.resultTypes.Ended, session.ID, colorReset)

@@ -359,6 +359,9 @@ type oneShotNativeSession struct {
 	// (TurnState), so that turn's own store writes are never another
 	// program's.
 	ownIO cliSessionOwnIO
+	// sessionLifetime holds the last activity the idle limit counts from — see
+	// session_lifetime.go.
+	sessionLifetime
 }
 
 func (s *oneShotNativeSession) Status() string {
@@ -382,6 +385,7 @@ func (s *oneShotNativeSession) beginTurn() bool {
 	}
 	promoteNextLaunchArgs(&s.LaunchArgs, &s.nextLaunchArgs)
 	s.status = "running"
+	s.noteActivity()
 	return true
 }
 
@@ -393,6 +397,7 @@ func (s *oneShotNativeSession) setActiveProcess(cmd *exec.Cmd, cancel func()) {
 	s.activeProcess = cmd
 	s.activeCancel = cancel
 	s.mu.Unlock()
+	s.noteActivity()
 	if ended && cancel != nil {
 		cancel()
 	}
@@ -403,6 +408,7 @@ func (s *oneShotNativeSession) clearActiveProcess() {
 	s.activeProcess = nil
 	s.activeCancel = nil
 	s.mu.Unlock()
+	s.noteActivity()
 }
 
 /* --------------------------------------------------------------------------
@@ -1490,6 +1496,7 @@ func (m *oneShotNativeManager) endSession(id string, session *oneShotNativeSessi
 		return nil
 	}
 	session.status = "ended"
+	session.requestStop()
 	cancel := session.activeCancel
 	proc := session.activeProcess
 	session.mu.Unlock()
@@ -1560,30 +1567,17 @@ func (m *oneShotNativeManager) CleanupStale(maxAge time.Duration) {
 	}
 }
 
-// endStaleSessions ends sessions older than maxAge and publishes ended itself:
+// endStaleSessions ends sessions idle for longer than maxAge and publishes ended itself:
 // sessions are logical, so no process exit will.
 func (m *oneShotNativeManager) endStaleSessions(maxAge time.Duration) {
-	type staleInfo struct {
-		id          string
-		session     *oneShotNativeSession
-		workspaceID string
-		uid         string
-		publishFn   PublishFunc
-	}
-	m.mu.RLock()
-	var stale []staleInfo
-	now := time.Now()
-	for id, s := range m.sessions {
-		if now.Sub(s.StartedAt) > maxAge {
+	endIdleSessions(&m.mu, m.sessions, maxAge,
+		func(s *oneShotNativeSession) (time.Time, int) { return s.StartedAt, 0 },
+		func(id string, s *oneShotNativeSession, _ time.Duration) {
 			s.mu.Lock()
-			stale = append(stale, staleInfo{id: id, session: s, workspaceID: s.WorkspaceID, uid: s.UID, publishFn: s.publishFn})
+			workspaceID, uid, publishFn := s.WorkspaceID, s.UID, s.publishFn
 			s.mu.Unlock()
-		}
-	}
-	m.mu.RUnlock()
-	for _, ss := range stale {
-		m.reapStaleSession(ss.id, ss.session, ss.workspaceID, ss.uid, ss.publishFn)
-	}
+			m.reapStaleSession(id, s, workspaceID, uid, publishFn)
+		})
 }
 
 // reapStaleSession ends one sampled session and publishes its ended frame with

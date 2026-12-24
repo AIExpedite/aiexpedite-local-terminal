@@ -151,6 +151,9 @@ type AntigravityNativeSession struct {
 	// (TurnState), so that turn's own store writes are never another
 	// program's.
 	ownIO cliSessionOwnIO
+	// sessionLifetime holds the last activity the idle limit counts from — see
+	// session_lifetime.go.
+	sessionLifetime
 }
 
 type antigravityTurn struct {
@@ -184,6 +187,7 @@ func (s *AntigravityNativeSession) beginTurn() bool {
 	}
 	promoteNextLaunchArgs(&s.LaunchArgs, &s.nextLaunchArgs)
 	s.status = "running"
+	s.noteActivity()
 	return true
 }
 
@@ -197,6 +201,7 @@ func (s *AntigravityNativeSession) setActiveProcess(cmd *exec.Cmd, cancel func()
 	s.activeProcess = cmd
 	s.activeCancel = cancel
 	s.mu.Unlock()
+	s.noteActivity()
 	if ended && cancel != nil {
 		cancel()
 	}
@@ -207,6 +212,7 @@ func (s *AntigravityNativeSession) clearActiveProcess() {
 	s.activeProcess = nil
 	s.activeCancel = nil
 	s.mu.Unlock()
+	s.noteActivity()
 }
 
 /* --------------------------------------------------------------------------
@@ -1263,6 +1269,7 @@ func (m *AntigravityNativeManager) End(id string) error {
 		return nil
 	}
 	session.status = "ended"
+	session.requestStop()
 	cancel := session.activeCancel
 	proc := session.activeProcess
 	session.mu.Unlock()
@@ -1382,70 +1389,54 @@ func (m *AntigravityNativeManager) CleanupStale(maxAge time.Duration) {
 	}
 }
 
-// endStaleSessions ends any session older than maxAge and publishes
+// endStaleSessions ends any session idle for longer than maxAge and publishes
 // antigravity_native_ended so the cloud can release reservations. Unlike
 // Claude/Codex/Grok (process exit → waitForExit publishes ended), Antigravity
 // sessions are logical and End alone does not publish — so GC must emit the
 // frame itself using the publisher bound at Start/Send.
 func (m *AntigravityNativeManager) endStaleSessions(maxAge time.Duration) {
-	type staleInfo struct {
-		id          string
-		workspaceID string
-		uid         string
-		publishFn   PublishFunc
+	endIdleSessions(&m.mu, m.sessions, maxAge,
+		func(s *AntigravityNativeSession) (time.Time, int) { return s.StartedAt, 0 },
+		m.reapStaleSession)
+}
+
+// reapStaleSession ends one idle session and publishes its ended frame.
+func (m *AntigravityNativeManager) reapStaleSession(id string, s *AntigravityNativeSession, idle time.Duration) {
+	s.mu.Lock()
+	workspaceID, uid, publishFn := s.WorkspaceID, s.UID, s.publishFn
+	s.mu.Unlock()
+	fmt.Printf("%s[antigravity-native] Reaping stale session %s (idle for %v)%s\n", colorYellow, id, idle, colorReset)
+	trackTerminalPublishStart()
+	defer trackTerminalPublishEnd()
+	// errEndStaleSession is withheld for the same reason the `*_end` handler
+	// withholds it: the reap raced a replacement Start, so the ID now names
+	// a LIVE session and this frame — keyed only by session ID — would be
+	// read as its shutdown evidence (Codex P2, round 4). errEndUnconfirmed
+	// is withheld because the tombstone was retained and the process may
+	// still be alive; the next GC tick retries that one.
+	if err := m.End(id); errors.Is(err, errEndUnconfirmed) || errors.Is(err, errEndStaleSession) {
+		fmt.Printf("%s[antigravity-native] Stale reap withheld ended frame for %s — %v%s\n",
+			colorRed, id, err, colorReset)
+		return
 	}
-	m.mu.RLock()
-	var stale []staleInfo
-	now := time.Now()
-	for id, s := range m.sessions {
-		if now.Sub(s.StartedAt) > maxAge {
-			s.mu.Lock()
-			stale = append(stale, staleInfo{
-				id:          id,
-				workspaceID: s.WorkspaceID,
-				uid:         s.UID,
-				publishFn:   s.publishFn,
-			})
-			s.mu.Unlock()
-		}
+	if publishFn == nil {
+		return
 	}
-	m.mu.RUnlock()
-	for _, ss := range stale {
-		fmt.Printf("%s[antigravity-native] Reaping stale session %s%s\n", colorYellow, ss.id, colorReset)
-		trackTerminalPublishStart()
-		// errEndStaleSession is withheld for the same reason the `*_end` handler
-		// withholds it: the reap raced a replacement Start, so the ID now names
-		// a LIVE session and this frame — keyed only by session ID — would be
-		// read as its shutdown evidence (Codex P2, round 4). errEndUnconfirmed
-		// is withheld because the tombstone was retained and the process may
-		// still be alive; the next GC tick retries that one.
-		if err := m.End(ss.id); errors.Is(err, errEndUnconfirmed) || errors.Is(err, errEndStaleSession) {
-			fmt.Printf("%s[antigravity-native] Stale reap withheld ended frame for %s — %v%s\n",
-				colorRed, ss.id, err, colorReset)
-			trackTerminalPublishEnd()
-			continue
-		}
-		if ss.publishFn == nil {
-			trackTerminalPublishEnd()
-			continue
-		}
-		// Publish after End so a successful reaping is mirrored to the cloud.
-		// Explicit antigravity_native_end still publishes from pubsub.go; this
-		// path only covers idle GC when the end command never arrives.
-		ss.publishFn(resultMsg{
-			ID:          ss.id,
-			WorkspaceID: ss.workspaceID,
-			UID:         ss.uid,
-			Output:      "Antigravity native session expired (stale)",
-			Status:      "success",
-			Ts:          time.Now().UnixMilli(),
-			Version:     Version,
-			Type:        "antigravity_native_ended",
-			SessionID:   ss.id,
-			ExitCode:    0,
-		})
-		trackTerminalPublishEnd()
-	}
+	// Publish after End so a successful reaping is mirrored to the cloud.
+	// Explicit antigravity_native_end still publishes from pubsub.go; this
+	// path only covers idle GC when the end command never arrives.
+	publishFn(resultMsg{
+		ID:          id,
+		WorkspaceID: workspaceID,
+		UID:         uid,
+		Output:      "Antigravity native session expired (stale)",
+		Status:      "success",
+		Ts:          time.Now().UnixMilli(),
+		Version:     Version,
+		Type:        "antigravity_native_ended",
+		SessionID:   id,
+		ExitCode:    0,
+	})
 }
 
 func (m *AntigravityNativeManager) ShutdownAll() {
