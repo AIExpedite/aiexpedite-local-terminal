@@ -1,4 +1,4 @@
-// whatsapp_commands.go — the six signed WhatsApp demand commands.
+// whatsapp_commands.go — the seven signed WhatsApp demand commands.
 //
 //	__whatsapp_link_start__   {linkId, generation, workspaceID, method, browserPub, phoneNumber?, lastAckedSeq?}
 //	__whatsapp_link_cancel__  {linkId, generation}
@@ -6,6 +6,7 @@
 //	__whatsapp_resync_state__ {linkId, generation}
 //	__whatsapp_send_text__    {linkId, generation, proposalId, attempt, chatJid, text}
 //	__whatsapp_known_chats__  {linkId, generation, seedId, part, total?, chatJids}
+//	__whatsapp_media_fetch__  {linkId, generation, msgId, attempt}
 //
 // The parameters travel as ONE JSON object in the signed Args[0], so the
 // command signature canonical is unchanged on both sides. They are internal
@@ -42,7 +43,7 @@ const whatsAppCommandParamsMaxBytes = 4 * 1024
 // whatsAppProposalIDPattern is shared-constants WHATSAPP_PROPOSAL_ID_PATTERN.
 var whatsAppProposalIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{20}$`)
 
-// isWhatsAppCommand admits the six commands, and through it
+// isWhatsAppCommand admits the seven commands, and through it
 // isInternalDemandCommand and isOperationalCommand admit them too. For the
 // send that is a decision, not a side effect: every generic refusal it skips
 // would answer on the results topic, which whatsapp-service never reads, and
@@ -82,7 +83,7 @@ func isWhatsAppFrontDoorCommand(cmd commandMsg) bool {
 func isWhatsAppCommand(command string) bool {
 	switch command {
 	case whatsAppLinkStartCommand, whatsAppLinkCancelCommand, whatsAppUnlinkCommand, whatsAppResyncStateCommand,
-		whatsAppSendTextCommand, whatsAppKnownChatsCommand:
+		whatsAppSendTextCommand, whatsAppKnownChatsCommand, whatsAppMediaFetchCommand:
 		return true
 	}
 	return false
@@ -133,6 +134,50 @@ func parseWhatsAppSendTextParams(cmd commandMsg) (whatsAppSendTextParams, error)
 	return p, nil
 }
 
+// whatsAppMediaFetchParams is a person's Load / Try again: the message by its
+// document id (no JID) and the attempt whatsapp-service recorded for it.
+type whatsAppMediaFetchParams struct {
+	LinkID     string `json:"linkId"`
+	Generation int64  `json:"generation"`
+	MsgID      string `json:"msgId"`
+	Attempt    int    `json:"attempt"`
+}
+
+// parseWhatsAppMediaFetchParams reads a fetch command's parameters, bounded
+// like every other command's. The errors name the field, never its value.
+func parseWhatsAppMediaFetchParams(cmd commandMsg) (whatsAppMediaFetchParams, error) {
+	var p whatsAppMediaFetchParams
+	if len(cmd.Args) != 1 {
+		return p, errors.New("expected one JSON argument")
+	}
+	if len(cmd.Args[0]) > whatsAppCommandParamsMaxBytes {
+		return p, errors.New("parameters exceed the command bound")
+	}
+	if err := json.Unmarshal([]byte(cmd.Args[0]), &p); err != nil {
+		return p, errors.New("argument is not JSON")
+	}
+	switch {
+	case !validWhatsAppLinkID(p.LinkID) || p.Generation <= 0:
+		return p, errors.New("missing linkId / generation")
+	case !whatsAppMediaIDPattern.MatchString(p.MsgID):
+		return p, errors.New("missing or malformed msgId")
+	case p.Attempt < 1 || p.Attempt > waMediaMaxAttempt:
+		return p, errors.New("missing or malformed attempt")
+	}
+	return p, nil
+}
+
+// mediaFetch applies a fetch command to the link's runner, fenced by
+// generation like __whatsapp_resync_state__.
+func (s *whatsAppSupervisor) mediaFetch(p whatsAppMediaFetchParams) {
+	r := s.runner(p.LinkID)
+	if r == nil || r.generationNow() != p.Generation || r.media == nil {
+		logWhatsApp(p.LinkID, "media request for another generation ignored")
+		return
+	}
+	r.media.request(p.MsgID, p.Attempt)
+}
+
 // handleWhatsAppCommand dispatches a verified command. A link start runs to its
 // durable accepted state (runner persisted, pairing begun) and a send to its
 // recorded outcome and report before returning; the other commands run on the
@@ -161,6 +206,15 @@ func handleWhatsAppCommand(cmd commandMsg) (ack bool) {
 			return true
 		}
 		go sup.knownChats(p)
+		return true
+	}
+	if cmd.Command == whatsAppMediaFetchCommand {
+		p, err := parseWhatsAppMediaFetchParams(cmd)
+		if err != nil {
+			logWhatsApp("-", "command "+cmd.Command+" refused: "+err.Error())
+			return true
+		}
+		go sup.mediaFetch(p)
 		return true
 	}
 	p, err := parseWhatsAppCommandParams(cmd)

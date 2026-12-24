@@ -13,6 +13,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -22,12 +24,14 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 // whatsAppClient is what the supervisor needs from a WhatsApp client.
@@ -113,6 +117,9 @@ func openWhatsmeowClient(dir string) (whatsAppClient, error) {
 	}
 	cli := whatsmeow.NewClient(device, newWhatsAppLogger("client"))
 	cli.EnableAutoReconnect = true
+	// Media downloads read whole bodies into memory (io.ReadAll): the bound
+	// DownloadMedia puts on the context caps them (whatsAppBoundedMediaTransport).
+	cli.SetMediaHTTPClient(&http.Client{Transport: whatsAppBoundedMediaTransport{base: http.DefaultTransport.(*http.Transport).Clone()}})
 	return &whatsmeowClient{cli: cli, db: db}, nil
 }
 
@@ -208,6 +215,120 @@ func (c *whatsmeowClient) SendText(ctx context.Context, to types.JID, text strin
 }
 func (c *whatsmeowClient) Close() error { return c.db.Close() }
 
+// whatsmeowClient is the media worker's WhatsApp (whatsapp_media.go).
+var _ whatsAppMediaClient = (*whatsmeowClient)(nil)
+
+// DownloadMedia downloads and decrypts one photo or video into memory with
+// whatsmeow's Download, from the descriptor's fields.
+func (c *whatsmeowClient) DownloadMedia(ctx context.Context, d *whatsAppMediaDescriptor) ([]byte, error) {
+	ctx = context.WithValue(ctx, whatsAppMediaDownloadLimitKey{}, whatsAppMediaDownloadLimit(d))
+	switch d.Type {
+	case waTypeImage:
+		return c.cli.Download(ctx, &waE2E.ImageMessage{
+			DirectPath: proto.String(d.DirectPath), MediaKey: d.MediaKey, FileEncSHA256: d.FileEncSHA256,
+			FileSHA256: d.FileSHA256, FileLength: proto.Uint64(d.FileLength), Mimetype: proto.String(d.Mimetype),
+		})
+	case waTypeVideo:
+		return c.cli.Download(ctx, &waE2E.VideoMessage{
+			DirectPath: proto.String(d.DirectPath), MediaKey: d.MediaKey, FileEncSHA256: d.FileEncSHA256,
+			FileSHA256: d.FileSHA256, FileLength: proto.Uint64(d.FileLength), Mimetype: proto.String(d.Mimetype),
+		})
+	}
+	return nil, whatsmeow.ErrUnknownMediaType
+}
+
+// errWhatsAppMediaDownloadTooLarge: the CDN answered with more bytes than the
+// descriptor's length (capped by its type's) allows.
+var errWhatsAppMediaDownloadTooLarge = errors.New("whatsapp media download exceeds its bound")
+
+type whatsAppMediaDownloadLimitKey struct{}
+
+// whatsAppMediaDownloadLimit bounds the encrypted body of one download: the
+// declared length (never above the type's cap, whatsAppMediaBoundBytes), plus
+// AES-CBC padding and the 10-byte MAC. A sender's message cannot make the
+// agent buffer more.
+func whatsAppMediaDownloadLimit(d *whatsAppMediaDescriptor) int64 {
+	return whatsAppMediaBoundBytes(d) + 32
+}
+
+// whatsAppBoundedMediaTransport is whatsmeow's media HTTP transport with the
+// limit DownloadMedia puts on the request context enforced: a larger
+// Content-Length is refused before any read, and a body read past the limit
+// fails. Both fail on the body's first read, never in RoundTrip: net/http
+// would wrap a RoundTrip error in a *url.Error, a net.Error whatsmeow retries
+// five times with backoff. Requests without a limit (none today) pass through.
+type whatsAppBoundedMediaTransport struct{ base http.RoundTripper }
+
+func (t whatsAppBoundedMediaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	limit, ok := req.Context().Value(whatsAppMediaDownloadLimitKey{}).(int64)
+	if !ok || limit <= 0 {
+		return resp, nil
+	}
+	left := limit
+	if resp.ContentLength > limit {
+		left = -1 // refused before any byte is read
+	}
+	resp.Body = &whatsAppLimitedBody{rc: resp.Body, left: left}
+	return resp, nil
+}
+
+type whatsAppLimitedBody struct {
+	rc   io.ReadCloser
+	left int64
+}
+
+func (b *whatsAppLimitedBody) Read(p []byte) (int, error) {
+	if b.left < 0 {
+		return 0, errWhatsAppMediaDownloadTooLarge
+	}
+	if int64(len(p)) > b.left+1 {
+		p = p[:b.left+1]
+	}
+	n, err := b.rc.Read(p)
+	b.left -= int64(n)
+	if b.left < 0 {
+		return 0, errWhatsAppMediaDownloadTooLarge
+	}
+	return n, err
+}
+
+func (b *whatsAppLimitedBody) Close() error { return b.rc.Close() }
+
+// RequestMediaReupload sends a media retry receipt for the message as
+// WhatsApp keys it (its raw chat and sender).
+func (c *whatsmeowClient) RequestMediaReupload(ctx context.Context, d *whatsAppMediaDescriptor) error {
+	chat, err := types.ParseJID(d.RawChat)
+	if err != nil {
+		return err
+	}
+	sender, err := types.ParseJID(d.RawSender)
+	if err != nil {
+		return err
+	}
+	info := &types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsFromMe: d.FromMe, IsGroup: chat.Server == types.GroupServer},
+		ID:            types.MessageID(d.WaMessageID),
+	}
+	return c.cli.SendMediaRetryReceipt(ctx, info, d.MediaKey)
+}
+
+// DecryptMediaRetry reads the phone's answer: the new direct path, or an
+// error when it could not re-upload.
+func (c *whatsmeowClient) DecryptMediaRetry(evt *events.MediaRetry, mediaKey []byte) (string, error) {
+	notif, err := whatsmeow.DecryptMediaRetryNotification(evt, mediaKey)
+	if err != nil {
+		return "", err
+	}
+	if notif.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS || notif.GetDirectPath() == "" {
+		return "", errors.New("the phone could not re-upload the media")
+	}
+	return notif.GetDirectPath(), nil
+}
+
 // classifyWhatsAppSendError sorts SendText's error into the outcome reported
 // for it (whatsapp_send.go): nil is sent; a definite refusal is failed, with
 // the code saying why; anything else is unknown.
@@ -296,10 +417,16 @@ var whatsAppSignalAddressPattern = regexp.MustCompile(`\b[0-9]{5,}(?:_[0-9]+)?:[
 // whatsAppPairCodePattern is the 8-character phone pairing code ("ABCD-EFGH").
 var whatsAppPairCodePattern = regexp.MustCompile(`\b[A-Z0-9]{4}-[A-Z0-9]{4}\b`)
 
-// redactWhatsAppLog is redactAgentSecrets (which masks QR refs) plus pair codes
-// and WhatsApp addresses.
+// whatsAppURLPathPattern is a URL's path and query: a media CDN URL (a
+// direct path with its oh= / oe= signature, the file hash) or a signed upload
+// URL that whatsmeow or a net/http error quotes. The host is kept.
+var whatsAppURLPathPattern = regexp.MustCompile(`(https?://[^/\s"']+)[/?][^\s"']*`)
+
+// redactWhatsAppLog is redactAgentSecrets (which masks QR refs) plus pair codes,
+// WhatsApp addresses and URL paths.
 func redactWhatsAppLog(s string) string {
-	out := redactAgentSecrets(s)
+	out := whatsAppURLPathPattern.ReplaceAllString(s, "$1/[path]")
+	out = redactAgentSecrets(out)
 	out = whatsAppPairCodePattern.ReplaceAllString(out, "[pair-code]")
 	out = whatsAppJIDPattern.ReplaceAllString(out, "[jid]")
 	return whatsAppSignalAddressPattern.ReplaceAllString(out, "[jid]")

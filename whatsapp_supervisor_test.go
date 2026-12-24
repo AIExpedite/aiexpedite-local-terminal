@@ -1137,6 +1137,10 @@ func TestWhatsAppSupervisorEagerPauseStopsPostsDuringReconcile(t *testing.T) {
 		h.sup.lifecycleMu.Unlock()
 		t.Fatal("requestCloudPause must mark the supervisor paused without the lifecycle lock")
 	}
+	if r := h.sup.runner("lnk_1"); r == nil || !r.media.halted(r.ctx) {
+		h.sup.lifecycleMu.Unlock()
+		t.Fatal("the media worker must see the eager pause while its runner still runs")
+	}
 	c.emit(liveMsg(waPeer, waPeer, false, "E1", &waE2E.Message{Conversation: proto.String("held")}))
 	// The full stop cannot run yet; uploads must still stay silent.
 	time.Sleep(200 * time.Millisecond)

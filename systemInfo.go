@@ -269,6 +269,8 @@ type capabilitiesInfo struct {
 	// and terminal-service refuses to link it. An agent without the block is
 	// too old, and is never sent a WhatsApp command. `sendText` says it sends
 	// confirmed texts (whatsapp_send.go); one without it is never sent one.
+	// `media: true` says it brings photos and videos into Cloud Storage and
+	// runs __whatsapp_media_fetch__ (whatsapp_media.go); the protocol stays 2.
 	WhatsApp *whatsAppCapability `json:"whatsapp,omitempty"`
 	// RelayFollowUps (DEVICE_RELAY_CAPABILITIES.FOLLOW_UPS): the durable
 	// follow-up attempt ledger (relay_follow_up_ledger.go) — attempts expire,

@@ -1,7 +1,8 @@
 // whatsapp_sync_client.go — the agent's two HTTP calls to terminal-service's
 // WhatsApp front door.
 //
-//	POST /device/:agentId/whatsapp/sync   state, heartbeat, pairing, batch, ack
+//	POST /device/:agentId/whatsapp/sync   state, heartbeat, pairing, batch, ack,
+//	                                      sendResult, mediaGrant (synchronous)
 //	GET  /device/:agentId/whatsapp/links  the binding this computer should hold
 //
 // Both carry X-Agent-Timestamp and X-Agent-Signature =
@@ -22,7 +23,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -152,6 +155,98 @@ func (t *httpWhatsAppTransport) BoundLinks(ctx context.Context) ([]whatsAppBound
 		return nil, resp.StatusCode, err
 	}
 	return body.Links, resp.StatusCode, nil
+}
+
+// whatsAppMediaPutTimeout bounds one PUT of a photo or video (at most
+// waMediaVideoMaxBytes) to Cloud Storage.
+const whatsAppMediaPutTimeout = 10 * time.Minute
+
+// whatsAppMediaPutClient carries the PUTs. No agent credentials ride on it:
+// the signed URL is the whole authorization. A redirect is never followed:
+// the bytes go to the granted host or nowhere.
+var whatsAppMediaPutClient = &http.Client{
+	Timeout:       whatsAppMediaPutTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// whatsAppMediaUploadHost is the only host a grant may send the bytes to:
+// Cloud Storage's V4 signed URLs (path style, or a bucket's virtual host).
+// A var so tests point it at their server.
+var whatsAppMediaUploadHost = "storage.googleapis.com"
+
+// whatsAppMediaUploadURLAllowed: https, no credentials in the URL, and the
+// Cloud Storage host. A grant naming anything else is not used.
+func whatsAppMediaUploadURLAllowed(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	host := u.Hostname()
+	return host == whatsAppMediaUploadHost || strings.HasSuffix(host, "."+whatsAppMediaUploadHost)
+}
+
+// The HTTP transport is the media worker's network (whatsapp_media.go).
+var _ whatsAppMediaTransport = (*httpWhatsAppTransport)(nil)
+
+// RequestMediaGrant asks for a signed, create-only upload URL for one photo
+// or video attempt (`kind: mediaGrant`, synchronous), signed like every other
+// sync call. 200 { ok, url, objectName, headers, expiresAt }; a refusal
+// { code, message, reason? } (classifyWhatsAppMediaGrant reads it).
+func (t *httpWhatsAppTransport) RequestMediaGrant(ctx context.Context, grant whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(grant); err != nil {
+		return whatsAppMediaGrantResult{}
+	}
+	body := bytes.TrimRight(buf.Bytes(), "\n")
+	req, err := t.signedRequest(ctx, http.MethodPost, "sync", body)
+	if err != nil {
+		return whatsAppMediaGrantResult{}
+	}
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return whatsAppMediaGrantResult{}
+	}
+	defer resp.Body.Close()
+	res := whatsAppMediaGrantResult{Status: resp.StatusCode, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+	var answer struct {
+		OK         bool                   `json:"ok"`
+		URL        string                 `json:"url"`
+		ObjectName string                 `json:"objectName"`
+		Headers    map[string]string      `json:"headers"`
+		ExpiresAt  whatsAppMediaExpiresAt `json:"expiresAt"`
+		Code       string                 `json:"code"`
+		Reason     string                 `json:"reason"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, whatsAppSyncResponseLimit)).Decode(&answer)
+	res.OK, res.URL, res.ObjectName, res.Headers, res.ExpiresAt = answer.OK, answer.URL, answer.ObjectName, answer.Headers, answer.ExpiresAt
+	res.Code, res.Reason = answer.Code, answer.Reason
+	if res.Status/100 == 2 && (!answer.OK || !whatsAppMediaUploadURLAllowed(answer.URL)) {
+		// Not a grant this agent can use: retried like a server error.
+		res.Status, res.URL = http.StatusBadGateway, ""
+	}
+	return res
+}
+
+// PutMedia PUTs the bytes, from memory, with exactly the granted headers
+// (Content-Type, x-goog-if-generation-match: 0, x-goog-content-length-range).
+func (t *httpWhatsAppTransport) PutMedia(ctx context.Context, url string, headers map[string]string, body []byte) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	req.ContentLength = int64(len(body))
+	resp, err := whatsAppMediaPutClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, whatsAppSyncResponseLimit))
+	return resp.StatusCode, nil
 }
 
 // parseRetryAfter reads delta-seconds (the only form terminal-service sends).

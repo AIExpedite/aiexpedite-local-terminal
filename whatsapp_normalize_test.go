@@ -79,8 +79,15 @@ func TestNormalizeCoveredTypes(t *testing.T) {
 func TestNormalizeMediaIsMetadataOnly(t *testing.T) {
 	img := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg"), FileLength: proto.Uint64(10), URL: proto.String("https://mmg.whatsapp.net/secret"), MediaKey: []byte("k"), DirectPath: proto.String("/v/secret")}}
 	r := one(t, normalizeWhatsAppMessage(liveMsg(waPeer, waPeer, false, "I", img), waSourceLive, whatsAppNormalizeContext{}))
-	if *r.Media != (whatsAppMedia{Mimetype: "image/jpeg", Size: 10}) {
+	if *r.Media != (whatsAppMedia{Mimetype: "image/jpeg", Size: 10, Fetch: waMediaFetchAuto}) {
 		t.Fatalf("media = %+v", *r.Media)
+	}
+	// The descriptor (path, key) rides beside the record, never in it.
+	if r.MediaDescriptor == nil || r.MediaDescriptor.DirectPath != "/v/secret" {
+		t.Fatalf("descriptor = %+v", r.MediaDescriptor)
+	}
+	if raw, _ := json.Marshal(r); strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "mediaKey") {
+		t.Fatalf("download details serialized: %s", raw)
 	}
 	loc := &waE2E.Message{LocationMessage: &waE2E.LocationMessage{DegreesLatitude: proto.Float64(51.5), Name: proto.String("Home")}}
 	r = one(t, normalizeWhatsAppMessage(liveMsg(waPeer, waPeer, false, "L", loc), waSourceLive, whatsAppNormalizeContext{}))
@@ -428,5 +435,101 @@ func TestWhatsAppHistoryNameObservations(t *testing.T) {
 		if o.Names[waNameInlineFull] != "" {
 			t.Fatalf("inline without InlineContacts: %+v", o)
 		}
+	}
+}
+
+func mediaImage(mimetype string, size uint64) *waE2E.Message {
+	return &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String(mimetype), FileLength: proto.Uint64(size),
+		Width: proto.Uint32(640), Height: proto.Uint32(480), DirectPath: proto.String("/v/t62/x"), MediaKey: []byte("0123456789abcdef0123456789abcdef"),
+		FileSHA256: []byte("sha"), FileEncSHA256: []byte("enc")}}
+}
+
+// A photo's or video's fetch is decided from the proto before any download:
+// the cap, the content-type allowlist and the history window. Only auto and
+// onDemand carry a descriptor; audio and stickers carry neither.
+func TestNormalizeMediaFetchDecision(t *testing.T) {
+	now := waTS.Add(time.Hour)
+	nc := whatsAppNormalizeContext{OwnJID: waMe, Now: func() time.Time { return now }}
+
+	r := one(t, normalizeWhatsAppMessage(liveMsg(waPeer, waPeer, false, "L1", mediaImage("image/jpeg", 1024)), waSourceLive, nc))
+	if r.Media.Fetch != waMediaFetchAuto || r.Media.Width != 640 || r.Media.Height != 480 || r.MediaDescriptor == nil {
+		t.Fatalf("live image under the cap: %+v %+v", r.Media, r.MediaDescriptor)
+	}
+	d := r.MediaDescriptor
+	if d.Type != waTypeImage || d.Source != waSourceLive || d.ChatJid != waPeer.String() || d.SenderJid != waPeer.String() ||
+		d.WaMessageID != "L1" || d.WaTimestamp != waTS.UnixMilli() || d.FileLength != 1024 || d.DirectPath != "/v/t62/x" || len(d.MediaKey) != 32 {
+		t.Fatalf("descriptor: %+v", d)
+	}
+
+	// History: newer than 30 days is auto, older waits for a request.
+	recent := liveMsg(waPeer, waPeer, false, "H1", mediaImage("image/png", 10))
+	recent.Info.Timestamp = now.Add(-29 * 24 * time.Hour)
+	if r := one(t, normalizeWhatsAppMessage(recent, waSourceHistory, nc)); r.Media.Fetch != waMediaFetchAuto || r.MediaDescriptor == nil {
+		t.Fatalf("recent history: %+v", r.Media)
+	}
+	old := liveMsg(waPeer, waPeer, false, "H2", mediaImage("image/png", 10))
+	old.Info.Timestamp = now.Add(-31 * 24 * time.Hour)
+	if r := one(t, normalizeWhatsAppMessage(old, waSourceHistory, nc)); r.Media.Fetch != waMediaFetchOnDemand || r.MediaDescriptor == nil || r.MediaDescriptor.Source != waSourceHistory {
+		t.Fatalf("old history: %+v", r.Media)
+	}
+	// An old message arriving live is still auto.
+	if r := one(t, normalizeWhatsAppMessage(old, waSourceLive, nc)); r.Media.Fetch != waMediaFetchAuto {
+		t.Fatalf("old live: %+v", r.Media)
+	}
+
+	video := &waE2E.Message{VideoMessage: &waE2E.VideoMessage{Mimetype: proto.String("video/mp4"), FileLength: proto.Uint64(70 * 1024 * 1024),
+		DirectPath: proto.String("/v/x"), MediaKey: []byte("k")}}
+	if r := one(t, normalizeWhatsAppMessage(liveMsg(waPeer, waPeer, false, "V1", video), waSourceLive, nc)); r.Media.Fetch != waMediaFetchTooLarge || r.MediaDescriptor != nil {
+		t.Fatalf("70 MiB video: %+v %+v", r.Media, r.MediaDescriptor)
+	}
+	video.VideoMessage.FileLength = proto.Uint64(64 * 1024 * 1024)
+	video.VideoMessage.Mimetype = proto.String("Video/MP4; codecs=avc1")
+	if r := one(t, normalizeWhatsAppMessage(liveMsg(waPeer, waPeer, false, "V2", video), waSourceLive, nc)); r.Media.Fetch != waMediaFetchAuto || r.MediaDescriptor == nil {
+		t.Fatalf("video at the cap: %+v", r.Media)
+	}
+	if r := one(t, normalizeWhatsAppMessage(liveMsg(waPeer, waPeer, false, "I2", mediaImage("image/heic", 10)), waSourceLive, nc)); r.Media.Fetch != waMediaFetchUnsupported || r.MediaDescriptor != nil {
+		t.Fatalf("heic: %+v %+v", r.Media, r.MediaDescriptor)
+	}
+	if r := one(t, normalizeWhatsAppMessage(liveMsg(waPeer, waPeer, false, "I3", mediaImage("image/svg+xml", 10)), waSourceLive, nc)); r.Media.Fetch != waMediaFetchUnsupported || r.MediaDescriptor != nil {
+		t.Fatalf("svg: %+v", r.Media)
+	}
+
+	// No direct path or no media key: nothing could download it, so it is
+	// unsupported (never auto, which would show "loading" until stale), for
+	// live and for old history alike.
+	noPath := mediaImage("image/jpeg", 10)
+	noPath.ImageMessage.DirectPath = nil
+	noKey := mediaImage("image/jpeg", 10)
+	noKey.ImageMessage.MediaKey = nil
+	oldNoKey := liveMsg(waPeer, waPeer, false, "H3", &waE2E.Message{VideoMessage: &waE2E.VideoMessage{Mimetype: proto.String("video/mp4"),
+		FileLength: proto.Uint64(10), DirectPath: proto.String("/v/x")}})
+	oldNoKey.Info.Timestamp = now.Add(-31 * 24 * time.Hour)
+	for name, c := range map[string]struct {
+		evt    *events.Message
+		source string
+	}{
+		"no path":            {liveMsg(waPeer, waPeer, false, "N1", noPath), waSourceLive},
+		"no key":             {liveMsg(waPeer, waPeer, false, "N2", noKey), waSourceLive},
+		"old history no key": {oldNoKey, waSourceHistory},
+	} {
+		if r := one(t, normalizeWhatsAppMessage(c.evt, c.source, nc)); r.Media.Fetch != waMediaFetchUnsupported || r.MediaDescriptor != nil {
+			t.Fatalf("%s: %+v %+v", name, r.Media, r.MediaDescriptor)
+		}
+	}
+
+	audio := &waE2E.Message{AudioMessage: &waE2E.AudioMessage{Mimetype: proto.String("audio/ogg"), DirectPath: proto.String("/v/a"), MediaKey: []byte("k")}}
+	sticker := &waE2E.Message{StickerMessage: &waE2E.StickerMessage{Mimetype: proto.String("image/webp"), DirectPath: proto.String("/v/s"), MediaKey: []byte("k")}}
+	for name, m := range map[string]*waE2E.Message{"audio": audio, "sticker": sticker} {
+		r := one(t, normalizeWhatsAppMessage(liveMsg(waPeer, waPeer, false, "X", m), waSourceLive, nc))
+		if r.Media == nil || r.Media.Fetch != "" || r.MediaDescriptor != nil {
+			t.Fatalf("%s carries fetch or a descriptor: %+v %+v", name, r.Media, r.MediaDescriptor)
+		}
+	}
+
+	// View-once: nothing at all.
+	vo := liveMsg(waPeer, waPeer, false, "VO", mediaImage("image/jpeg", 10))
+	vo.IsViewOnce = true
+	if r := one(t, normalizeWhatsAppMessage(vo, waSourceLive, nc)); r.Media != nil || r.MediaDescriptor != nil {
+		t.Fatalf("view-once: %+v", r)
 	}
 }
