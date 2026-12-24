@@ -193,15 +193,21 @@ func newMediaHarness(t *testing.T, linkID string) *mediaHarness {
 // addMedia queues a photo message with these bytes and returns its msgId.
 func (h *mediaHarness) addMedia(id, source string, ts time.Time, data []byte) string {
 	h.t.Helper()
+	return h.addMediaDeclaring(id, source, ts, data, uint64(len(data)))
+}
+
+// addMediaDeclaring is addMedia with the length the message declares (0: none).
+func (h *mediaHarness) addMediaDeclaring(id, source string, ts time.Time, data []byte, length uint64) string {
+	h.t.Helper()
 	sum := sha256.Sum256(data)
 	chat := "15550000002@s.whatsapp.net"
 	path := "/v/" + id
 	h.cli.files[path] = data
 	rec := whatsAppRecord{Kind: waRecordMessage, Op: waOpNew, ChatJid: chat, SenderJid: chat, WaMessageID: id,
 		WaTimestamp: ts.UnixMilli(), Source: source, Type: waTypeImage,
-		Media: &whatsAppMedia{Mimetype: "image/jpeg", Size: uint64(len(data)), Fetch: waMediaFetchAuto},
+		Media: &whatsAppMedia{Mimetype: "image/jpeg", Size: length, Fetch: waMediaFetchAuto},
 		MediaDescriptor: &whatsAppMediaDescriptor{DirectPath: path, MediaKey: []byte("0123456789abcdef0123456789abcdef"),
-			FileSHA256: sum[:], FileLength: uint64(len(data)), Mimetype: "image/jpeg", Type: waTypeImage,
+			FileSHA256: sum[:], FileLength: length, Mimetype: "image/jpeg", Type: waTypeImage,
 			WaTimestamp: ts.UnixMilli(), Source: source, ChatJid: chat, SenderJid: chat, WaMessageID: id,
 			RawChat: chat, RawSender: chat}}
 	if err := h.ob.Append([]whatsAppRecord{rec}, source == waSourceHistory); err != nil {
@@ -347,6 +353,47 @@ func TestWhatsAppMediaOrder(t *testing.T) {
 	// Two at once at most.
 	if n := h.run(); n != 2 {
 		t.Fatalf("started %d at once", n)
+	}
+}
+
+// A photo that declares no length may be as large as its type's cap, so it
+// takes that much of the daily budget while it runs: it waits when less is
+// left, two do not share one cap's worth, and what is charged is the real size.
+func TestWhatsAppMediaUnknownLengthReservesCap(t *testing.T) {
+	withWhatsAppTestEnv(t)
+	fastMediaTimings(t)
+	h := newMediaHarness(t, "lnk_media_budget_unknown")
+	setLeft := func(left int64) {
+		for k, v := range map[string]string{whatsAppMediaMetaBudgetDay: whatsAppUTCDay(h.now), whatsAppMediaMetaBudgetBytes: jsonInt(waMediaDailyBytesPerLink - left)} {
+			if _, err := h.ob.db.Exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	data := []byte("0123456789")
+	h.addMediaDeclaring("U1", waSourceLive, h.now, data, 0)
+	h.addMediaDeclaring("U2", waSourceLive, h.now, data, 0)
+	h.ackAll()
+	setLeft(waMediaImageMaxBytes - 1)
+	if jobs, err := h.ob.MediaCandidates(h.now, waMediaImageMaxBytes-1, nil, whatsAppMediaCandidateLimit); err != nil || len(jobs) != 0 {
+		t.Fatalf("picked %d rows that may not fit (%v)", len(jobs), err)
+	}
+	if n := h.run(); n != 0 {
+		t.Fatalf("started %d with less than the cap left", n)
+	}
+	// Rows an earlier build wrote with bytes 0 pass the filter, not fill.
+	if _, err := h.ob.db.Exec(`UPDATE media SET bytes = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.run(); n != 0 {
+		t.Fatalf("started %d older rows with less than the cap left", n)
+	}
+	setLeft(2*waMediaImageMaxBytes - 1)
+	if n := h.run(); n != 1 {
+		t.Fatalf("started %d, want 1: one cap's worth is left for one photo", n)
+	}
+	if used, _ := h.ob.MediaBudgetUsed(h.now); used != waMediaDailyBytesPerLink-(2*waMediaImageMaxBytes-1)+int64(len(data)) {
+		t.Fatalf("charged %d, want the real size", used)
 	}
 }
 

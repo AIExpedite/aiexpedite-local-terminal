@@ -345,11 +345,12 @@ var errWhatsAppMediaRowGone = errors.New("whatsapp media row has no descriptor")
 // sealed is NULL once the descriptor is gone (a settled outcome, a revoke):
 // the row stays as a tombstone so a later copy of the message does not queue
 // it again. wa_ts (the message's timestamp, Unix seconds) and bytes (its
-// declared length) sit in the clear beside priority, state and seq so the
-// pick orders and filters in SQL and opens only the rows it chose; the cloud
-// holds both on the message already (waTimestamp, media.size). A row added
+// whatsAppMediaBoundBytes: the declared length, or the type's cap when none is
+// declared) sit in the clear beside priority, state and seq so the pick orders
+// and filters in SQL and opens only the rows it chose; the cloud holds the
+// timestamp and any declared length already (waTimestamp, media.size). A row added
 // before the columns existed reads 0 for both: it sorts last in history and
-// passes the budget filter (its bytes are charged when it is stored).
+// passes the budget filter (fill still holds it to the budget).
 func ensureWhatsAppMediaSchema(db *sql.DB) error {
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS media (
 		msg_id TEXT PRIMARY KEY,
@@ -468,7 +469,7 @@ func (ob *whatsAppOutbox) writeMediaForRecordTx(tx *sql.Tx, rec *whatsAppRecord)
 			return err
 		}
 		_, err = tx.Exec(`INSERT INTO media (msg_id, seq, priority, state, attempt, next_at, sealed, wa_ts, bytes) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?)
-			ON CONFLICT(msg_id) DO NOTHING`, msgID, rec.DeviceSeq, priority, state, sealed, rec.WaTimestamp/1000, int64(d.FileLength))
+			ON CONFLICT(msg_id) DO NOTHING`, msgID, rec.DeviceSeq, priority, state, sealed, rec.WaTimestamp/1000, whatsAppMediaBoundBytes(d))
 		return err
 	case waOpRevoke:
 		msgID := whatsAppMessageDocID(ob.linkID, rec.ChatJid, rec.SenderJid, rec.WaMessageID)
@@ -786,7 +787,8 @@ type whatsAppMediaWorker struct {
 
 	mu       sync.Mutex
 	inflight map[string]bool
-	// reserved is the budget the running unrequested jobs will use.
+	// reserved is the most budget the running unrequested jobs may use (their
+	// whatsAppMediaBoundBytes); a stored job is charged its real size.
 	reserved int64
 	// holding is the whatsAppMediaBoundBytes of the running jobs
 	// (whatsAppMediaMemoryBytes bounds it).
@@ -917,15 +919,15 @@ func (w *whatsAppMediaWorker) fill(ctx context.Context) int {
 			clear(j.Desc.MediaKey)
 			continue
 		}
+		hold := whatsAppMediaBoundBytes(j.Desc)
 		var reserve int64
 		if j.Priority != whatsAppMediaPriorityRequested {
-			reserve = int64(j.Desc.FileLength)
+			reserve = hold // the cap when no length is declared
 			if used+reserve > waMediaDailyBytesPerLink {
 				clear(j.Desc.MediaKey)
 				continue // waits for the next UTC day (or a request)
 			}
 		}
-		hold := whatsAppMediaBoundBytes(j.Desc)
 		if len(w.inflight) > 0 && w.holding+hold > whatsAppMediaMemoryBytes {
 			clear(j.Desc.MediaKey)
 			continue // waits for memory: a smaller row may go first
