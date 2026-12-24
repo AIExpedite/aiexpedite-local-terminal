@@ -33,8 +33,9 @@ import (
    -------------------------------------------------------------------------- */
 
 const (
-	// sessionMaxLifetime is the maximum time a session can run before cleanup.
-	// Set to 6 hours to support long-running CLI agent sessions (Claude, Codex, etc.).
+	// sessionMaxLifetime is how long a session may go without activity before
+	// cleanup ends it (session_lifetime.go). A session in use has no age limit
+	// beyond its own TimeoutMs.
 	sessionMaxLifetime = 6 * time.Hour
 
 	// sessionCleanupInterval is how often the cleanup goroutine runs
@@ -297,6 +298,9 @@ type CLISession struct {
 	// terminalPublishState reserves this session's ID while its session_ended
 	// frame is in flight — see end_confirm.go.
 	terminalPublishState
+	// sessionLifetime holds the last activity (the idle limit counts from it)
+	// and whether End stopped this session — see session_lifetime.go.
+	sessionLifetime
 }
 
 // claudeFirstFrameTimeout bounds how long a freshly-started claude session may
@@ -1244,6 +1248,7 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 		session.grokUsageFloorMs.Store(grokUsageFloor.UnixMilli())
 	}
 
+	session.noteActivity()
 	sm.sessions[id] = session
 
 	// Register the PID so the orphan scanner knows this process is backed by
@@ -1645,6 +1650,7 @@ func (sm *SessionManager) SendInputAccepting(id, text string, accept func() erro
 	// contrast, is armed only once the write below has SUCCEEDED (see
 	// codexUsageFloorMs): its floor is the moment the prompt reached the child.
 	session.turnSettled.Store(false)
+	session.noteActivity()
 
 	// Write input with timeout to prevent deadlock if the CLI process's
 	// stdin pipe buffer is full (e.g., process is stalled or blocked).
@@ -2010,6 +2016,7 @@ func (sm *SessionManager) EndSession(id string) error {
 
 	logSession(id, "%s[session] Ending session %s gracefully...%s\n", colorYellow, id, colorReset)
 
+	session.requestStop()
 	// Try graceful interrupt first
 	_ = interruptProcess(session.Process)
 
@@ -2057,10 +2064,10 @@ func (sm *SessionManager) GetSession(id string) *CLISession {
 }
 
 /* --------------------------------------------------------------------------
-   CleanupStale — periodic goroutine to kill old sessions
+   CleanupStale — periodic goroutine to end idle sessions
    -------------------------------------------------------------------------- */
 
-// CleanupStale runs periodically to kill sessions that exceed maxAge.
+// CleanupStale runs periodically to end sessions idle for longer than maxAge.
 // Call this as a goroutine: go sm.CleanupStale(sessionMaxLifetime)
 func (sm *SessionManager) CleanupStale(maxAge time.Duration) {
 	ticker := time.NewTicker(sessionCleanupInterval)
@@ -2069,24 +2076,25 @@ func (sm *SessionManager) CleanupStale(maxAge time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			sm.mu.RLock()
-			var staleIDs []string
-			for id, session := range sm.sessions {
-				if time.Since(session.StartedAt) > maxAge {
-					staleIDs = append(staleIDs, id)
-				}
-			}
-			sm.mu.RUnlock()
-
-			for _, id := range staleIDs {
-				logSession(id, "%s[session] Cleaning up stale session %s (exceeded %v)%s\n",
-					colorYellow, id, maxAge, colorReset)
-				_ = sm.EndSession(id)
-			}
+			sm.endStaleSessions(maxAge)
 		case <-shutdownChan:
 			return
 		}
 	}
+}
+
+// endStaleSessions ends any session idle for longer than maxAge. Split out for
+// testing.
+func (sm *SessionManager) endStaleSessions(maxAge time.Duration) {
+	endIdleSessions(&sm.mu, sm.sessions, maxAge,
+		func(s *CLISession) (time.Time, int) {
+			return s.StartedAt, liveSessionPID(s.Process, processExitSignal(s.processExited, s.done))
+		},
+		func(id string, _ *CLISession, idle time.Duration) {
+			logSession(id, "%s[session] Cleaning up stale session %s (idle for %v)%s\n",
+				colorYellow, id, idle, colorReset)
+			_ = sm.EndSession(id)
+		})
 }
 
 /* --------------------------------------------------------------------------
@@ -2353,6 +2361,7 @@ func (sm *SessionManager) readOutputStream(session *CLISession, publishFn Publis
 			if skipCLIXML(0, text) {
 				continue
 			}
+			session.noteOutput(text)
 			if lineCount <= 3 {
 				logSession(session.ID, "%s[session] stdout[%d] %s: %s%s\n",
 					colorCyan, lineCount, session.ID, truncateString(text, 120), colorReset)
@@ -2376,6 +2385,7 @@ func (sm *SessionManager) readOutputStream(session *CLISession, publishFn Publis
 			if skipCLIXML(1, text) {
 				continue
 			}
+			session.noteOutput(text)
 			if lineCount <= 3 {
 				logSession(session.ID, "%s[session] stderr[%d] %s: %s%s\n",
 					colorYellow, lineCount, session.ID, truncateString(text, 120), colorReset)
@@ -3154,6 +3164,7 @@ func (sm *SessionManager) waitForExit(session *CLISession, publishFn PublishFunc
 
 	err := session.Process.Wait()
 	closeProcessExited(session.processExited)
+	stoppedByAgent := session.stopRequested()
 
 	// Release the Antigravity quota poller the moment the child is reaped rather
 	// than after the stream drain below. Every useful read has to happen while
@@ -3308,19 +3319,22 @@ func (sm *SessionManager) waitForExit(session *CLISession, publishFn PublishFunc
 	session.awaitStartAck()
 
 	if !publishTerminalIfCurrent(&sm.mu, sm.sessions, session.ID, session, &session.terminalPublishState, publishFn, resultMsg{
-		ID:           session.ID,
-		WorkspaceID:  session.WorkspaceID,
-		UID:          session.UID,
-		Output:       fmt.Sprintf("Session ended (exit code: %d)", session.ExitCode),
-		Status:       "success",
-		Ts:           time.Now().UnixMilli(),
-		Version:      Version,
-		Type:         "session_ended",
-		SessionID:    session.ID,
-		ExitCode:     session.ExitCode,
-		Seq:          int(seq),
-		Files:        uploadedFiles,
-		UploadErrors: uploadErrors,
+		ID:          session.ID,
+		WorkspaceID: session.WorkspaceID,
+		UID:         session.UID,
+		Output:      fmt.Sprintf("Session ended (exit code: %d)", session.ExitCode),
+		Status:      "success",
+		Ts:          time.Now().UnixMilli(),
+		Version:     Version,
+		Type:        "session_ended",
+		SessionID:   session.ID,
+		ExitCode:    session.ExitCode,
+		// Diagnostic only on this frame: terminal-service keeps its own rules
+		// for session_ended.
+		StoppedByAgent: stoppedByAgent,
+		Seq:            int(seq),
+		Files:          uploadedFiles,
+		UploadErrors:   uploadErrors,
 		// Repeated here so a session whose only stream frame was dropped — or
 		// which produced no display text at all — is still resumable.
 		ConversationID: session.capturedCliConversationID(),

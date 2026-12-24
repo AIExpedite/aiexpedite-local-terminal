@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -41,11 +42,20 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 const mockCLIEnvVar = "TEST_MOCK_CLI_MODE"
+
+// The two mock modes of the stoppedByAgent tests, and the frame both print
+// first.
+const (
+	mockIgnoresStopMode = "ignores-stop"
+	mockExitsOneMode    = "exits-one"
+	mockReadyFrame      = `{"jsonrpc":"2.0","method":"mock/ready"}`
+)
 
 // mockAgyExhaustedEnv / mockAgySleepEnv configure the "antigravity-pid-block"
 // mock: the address its block authenticates as (plus a quota reset), and how
@@ -668,6 +678,20 @@ func runMockCLI(mode string) {
 		}
 		_, _ = os.Stdout.WriteString(`"}}}` + "\n")
 		blockUntilReleased()
+
+	case mockIgnoresStopMode:
+		// A CLI that outlives a closed stdin and an interrupt, so End has to
+		// force kill it. It never reads stdin, so a large write stalls too.
+		// The frame tells the test that the interrupt is already ignored; it
+		// is valid for the Claude, Codex and ACP readers alike.
+		signal.Ignore(os.Interrupt, syscall.SIGTERM)
+		fmt.Println(mockReadyFrame)
+		blockUntilReleased()
+
+	case mockExitsOneMode:
+		// A CLI that crashes on its own.
+		fmt.Println(mockReadyFrame)
+		os.Exit(1)
 
 	case "claude-native-echo":
 		runMockClaudeNative()

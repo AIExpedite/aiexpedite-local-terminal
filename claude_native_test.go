@@ -881,3 +881,105 @@ func TestClaudeNativeSessionHoldsItsWorkDirInTheFence(t *testing.T) {
 	}
 	assertNoNewLiveWorkDirs(t, before)
 }
+
+// Which frames keep a session out of the idle cleanup: a person's turn and
+// answer, and what Claude prints — except the keep-alives an idle session
+// prints too.
+func TestClaudeNativeSession_WhatCountsAsActivity(t *testing.T) {
+	m := NewClaudeNativeManager(nil)
+	child := newFakeClaudeChild(t, m, "s-activity")
+	for i, tc := range []struct {
+		name string
+		do   func() error
+		want bool
+	}{
+		{"keep_alive frame", func() error { child.print(`{"type":"keep_alive"}`); return nil }, false},
+		{"result frame", func() error { child.print(`{"type":"result","subtype":"success"}`); return nil }, true},
+		{"user turn", func() error { return m.Send("s-activity", "hello") }, true},
+		{"control answer", func() error {
+			return m.SendControl("s-activity", `{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"behavior":"allow"}}}`)
+		}, true},
+	} {
+		child.session.setIdle(7 * time.Hour)
+		if err := tc.do(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if i < 2 {
+			// A frame is published after its activity was noted.
+			deadline := time.Now().Add(5 * time.Second)
+			for len(child.publishedMessages()) <= i {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s was not published", tc.name)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		if got := child.session.idleFor(time.Time{}) < time.Hour; got != tc.want {
+			t.Errorf("%s: counted as activity = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// startMockClaudeForStop starts a session on the test binary in mode and waits
+// for its first frame.
+func startMockClaudeForStop(t *testing.T, mode string) (*ClaudeNativeManager, string, *frameLog) {
+	t.Helper()
+	skipIfUnsupportedOS(t)
+	ownTestChildren(t)
+	tmpDir := installMockClaude(t, mode)
+	m := NewClaudeNativeManager(nil)
+	id := fmt.Sprintf("claude-stop-%d", time.Now().UnixNano())
+	log := &frameLog{}
+	if err := m.Start(id, tmpDir, nil, "", "ws", "uid", log.publish, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitForFrame(t, log, "claude_native_message", "mock/ready")
+	return m, id, log
+}
+
+func TestClaudeNativeEnd_ForceKilledSessionSaysTheAppStoppedIt(t *testing.T) {
+	prev := claudeNativeGracefulShutdownWait
+	claudeNativeGracefulShutdownWait = 200 * time.Millisecond
+	t.Cleanup(func() { claudeNativeGracefulShutdownWait = prev })
+	m, id, log := startMockClaudeForStop(t, mockIgnoresStopMode)
+
+	if err := m.End(id); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+
+	ended := waitForFrame(t, log, "claude_native_ended", "")
+	if !ended.StoppedByAgent || ended.ExitCode == 0 {
+		t.Errorf("stoppedByAgent = %v, exit code = %d; want true and the kill's non-zero code", ended.StoppedByAgent, ended.ExitCode)
+	}
+	if wire, err := json.Marshal(ended); err != nil || !strings.Contains(string(wire), `"stoppedByAgent":true`) {
+		t.Errorf("wire frame %s (%v) does not carry stoppedByAgent", wire, err)
+	}
+}
+
+func TestClaudeNativeEnded_CrashCarriesNoStopFlag(t *testing.T) {
+	_, _, log := startMockClaudeForStop(t, mockExitsOneMode)
+
+	ended := waitForFrame(t, log, "claude_native_ended", "")
+	if ended.StoppedByAgent || ended.ExitCode != 1 {
+		t.Errorf("stoppedByAgent = %v, exit code = %d; want false and 1", ended.StoppedByAgent, ended.ExitCode)
+	}
+	if wire, err := json.Marshal(ended); err != nil || strings.Contains(string(wire), "stoppedByAgent") {
+		t.Errorf("wire frame %s (%v) must omit stoppedByAgent", wire, err)
+	}
+}
+
+func TestClaudeNativeEnded_StalledWriterKillCarriesNoStopFlag(t *testing.T) {
+	prev := claudeNativeStdinWriteBudget
+	claudeNativeStdinWriteBudget = 100 * time.Millisecond
+	t.Cleanup(func() { claudeNativeStdinWriteBudget = prev })
+	m, id, log := startMockClaudeForStop(t, mockIgnoresStopMode)
+
+	// Larger than any pipe buffer, to a child that never reads.
+	if err := m.Send(id, strings.Repeat("x", 4<<20)); err == nil || !strings.Contains(err.Error(), "timeout writing") {
+		t.Fatalf("Send = %v, want a stalled write", err)
+	}
+
+	if ended := waitForFrame(t, log, "claude_native_ended", ""); ended.StoppedByAgent {
+		t.Error("a kill after a stalled write was reported as a deliberate stop")
+	}
+}
