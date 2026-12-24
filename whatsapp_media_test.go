@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1417,5 +1418,63 @@ func TestWhatsAppMediaAuthRefusalPausesQueue(t *testing.T) {
 	h.run()
 	if recs := h.outcomes(); len(recs) != 3 {
 		t.Fatalf("after the pause: %d outcomes", len(recs))
+	}
+}
+
+// A grant that succeeds after the other running job paused the queue leaves
+// that pause (and a disabled pause's probe) in place.
+func TestWhatsAppMediaGrantKeepsAnotherJobsPause(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal whatsAppMediaGrantResult
+		pause   time.Duration
+		// after is how many of the two rows left start once the pause ends.
+		after int
+	}{
+		{"rate limited", whatsAppMediaGrantResult{Status: 429, RetryAfter: 10 * time.Minute}, 10 * time.Minute, 2},
+		{"auth", whatsAppMediaGrantResult{Status: 401}, whatsAppAuthPause, 2},
+		{"disabled", whatsAppMediaGrantResult{Status: 409, Code: waErrMediaDisabled}, whatsAppMediaDisabledPause, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withWhatsAppTestEnv(t)
+			fastMediaTimings(t)
+			h := newMediaHarness(t, "lnk_media_two_grants")
+			for _, id := range []string{"TG1", "TG2", "TG3"} {
+				h.addMedia(id, waSourceLive, h.now, []byte(id))
+			}
+			h.ackAll()
+			paused := func() bool {
+				h.w.mu.Lock()
+				defer h.w.mu.Unlock()
+				return h.w.pausedUntil.After(h.now)
+			}
+			var calls atomic.Int32
+			h.tr.grant = func(req whatsAppMediaGrantRequest) whatsAppMediaGrantResult {
+				if calls.Add(1) == 1 {
+					return tc.refusal
+				}
+				// Answered only once the refusal has paused the queue.
+				for end := time.Now().Add(10 * time.Second); !paused(); time.Sleep(time.Millisecond) {
+					if time.Now().After(end) {
+						t.Error("the refused grant never paused the queue")
+						break
+					}
+				}
+				return okGrant(req)
+			}
+			if n := h.run(); n != 2 {
+				t.Fatalf("started %d, want 2", n)
+			}
+			h.oneOutcome(waMediaOutcomeStored, "")
+			h.tr.grant = nil
+			h.now = h.now.Add(tc.pause - time.Second)
+			if n := h.run(); n != 0 {
+				t.Fatalf("started %d during the pause", n)
+			}
+			h.now = h.now.Add(2 * time.Second)
+			if n := h.run(); n != tc.after {
+				t.Fatalf("after the pause, started %d, want %d", n, tc.after)
+			}
+		})
 	}
 }

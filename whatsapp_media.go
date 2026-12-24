@@ -1161,8 +1161,13 @@ func (w *whatsAppMediaWorker) grant(ctx context.Context, ob *whatsAppOutbox, job
 		}
 		switch classifyWhatsAppMediaGrant(res) {
 		case whatsAppGrantUpload:
+			// Ends a probe, whose pause has already run out. A pause still
+			// running was set by the other job while this grant was in
+			// flight: it stands.
 			w.mu.Lock()
-			w.probing, w.pausedUntil = false, time.Time{}
+			if !w.now().Before(w.pausedUntil) {
+				w.probing = false
+			}
 			w.mu.Unlock()
 			return res, true
 		case whatsAppGrantUnknown:
