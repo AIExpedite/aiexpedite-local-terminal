@@ -205,6 +205,15 @@ func gitRun(t *testing.T, dir string, args ...string) {
 	}
 }
 
+func readFixtureProfile(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(fixtureDir, "cover.out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
 // End to end: a pull request that adds the fixture's source. Uncovered's
 // body and Partial's negative branch are reported; Partial's `if` line is
 // not, because an executed block also touches it.
@@ -242,7 +251,8 @@ func TestRunEndToEnd(t *testing.T) {
 		"GITHUB_STEP_SUMMARY": summaryPath,
 	}
 	var stdout bytes.Buffer
-	if err := run(dir, func(k string) string { return env[k] }, &stdout); err != nil {
+	getenv := func(k string) string { return env[k] }
+	if err := run(dir, nil, getenv, &stdout); err != nil {
 		t.Fatal(err)
 	}
 	wantNotices := "::notice file=fixture.go,line=12,endLine=15::Not executed by any test\n" +
@@ -271,13 +281,46 @@ func TestRunEndToEnd(t *testing.T) {
 	if !strings.Contains(string(listing), "total:") {
 		t.Fatalf("%s:\n%s", funcListFile, listing)
 	}
+	if _, err := os.Stat(filepath.Join(dir, defaultProfile)); err == nil {
+		t.Fatalf("a run on one profile wrote %s", defaultProfile)
+	}
+
+	// The same profile as two shards' halves, given as arguments: the same
+	// report, from a combined coverage.out.
+	mode, blocks, _ := strings.Cut(readFixtureProfile(t), "\n")
+	lines := strings.SplitAfter(strings.TrimSuffix(blocks, "\n"), "\n")
+	for i, half := range [][]string{lines[:len(lines)/2], lines[len(lines)/2:]} {
+		content := mode + "\n" + strings.Join(half, "")
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("part-%d.out", i+1)), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	delete(env, "COVER_PROFILE")
+	env["GITHUB_STEP_SUMMARY"] = filepath.Join(dir, "summary-parts.md")
+	stdout.Reset()
+	if err := run(dir, []string{"part-1.out", "part-2.out"}, getenv, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	if stdout.String() != wantNotices {
+		t.Fatalf("two profiles, notices:\n%s\nwant:\n%s", stdout.String(), wantNotices)
+	}
+	fromParts, err := os.ReadFile(env["GITHUB_STEP_SUMMARY"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(fromParts) != s {
+		t.Fatalf("two profiles, summary:\n%s\nwant:\n%s", fromParts, s)
+	}
+	if _, err := os.Stat(filepath.Join(dir, defaultProfile)); err != nil {
+		t.Fatalf("no combined profile: %v", err)
+	}
 }
 
 func TestRunMissingProfile(t *testing.T) {
 	dir := t.TempDir()
 	env := map[string]string{"TEST_OUTCOME": "failure"}
 	var stdout bytes.Buffer
-	if err := run(dir, func(k string) string { return env[k] }, &stdout); err == nil {
+	if err := run(dir, nil, func(k string) string { return env[k] }, &stdout); err == nil {
 		t.Fatal("missing profile: want an error")
 	}
 	s := stdout.String()
@@ -300,7 +343,7 @@ func TestRunLaterFailureExplained(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout bytes.Buffer
-	err := run(dir, func(k string) string {
+	err := run(dir, nil, func(k string) string {
 		if k == "TEST_OUTCOME" {
 			return "success"
 		}

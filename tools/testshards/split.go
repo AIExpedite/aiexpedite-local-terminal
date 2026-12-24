@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -31,27 +33,60 @@ func parseTestList(stdout []byte) []string {
 // still costs its start-up and its cleanup.
 const minTestWeight = 0.005
 
-// durationWeights returns the weight of each name: its saved duration in
-// seconds, or the median of the known ones for a name never measured, so a
-// newly added test does not unbalance the split. With nothing known every
-// name weighs the same, and the split is even by count.
-func durationWeights(durations map[string]float64, names []string) func(string) float64 {
+// part is one job's share of the suite: the index-th, from 1, of total. The
+// zero part is the whole suite.
+type part struct{ index, total int }
+
+var partPattern = regexp.MustCompile(`^([1-9]\d*)/([1-9]\d*)$`)
+
+// parsePart reads "i/n" with 1 <= i <= n and nothing else: a value read
+// loosely could make two jobs run the same part and none run another.
+func parsePart(s string) (part, error) {
+	m := partPattern.FindStringSubmatch(s)
+	if m == nil {
+		return part{}, errors.New("malformed part")
+	}
+	index, ierr := strconv.Atoi(m[1])
+	total, terr := strconv.Atoi(m[2])
+	if err := errors.Join(ierr, terr); err != nil {
+		return part{}, err
+	}
+	if index > total {
+		return part{}, errors.New("part index past the total")
+	}
+	return part{index: index, total: total}, nil
+}
+
+// durationWeights returns the weight of each name: its known duration in
+// seconds, or for a name with none unknown, the default of a weights file.
+// An unknown of 0 means there is no such default: the median of the known
+// durations stands in, so a newly added test does not unbalance the split,
+// and with nothing known every name weighs the same and the split is even by
+// count.
+func durationWeights(durations map[string]float64, names []string, unknown float64) func(string) float64 {
+	if unknown == 0 {
+		unknown = medianKnown(durations, names)
+	}
+	return func(name string) float64 {
+		if d, ok := durations[name]; ok {
+			return math.Max(d, minTestWeight)
+		}
+		return math.Max(unknown, minTestWeight)
+	}
+}
+
+// medianKnown is the median known duration of names, 1 with none known.
+func medianKnown(durations map[string]float64, names []string) float64 {
 	var known []float64
 	for _, n := range names {
 		if d, ok := durations[n]; ok {
 			known = append(known, math.Max(d, minTestWeight))
 		}
 	}
-	unknown := 1.0
-	if len(known) > 0 {
-		unknown = median(known)
+	if len(known) == 0 {
+		return 1
 	}
-	return func(name string) float64 {
-		if d, ok := durations[name]; ok {
-			return math.Max(d, minTestWeight)
-		}
-		return unknown
-	}
+	return median(known)
 }
 
 func median(values []float64) float64 {

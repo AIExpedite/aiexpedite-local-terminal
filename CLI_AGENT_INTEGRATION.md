@@ -964,8 +964,8 @@ against the root captured at start (TOCTOU symlink-swap protection).
 that — on fire — publishes a typed `grok_acp_error` (`"timed out after Xms"`)
 and kills the child; [`waitForExit`](grok_acp.go) then publishes the
 terminal `grok_acp_ended`. Requested values above `grokACPMaxLifetime`
-(6 h, same as the stale GC) are clamped so a misbehaving orchestrator
-can't request a longer session than our GC tolerates.
+(6 h) are clamped so a misbehaving orchestrator can't request a longer
+deadline.
 
 ## Lifecycle
 
@@ -973,8 +973,25 @@ can't request a longer session than our GC tolerates.
 launches stdout + stderr reader goroutines, and synchronously acks
 `grok_acp_started`. `End` closes stdin (ACP's documented graceful-exit
 path), then escalates to SIGINT → SIGKILL on the 5s timeout cascade.
-`CleanupStale` ends sessions older than 6 h so an orchestrator crash that
-drops `grok_acp_end` can't leak grok children indefinitely.
+`CleanupStale` ends sessions with no activity for 6 h so an orchestrator
+crash that drops `grok_acp_end` can't leak grok children indefinitely.
+
+Every session manager follows the same rule
+([`session_lifetime.go`](session_lifetime.go)). Activity is a frame accepted
+for the child's stdin or a frame it prints, except the frames an idle session
+prints too (Claude `keep_alive`, Codex `account/rateLimits/updated` and
+`remoteControl/status/changed`, Muse Code `usage/changed`). For a
+one-process-per-turn manager it is a turn starting and each child starting or
+ending. A session in use therefore has no age limit, and a turn that is silent
+for 6 h, including one waiting for an approval, is ended. The per-session
+timeout above still counts from the start.
+
+When `End` stopped the process, the ended frame carries
+`stoppedByAgent: true`: the exit code (1 on Windows, -1 on macOS and Linux
+after a kill) is then the app's own, and terminal-service does not record a
+failure. A CLI that exits on its own, or is killed because it failed (stalled
+stdin, fatal stream error, first-frame watchdog, per-session deadline), carries
+no flag.
 
 Frames are **never silently dropped**: oversize frames, escape-amplified
 envelopes, stalled publish queues, or scanner errors all surface a fatal
@@ -2669,6 +2686,30 @@ filled by two readers:
   its host has not talked to Meta yet. At most once per five minutes per
   account: a click inside that window, a run's reading included, keeps the
   cached reading.
+
+## Subscription tier (plan)
+
+Both readers also keep the account's subscription tier as the reading's
+`tierName`, which the parser publishes as `plan`:
+
+- **A name, not an id.** A run's `allowance.tier` is a name (`Muse Code Power
+  Usage`); the MSP schema calls the same field a "tier id, verbatim" and it has
+  held a bare number. `museCodeTierName` accepts either surface's value only
+  when it reads as a name: a string of at most 128 bytes with a letter, no
+  control characters and no secret shape. Anything else is dropped, never
+  logged, and the quota beside it is still saved. Names are kept verbatim;
+  there is no table of plan names.
+- **Carry-forward.** A reading without a name keeps the same account's last
+  one, so a Refresh that returns an id does not clear the plan. After a plan
+  change the old name can stay until Muse Code next reports a name, normally on
+  the next run.
+- **Keychain exception.** Every keychain login shares the cache key `device`,
+  so a kept name could be a previous account's. Under that key nothing is
+  carried forward: a reading without a name clears the plan until the next run.
+
+The tier adds no hint, probe or model call, and the hint carries no tier.
+Pinned by the tests named below and
+[cliagent_usage_musecode_redaction_test.go](cliagent_usage_musecode_redaction_test.go).
 
 ## Propagation to terminal-service
 

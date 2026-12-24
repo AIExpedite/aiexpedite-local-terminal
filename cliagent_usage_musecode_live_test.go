@@ -128,6 +128,12 @@ func museUsageJSON(window, weekly, observed time.Time) json.RawMessage {
 		window.UnixMilli(), weekly.UnixMilli(), observed.UnixMilli()))
 }
 
+// museUsageJSONWithTier is museUsageJSON with member (`"tier":…,`, or "" for
+// none) in place of its numeric tier id.
+func museUsageJSONWithTier(member string, window, weekly, observed time.Time) json.RawMessage {
+	return json.RawMessage(strings.Replace(string(museUsageJSON(window, weekly, observed)), `"tier":"27681631238169137",`, member, 1))
+}
+
 // isolateMuseCode points every Muse file this package reads or writes at temp
 // paths and restores the protocol seam afterwards.
 func isolateMuseCode(t *testing.T) (home string) {
@@ -262,6 +268,121 @@ func TestParseMuseCodeSubscriptionUsage_RejectsIncompletePayloads(t *testing.T) 
 		if _, ok := parseMuseCodeSubscriptionUsage(json.RawMessage(raw)); ok {
 			t.Errorf("accepted %q", raw)
 		}
+	}
+}
+
+/* ---------------------------------- Tier ---------------------------------- */
+
+// saveMuseServeReading commits a serve reading observed at `at` for accountKey.
+func saveMuseServeReading(t *testing.T, accountKey, tierMember string, at time.Time) {
+	t.Helper()
+	r, ok := parseMuseCodeSubscriptionUsage(museUsageJSONWithTier(tierMember, at.Add(time.Hour), at.Add(48*time.Hour), at))
+	if !ok {
+		t.Fatalf("tier %q cost the quota reading", tierMember)
+	}
+	r.AccountKey = accountKey
+	if !saveMuseCodeUsageLive(r) {
+		t.Fatal("save failed")
+	}
+}
+
+const museServeTierID = `"tier":"27681631238169137",`
+
+// The Refresh probe's surface: the numeric id a real host sent is no plan, a
+// name is, and neither an odd tier nor the cache's own key in the payload
+// touches the quota or fills the name.
+func TestMuseCodeServeTier_ANameIsThePlanAndAnIDIsNot(t *testing.T) {
+	for name, c := range map[string]struct{ member, plan string }{
+		"the captured id":         {museServeTierID, ""},
+		"a name":                  {`"tier":"Muse Code Power Usage",`, museRunTierName},
+		"missing":                 {``, ""},
+		"an object":               {`"tier":{"id":"x"},`, ""},
+		"the cache's key":         {`"tierName":"Injected",`, ""},
+		"the cache's key, no str": {`"tierName":5,`, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := isolateMuseCodeHome(t)
+			writeMuseConfig(t, home, "auth.json", museAuthFixture)
+			now := time.Now()
+			fake := &fakeMuseServe{usage: museUsageJSONWithTier(c.member, now.Add(time.Hour), now.Add(72*time.Hour), now)}
+			startMuseCodeMSPFn = fake.start
+			if outcome := probeMuseCodeUsageLive(context.Background(), detectedCLIAgent{Detected: true, Path: "/x/muse"}, time.Now); outcome != liveProbeOutcomeOK {
+				t.Fatalf("outcome=%q", outcome)
+			}
+			usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, now)
+			if usage.Plan != c.plan || usage.Metrics[0].Unknown || *usage.Metrics[0].Consumed != 12 {
+				t.Fatalf("plan=%q want %q, metrics=%#v", usage.Plan, c.plan, usage.Metrics)
+			}
+		})
+	}
+}
+
+// A later reading that names no tier updates the quota and keeps the name.
+func TestMuseCodeServeTier_AReadingWithoutANameKeepsTheAccountsLastOne(t *testing.T) {
+	home := isolateMuseCodeHome(t)
+	writeMuseConfig(t, home, "auth.json", museAuthFixture)
+	if !newMuseCodeRunUsageCapture().Line(museRunUsageRecord, museRunUsageAsOf) {
+		t.Fatal("capture")
+	}
+	at := museRunUsageAsOf
+	for _, member := range []string{museServeTierID, ``} {
+		at = at.Add(10 * time.Minute)
+		saveMuseServeReading(t, museDevAccountKey(), member, at)
+		got, _ := loadMuseCodeUsageLive(museDevAccountKey())
+		if got.TierName != museRunTierName || got.ObservedAtMs != at.UnixMilli() || got.Weekly.UsedPercent != 140 {
+			t.Fatalf("after tier %q: %#v", member, got)
+		}
+	}
+}
+
+func TestMuseCodeServeTier_ANameNeverCrossesAccounts(t *testing.T) {
+	isolateMuseCode(t)
+	at := time.Now()
+	const named = `"tier":"Muse Code Power Usage",`
+	saveMuseServeReading(t, "A", named, at)
+	saveMuseServeReading(t, "B", museServeTierID, at.Add(time.Second))
+	if b, _ := loadMuseCodeUsageLive("B"); b.TierName != "" {
+		t.Fatalf("account B shows account A's plan %q", b.TierName)
+	}
+	if a, _ := loadMuseCodeUsageLive("A"); a.TierName != museRunTierName {
+		t.Fatalf("account A lost its plan: %#v", a)
+	}
+
+	// Every keychain login shares this key, so it inherits nothing.
+	saveMuseServeReading(t, museCodeUnknownAccountKey, named, at.Add(2*time.Second))
+	if d, _ := loadMuseCodeUsageLive(museCodeUnknownAccountKey); d.TierName != museRunTierName {
+		t.Fatalf("a keychain login's own name was not kept: %#v", d)
+	}
+	saveMuseServeReading(t, museCodeUnknownAccountKey, museServeTierID, at.Add(3*time.Second))
+	if d, _ := loadMuseCodeUsageLive(museCodeUnknownAccountKey); d.TierName != "" {
+		t.Fatalf("a keychain login inherited %q", d.TierName)
+	}
+}
+
+// A cached name that would not pass the check is not published, does not break
+// the signed receipt, and is dropped by the next write.
+func TestMuseCodeServeTier_AnInvalidCachedNameIsNeitherPublishedNorKept(t *testing.T) {
+	home := isolateMuseCodeHome(t)
+	writeMuseConfig(t, home, "auth.json", museAuthFixture)
+	now := time.Now()
+	reading := museCacheReadingJSON(museDevAccountKey(), now.Add(-time.Minute), now.Add(time.Hour), now.Add(72*time.Hour))
+	oversized := strings.Repeat("Muse Pro ", 40) + "end"
+	writeMuseCacheFile(t, museCacheFileJSON(nil, strings.Replace(reading, `{`, `{"tierName":"`+oversized+`",`, 1)))
+	if got, _ := loadMuseCodeUsageLive(museDevAccountKey()); got.TierName != oversized {
+		t.Fatalf("fixture: the cache does not hold the oversized name: %#v", got)
+	}
+
+	usage, _ := museCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, now)
+	if usage.Plan != "" || !museCodeUsageMetricsNumeric(usage.Metrics) {
+		t.Fatalf("plan=%q metrics=%#v", usage.Plan, usage.Metrics)
+	}
+	if _, _, _, err := signCLIUsageRefreshReceipt("secret", "r1", now.UnixMilli(), true, []cliAgentUsage{*usage}, nil); err != nil {
+		t.Fatalf("the receipt did not sign: %v", err)
+	}
+
+	saveMuseServeReading(t, museDevAccountKey(), museServeTierID, now)
+	if got, _ := loadMuseCodeUsageLive(museDevAccountKey()); got.TierName != "" {
+		t.Fatalf("the invalid name was carried forward: %#v", got)
 	}
 }
 

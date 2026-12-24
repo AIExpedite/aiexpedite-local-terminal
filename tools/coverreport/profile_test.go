@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,42 @@ import (
 )
 
 const fixtureDir = "testdata/fixture"
+
+// goToolCoverTotal is the figure on `go tool cover -func`'s total: line for
+// a profile of the fixture module.
+func goToolCoverTotal(t *testing.T, profile string) string {
+	t.Helper()
+	cmd := exec.Command("go", "tool", "cover", "-func="+profile)
+	cmd.Dir = fixtureDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go tool cover: %v\n%s", err, out)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if strings.HasPrefix(line, "total:") {
+			f := strings.Fields(line)
+			return f[len(f)-1]
+		}
+	}
+	t.Fatalf("no total: line in\n%s", out)
+	return ""
+}
+
+// writeProfiles writes each content to a file of its own and returns the
+// paths.
+func writeProfiles(t *testing.T, contents ...string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	var paths []string
+	for i, c := range contents {
+		path := filepath.Join(dir, fmt.Sprintf("part-%d.out", i+1))
+		if err := os.WriteFile(path, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	return paths
+}
 
 // The total matches `go tool cover -func`'s total: line over the same
 // profile, duplicate blocks included.
@@ -20,23 +57,7 @@ func TestTotalMatchesGoToolCover(t *testing.T) {
 	executed, stmts := total(p.files())
 	got := fmt.Sprintf("%.1f%%", percent(executed, stmts))
 
-	cmd := exec.Command("go", "tool", "cover", "-func=cover.out")
-	cmd.Dir = fixtureDir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go tool cover: %v\n%s", err, out)
-	}
-	var want string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if strings.HasPrefix(line, "total:") {
-			f := strings.Fields(line)
-			want = f[len(f)-1]
-		}
-	}
-	if want == "" {
-		t.Fatalf("no total: line in\n%s", out)
-	}
-	if got != want {
+	if want := goToolCoverTotal(t, "cover.out"); got != want {
 		t.Fatalf("total = %s, go tool cover says %s", got, want)
 	}
 	if stmts != 8 || executed != 4 {
@@ -74,6 +95,68 @@ func TestDuplicateBlocksCountOnce(t *testing.T) {
 				t.Fatalf("stmts = %d, want 4", fs[0].stmts)
 			}
 		})
+	}
+}
+
+// Two shards of one suite: each lists every block, and ran some of them.
+func TestReadProfilesCombinesShards(t *testing.T) {
+	const f = "example.com/coverfixture/fixture.go:"
+	paths := writeProfiles(t,
+		"mode: atomic\n"+f+"4.21,5.2 1 3\n"+f+"8.2,10.2 2 0\n"+f+"12.2,15.2 3 0\n",
+		"mode: atomic\n"+f+"4.21,5.2 1 2\n"+f+"8.2,10.2 2 1\n"+f+"12.2,15.2 3 0\n",
+		"mode: atomic\nexample.com/coverfixture/a.go:1.1,2.2 1 1\n")
+	p, err := readProfiles(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if executed, stmts := total(p.files()); executed != 4 || stmts != 7 {
+		t.Fatalf("executed/stmts = %d/%d, want 4/7: a block run in any profile is covered, and counts once", executed, stmts)
+	}
+	out := filepath.Join(t.TempDir(), "combined.out")
+	if err := p.writeFile(out); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "mode: atomic\nexample.com/coverfixture/a.go:1.1,2.2 1 1\n" +
+		f + "4.21,5.2 1 5\n" + f + "8.2,10.2 2 1\n" + f + "12.2,15.2 3 0\n"
+	if string(raw) != want {
+		t.Fatalf("combined profile:\n%s\nwant:\n%s", raw, want)
+	}
+}
+
+// go tool cover accepts a combined profile and prints the total this tool
+// reports.
+func TestCombinedProfileIsReadByGoToolCover(t *testing.T) {
+	src := filepath.Join(fixtureDir, "cover.out")
+	p, err := readProfiles([]string{src, src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "combined.out")
+	if err := p.writeFile(out); err != nil {
+		t.Fatal(err)
+	}
+	executed, stmts := total(p.files())
+	if got, want := fmt.Sprintf("%.1f%%", percent(executed, stmts)), goToolCoverTotal(t, out); got != want {
+		t.Fatalf("total = %s, go tool cover says %s", got, want)
+	}
+}
+
+func TestReadProfilesErrors(t *testing.T) {
+	paths := writeProfiles(t, "mode: atomic\nm/a.go:1.1,3.2 4 1\n", "mode: set\nm/a.go:1.1,3.2 4 1\n")
+	if _, err := readProfiles(paths); err == nil || !strings.Contains(err.Error(), "differs") {
+		t.Errorf("different modes: err = %v", err)
+	}
+	// The error names the file at fault, once.
+	missing := paths[0] + ".missing"
+	malformed := writeProfiles(t, "not a profile\n")[0]
+	for _, bad := range []string{missing, malformed} {
+		if _, err := readProfiles([]string{paths[0], bad}); err == nil || strings.Count(err.Error(), bad) != 1 {
+			t.Errorf("%s: err = %v, want one that names it once", filepath.Base(bad), err)
+		}
 	}
 }
 

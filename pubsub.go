@@ -1432,12 +1432,17 @@ type resultMsg struct {
 	Args    []string `json:"args,omitempty"`
 
 	// Session fields (for interactive CLI agent sessions)
-	Type       string `json:"type,omitempty"`       // "result"|"stream"|"prompt"|"session_ended"|"codex_appserver_started"|"codex_appserver_message"|"codex_appserver_stderr"|"codex_appserver_error"|"codex_appserver_ended"|"grok_acp_started"|"grok_acp_message"|"grok_acp_stderr"|"grok_acp_error"|"grok_acp_ended"|"__cli_usage_refresh_result__"
-	SessionID  string `json:"sessionID,omitempty"`  // Session identifier
-	ExitCode   int    `json:"exitCode,omitempty"`   // Process exit code (for session_ended / codex_appserver_ended / grok_acp_ended)
-	PromptText string `json:"promptText,omitempty"` // The question/approval text from CLI
-	PromptType string `json:"promptType,omitempty"` // "permission"|"question"|"unknown"
-	Seq        int    `json:"seq,omitempty"`        // Ordering sequence number for streaming
+	Type      string `json:"type,omitempty"`      // "result"|"stream"|"prompt"|"session_ended"|"codex_appserver_started"|"codex_appserver_message"|"codex_appserver_stderr"|"codex_appserver_error"|"codex_appserver_ended"|"grok_acp_started"|"grok_acp_message"|"grok_acp_stderr"|"grok_acp_error"|"grok_acp_ended"|"__cli_usage_refresh_result__"
+	SessionID string `json:"sessionID,omitempty"` // Session identifier
+	ExitCode  int    `json:"exitCode,omitempty"`  // Process exit code (for session_ended / codex_appserver_ended / grok_acp_ended)
+	// StoppedByAgent is true on an ended frame when this app stopped the
+	// process itself (End: a person, the platform or the idle cleanup), so a
+	// non-zero ExitCode is the kill's, not the CLI's. Absent for a CLI that
+	// exited on its own and for a process killed because it failed.
+	StoppedByAgent bool   `json:"stoppedByAgent,omitempty"`
+	PromptText     string `json:"promptText,omitempty"` // The question/approval text from CLI
+	PromptType     string `json:"promptType,omitempty"` // "permission"|"question"|"unknown"
+	Seq            int    `json:"seq,omitempty"`        // Ordering sequence number for streaming
 	// FailureCategory classifies a failed one-shot Antigravity turn (set only
 	// on antigravity_native_error; antigravity_turn_failure.go). One of
 	// shared-constants ANTIGRAVITY_TURN_FAILURE_CATEGORIES; absent for errors

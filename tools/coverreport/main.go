@@ -9,10 +9,13 @@
 // never taken to mean "nothing is untested". The same rules as shared-constants'
 // scripts/coverage-report.mjs.
 //
-// Run from the module root, after `go test -coverprofile`. Its inputs are
-// environment variables:
+// Run from the module root, after `go test -coverprofile`. Its arguments are
+// the profiles of a suite that ran in several jobs: they are combined into
+// coverage.out, where a statement counts as executed when any of them ran it.
+// Its other inputs are environment variables:
 //
-//   - COVER_PROFILE: the profile, default coverage.out;
+//   - COVER_PROFILE: the one profile to read when no argument is given,
+//     default coverage.out;
 //   - COVERAGE_BASE: the git revision changed lines are diffed against; unset
 //     reports totals only;
 //   - TEST_OUTCOME: the test step's outcome; anything but "success" labels the
@@ -22,7 +25,7 @@
 //
 // It writes the -func listing to coverage-func.txt.
 //
-//	COVERAGE_BASE=HEAD^1 TEST_OUTCOME=success go run ./tools/coverreport
+//	COVERAGE_BASE=HEAD^1 TEST_OUTCOME=success go run ./tools/coverreport [profile ...]
 package main
 
 import (
@@ -45,18 +48,33 @@ const (
 )
 
 func main() {
-	if err := run(".", os.Getenv, os.Stdout); err != nil {
+	if err := run(".", os.Args[1:], os.Getenv, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stdout, "::error::%s\n", escapeData("coverreport: "+err.Error()))
 		os.Exit(1)
 	}
 }
 
-// run builds the report for the module in dir. Its error means there is no
-// coverage result to show; the summary then says why.
-func run(dir string, getenv func(string) string, stdout io.Writer) (err error) {
-	profilePath := getenv("COVER_PROFILE")
-	if profilePath == "" {
-		profilePath = defaultProfile
+// run builds the report for the module in dir from the profiles named, or
+// from COVER_PROFILE's with none. Its error means there is no coverage result
+// to show; the summary then says why.
+func run(dir string, profiles []string, getenv func(string) string, stdout io.Writer) (err error) {
+	inDir := func(path string) string {
+		if filepath.IsAbs(path) {
+			return path
+		}
+		return filepath.Join(dir, path)
+	}
+	combine := len(profiles) > 0
+	if !combine {
+		profile := getenv("COVER_PROFILE")
+		if profile == "" {
+			profile = defaultProfile
+		}
+		profiles = []string{profile}
+	}
+	paths := make([]string, len(profiles))
+	for i, profile := range profiles {
+		paths[i] = inDir(profile)
 	}
 	testsPassed := getenv("TEST_OUTCOME") == "success"
 	base := getenv("COVERAGE_BASE")
@@ -72,12 +90,9 @@ func run(dir string, getenv func(string) string, stdout io.Writer) (err error) {
 		}
 	}()
 
-	if !filepath.IsAbs(profilePath) {
-		profilePath = filepath.Join(dir, profilePath)
-	}
-	p, err := readProfile(profilePath)
+	p, err := readProfiles(paths)
 	if err != nil {
-		writeNoProfile(summary, platform, profilePath, testsPassed, err)
+		writeNoProfile(summary, platform, paths, testsPassed, err)
 		return fmt.Errorf("no coverage result: %w", err)
 	}
 	// Any later failure (go tool cover, git) also leaves no report; say so in
@@ -90,6 +105,16 @@ func run(dir string, getenv func(string) string, stdout io.Writer) (err error) {
 	module, err := readModulePath(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return err
+	}
+	// go tool cover reads one file and refuses a second mode: line, so it
+	// gets the combined profile. Written before relativize: it resolves the
+	// import paths itself.
+	profilePath := paths[0]
+	if combine {
+		profilePath = inDir(defaultProfile)
+		if err := p.writeFile(profilePath); err != nil {
+			return err
+		}
 	}
 	if err := p.relativize(module); err != nil {
 		return err
@@ -147,9 +172,9 @@ func openSummary(path string, stdout io.Writer) (io.Writer, func() error, error)
 
 // writeNoProfile explains a missing profile so the summary is not read as a
 // coverage result. A test binary killed by -timeout or a panic writes none.
-func writeNoProfile(w io.Writer, platform, profilePath string, testsPassed bool, cause error) {
+func writeNoProfile(w io.Writer, platform string, paths []string, testsPassed bool, cause error) {
 	fmt.Fprintf(w, "## Go test coverage (%s)\n\n", platform)
-	fmt.Fprintf(w, "**No coverage result.** The profile `%s` could not be read: %s.\n\n", profilePath, cause)
+	fmt.Fprintf(w, "**No coverage result.** No usable profile in `%s`: %s.\n\n", strings.Join(paths, "`, `"), cause)
 	if !testsPassed {
 		fmt.Fprintf(w, "The test step did not finish successfully, so it wrote no usable profile. "+
 			"This is not a coverage figure; see the test step for the failure.\n")

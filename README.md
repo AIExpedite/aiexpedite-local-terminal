@@ -456,6 +456,25 @@ for each failure. `-shards N` sets the process count, `-run <regexp>` limits
 the tests, `-race` turns on the race detector, and `-keep` keeps the raw logs.
 Plain `go test ./...` still works.
 
+CI divides the suite across jobs with two more flags. `-part 2/5` runs the
+second of five parts of the full test list, and `-weights <file>` balances the
+parts by measured durations instead of by count. To run what one Windows job
+runs:
+
+```
+go run ./tools/testshards -shards 2 -part 1/2 -weights tools/testshards/weights/windows.json
+```
+
+A test the weights file does not name gets its default weight, so new tests need
+no entry. When the CI shards drift apart in time, refresh the file from the
+`test-results-Linux` or `test-results-Windows` artifacts of a few recent green
+runs, each downloaded into its own folder (here `runs/<run id>`):
+
+```
+go run ./tools/testshards -write-weights tools/testshards/weights/linux.json runs/*/go-test-events-linux-[0-9].json
+go run ./tools/testshards -write-weights tools/testshards/weights/windows.json runs/*/go-test-events-windows-[0-9].json
+```
+
 ## License
 
 Copyright (c) AI Expedite. All rights reserved. Source-available; see `LICENSE`.

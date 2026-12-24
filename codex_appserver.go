@@ -102,8 +102,9 @@ const (
 	// JSON-RPC response with the exit notification.
 	codexAppServerStreamDrainTimeout = 30 * time.Second
 
-	// codexAppServerMaxLifetime caps how long a session may stay open before
-	// CleanupStale ends it. Matches SessionManager's 6 h ceiling so an
+	// codexAppServerMaxLifetime caps how long a session may go without activity
+	// before CleanupStale ends it (session_lifetime.go). A session in use has no
+	// age limit. Matches SessionManager's 6 h limit so an
 	// orchestrator crash can't leak codex children indefinitely (each child
 	// holds an OpenAI auth session that keeps billing).
 	codexAppServerMaxLifetime = 6 * time.Hour
@@ -190,6 +191,9 @@ type CodexAppServerSession struct {
 	// terminalPublishState reserves this session's ID while its codex_appserver_ended
 	// frame is in flight — see end_confirm.go.
 	terminalPublishState
+	// sessionLifetime holds the last activity (the idle limit counts from it)
+	// and whether End stopped this session — see session_lifetime.go.
+	sessionLifetime
 
 	// usageTurnFloors holds the floor of every utilization run this session
 	// has open — one per turn requested (or demonstrated by the stream) and not
@@ -661,6 +665,7 @@ func (m *CodexAppServerManager) Start(id, cwd string, extraArgs []string, worksp
 		streamDone:          make(chan struct{}),
 	}
 
+	session.noteActivity()
 	m.sessions[id] = session
 
 	if proc.Process != nil {
@@ -701,6 +706,10 @@ func (m *CodexAppServerManager) Start(id, cwd string, extraArgs []string, worksp
 // real codexAppServerStdinWriteTimeout to reach it.
 var codexAppServerStdinWriteBudget = codexAppServerStdinWriteTimeout
 
+// codexAppServerGracefulShutdownWait is the wait End enforces at each step — a
+// test seam like codexAppServerStdinWriteBudget.
+var codexAppServerGracefulShutdownWait = codexAppServerGracefulShutdownTimeout
+
 func (m *CodexAppServerManager) Send(id string, payload string) error {
 	return m.SendAccepting(id, payload, nil)
 }
@@ -739,6 +748,7 @@ func (m *CodexAppServerManager) SendAccepting(id string, payload string, accept 
 	if err := acceptRelayDelivery(accept); err != nil {
 		return err
 	}
+	session.noteActivity()
 	// The live follow-up tracker (relay_follow_up_jsonrpc.go) reads the frame
 	// before it reaches the child and learns, on return, whether it did.
 	sent := session.liveFollowUps.outbound(trimmed)
@@ -874,17 +884,18 @@ func (m *CodexAppServerManager) End(id string) error {
 	fmt.Printf("%s[codex-appserver] Ending session %s gracefully...%s\n",
 		colorYellow, id, colorReset)
 
+	session.requestStop()
 	session.closeStdin()
 
 	select {
 	case <-processExited:
-	case <-time.After(codexAppServerGracefulShutdownTimeout):
+	case <-time.After(codexAppServerGracefulShutdownWait):
 		fmt.Printf("%s[codex-appserver] Stdin close didn't exit %s — interrupting%s\n",
 			colorYellow, id, colorReset)
 		_ = interruptProcess(session.Process)
 		select {
 		case <-processExited:
-		case <-time.After(codexAppServerGracefulShutdownTimeout):
+		case <-time.After(codexAppServerGracefulShutdownWait):
 			fmt.Printf("%s[codex-appserver] Force killing session %s%s\n",
 				colorRed, id, colorReset)
 			if session.Process.Process != nil {
@@ -926,8 +937,8 @@ func (m *CodexAppServerManager) ActiveCount() int {
 	return len(m.sessions)
 }
 
-// CleanupStale runs periodically to end sessions that exceed maxAge. Call as
-// a goroutine: `go m.CleanupStale(codexAppServerMaxLifetime)`. Without this,
+// CleanupStale runs periodically to end sessions idle for longer than maxAge.
+// Call as a goroutine: `go m.CleanupStale(codexAppServerMaxLifetime)`. Without this,
 // an orchestrator crash that drops the `codex_appserver_end` signal would
 // leak codex children indefinitely — each child holds an OpenAI auth session
 // and keeps billing until the OS reaps the process. Mirrors
@@ -946,24 +957,19 @@ func (m *CodexAppServerManager) CleanupStale(maxAge time.Duration) {
 	}
 }
 
-// endStaleSessions ends any session whose StartedAt is older than maxAge.
+// endStaleSessions ends any session idle for longer than maxAge.
 // Split out from CleanupStale so it can be unit-tested without driving the
 // ticker.
 func (m *CodexAppServerManager) endStaleSessions(maxAge time.Duration) {
-	m.mu.RLock()
-	var staleIDs []string
-	for id, session := range m.sessions {
-		if time.Since(session.StartedAt) > maxAge {
-			staleIDs = append(staleIDs, id)
-		}
-	}
-	m.mu.RUnlock()
-
-	for _, id := range staleIDs {
-		fmt.Printf("%s[codex-appserver] Cleaning up stale session %s (exceeded %v)%s\n",
-			colorYellow, id, maxAge, colorReset)
-		_ = m.End(id)
-	}
+	endIdleSessions(&m.mu, m.sessions, maxAge,
+		func(s *CodexAppServerSession) (time.Time, int) {
+			return s.StartedAt, liveSessionPID(s.Process, processExitSignal(s.processExited, s.done))
+		},
+		func(id string, _ *CodexAppServerSession, idle time.Duration) {
+			fmt.Printf("%s[codex-appserver] Cleaning up stale session %s (idle for %v)%s\n",
+				colorYellow, id, idle, colorReset)
+			_ = m.End(id)
+		})
 }
 
 // ShutdownAll ends every active session. Called during agent shutdown so
@@ -1184,6 +1190,7 @@ func (m *CodexAppServerManager) readStream(session *CodexAppServerSession, publi
 				continue
 			}
 			session.ownIO.note()
+			session.noteOutput(trimmed)
 
 			// Pre-publish size check (Finding #4 in the secondary review):
 			// Pub/Sub messages have a 10 MB ceiling. A frame larger than
@@ -1340,6 +1347,7 @@ func (m *CodexAppServerManager) waitForExit(session *CodexAppServerSession, publ
 		state, _ = session.Process.Process.Wait()
 	}
 	closeProcessExited(session.processExited)
+	stoppedByAgent := session.stopRequested()
 
 	session.mu.Lock()
 	session.status = "ended"
@@ -1403,19 +1411,20 @@ func (m *CodexAppServerManager) waitForExit(session *CodexAppServerSession, publ
 	// removal). Publish it only while the ID is still THIS session's, atomically
 	// re-reserving an already-unclaimed ID against Start's registration.
 	if !publishTerminalIfCurrent(&m.mu, m.sessions, session.ID, session, &session.terminalPublishState, publishFn, resultMsg{
-		ID:           session.ID,
-		WorkspaceID:  session.WorkspaceID,
-		UID:          session.UID,
-		Output:       fmt.Sprintf("codex app-server ended (exit code: %d)", exit),
-		Status:       "success",
-		Ts:           time.Now().UnixMilli(),
-		Version:      Version,
-		Type:         "codex_appserver_ended",
-		SessionID:    session.ID,
-		ExitCode:     exit,
-		Seq:          int(seq),
-		Files:        uploadedFiles,
-		UploadErrors: uploadErrors,
+		ID:             session.ID,
+		WorkspaceID:    session.WorkspaceID,
+		UID:            session.UID,
+		Output:         fmt.Sprintf("codex app-server ended (exit code: %d)", exit),
+		Status:         "success",
+		Ts:             time.Now().UnixMilli(),
+		Version:        Version,
+		Type:           "codex_appserver_ended",
+		SessionID:      session.ID,
+		ExitCode:       exit,
+		StoppedByAgent: stoppedByAgent,
+		Seq:            int(seq),
+		Files:          uploadedFiles,
+		UploadErrors:   uploadErrors,
 	}, func() { m.removeSessionIfSame(session.ID, session) }) {
 		fmt.Printf("%s[codex-appserver] Suppressed stale codex_appserver_ended for %s — the ID now belongs to a replacement session%s\n",
 			colorYellow, session.ID, colorReset)

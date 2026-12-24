@@ -67,9 +67,10 @@ const (
 	// publishing claude_native_ended.
 	claudeNativeStreamDrainTimeout = 30 * time.Second
 
-	// Caps how long a session may stay open before CleanupStale ends it. Matches
-	// the codex/grok 6 h ceiling so an orchestrator crash that drops
-	// claude_native_end can't leak Claude children indefinitely.
+	// Caps how long a session may go without activity before CleanupStale ends
+	// it (session_lifetime.go). Matches the codex/grok 6 h limit so an
+	// orchestrator crash that drops claude_native_end can't leak Claude children
+	// indefinitely. A session in use has no age limit.
 	claudeNativeMaxLifetime = 6 * time.Hour
 
 	// How often the stale cleanup goroutine scans.
@@ -144,6 +145,9 @@ type ClaudeNativeSession struct {
 	// terminalPublishState reserves this session's ID while its claude_native_ended
 	// frame is in flight — see end_confirm.go.
 	terminalPublishState
+	// sessionLifetime holds the last activity (the idle limit counts from it)
+	// and whether End stopped this session — see session_lifetime.go.
+	sessionLifetime
 }
 
 // Status returns the current lifecycle status under the session mutex.
@@ -382,6 +386,7 @@ func (m *ClaudeNativeManager) StartForAgentWithApproval(commandAgentID, id, cwd 
 		streamDone:    make(chan struct{}),
 	}
 
+	session.noteActivity()
 	m.sessions[id] = session
 
 	if proc.Process != nil {
@@ -526,6 +531,7 @@ func (m *ClaudeNativeManager) writeUserTurnAccepting(session *ClaudeNativeSessio
 	// would still look settled to waitForExit and skip the abnormal-exit probe,
 	// dropping that turn's usage.
 	session.turnSettled.Store(false)
+	session.noteActivity()
 
 	// The turn's approval disposition is set BEFORE its text reaches the
 	// child, under stdinMu, so no prompt this instruction raises can be
@@ -604,6 +610,7 @@ func (m *ClaudeNativeManager) SendControl(id string, raw string) error {
 // child's stdin (caller holds stdinMu): a person's answer (SendControl) or
 // this device's own allow for an autoAllow turn (autoAnswerCanUseTool).
 func writeClaudeControlLocked(session *ClaudeNativeSession, line string) error {
+	session.noteActivity()
 	writeDone := make(chan error, 1)
 	go func() {
 		_, err := fmt.Fprintln(session.Stdin, line)
@@ -628,6 +635,10 @@ func writeClaudeControlLocked(session *ClaudeNativeSession, line string) error {
 // — a test seam like codexAppServerStdinWriteBudget, so the stall teardown is
 // reachable without waiting out claudeNativeStdinWriteTimeout.
 var claudeNativeStdinWriteBudget = claudeNativeStdinWriteTimeout
+
+// claudeNativeGracefulShutdownWait is the wait End enforces at each step — a
+// test seam like claudeNativeStdinWriteBudget.
+var claudeNativeGracefulShutdownWait = claudeNativeGracefulShutdownTimeout
 
 // terminateStalledClaudeWriter tears a session down after a stdin write
 // timed out (caller holds stdinMu): close stdin so the abandoned write
@@ -719,17 +730,18 @@ func (m *ClaudeNativeManager) End(id string) error {
 	fmt.Printf("%s[claude-native] Ending session %s gracefully...%s\n",
 		colorYellow, id, colorReset)
 
+	session.requestStop()
 	session.closeStdin()
 
 	select {
 	case <-processExited:
-	case <-time.After(claudeNativeGracefulShutdownTimeout):
+	case <-time.After(claudeNativeGracefulShutdownWait):
 		fmt.Printf("%s[claude-native] Stdin close didn't exit %s — interrupting%s\n",
 			colorYellow, id, colorReset)
 		_ = interruptProcess(session.Process)
 		select {
 		case <-processExited:
-		case <-time.After(claudeNativeGracefulShutdownTimeout):
+		case <-time.After(claudeNativeGracefulShutdownWait):
 			fmt.Printf("%s[claude-native] Force killing session %s%s\n",
 				colorRed, id, colorReset)
 			if session.Process.Process != nil {
@@ -771,7 +783,7 @@ func (m *ClaudeNativeManager) ActiveCount() int {
 	return len(m.sessions)
 }
 
-// CleanupStale ends sessions older than maxAge. Run as a goroutine.
+// CleanupStale ends sessions idle for longer than maxAge. Run as a goroutine.
 func (m *ClaudeNativeManager) CleanupStale(maxAge time.Duration) {
 	ticker := time.NewTicker(claudeNativeCleanupInterval)
 	defer ticker.Stop()
@@ -786,22 +798,18 @@ func (m *ClaudeNativeManager) CleanupStale(maxAge time.Duration) {
 	}
 }
 
-// endStaleSessions ends any session older than maxAge. Split out for testing.
+// endStaleSessions ends any session idle for longer than maxAge. Split out for
+// testing.
 func (m *ClaudeNativeManager) endStaleSessions(maxAge time.Duration) {
-	m.mu.RLock()
-	var staleIDs []string
-	for id, session := range m.sessions {
-		if time.Since(session.StartedAt) > maxAge {
-			staleIDs = append(staleIDs, id)
-		}
-	}
-	m.mu.RUnlock()
-
-	for _, id := range staleIDs {
-		fmt.Printf("%s[claude-native] Cleaning up stale session %s (exceeded %v)%s\n",
-			colorYellow, id, maxAge, colorReset)
-		_ = m.End(id)
-	}
+	endIdleSessions(&m.mu, m.sessions, maxAge,
+		func(s *ClaudeNativeSession) (time.Time, int) {
+			return s.StartedAt, liveSessionPID(s.Process, processExitSignal(s.processExited, s.done))
+		},
+		func(id string, _ *ClaudeNativeSession, idle time.Duration) {
+			fmt.Printf("%s[claude-native] Cleaning up stale session %s (idle for %v)%s\n",
+				colorYellow, id, idle, colorReset)
+			_ = m.End(id)
+		})
 }
 
 // ShutdownAll ends every active session (agent shutdown).
@@ -983,6 +991,7 @@ func (m *ClaudeNativeManager) readStream(session *ClaudeNativeSession, publishFn
 			if trimmed == "" {
 				continue
 			}
+			session.noteOutput(trimmed)
 			// The answer to one of the device's OWN settings requests (an
 			// effort change): handed to the waiting call, never published, so
 			// the chat never renders it and the turn state is not touched.
@@ -1154,6 +1163,7 @@ func (m *ClaudeNativeManager) waitForExit(session *ClaudeNativeSession, publishF
 	// the Grok ACP manager.
 	state, _ := session.Process.Process.Wait()
 	closeProcessExited(session.processExited)
+	stoppedByAgent := session.stopRequested()
 	recordClaudeOwnPID(session.Process.Process.Pid, false)
 
 	// Drain the scanner goroutines BEFORE closing pipes so they see EOF
@@ -1227,19 +1237,20 @@ func (m *ClaudeNativeManager) waitForExit(session *ClaudeNativeSession, publishF
 	// removal). Publish it only while the ID is still THIS session's, atomically
 	// re-reserving an already-unclaimed ID against Start's registration.
 	if !publishTerminalIfCurrent(&m.mu, m.sessions, session.ID, session, &session.terminalPublishState, publishFn, resultMsg{
-		ID:           session.ID,
-		WorkspaceID:  session.WorkspaceID,
-		UID:          session.UID,
-		Output:       fmt.Sprintf("claude native ended (exit code: %d)", exit),
-		Status:       "success",
-		Ts:           time.Now().UnixMilli(),
-		Version:      Version,
-		Type:         "claude_native_ended",
-		SessionID:    session.ID,
-		ExitCode:     exit,
-		Seq:          int(seq),
-		Files:        uploadedFiles,
-		UploadErrors: uploadErrors,
+		ID:             session.ID,
+		WorkspaceID:    session.WorkspaceID,
+		UID:            session.UID,
+		Output:         fmt.Sprintf("claude native ended (exit code: %d)", exit),
+		Status:         "success",
+		Ts:             time.Now().UnixMilli(),
+		Version:        Version,
+		Type:           "claude_native_ended",
+		SessionID:      session.ID,
+		ExitCode:       exit,
+		StoppedByAgent: stoppedByAgent,
+		Seq:            int(seq),
+		Files:          uploadedFiles,
+		UploadErrors:   uploadErrors,
 	}, func() { m.removeSessionIfSame(session.ID, session) }) {
 		fmt.Printf("%s[claude-native] Suppressed stale claude_native_ended for %s — the ID now belongs to a replacement session%s\n",
 			colorYellow, session.ID, colorReset)

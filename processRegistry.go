@@ -23,12 +23,14 @@ import (
 var AppStartTime = time.Now()
 
 // registryEntryMaxAge caps how long a registered PID remains considered active
-// without being explicitly deregistered. This is a safety valve: normal flow
-// always calls Deregister after Wait() returns, but a goroutine panic between
-// Start() and Wait() would leave a stale entry indefinitely. After this max
-// age, the entry is presumed stale and excluded from GetAll(). Chosen to
-// exceed sessionMaxLifetime (6h) plus a small buffer — shorter is safer
-// because long-lived stale entries can mask PID reuse bugs.
+// after it was last confirmed (Register or Touch) without being deregistered.
+// This is a safety valve: normal flow always calls Deregister after Wait()
+// returns, but a goroutine panic between Start() and Wait() would leave a stale
+// entry indefinitely. After this max age, the entry is presumed stale and
+// excluded from GetAll(). A session may live longer than this, because its
+// manager's cleanup scan touches it every 60 seconds. A one-shot turn's child
+// is not touched, so the value must exceed the 6h cap on a turn. Shorter is
+// safer: long-lived stale entries can mask PID reuse bugs.
 const registryEntryMaxAge = 7 * time.Hour
 
 // processRegistryEntry tracks where a registered PID came from for diagnostics.
@@ -36,6 +38,10 @@ type processRegistryEntry struct {
 	PID    int
 	Source string // e.g. "session:abc123" or "pubsub:powershell"
 	Added  time.Time
+	// LastConfirmed is when the owner last vouched for the process. Only the
+	// age cutoff reads it; Added stays the registration time, which the orphan
+	// scanner compares with the process start time to detect a reused PID.
+	LastConfirmed time.Time
 }
 
 // processRegistry is a thread-safe set of currently-tracked PIDs.
@@ -55,13 +61,26 @@ func (r *processRegistry) Register(pid int, source string) {
 	if pid <= 0 {
 		return
 	}
+	now := time.Now()
 	r.mu.Lock()
 	r.entries[pid] = processRegistryEntry{
-		PID:    pid,
-		Source: source,
-		Added:  time.Now(),
+		PID:           pid,
+		Source:        source,
+		Added:         now,
+		LastConfirmed: now,
 	}
 	r.mu.Unlock()
+}
+
+// Touch confirms that a registered PID is still backed by a live session, so
+// it outlives registryEntryMaxAge. An unknown PID is ignored, never created.
+func (r *processRegistry) Touch(pid int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if entry, ok := r.entries[pid]; ok {
+		entry.LastConfirmed = time.Now()
+		r.entries[pid] = entry
+	}
 }
 
 // Deregister removes a PID. Safe to call for unknown PIDs.
@@ -86,8 +105,8 @@ func (r *processRegistry) IsRegistered(pid int) bool {
 }
 
 // GetAll returns a snapshot of currently registered PIDs, filtering out any
-// entries older than registryEntryMaxAge (stale entries from a goroutine that
-// panicked or otherwise failed to deregister). Uses a fast RLock path for the
+// entries not confirmed within registryEntryMaxAge (stale entries from a
+// goroutine that panicked or otherwise failed to deregister). Uses a fast RLock path for the
 // common case (no stale entries) and only escalates to Lock when cleanup is
 // needed — stale-entry deletion is non-critical self-healing, not required
 // for correctness.
@@ -98,7 +117,7 @@ func (r *processRegistry) GetAll() []int {
 	pids := make([]int, 0, len(r.entries))
 	hasStale := false
 	for pid, entry := range r.entries {
-		if entry.Added.Before(cutoff) {
+		if entry.LastConfirmed.Before(cutoff) {
 			hasStale = true
 			continue
 		}
@@ -125,7 +144,7 @@ func (r *processRegistry) GetSnapshot() map[int]time.Time {
 	out := make(map[int]time.Time, len(r.entries))
 	hasStale := false
 	for pid, entry := range r.entries {
-		if entry.Added.Before(cutoff) {
+		if entry.LastConfirmed.Before(cutoff) {
 			hasStale = true
 			continue
 		}
@@ -139,7 +158,7 @@ func (r *processRegistry) GetSnapshot() map[int]time.Time {
 	return out
 }
 
-// pruneStale removes entries whose Added time is before cutoff. Acquires the
+// pruneStale removes entries last confirmed before cutoff. Acquires the
 // write lock briefly; callers that only want to read should call GetAll or
 // GetSnapshot instead (they trigger pruneStale only when stale entries are
 // observed).
@@ -147,7 +166,7 @@ func (r *processRegistry) pruneStale(cutoff time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for pid, entry := range r.entries {
-		if entry.Added.Before(cutoff) {
+		if entry.LastConfirmed.Before(cutoff) {
 			delete(r.entries, pid)
 		}
 	}

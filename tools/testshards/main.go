@@ -22,7 +22,27 @@
 // counts, failing top-level test names, one error category per failure and the
 // suite's own teardown line, with paths and sk- tokens redacted.
 //
+// -json <file> also writes the run's results as `go test -json` events, for
+// CI to turn into a JUnit report (gotestsum --raw-command). It holds the same
+// redacted top-level names, each test's result and seconds, and for a
+// failure only a fixed line ("--- FAIL: Name (Ns)" or "testshards:
+// timeout(Name)"), never the shard's log: the log may hold paths, tokens and
+// whatever a failing test dumped, and CI publishes the file. It is written
+// whatever the result, and a file that cannot be written never changes the
+// exit code.
+//
+// CI also divides the suite across jobs. -part 2/5 keeps the second of five
+// parts of the full list, and -shards then divides that part into processes.
+// Every job works out the same full split, so the parts together hold each
+// test once; for that reason a part never reads or writes this computer's
+// saved durations. -weights names a committed file of measured durations
+// (weights.go) to balance the parts by; without it they are even by count.
+// -plan <file> writes the part's test list and stops before any test, for a
+// job that runs go test itself with AIX_TEST_SHARD_LIST.
+//
 //	go run ./tools/testshards -ceiling 20m
+//	go run ./tools/testshards -part 1/2 -weights tools/testshards/weights/windows.json
+//	go run ./tools/testshards -write-weights <weights file> <go test -json files>
 package main
 
 import (
@@ -72,11 +92,22 @@ type config struct {
 	ceiling        time.Duration
 	teardownMargin time.Duration
 	race           bool
-	run            string
-	keep           bool
+	// cover builds the test binary with coverage counters, so that a plan
+	// compiles the packages `go test -coverprofile` needs next.
+	cover bool
+	run   string
+	keep  bool
 	// cacheFile holds per-test durations from the previous run; empty skips
 	// reading and writing them.
 	cacheFile string
+	// jsonFile receives the run's test events; empty writes none.
+	jsonFile string
+	// part is the share of the suite to run, as "i/n"; empty runs it all.
+	part string
+	// weightsFile holds the durations the parts are balanced by.
+	weightsFile string
+	// planFile receives the part's test list; no test is run then.
+	planFile string
 }
 
 func defaultShards() int {
@@ -99,7 +130,16 @@ func main() {
 	flag.BoolVar(&cfg.race, "race", false, "build the test binary with the race detector")
 	flag.StringVar(&cfg.run, "run", "", "run only tests matching this regular expression")
 	flag.BoolVar(&cfg.keep, "keep", false, "keep the run folder and the raw shard logs")
+	flag.StringVar(&cfg.jsonFile, "json", "", "write go test -json events (top-level tests, fixed failure text) to this file")
+	flag.BoolVar(&cfg.cover, "cover", false, "build the test binary with coverage counters")
+	flag.StringVar(&cfg.part, "part", "", "run only part i of n of the suite, as i/n; ignores this computer's saved durations")
+	flag.StringVar(&cfg.weightsFile, "weights", "", "balance the parts by the durations in this file (needs -part)")
+	flag.StringVar(&cfg.planFile, "plan", "", "write the part's test names to this file and run no test (needs -part)")
+	weightsOut := flag.String("write-weights", "", "write a weights file from the go test -json files given as arguments, and run no test")
 	flag.Parse()
+	if *weightsOut != "" {
+		os.Exit(writeWeights(cfg.dir, *weightsOut, flag.Args(), os.Stdout))
+	}
 	if flag.NArg() > 0 {
 		cfg.dir = flag.Arg(0)
 	}
@@ -107,18 +147,70 @@ func main() {
 }
 
 // run runs the suite and returns the exit code: 0 only when every shard
-// exited 0 and every listed test ran exactly once.
+// exited 0 and every listed test ran exactly once. With cfg.jsonFile it
+// also writes the test events, on every path, refusals included.
 func run(cfg config, w io.Writer) int {
 	start := time.Now()
-	deadline := start.Add(cfg.ceiling)
+	code, r := runShards(cfg, w, start)
+	var results []shardResult
+	if r != nil {
+		results = r.results
+	}
+	// One figure for the report and the closing line, so they agree.
+	elapsed := time.Since(start)
+	if cfg.jsonFile != "" {
+		writeReport(cfg, w, results, code, elapsed)
+	}
+	if r != nil {
+		status := "ok"
+		if code != 0 {
+			status = "FAIL"
+		}
+		fmt.Fprintf(w, "testshards: %s elapsed=%s\n", status, formatSeconds(elapsed))
+	}
+	return code
+}
+
+// runShards is run without the report and the closing line. It returns the
+// runner, holding the shards it ran, or nil when it refused before making
+// one.
+func runShards(cfg config, w io.Writer, start time.Time) (int, *runner) {
 	var filter *regexp.Regexp
 	if cfg.run != "" {
 		re, err := regexp.Compile(cfg.run)
 		if err != nil {
 			fmt.Fprintln(w, "testshards: error: bad -run expression")
-			return 2
+			return 2, nil
 		}
 		filter = re
+	}
+	var (
+		p       part
+		weights weightsFile
+	)
+	if cfg.part == "" {
+		if cfg.weightsFile != "" || cfg.planFile != "" {
+			fmt.Fprintln(w, "testshards: error: -weights and -plan need -part")
+			return 2, nil
+		}
+	} else {
+		var err error
+		if p, err = parsePart(cfg.part); err != nil {
+			fmt.Fprintln(w, "testshards: error: bad -part, want i/n with 1 <= i <= n")
+			return 2, nil
+		}
+		if cfg.planFile != "" && cfg.jsonFile != "" {
+			fmt.Fprintln(w, "testshards: error: -plan runs no test, so it has no -json report")
+			return 2, nil
+		}
+		if cfg.weightsFile != "" {
+			if weights, err = loadWeights(cfg.weightsFile); err != nil {
+				fmt.Fprintf(w, "testshards: FAIL error: %v\n", err)
+				return 1, nil
+			}
+		}
+		// Jobs that split by different durations could both skip a test.
+		cfg.cacheFile = ""
 	}
 	if cfg.shards < 1 {
 		cfg.shards = 1
@@ -126,33 +218,47 @@ func run(cfg config, w io.Writer) int {
 	// No shard could get a positive timeout: refuse before compiling.
 	if cfg.ceiling <= cfg.teardownMargin {
 		fmt.Fprintln(w, "testshards: FAIL error: ceiling-too-short")
-		return 1
+		return 1, nil
 	}
 
 	root, err := os.MkdirTemp("", runFolderPrefix)
 	if err != nil {
 		fmt.Fprintln(w, "testshards: FAIL error: run-folder-unavailable")
-		return 1
+		return 1, nil
 	}
-	r := &runner{cfg: cfg, root: root, deadline: deadline, w: w}
+	r := &runner{cfg: cfg, part: p, weights: weights, root: root, deadline: start.Add(cfg.ceiling), w: w}
 	code := r.run(filter)
 	r.finish()
-	status := "ok"
-	if code != 0 {
-		status = "FAIL"
+	return code, r
+}
+
+// writeReport writes the event file. A report that cannot be written prints
+// one fixed line, no path, and leaves the exit code as it is: CI's check step
+// is where a missing report shows.
+func writeReport(cfg config, w io.Writer, results []shardResult, code int, elapsed time.Duration) {
+	pkg, err := packagePath(cfg.dir)
+	if err == nil {
+		err = writeEvents(cfg.jsonFile, pkg, results, code, elapsed, time.Now())
 	}
-	fmt.Fprintf(w, "testshards: %s elapsed=%s\n", status, formatSeconds(time.Since(start)))
-	return code
+	if err != nil {
+		fmt.Fprintln(w, "testshards: test report not written")
+	}
 }
 
 type runner struct {
-	cfg      config
+	cfg config
+	// part is the share to run, the zero part for the whole suite; weights
+	// is what -weights named, empty without it.
+	part     part
+	weights  weightsFile
 	root     string
 	deadline time.Time
 	w        io.Writer
 	// untornShards counts the shards that left their sandbox as found:
 	// nothing may delete under it.
 	untornShards int
+	// results holds every shard's run, once they have all ended.
+	results []shardResult
 }
 
 // backstopLead is how long before the ceiling the backstop fires.
@@ -185,13 +291,37 @@ func (r *runner) run(filter *regexp.Regexp) int {
 				names = append(names, n)
 			}
 		}
-		if len(names) == 0 {
+		if len(names) == 0 && r.part.total == 0 {
 			fmt.Fprintln(r.w, "testshards: no test matches -run")
 			return 0
 		}
 	}
 	saved := loadDurations(r.cfg.cacheFile)
-	lists := splitContiguous(names, durationWeights(saved, names), r.cfg.shards)
+	weight := durationWeights(saved, names, 0)
+	if r.part.total > 0 {
+		weight = durationWeights(r.weights.Seconds, names, r.weights.Default)
+		parts := splitContiguous(names, weight, r.part.total)
+		// Fewer tests than parts leaves this or another job nothing to run.
+		if len(parts) != r.part.total {
+			fmt.Fprintln(r.w, "testshards: FAIL error: more-parts-than-tests")
+			return 1
+		}
+		if !coversExactlyOnce(names, parts) {
+			fmt.Fprintln(r.w, "testshards: FAIL error: split-incomplete")
+			return 1
+		}
+		all := len(names)
+		names = parts[r.part.index-1]
+		fmt.Fprintf(r.w, "testshards: part=%d/%d tests=%d of %d\n", r.part.index, r.part.total, len(names), all)
+	}
+	if r.cfg.planFile != "" {
+		if writeFileAtomic(r.cfg.planFile, shardList(names)) != nil {
+			fmt.Fprintln(r.w, "testshards: FAIL error: plan-not-written")
+			return 1
+		}
+		return 0
+	}
+	lists := splitContiguous(names, weight, r.cfg.shards)
 	if !coversExactlyOnce(names, lists) {
 		fmt.Fprintln(r.w, "testshards: FAIL error: split-incomplete")
 		return 1
@@ -213,6 +343,7 @@ func (r *runner) run(filter *regexp.Regexp) int {
 		}()
 	}
 	wg.Wait()
+	r.results = results
 
 	code := 0
 	measured := map[string]float64{}
@@ -224,7 +355,7 @@ func (r *runner) run(filter *regexp.Regexp) int {
 		if res.sandboxKept() {
 			r.untornShards++
 		}
-		for name, d := range res.output.durations {
+		for name, d := range res.output.durations() {
 			measured[name] = d
 		}
 	}
@@ -248,6 +379,9 @@ func (r *runner) build() (string, bool) {
 	args := []string{"test", "-c", "-o", bin}
 	if r.cfg.race {
 		args = append(args, "-race")
+	}
+	if r.cfg.cover {
+		args = append(args, "-cover")
 	}
 	args = append(args, ".")
 	ctx, cancel := context.WithDeadline(context.Background(), r.backstop())
@@ -293,6 +427,11 @@ func (r *runner) list(bin string) ([]string, bool) {
 	return names, len(names) > 0
 }
 
+// shardList is the content of the file shardListEnv names.
+func shardList(tests []string) []byte {
+	return []byte(strings.Join(tests, "\n") + "\n")
+}
+
 // runShard runs one shard to its end, or until the backstop kills its tree.
 func (r *runner) runShard(bin string, index int, tests []string, timeout time.Duration) shardResult {
 	res := shardResult{index: index, tests: tests}
@@ -304,7 +443,7 @@ func (r *runner) runShard(bin string, index int, tests []string, timeout time.Du
 		res.startErr = true
 		return res
 	}
-	if err := os.WriteFile(listFile, []byte(strings.Join(tests, "\n")+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(listFile, shardList(tests), 0o600); err != nil {
 		res.startErr = true
 		return res
 	}
@@ -491,16 +630,5 @@ func saveDurations(path string, listed []string, saved, measured map[string]floa
 	if err != nil {
 		return
 	}
-	if os.MkdirAll(filepath.Dir(path), 0o755) != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "durations-*.json")
-	if err != nil {
-		return
-	}
-	_, werr := tmp.Write(raw)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil || os.Rename(tmp.Name(), path) != nil {
-		_ = os.Remove(tmp.Name())
-	}
+	_ = writeFileAtomic(path, raw)
 }

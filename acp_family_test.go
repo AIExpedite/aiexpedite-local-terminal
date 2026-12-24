@@ -333,3 +333,50 @@ func TestACPSessionHoldsItsWorkDirInTheFence(t *testing.T) {
 	}
 	assertNoNewLiveWorkDirs(t, before)
 }
+
+// startMockGrokForStop starts a Grok ACP session on the test binary in mode.
+func startMockGrokForStop(t *testing.T, mode string, opts ACPStartOptions) (*ACPManager, string, *frameLog) {
+	t.Helper()
+	skipIfUnsupportedOS(t)
+	ownTestChildren(t)
+	enableTestGrokLogin(t)
+	dir := t.TempDir()
+	name := "grok"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	installMockCLI(t, dir, name)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(mockCLIEnvVar, mode)
+	m := NewGrokACPManager(nil)
+	id := fmt.Sprintf("acp-stop-%d", time.Now().UnixNano())
+	log := &frameLog{}
+	if err := m.Start(id, dir, nil, "ws", "uid", opts, log.publish); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return m, id, log
+}
+
+func TestACPEnd_ForceKilledSessionSaysTheAppStoppedIt(t *testing.T) {
+	prev := acpFamilyGracefulShutdownWait
+	acpFamilyGracefulShutdownWait = 200 * time.Millisecond
+	t.Cleanup(func() { acpFamilyGracefulShutdownWait = prev })
+	m, id, log := startMockGrokForStop(t, mockIgnoresStopMode, ACPStartOptions{})
+	waitForFrame(t, log, "grok_acp_message", "mock/ready")
+
+	if err := m.End(id); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+
+	if ended := waitForFrame(t, log, "grok_acp_ended", ""); !ended.StoppedByAgent || ended.ExitCode == 0 {
+		t.Errorf("stoppedByAgent = %v, exit code = %d; want true and the kill's non-zero code", ended.StoppedByAgent, ended.ExitCode)
+	}
+}
+
+func TestACPEnded_DeadlineKillCarriesNoStopFlag(t *testing.T) {
+	_, _, log := startMockGrokForStop(t, mockIgnoresStopMode, ACPStartOptions{TimeoutMs: 300})
+
+	if ended := waitForFrame(t, log, "grok_acp_ended", ""); ended.StoppedByAgent {
+		t.Error("a per-session deadline kill was reported as a deliberate stop")
+	}
+}

@@ -2004,3 +2004,50 @@ func TestCodexAppServerSessionHoldsItsWorkDirInTheFence(t *testing.T) {
 	}
 	assertNoNewLiveWorkDirs(t, before)
 }
+
+// startMockCodexForStop starts an app-server session on the test binary in
+// mode.
+func startMockCodexForStop(t *testing.T, mode string) (*CodexAppServerManager, string, *frameLog) {
+	t.Helper()
+	skipIfUnsupportedOS(t)
+	ownTestChildren(t)
+	tmpDir := t.TempDir()
+	mockName := "codex"
+	if runtime.GOOS == "windows" {
+		mockName += ".exe"
+	}
+	installMockCLI(t, tmpDir, mockName)
+	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(mockCLIEnvVar, mode)
+	m := NewCodexAppServerManager(nil)
+	id := fmt.Sprintf("codex-stop-%d", time.Now().UnixNano())
+	log := &frameLog{}
+	if err := m.Start(id, tmpDir, nil, "ws", "uid", log.publish); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return m, id, log
+}
+
+func TestCodexAppServerEnd_ForceKilledSessionSaysTheAppStoppedIt(t *testing.T) {
+	prev := codexAppServerGracefulShutdownWait
+	codexAppServerGracefulShutdownWait = 200 * time.Millisecond
+	t.Cleanup(func() { codexAppServerGracefulShutdownWait = prev })
+	m, id, log := startMockCodexForStop(t, mockIgnoresStopMode)
+	waitForFrame(t, log, "codex_appserver_message", "mock/ready")
+
+	if err := m.End(id); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+
+	if ended := waitForFrame(t, log, "codex_appserver_ended", ""); !ended.StoppedByAgent || ended.ExitCode == 0 {
+		t.Errorf("stoppedByAgent = %v, exit code = %d; want true and the kill's non-zero code", ended.StoppedByAgent, ended.ExitCode)
+	}
+}
+
+func TestCodexAppServerEnded_OversizeFrameKillCarriesNoStopFlag(t *testing.T) {
+	_, _, log := startMockCodexForStop(t, "codex-appserver-oversize")
+
+	if ended := waitForFrame(t, log, "codex_appserver_ended", ""); ended.StoppedByAgent {
+		t.Error("a kill after an oversize frame was reported as a deliberate stop")
+	}
+}
