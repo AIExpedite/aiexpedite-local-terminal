@@ -47,6 +47,14 @@ func main() {
 		os.Exit(runWebPullCommand(os.Args[2:], os.Stdout, os.Stderr, defaultWebPullDeps()))
 	}
 
+	// Workspace memory: `<binary> memory <grantId> "<question>"` prints what the
+	// workspace remembers (memory_question.go). Before the log tee, like the
+	// pull: neither the question nor the answer belongs in agent.log.
+	if len(os.Args) > 1 && os.Args[1] == memoryQuestionArg {
+		stdout, stderr := promptOutput()
+		os.Exit(runMemoryQuestionCommand(os.Args[2:], stdout, stderr, defaultWebPullDeps()))
+	}
+
 	// Print version and exit. Used by CI smoke tests (and humans) to verify
 	// the binary loads and the build embedded the expected version string.
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {

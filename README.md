@@ -22,6 +22,7 @@ running anything outside it.
 - [Connecting the app to your account](#connecting-the-app-to-your-account)
 - [The tray menu, item by item](#the-tray-menu-item-by-item)
 - [The allow list](#the-allow-list)
+- [Asking what your workspace remembers](#asking-what-your-workspace-remembers)
 - [Security](#security)
 - [Files the app creates](#files-the-app-creates)
 - [Updates](#updates)
@@ -299,6 +300,31 @@ first, showing the exact command.
 
 ---
 
+## Asking what your workspace remembers
+
+Where a workspace has its memory switched on, a task can ask it what was
+decided, what shipped and what went wrong before. The coding agent runs this
+command, and you can run it too:
+
+```
+aiexpedite memory <id> "<question>"
+```
+
+- The id comes with the task. It works on this computer only, for a limited
+  number of questions, and ends with the task.
+- The answer holds only records that every member of the workspace may read.
+  Private records, yours included, are never shown here.
+- The app keeps neither the question nor the answer. A coding agent keeps its
+  own transcript, as always.
+
+The command is ready in the sessions that AI Expedite starts. In your own
+terminal window, use its full path:
+
+- **Windows (PowerShell):** `& "$env:APPDATA\AIExpedite\cli\aiexpedite.cmd"`
+- **macOS:** `~/Library/Application\ Support/AIExpedite/cli/aiexpedite`
+
+---
+
 ## Security
 
 The app is built on the assumption that the network is hostile and that you
@@ -356,6 +382,7 @@ Everything lives in one folder:
 | --- | --- |
 | `config.json` | Your settings and this device's credentials. Don't share it. |
 | `allowed-commands.txt` | The allow list described above. |
+| `cli/` | The `aiexpedite` command, for the tools that AI Expedite starts here. |
 | `logs/agent.log` | What the app has been doing. Rotated automatically and capped in size. |
 | `security.log` | Security events: denials, approvals, overrides, update verification. |
 
