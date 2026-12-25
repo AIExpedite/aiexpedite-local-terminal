@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"unsafe"
 
@@ -21,12 +22,13 @@ import (
 func TestPromptOutputOfAnAppWithoutAConsole(t *testing.T) {
 	const reportEnv = "AIX_TEST_PROMPT_OUTPUT_REPORT"
 	if report := os.Getenv(reportEnv); report != "" {
+		given := isOpenHandle(syscall.Stdout) || isOpenHandle(syscall.Stderr)
 		stdout, stderr := promptOutput()
 		_, outErr := fmt.Fprintln(stdout, "Café out")
 		_, errErr := fmt.Fprintln(stderr, "Café err")
 		var mode uint32
 		consoleErr := windows.GetConsoleMode(windows.Handle(stdout.Fd()), &mode)
-		_ = os.WriteFile(report, []byte(fmt.Sprintf("out=%v err=%v console=%v", outErr, errErr, consoleErr)), 0o600)
+		_ = os.WriteFile(report, []byte(fmt.Sprintf("given=%v out=%v err=%v console=%v", given, outErr, errErr, consoleErr)), 0o600)
 		return
 	}
 
@@ -50,9 +52,10 @@ func TestPromptOutputOfAnAppWithoutAConsole(t *testing.T) {
 	_ = os.Remove(report)
 
 	runInAConsoleWindow(t, fmt.Sprintf(`cmd.exe /d /s /c ""%s" -test.run=%s"`, launcher, t.Name()))
-	// The report is there because the launcher waits for the app.
+	// The report is there because the launcher waits for the app. The prompt
+	// gave the app no output, which is what promptOutput is for.
 	got, err := os.ReadFile(report)
-	if want := "out=<nil> err=<nil> console=<nil>"; err != nil || string(got) != want {
+	if want := "given=false out=<nil> err=<nil> console=<nil>"; err != nil || string(got) != want {
 		t.Errorf("at a prompt: %v %s, want %s", err, got, want)
 	}
 }
