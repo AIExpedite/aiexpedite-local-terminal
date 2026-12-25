@@ -322,6 +322,11 @@ type capabilitiesInfo struct {
 	// command on the PATH of the CLI processes it starts. A job that hands a
 	// coding agent a grant routes only to a computer that reports it.
 	WebPull *webPullCapability `json:"webPull,omitempty"`
+	// MemoryQuestions (shared-constants MEMORY_QUESTION_CAPABILITY_KEY,
+	// deviceSupportsMemoryQuestions): this build has the `memory` subcommand
+	// (memory_question.go), run through the same `aiexpedite` command. A brief
+	// names it only to a computer that reports it.
+	MemoryQuestions *memoryQuestionCapability `json:"memoryQuestions,omitempty"`
 }
 
 type relayFollowUpsCapability struct {
@@ -480,6 +485,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		WhatsApp:                 currentWhatsAppCapability(),
 		BrowserControl:           currentBrowserControlCapability(),
 		WebPull:                  currentWebPullCapability(),
+		MemoryQuestions:          currentMemoryQuestionCapability(),
 		ACPDrivers:               acpDrivers,
 		MSPDrivers:               mspDrivers,
 		SessionEffortChange:      newSessionEffortChangeCapability(),

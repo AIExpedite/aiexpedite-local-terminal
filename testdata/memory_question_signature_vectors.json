@@ -1,0 +1,27 @@
+{
+  "comment": "Shared with aiexpedite-local-terminal testdata/memory_question_signature_vectors.json: keep identical. signedBody = memory-question:<grantId>:<sha256hex(body)>; signature = hex HMAC-SHA256(secret, agentId:timestamp:sha256hex(signedBody)).",
+  "vectors": [
+    {
+      "name": "plainQuestion",
+      "agentId": "agent-1",
+      "secret": "secret",
+      "timestamp": 1800000000000,
+      "grantId": "0123456789abcdef0123456789abcdef",
+      "body": "{\"question\":\"Why did we drop the magic links?\",\"timeZone\":\"-07:00\"}",
+      "signedBody": "memory-question:0123456789abcdef0123456789abcdef:9c1f034efcff880b47495c9c7657e9134ef83742e5a258fb3c9412ffefd7097f",
+      "signedMessage": "agent-1:1800000000000:119bfd57d53f6dfd0ddc9a5cc33bce2d474f9ed770a8ccf02707df2985f8fee7",
+      "signature": "4a9ae9529c8b484155a1939ea48bf20f85e3b8e6c28bce590d4151632c6768f5"
+    },
+    {
+      "name": "otherLettersAndQuotes",
+      "agentId": "7f3c2a1e-agent",
+      "secret": "s3cr3t-with-symbols/+=",
+      "timestamp": 1800000000123,
+      "grantId": "ffffffffffffffffffffffffffffffff",
+      "body": "{\"question\":\"Où est la décision « zéro \\\"cookie\\\" » & <co>? 決定は？\",\"timeZone\":\"+05:30\"}",
+      "signedBody": "memory-question:ffffffffffffffffffffffffffffffff:24388ff62eb173776af8de2366e86f013be695c35fc85498d6cc84a2d1152275",
+      "signedMessage": "7f3c2a1e-agent:1800000000123:76a3582576e966b762a1fc9bcbc36c482d27f44d5aad73d7acdeadb6a40be120",
+      "signature": "23e0fb3f79e96418c6c08bbfae5ff90c1d8bdc8b1bc484f974ba6a11f55c759c"
+    }
+  ]
+}
