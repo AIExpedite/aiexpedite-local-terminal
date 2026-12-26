@@ -23,22 +23,23 @@ set -uo pipefail
 labels="self-hosted,Windows,X64,yubikey"
 repo="${GITHUB_REPOSITORY:-}"
 
-# finish CODE LEVEL TITLE DETAIL reports the result on one line and exits.
+# finish CODE TITLE DETAIL reports the result on one line and exits. Any code
+# but 0 is an error annotation.
 finish() {
   local detail
-  detail=$(printf '%s' "$4" | tr '\r\n' '  ')
-  if [ "$2" = "error" ]; then
-    echo "::error title=$3::$detail"
+  detail=$(printf '%s' "$3" | tr '\r\n' '  ')
+  if [ "$1" -ne 0 ]; then
+    echo "::error title=$2::$detail"
   else
-    echo "$3: $detail"
+    echo "$2: $detail"
   fi
-  echo "**$3.** $detail" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+  echo "**$2.** $detail" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
   echo "detail=$detail" >>"${GITHUB_OUTPUT:-/dev/null}"
   exit "$1"
 }
 
 unreadable() {
-  finish 2 error "Signing runner status unknown" "$1 See \"The status token\" in WINDOWS_CODE_SIGNING.md."
+  finish 2 "Signing runner status unknown" "$1 See \"The status token\" in WINDOWS_CODE_SIGNING.md."
 }
 
 [ -n "$repo" ] || unreadable "GITHUB_REPOSITORY is not set."
@@ -67,7 +68,7 @@ fi
 
 online=$(printf '%s\n' "$runners" | sed -n 's/^online //p' | paste -sd ',' -)
 if [ -n "$online" ]; then
-  finish 0 notice "Signing runner online" "$online"
+  finish 0 "Signing runner online" "$online"
 fi
 
 if [ -n "$runners" ]; then
@@ -75,4 +76,4 @@ if [ -n "$runners" ]; then
 else
   known="No runner with these labels is registered. GitHub removes one that stays offline for 14 days, so it has to be registered again."
 fi
-finish 1 error "Signing runner offline" "No runner with the labels $labels is online, so nothing can be signed. $known See \"Bring the signing runner back\" in WINDOWS_CODE_SIGNING.md."
+finish 1 "Signing runner offline" "No runner with the labels $labels is online, so nothing can be signed. $known See \"Bring the signing runner back\" in WINDOWS_CODE_SIGNING.md."

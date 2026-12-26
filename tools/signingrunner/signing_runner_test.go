@@ -1,6 +1,7 @@
 // Package signingrunner tests how the releases use the Windows signing runner:
-// the two CI scripts that watch it, and the wiring in release-nonprod.yml that
-// keeps every other channel independent of it.
+// the two CI scripts that watch it, the wiring in release-nonprod.yml that keeps
+// every other channel independent of it, and the check that an incomplete build
+// is not published.
 package signingrunner
 
 import (
@@ -197,6 +198,60 @@ esac`
 				if slices.Contains(changes, change) && !strings.Contains(calls, arg) {
 					t.Errorf("%s without %q:\n%s", change, arg, calls)
 				}
+			}
+		})
+	}
+}
+
+// The channel jobs run even when a build failed, so this check alone keeps an
+// incomplete build from replacing a release that works.
+func TestPublishChannel_StopsBeforeDeletingWhenAFileIsMissing(t *testing.T) {
+	data, err := os.ReadFile(repoFile(".github", "actions", "publish-channel", "action.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	before, after, found := strings.Cut(text, "\n    - name: Check that every ")
+	if !found || strings.Contains(before, "gh release delete") || !strings.Contains(after, "gh release delete") {
+		t.Fatal("publish-channel does not check its files before it deletes the old release")
+	}
+	step, _, _ := strings.Cut(after, "\n    - name: ")
+	if strings.Contains(step, "continue-on-error") {
+		t.Error("the file check cannot stop the publish")
+	}
+	_, script, found := strings.Cut(step, "      run: |\n")
+	if !found {
+		t.Fatal("the file check has no script")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("CI runs this script on Linux only")
+	}
+
+	files := []string{"app.exe", "setup.exe", "intel.dmg", "arm.dmg", "app.AppImage"}
+	for _, missing := range append([]string{""}, files...) {
+		t.Run("missing "+missing, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "dist"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range files {
+				if file == missing {
+					continue
+				}
+				if err := os.WriteFile(filepath.Join(dir, "dist", file), []byte("x"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("bash", "-eo", "pipefail", "-c", script)
+			cmd.Dir = dir
+			cmd.Env = append(cmd.Environ(), "CHANNEL=dev", "EXE="+files[0], "INSTALLER="+files[1],
+				"DMG_INTEL="+files[2], "DMG_ARM="+files[3], "APPIMAGE="+files[4])
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != (missing != "") {
+				t.Errorf("err = %v:\n%s", err, out)
+			}
+			if missing != "" && !strings.Contains(string(out), missing+" was not built, so latest-dev keeps its last release") {
+				t.Errorf("the missing file is not named:\n%s", out)
 			}
 		})
 	}
