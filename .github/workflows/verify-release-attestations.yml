@@ -30,7 +30,7 @@ jobs:
         release:
           # Public production release — what end users download.
           - { tag: "latest", label: "latest-prod" }
-          # Internal pre-release — covers dev/stg/beta artifacts in one tag.
+          # Internal pre-release — covers dev/stg artifacts in one tag.
           - { tag: "latest-internal", label: "latest-internal" }
           # Dev auto-update target — what dev installs poll for updates.
           - { tag: "latest-dev", label: "latest-dev" }
