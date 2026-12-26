@@ -30,9 +30,10 @@ func refusalOutput(t *testing.T, req worktreeEnsureRequest) string {
 // Change one only together with that test.
 func TestWorktreeOriginRefusalContract(t *testing.T) {
 	for got, want := range map[string]string{
-		ruleRemoteMissing:     "remote_missing",
-		ruleFetchFailed:       "fetch_failed",
-		ruleBaseBranchMissing: "base_branch_missing",
+		ruleRemoteMissing:        "remote_missing",
+		ruleFetchFailed:          "fetch_failed",
+		ruleBaseBranchMissing:    "base_branch_missing",
+		ruleBranchHeldByWorktree: "branch_held_by_worktree",
 	} {
 		if got != want {
 			t.Errorf("rule = %q, want %q", got, want)
@@ -53,6 +54,20 @@ func TestWorktreeOriginRefusalContract(t *testing.T) {
 		req.DefaultBranch = "dev"
 		want := "__worktree_ensure__: path policy refused (base_branch_missing): origin has no branch dev"
 		if got := refusalOutput(t, req); got != want {
+			t.Fatalf("output = %q\nwant     %q", got, want)
+		}
+	})
+	// terminal-service finds the holder's path in this text, and strips the
+	// quoted branch first.
+	t.Run("branch_held_by_worktree", func(t *testing.T) {
+		fx := newWorktreeFixture(t)
+		live, err := ensureWorktree(context.Background(), fx.featureReq(wtTestAnotherFeatureFolder, "feature/x"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := `__worktree_ensure__: path policy refused (branch_held_by_worktree): "feature/x" is checked out in the worktree at ` +
+			live.Path + "; finish or remove that worktree (or switch it to another branch) and prepare again"
+		if got := refusalOutput(t, fx.featureReq(wtTestNewFeatureFolder, "feature/x")); got != want {
 			t.Fatalf("output = %q\nwant     %q", got, want)
 		}
 	})
