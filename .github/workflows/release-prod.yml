@@ -75,8 +75,8 @@ jobs:
     # Setup: aiexpedite-local-terminal/WINDOWS_CODE_SIGNING.md
     #
     # SECURITY: this runner is registered at the *repository* level (not the
-    # org level), so labels-only is sufficient — only workflows in THIS repo
-    # can ever dispatch to it. If sharing across org repos becomes necessary,
+    # org level), so no other repo can dispatch to it. For pull requests from
+    # forks, see WINDOWS_CODE_SIGNING.md. If sharing across org repos becomes necessary,
     # promote to org-level + runner group with selected-repo restriction.
     runs-on: [self-hosted, Windows, X64, yubikey]
 

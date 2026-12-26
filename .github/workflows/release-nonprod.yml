@@ -89,8 +89,9 @@ jobs:
   # The signed build: the only job here that needs the physical YubiKey.
   #
   # SECURITY: the runner is registered at the *repository* level (not the org
-  # level), so labels-only is sufficient — only workflows in THIS repo can ever
-  # dispatch to it, regardless of label collisions in other repos. If we ever
+  # level), so no other repo can dispatch to it, whatever its labels. A pull
+  # request from a fork of this public repo can, once its workflow run is
+  # approved: see "Pull requests from forks" in WINDOWS_CODE_SIGNING.md. If we ever
   # need to share the runner across multiple org repos, switch to an org-level
   # runner inside a runner group restricted to selected repos:
   #   runs-on: { group: yubikey-signing, labels: [self-hosted, Windows, X64, yubikey] }

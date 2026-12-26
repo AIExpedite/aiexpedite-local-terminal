@@ -68,6 +68,19 @@ to an org-level runner inside a runner group restricted to selected repos
 (`runs-on: { group: yubikey-signing, labels: [...] }`). Until then, the
 plain label list is the simpler and equally-restrictive choice.
 
+### Pull requests from forks
+
+This repository is public, and labels do not protect the runner from a pull
+request: one from a fork can add a job with `runs-on: yubikey`, which would run
+its code on the signing computer. Only GitHub's approval of fork workflow runs
+stands in the way, and the runner is online whenever you are signed in. So:
+
+- Under **Settings → Actions → General → Approval for running fork pull request
+  workflows from contributors**, choose **Require approval for all external
+  contributors**. The default lets anyone with one merged pull request through.
+- Before approving a run, read the pull request's changes to `.github/`.
+- Never enter the PIN for a dialog you cannot match to a release run.
+
 ### Why beta is signed but dev/stg aren't
 
 Same logic as macOS notarization: **beta** is publicly distributed (external

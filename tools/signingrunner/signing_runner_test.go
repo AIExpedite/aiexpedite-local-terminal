@@ -192,6 +192,12 @@ esac`
 			if slices.Contains(changes, "issue create") && len(tc.env) > 1 && !strings.Contains(calls, "Registered but offline: signer.") {
 				t.Errorf("the issue does not say what the check found:\n%s", calls)
 			}
+			// The label is how the next run finds the issue; the assignee is who is told.
+			for change, arg := range map[string]string{"issue create": "--label signing-runner-offline", "issue edit": "--add-assignee someone", "issue close": "issue close 7 "} {
+				if slices.Contains(changes, change) && !strings.Contains(calls, arg) {
+					t.Errorf("%s without %q:\n%s", change, arg, calls)
+				}
+			}
 		})
 	}
 }
@@ -255,6 +261,9 @@ func TestReleaseNonprod_OnlyBetaWaitsForTheSigningRunner(t *testing.T) {
 	}
 	if !slices.Contains(jobNeeds(jobs[signed]), check) {
 		t.Errorf("%s is queued without %s", signed, check)
+	}
+	if !strings.Contains(jobs[signed], "        timeout-minutes: ") {
+		t.Errorf("%s has no step time limit, so an unanswered PIN dialog holds it for 6 hours", signed)
 	}
 	if !slices.Contains(jobNeeds(jobs["release-beta"]), signed) {
 		t.Errorf("release-beta does not need %s", signed)
