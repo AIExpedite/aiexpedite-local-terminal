@@ -1,0 +1,207 @@
+name: Build Windows installer
+description: >-
+  Builds one channel's Windows binary and installer, signs both when asked to,
+  and uploads them as the artifact nonprod-<channel>-windows-amd64. The upload
+  is the last step, so the artifact exists only when everything before it
+  passed. The caller checks out first: a local action is read from the checkout.
+
+inputs:
+  channel:
+    description: The environment and release channel built into the binary (dev, stg or beta).
+    required: true
+  display-name:
+    description: The app name shown to the user.
+    required: true
+  api-endpoint:
+    description: The API the binary talks to.
+    required: true
+  config-suffix:
+    description: Suffix of the config directory, so channels install side by side.
+    required: true
+  exe-suffix:
+    description: Suffix of the binary's file name.
+    required: true
+  installer-iss:
+    description: The Inno Setup script that builds the installer.
+    required: true
+  installer-name:
+    description: File name the installer is uploaded under.
+    required: true
+  sign:
+    description: >-
+      "true" signs the binary and the installer with the YubiKey certificate.
+      Needs the signing runner and somebody there to enter the PIN, twice.
+    default: "false"
+  cert-thumbprint:
+    description: >-
+      Thumbprint of the signing certificate, used when sign is "true". An
+      action cannot read repository variables, so the caller passes it.
+    default: ""
+  go-cache:
+    description: Whether setup-go saves and restores the Go caches through GitHub.
+    default: "true"
+  go-winres-version:
+    description: >-
+      The go-winres to install. Names both the cached binary and the version
+      installed, so a bump here cannot leave a stale cache.
+    default: v0.3.3
+
+runs:
+  using: composite
+  steps:
+    # The self-hosted runner has WSL's bash (C:\Windows\system32\bash.EXE)
+    # ahead of Git Bash on PATH. WSL bash can't read GHA's temp script
+    # paths (Windows backslashes get interpreted as escape sequences →
+    # "no such file or directory"). Prepend Git Bash so `shell: bash`
+    # resolves to it for every subsequent step in the job.
+    - name: Ensure Git Bash on PATH
+      shell: pwsh
+      run: |
+        $gitBash = "C:\Program Files\Git\bin"
+        if (-not (Test-Path "$gitBash\bash.exe")) {
+          throw "Git Bash not found at $gitBash. Install via: winget install Git.Git"
+        }
+        Add-Content $env:GITHUB_PATH $gitBash
+        Write-Host "Prepended $gitBash to PATH"
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        # Pinned to 1.26 because go.mod requires 1.26+ — forced by
+        # google.golang.org/api v0.297.0, which declares `go 1.26.0`.
+        # 1.25+ is also required by go.opentelemetry.io/otel/sdk v1.43.0,
+        # which carries the fix for GHSA-hfvc-g4fc-pqhx / GHSA-9h8m-3fm2-qjrq
+        # (PATH hijacking); downgrading would reintroduce those CVEs.
+        go-version: "1.26"
+        # GitHub-hosted runners cache GOMODCACHE + GOCACHE (fresh VM every
+        # run). The self-hosted YubiKey runner passes false: it keeps both on
+        # its own disk between runs (`go mod download` = 9s warm), so the
+        # round-trip is pure cost. On a key miss the "Post Set up Go" save step
+        # tars ~2 GB and uploads it over a residential uplink: 60 min on
+        # 2026-09-21 (run 35602725741), with 3 more runs cancelled in it.
+        cache: ${{ inputs.go-cache }}
+
+    - name: Download Go modules
+      shell: pwsh
+      run: go mod download
+
+    - name: Cache go-winres binary
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/go/bin/go-winres.exe
+        key: go-winres-${{ inputs.go-winres-version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Install go-winres (pinned)
+      shell: bash
+      env:
+        GO_WINRES_VERSION: ${{ inputs.go-winres-version }}
+      run: |
+        if ! command -v go-winres >/dev/null 2>&1 && [ ! -f "$HOME/go/bin/go-winres.exe" ]; then
+          go install "github.com/tc-hib/go-winres@${GO_WINRES_VERSION}"
+        fi
+
+    - name: Generate Windows resources (icon, manifest, version)
+      shell: bash
+      run: go-winres make --arch amd64
+
+    - name: Build binary
+      shell: bash
+      run: |
+        mkdir -p dist
+
+        # Construct ldflags with environment-specific values
+        # Using -H=windowsgui to build as GUI app (no console window by default)
+        # Console is allocated on-demand when user clicks "Show Console" in tray menu
+        LDFLAGS="-H=windowsgui -X main.EnvName=${{ inputs.channel }}"
+        LDFLAGS="$LDFLAGS -X 'main.EnvDisplayName=${{ inputs.display-name }}'"
+        LDFLAGS="$LDFLAGS -X main.EnvAPIEndpoint=${{ inputs.api-endpoint }}"
+        LDFLAGS="$LDFLAGS -X main.EnvConfigSuffix=${{ inputs.config-suffix }}"
+        LDFLAGS="$LDFLAGS -X main.ReleaseChannel=${{ inputs.channel }}"
+
+        go build -ldflags "$LDFLAGS" -o "dist/aiexpedite-terminal${{ inputs.exe-suffix }}-windows-amd64.exe" .
+
+    - name: Smoke test built binary
+      shell: bash
+      run: |
+        OUTPUT=$(./dist/aiexpedite-terminal${{ inputs.exe-suffix }}-windows-amd64.exe --version)
+        echo "$OUTPUT"
+        echo "$OUTPUT" | grep -q "channel=${{ inputs.channel }}" || { echo "channel mismatch"; exit 1; }
+        echo "$OUTPUT" | grep -q "env=${{ inputs.channel }}" || { echo "env mismatch"; exit 1; }
+        echo "$OUTPUT" | grep -q "windows/amd64" || { echo "arch mismatch"; exit 1; }
+
+    - name: Extract version from agent.go
+      id: version
+      shell: bash
+      run: |
+        VERSION=$(sed -nE 's/.*(const|var) Version = "v([0-9]+\.[0-9]+\.[0-9]+)".*/\2/p' agent.go)
+        [ -n "$VERSION" ] || { echo "version extraction from agent.go failed"; exit 1; }
+        echo "VERSION=$VERSION" >> $GITHUB_ENV
+
+    - name: Set installer version
+      shell: bash
+      run: |
+        sed -i "s/#define MyAppVersion \".*\"/#define MyAppVersion \"$VERSION\"/" ${{ inputs.installer-iss }}
+        sed -i "s/#define MyAppVersionString \".*\"/#define MyAppVersionString \"$VERSION\"/" ${{ inputs.installer-iss }}
+
+    - name: Copy binary for installer
+      shell: bash
+      run: cp dist/aiexpedite-terminal${{ inputs.exe-suffix }}-windows-amd64.exe aiexpedite-terminal${{ inputs.exe-suffix }}.exe
+
+    # Sign the .exe BEFORE building the installer so the signed binary is
+    # what gets embedded. PIN policy 'once' means this single signtool call
+    # prompts for the YubiKey PIN one time and signs both files. The installer
+    # is signed by a second call further down, which prompts again.
+    - name: Sign Windows binary with YubiKey EV cert
+      if: inputs.sign == 'true'
+      shell: pwsh
+      env:
+        WINDOWS_CERT_THUMBPRINT: ${{ inputs.cert-thumbprint }}
+      run: |
+        ./scripts/sign/Sign-Binary.ps1 -Path `
+          "dist/aiexpedite-terminal${{ inputs.exe-suffix }}-windows-amd64.exe", `
+          "aiexpedite-terminal${{ inputs.exe-suffix }}.exe"
+
+    - name: Verify Inno Setup is installed
+      shell: pwsh
+      run: |
+        $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+        if (-not (Test-Path $iscc)) {
+          throw @"
+        Inno Setup compiler not found at: $iscc
+        The self-hosted runner is missing a required tool. Install via:
+          winget install JRSoftware.InnoSetup
+        (or download from https://jrsoftware.org/isinfo.php)
+        See WINDOWS_CODE_SIGNING.md for the full runner setup checklist.
+        "@
+        }
+        Write-Host "Found Inno Setup: $iscc"
+
+    - name: Build installer
+      shell: pwsh
+      run: |
+        & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" ${{ inputs.installer-iss }}
+
+    - name: Copy installer to dist
+      shell: bash
+      run: cp installer-output/AIExpediteTerminal-*-Setup-*.exe dist/${{ inputs.installer-name }}
+
+    - name: Sign Windows installer with YubiKey EV cert
+      if: inputs.sign == 'true'
+      shell: pwsh
+      env:
+        WINDOWS_CERT_THUMBPRINT: ${{ inputs.cert-thumbprint }}
+      run: |
+        ./scripts/sign/Sign-Binary.ps1 -Path "dist/${{ inputs.installer-name }}"
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: nonprod-${{ inputs.channel }}-windows-amd64
+        path: |
+          dist/aiexpedite-terminal${{ inputs.exe-suffix }}-windows-amd64.exe
+          dist/${{ inputs.installer-name }}
+        if-no-files-found: error
+        # Consumed by the release job in this same run; the durable copy is the
+        # GitHub Release asset. Short window instead of the ~7d default to keep
+        # Actions storage down.
+        retention-days: 2

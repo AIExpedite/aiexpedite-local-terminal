@@ -176,8 +176,9 @@ Write-Host ""
 Write-Host "  2. Register this Windows machine as a self-hosted GitHub Actions runner with labels:"
 Write-Host "       self-hosted, Windows, X64, yubikey" -ForegroundColor Yellow
 Write-Host "     (https://github.com/AIExpedite/aiexpedite-local-terminal/settings/actions/runners/new)"
-Write-Host "     IMPORTANT: run the runner via run.cmd in an interactive console - NOT as a Windows"
-Write-Host "     service - otherwise the YubiKey PIN dialog cannot appear."
+Write-Host "     IMPORTANT: do NOT install the runner as a Windows service - the YubiKey PIN dialog"
+Write-Host "     could not appear. Make it start when you sign in instead:"
+Write-Host "       pwsh $PSScriptRoot\Register-SigningRunner.ps1 -RunnerDir C:\actions-runner" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "  3. Test signing locally now:"
 Write-Host "       pwsh $PSScriptRoot\Sign-Binary.ps1 -Path C:\path\to\some.exe" -ForegroundColor Yellow
