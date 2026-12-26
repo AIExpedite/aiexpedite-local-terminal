@@ -1,0 +1,47 @@
+name: signing-runner-watch
+
+# Alerts when the self-hosted Windows signing runner goes offline: one GitHub
+# issue, opened when it goes and closed when it returns. An offline runner does
+# not fail this workflow, because the issue is the alert. It fails when the
+# runner's state cannot be read.
+on:
+  schedule:
+    # Every 30 minutes, off the hour, when GitHub delays scheduled runs most.
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+# One at a time, so that two runs cannot both open the issue.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    name: Check the signing runner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Look for an online signing runner
+        id: check
+        timeout-minutes: 5
+        env:
+          # GITHUB_TOKEN cannot list a repository's runners.
+          GH_TOKEN: ${{ secrets.SIGNING_RUNNER_STATUS_TOKEN }}
+        run: |
+          status=0
+          bash .github/scripts/check-signing-runner.sh || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      # The workflow's own token, so the status token never needs issue access.
+      - name: Open or close the alert
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_DETAIL: ${{ steps.check.outputs.detail }}
+          SIGNING_RUNNER_OWNER: ${{ vars.SIGNING_RUNNER_OWNER }}
+        run: bash .github/scripts/signing-runner-alert.sh "${{ steps.check.outputs.status }}"

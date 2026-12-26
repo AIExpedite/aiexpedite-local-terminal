@@ -13,36 +13,39 @@ unknown" warning to anyone installing the app.
 
 ## Architecture
 
-Both `release-prod` (manual) and `release-nonprod` (every push to main) now
-target the same self-hosted Windows runner. **prod** signs everything;
-**nonprod** signs **beta only** (see "Why beta is signed but dev/stg aren't"
-below).
+Two jobs use the self-hosted Windows runner: `build-prod` in `release-prod`
+(manual) and `build-beta-windows` in `release-nonprod` (every push to main).
+The dev and stg Windows builds are unsigned (see "Why beta is signed but
+dev/stg aren't" below) and run on GitHub-hosted runners, so dev and stg publish
+whether or not this runner is online.
+
+Before `release-nonprod` queues the signed build, `check-signing-runner` asks
+GitHub whether the runner is online. If it is not, that job fails within a
+minute and names the missing runner, and beta keeps its last published release.
+A job queued for an offline runner would instead wait 24 hours and be cancelled.
 
 ```
 ┌────────────────────────────────────┐
 │  GitHub-hosted runners             │   macOS, Linux builds run on
-│  (macos-latest, ubuntu-latest)     │   GitHub-hosted (no Windows key needed)
+│  (macos, ubuntu, windows-latest)   │   GitHub-hosted, and so do the
+│                                    │   unsigned dev/stg Windows builds
 └────────────────────────────────────┘
               │
               │  every push to main (nonprod) /
               │  workflow_dispatch (prod)
               ▼
 ┌────────────────────────────────────┐
-│  Self-hosted Windows runner        │   runner-group: yubikey-signing
+│  Self-hosted Windows runner        │   beta and prod only
 │  (your Windows box, YubiKey in     │   labels: self-hosted, Windows,
 │   USB, runner running interactively│           X64, yubikey
 │   so signtool can prompt for PIN)  │
 │                                    │
 │  1. go build -> unsigned .exe      │
-│  2. (BETA + PROD)                  │
-│     signtool sign .exe ─────────┐  │
+│  2. signtool sign .exe ─────────┐  │
 │                                 ├──── YubiKey PIN prompt
 │  3. ISCC.exe -> installer       │  │
-│  4. (BETA + PROD)               │  │
-│     signtool sign installer ────┘  │
-│                                    │
-│  dev/stg builds skip 2 + 4         │
-│  Uploads (signed if beta/prod)     │
+│  4. signtool sign installer ────┘  │
+│  5. Uploads the signed files       │
 └────────────────────────────────────┘
               │
               ▼
@@ -120,11 +123,24 @@ becomes important), the alternatives in priority order are:
 
 ### What happens if no one's there to enter the PIN?
 
-The signtool step waits up to 60 seconds for the dialog response, then
-fails. The job fails with a clear `signtool sign failed with exit code 1`.
-The whole release run fails — no artifacts are published, nothing
-half-signed ships. `release-nonprod`'s concurrency group cancels in-progress,
-so a subsequent push will re-trigger and try again. Safe but annoying.
+signtool waits for the dialog with no limit of its own; unattended runs have
+hung for hours. In `release-nonprod` the whole build-and-sign step is therefore
+limited to **30 minutes**. When they run out the step fails, beta is not
+published and keeps its last release, and nothing half-signed ships. Dev and stg
+are not affected. A PIN entered later does not rescue the run: re-run it, as
+below. `release-prod` has no such limit yet, so start it only when you are at
+the machine.
+
+### Beta was not published: how to recover
+
+1. If `check-signing-runner` failed, bring the runner online first ("Bring the
+   signing runner back" below).
+2. Open the **newest** `release-nonprod` run and choose **Re-run failed jobs**.
+   An older run would publish older code, and cancels a newer run in progress.
+3. Enter the PIN when the dialog appears, twice.
+
+Only the check, the signed build and the beta publish run again, because the
+other builds are kept for two days. After that, use a new push to main.
 
 ## One-time setup
 
@@ -208,15 +224,49 @@ sensitive):
    ```
    (GitHub auto-adds `self-hosted`, `Windows`, `X64`. The workflow targets
    the union: `[self-hosted, Windows, X64, yubikey]`.)
-4. **Do not install as a service** — run interactively:
+4. Answer **N** when asked to run the runner as a service. **Do not install it
+   as a service**: it would run in session 0, where the PIN prompt is invisible
+   and unreachable, and signing hangs. The runner needs a real desktop session.
+5. Make it start by itself when you sign in to Windows:
    ```powershell
-   .\run.cmd
+   pwsh aiexpedite-local-terminal\scripts\sign\Register-SigningRunner.ps1 `
+       -RunnerDir C:\actions-runner   # or wherever you installed it
    ```
-   The runner needs a real desktop session so the YubiKey PIN dialog can
-   appear. If you install it as a service it runs in session 0 and the PIN
-   prompt is invisible / unreachable, and signing hangs forever.
+   This registers a scheduled task that runs `run.cmd` on your desktop at
+   sign-in and brings the runner back within 5 minutes if it stops. Sign out
+   and in again, and leave the runner window open.
 
-### 5. Test signing locally
+After a reboot the runner stays offline until you sign in. Do not turn on
+automatic Windows sign-in to avoid that: this computer holds the signing key.
+
+### 5. Set up the online check and the alert
+
+`release-nonprod` and `signing-runner-watch` need to see whether the runner is
+online. In https://github.com/AIExpedite/aiexpedite-local-terminal/settings:
+
+| Kind | Name | Value |
+|---|---|---|
+| Actions secret | `SIGNING_RUNNER_STATUS_TOKEN` | The token described next |
+| Actions variable | `SIGNING_RUNNER_OWNER` | The GitHub login the alert is assigned to |
+
+#### The status token
+
+The workflows' own `GITHUB_TOKEN` cannot list self-hosted runners, so this is a
+**fine-grained personal access token**:
+
+- **Resource owner:** AIExpedite
+- **Repository access:** only `aiexpedite-local-terminal`
+- **Permissions:** Administration, **read-only**. Nothing else.
+- **Expiration:** at most a year. Put the date in your calendar.
+
+To replace it, create a new token with the same settings, run
+`gh secret set SIGNING_RUNNER_STATUS_TOKEN -R AIExpedite/aiexpedite-local-terminal`,
+paste the token, and delete the old one. When the token is missing or has
+expired, `check-signing-runner` and `signing-runner-watch` fail and say so. An
+unknown state never counts as online, so beta is not published until it is
+replaced.
+
+### 6. Test signing locally
 
 With the YubiKey plugged in:
 
@@ -232,21 +282,33 @@ and verification reports `Successfully verified`.
 Confirm in Explorer: right-click the .exe → **Properties → Digital
 Signatures**. You should see `AI Expedite Inc` with a valid timestamp.
 
+## Bring the signing runner back
+
+`signing-runner-watch` checks the runner every 30 minutes. When it is offline it
+opens one issue labelled `signing-runner-offline`, assigned to
+`SIGNING_RUNNER_OWNER`, and closes it when the runner returns. To bring it back:
+
+1. Sign in to Windows on the signing computer. A runner window opens by itself.
+2. If none opens within 5 minutes, run `Register-SigningRunner.ps1` (step 4 of
+   the setup) and sign out and in again.
+3. If GitHub no longer lists the runner under
+   **[Settings → Actions → Runners](https://github.com/AIExpedite/aiexpedite-local-terminal/settings/actions/runners)**,
+   register it again. GitHub removes a runner that has been offline for 14 days.
+   In the runner's folder, run `.\config.cmd remove --local`, then repeat step 4
+   of the setup.
+
 ## Releasing a signed prod build
 
 1. Plug in the YubiKey on the runner machine.
-2. In the runner terminal, start the runner:
-   ```powershell
-   cd C:\actions-runner   # or wherever you installed it
-   .\run.cmd
-   ```
+2. Sign in to Windows there. The runner starts by itself; check that its window
+   is open.
 3. Trigger the workflow:
    - GitHub UI: **Actions → release-prod → Run workflow** → enter `vX.Y.Z`
    - Or `gh workflow run release-prod -f version=v0.3.0`
 4. Watch the runner terminal. When the **Sign Windows binary** step starts, a
    YubiKey PIN dialog pops up. Type your PIN.
-   - Because PIN policy is `once`, the dialog appears **only once** even
-     though we sign two files (the .exe and the installer).
+   - It appears **twice**: once for the .exe and again for the installer,
+     because each is a signtool call of its own.
 5. The job uploads signed artifacts; the rest of the workflow (publish
    release on Linux runner) needs no key access.
 
@@ -266,8 +328,8 @@ job `build-prod`:
    - `/tr http://ts.ssl.com` — RFC 3161 timestamp from SSL.com
    - `/d "AI Expedite Terminal"` — description shown in UAC prompts
 5. **Build installer** with Inno Setup — embeds the now-signed .exe.
-6. **Sign the installer** the same way (one more signtool call, no PIN needed
-   because policy `once` cached it).
+6. **Sign the installer** the same way (one more signtool call, which asks for
+   the PIN again).
 7. **Upload artifacts** — both files are signed.
 
 ## Cost / rate notes
@@ -290,11 +352,12 @@ Get-ChildItem Cert:\CurrentUser\My | Format-List Subject, Thumbprint
 
 **signtool hangs forever, no PIN dialog appears**
 The runner is installed as a Windows service (session 0) instead of running
-interactively. Uninstall the service and start it with `.\run.cmd` in a
-desktop session:
+interactively. Uninstall the service from an **elevated** PowerShell 7, then run
+`Register-SigningRunner.ps1` as your own user:
 ```powershell
-.\svc.cmd uninstall
-.\run.cmd
+Get-Service "actions.runner.*"           # find its name
+Stop-Service "<name>"
+Remove-Service "<name>"
 ```
 
 **`SignerSign() failed: 0x8009001D` ("provider DLL failed to initialize")**

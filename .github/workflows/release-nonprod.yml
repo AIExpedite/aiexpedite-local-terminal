@@ -16,12 +16,7 @@ concurrency:
 permissions:
   contents: read
 
-# Single source of truth for tool versions referenced from multiple steps.
-# When bumping, update HERE only — both the `actions/cache` key and the
-# `go install ...@VERSION` invocation pick up the new value automatically,
-# preventing stale-cache bugs from forgetting one of the two places.
 env:
-  GO_WINRES_VERSION: v0.3.3
   # Force every JS action onto Node 24. Required because actions/setup-go@v6.4.0
   # (latest) still calls actions/cache@v4 internally for its module cache, and
   # v4 runs on Node 20 — which GitHub force-cuts to Node 24 on 2026-06-02 and
@@ -30,29 +25,17 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 ###############################################################################
-# Build and release non-prod binaries (dev, stg, beta) - Windows only
+# Build and release non-prod binaries (dev, stg, beta)
 # Triggered automatically on every push to main branch
 ###############################################################################
 jobs:
+  # Unsigned builds, on GitHub-hosted runners. Nothing dev or stg publishes may
+  # wait for the signing runner: while beta was an entry of this matrix, an
+  # offline signing runner held every channel for the 24 hours a job may queue
+  # (tools/signingrunner tests this).
   build-nonprod:
     name: Build ${{ matrix.env }}/windows/amd64
-    # Per-env runner selection:
-    #   dev/stg → windows-latest (GitHub-hosted, parallel on the GHA pool, ~$0.16/release)
-    #   beta    → self-hosted (YubiKey signing requires the physical token)
-    #
-    # Why the split: dev/stg + beta all share one self-hosted runner = serialized
-    # = 30+ min wall-clock for 3 builds, with the slow first cache-save dominating.
-    # Moving the unsigned envs back to GHA-hosted lets all three run truly in
-    # parallel; beta still needs the PIN, but doesn't block dev/stg anymore.
-    #
-    # SECURITY (self-hosted side): runner is registered at the *repository*
-    # level (not the org level), so labels-only is sufficient — only workflows
-    # in THIS repo can ever dispatch to it, regardless of label collisions in
-    # other repos. If we ever need to share the runner across multiple org
-    # repos, switch to an org-level runner inside a runner group restricted
-    # to selected repos:
-    #   runs_on: { group: yubikey-signing, labels: [self-hosted, Windows, X64, yubikey] }
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
@@ -64,8 +47,6 @@ jobs:
             exe_suffix: "-dev"
             installer_iss: installer-dev.iss
             installer_name: AIExpediteTerminal-Dev-Setup.exe
-            runs_on: windows-latest
-            go_cache: true
           - env: stg
             display_name: "AI Expedite (Stg)"
             api_endpoint: "https://api.stg.aiexpedite.com/terminal"
@@ -73,176 +54,71 @@ jobs:
             exe_suffix: "-stg"
             installer_iss: installer-stg.iss
             installer_name: AIExpediteTerminal-Stg-Setup.exe
-            runs_on: windows-latest
-            go_cache: true
-          - env: beta
-            display_name: "AI Expedite (Beta)"
-            api_endpoint: "https://api.beta.aiexpedite.com/terminal"
-            config_suffix: "-Beta"
-            exe_suffix: "-beta"
-            installer_iss: installer-beta.iss
-            installer_name: AIExpediteTerminal-Beta-Setup.exe
-            runs_on: [self-hosted, Windows, X64, yubikey]
-            # No GHA cache on the self-hosted runner — see the setup-go step.
-            go_cache: false
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The self-hosted runner has WSL's bash (C:\Windows\system32\bash.EXE)
-      # ahead of Git Bash on PATH. WSL bash can't read GHA's temp script
-      # paths (Windows backslashes get interpreted as escape sequences →
-      # "no such file or directory"). Prepend Git Bash so `shell: bash`
-      # resolves to it for every subsequent step in the job.
-      - name: Ensure Git Bash on PATH
-        shell: pwsh
-        run: |
-          $gitBash = "C:\Program Files\Git\bin"
-          if (-not (Test-Path "$gitBash\bash.exe")) {
-            throw "Git Bash not found at $gitBash. Install via: winget install Git.Git"
-          }
-          Add-Content $env:GITHUB_PATH $gitBash
-          Write-Host "Prepended $gitBash to PATH"
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Build the installer
+        uses: ./.github/actions/build-windows-installer
         with:
-          # Pinned to 1.26 because go.mod requires 1.26+ — forced by
-          # google.golang.org/api v0.297.0, which declares `go 1.26.0`.
-          # 1.25+ is also required by go.opentelemetry.io/otel/sdk v1.43.0,
-          # which carries the fix for GHSA-hfvc-g4fc-pqhx / GHSA-9h8m-3fm2-qjrq
-          # (PATH hijacking); downgrading would reintroduce those CVEs.
-          go-version: "1.26"
-          # GHA-hosted legs cache GOMODCACHE + GOCACHE (fresh VM every run).
-          # The self-hosted YubiKey runner keeps both on its own disk between
-          # runs (`go mod download` = 9s warm), so the GHA round-trip is pure
-          # cost: on a key miss the "Post Set up Go" save step tars ~2 GB of
-          # module + build cache and uploads it over a residential uplink —
-          # 60 min on 2026-09-21 (run 35602725741), 3 more runs cancelled
-          # while stuck in it, and `release-nonprod` / `release-channel`
-          # `needs:` this job so the beta publish waits the whole time.
-          cache: ${{ matrix.go_cache }}
+          channel: ${{ matrix.env }}
+          display-name: ${{ matrix.display_name }}
+          api-endpoint: ${{ matrix.api_endpoint }}
+          config-suffix: ${{ matrix.config_suffix }}
+          exe-suffix: ${{ matrix.exe_suffix }}
+          installer-iss: ${{ matrix.installer_iss }}
+          installer-name: ${{ matrix.installer_name }}
 
-      - name: Download Go modules
-        run: go mod download
+  # Asks GitHub whether the signing runner is online before a job is queued for
+  # it. A job with no runner to take it waits 24 hours and is then cancelled;
+  # this fails within a minute and names the missing runner. To recover, see
+  # "Beta was not published" in WINDOWS_CODE_SIGNING.md.
+  check-signing-runner:
+    name: Check the signing runner is online
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Cache go-winres binary
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/bin/go-winres.exe
-          key: go-winres-${{ env.GO_WINRES_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install go-winres (pinned)
-        shell: bash
-        run: |
-          if ! command -v go-winres >/dev/null 2>&1 && [ ! -f "$HOME/go/bin/go-winres.exe" ]; then
-            go install "github.com/tc-hib/go-winres@${GO_WINRES_VERSION}"
-          fi
-
-      - name: Generate Windows resources (icon, manifest, version)
-        shell: bash
-        run: go-winres make --arch amd64
-
-      - name: Build binary
-        shell: bash
-        run: |
-          mkdir -p dist
-
-          # Construct ldflags with environment-specific values
-          # Using -H=windowsgui to build as GUI app (no console window by default)
-          # Console is allocated on-demand when user clicks "Show Console" in tray menu
-          LDFLAGS="-H=windowsgui -X main.EnvName=${{ matrix.env }}"
-          LDFLAGS="$LDFLAGS -X 'main.EnvDisplayName=${{ matrix.display_name }}'"
-          LDFLAGS="$LDFLAGS -X main.EnvAPIEndpoint=${{ matrix.api_endpoint }}"
-          LDFLAGS="$LDFLAGS -X main.EnvConfigSuffix=${{ matrix.config_suffix }}"
-          LDFLAGS="$LDFLAGS -X main.ReleaseChannel=${{ matrix.env }}"
-
-          go build -ldflags "$LDFLAGS" -o "dist/aiexpedite-terminal${{ matrix.exe_suffix }}-windows-amd64.exe" .
-
-      - name: Smoke test built binary
-        shell: bash
-        run: |
-          OUTPUT=$(./dist/aiexpedite-terminal${{ matrix.exe_suffix }}-windows-amd64.exe --version)
-          echo "$OUTPUT"
-          echo "$OUTPUT" | grep -q "channel=${{ matrix.env }}" || { echo "channel mismatch"; exit 1; }
-          echo "$OUTPUT" | grep -q "env=${{ matrix.env }}" || { echo "env mismatch"; exit 1; }
-          echo "$OUTPUT" | grep -q "windows/amd64" || { echo "arch mismatch"; exit 1; }
-
-      - name: Extract version from agent.go
-        id: version
-        shell: bash
-        run: |
-          VERSION=$(sed -nE 's/.*(const|var) Version = "v([0-9]+\.[0-9]+\.[0-9]+)".*/\2/p' agent.go)
-          [ -n "$VERSION" ] || { echo "version extraction from agent.go failed"; exit 1; }
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-
-      - name: Set installer version
-        shell: bash
-        run: |
-          sed -i "s/#define MyAppVersion \".*\"/#define MyAppVersion \"$VERSION\"/" ${{ matrix.installer_iss }}
-          sed -i "s/#define MyAppVersionString \".*\"/#define MyAppVersionString \"$VERSION\"/" ${{ matrix.installer_iss }}
-
-      - name: Copy binary for installer
-        shell: bash
-        run: cp dist/aiexpedite-terminal${{ matrix.exe_suffix }}-windows-amd64.exe aiexpedite-terminal${{ matrix.exe_suffix }}.exe
-
-      # Sign the .exe BEFORE building the installer so the signed binary is
-      # what gets embedded. PIN policy 'once' means this single signtool call
-      # prompts for the YubiKey PIN one time and signs both files.
-      # dev/stg are internal — skip signing to avoid PIN prompts on every push.
-      - name: Sign Windows binary with YubiKey EV cert (beta only)
-        if: matrix.env == 'beta'
-        shell: pwsh
+      - name: Look for an online signing runner
+        timeout-minutes: 5
         env:
-          WINDOWS_CERT_THUMBPRINT: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
-        run: |
-          ./scripts/sign/Sign-Binary.ps1 -Path `
-            "dist/aiexpedite-terminal${{ matrix.exe_suffix }}-windows-amd64.exe", `
-            "aiexpedite-terminal${{ matrix.exe_suffix }}.exe"
+          # GITHUB_TOKEN cannot list a repository's runners.
+          GH_TOKEN: ${{ secrets.SIGNING_RUNNER_STATUS_TOKEN }}
+        run: bash .github/scripts/check-signing-runner.sh
 
-      - name: Verify Inno Setup is installed
-        shell: pwsh
-        run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            throw @"
-          Inno Setup compiler not found at: $iscc
-          The self-hosted runner is missing a required tool. Install via:
-            winget install JRSoftware.InnoSetup
-          (or download from https://jrsoftware.org/isinfo.php)
-          See WINDOWS_CODE_SIGNING.md for the full runner setup checklist.
-          "@
-          }
-          Write-Host "Found Inno Setup: $iscc"
+  # The signed build: the only job here that needs the physical YubiKey.
+  #
+  # SECURITY: the runner is registered at the *repository* level (not the org
+  # level), so labels-only is sufficient — only workflows in THIS repo can ever
+  # dispatch to it, regardless of label collisions in other repos. If we ever
+  # need to share the runner across multiple org repos, switch to an org-level
+  # runner inside a runner group restricted to selected repos:
+  #   runs-on: { group: yubikey-signing, labels: [self-hosted, Windows, X64, yubikey] }
+  build-beta-windows:
+    name: Build beta/windows/amd64 (signed)
+    needs: check-signing-runner
+    runs-on: [self-hosted, Windows, X64, yubikey]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Build installer
-        run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" ${{ matrix.installer_iss }}
-
-      - name: Copy installer to dist
-        shell: bash
-        run: cp installer-output/AIExpediteTerminal-*-Setup-*.exe dist/${{ matrix.installer_name }}
-
-      - name: Sign Windows installer with YubiKey EV cert (beta only)
-        if: matrix.env == 'beta'
-        shell: pwsh
-        env:
-          WINDOWS_CERT_THUMBPRINT: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
-        run: |
-          ./scripts/sign/Sign-Binary.ps1 -Path "dist/${{ matrix.installer_name }}"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # The limit covers the build and both PIN dialogs. Without it an
+      # unanswered dialog holds the runner for the 6 hours a job may run. It is
+      # on the step because a step that runs out of time fails, while a job
+      # that does is cancelled.
+      - name: Build and sign the installer (enter the YubiKey PIN within 30 minutes)
+        timeout-minutes: 30
+        uses: ./.github/actions/build-windows-installer
         with:
-          name: nonprod-${{ matrix.env }}-windows-amd64
-          path: |
-            dist/aiexpedite-terminal${{ matrix.exe_suffix }}-windows-amd64.exe
-            dist/${{ matrix.installer_name }}
-          if-no-files-found: error
-          # Consumed by the release job in this same run; the durable copy is the
-          # GitHub Release asset. Short window instead of the ~7d default to keep
-          # Actions storage down.
-          retention-days: 2
+          channel: beta
+          display-name: "AI Expedite (Beta)"
+          api-endpoint: "https://api.beta.aiexpedite.com/terminal"
+          config-suffix: "-Beta"
+          exe-suffix: "-beta"
+          installer-iss: installer-beta.iss
+          installer-name: AIExpediteTerminal-Beta-Setup.exe
+          sign: true
+          cert-thumbprint: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
+          go-cache: false
 
   build-nonprod-darwin:
     name: Build ${{ matrix.env }}/darwin/${{ matrix.goarch }}
@@ -632,6 +508,10 @@ jobs:
   finalize-nonprod-beta-darwin:
     name: Finalize beta/darwin/${{ matrix.goarch }} (notarize wait + staple)
     needs: build-nonprod-darwin
+    # Only beta's builds matter here. Without this a failed dev or stg macOS
+    # build would skip the job and block beta; a failed beta build still fails
+    # it, at the download.
+    if: ${{ !cancelled() }}
     runs-on: macos-latest
     timeout-minutes: 180
     strategy:
@@ -869,11 +749,13 @@ jobs:
           retention-days: 2
 
   ###############################################################################
-  # Create non-prod release (pre-release, hidden from main downloads)
+  # Create the internal release (pre-release, hidden from main downloads): dev
+  # and stg in one place. Beta is not in it, because beta waits for the signing
+  # runner; its files are on latest-beta.
   ###############################################################################
   release-nonprod:
     name: Publish non-prod release
-    needs: [build-nonprod, build-nonprod-darwin, finalize-nonprod-beta-darwin, build-nonprod-linux]
+    needs: [build-nonprod, build-nonprod-darwin, build-nonprod-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -885,7 +767,7 @@ jobs:
       - name: Download non-prod binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: nonprod-*
+          pattern: "nonprod-{dev,stg}-*"
           path: dist
           merge-multiple: true
 
@@ -895,7 +777,7 @@ jobs:
           sha256sum * > SHA256SUMS
 
       # SLSA build provenance — proves these binaries were produced by THIS
-      # workflow run, on a GitHub-hosted (or known self-hosted) runner, from
+      # workflow run, on a GitHub-hosted runner, from
       # the commit referenced in github.sha. Stored as a sigstore-signed
       # attestation alongside the release. Verifiable by anyone with `gh attestation verify`.
       - name: Generate build provenance attestation
@@ -936,7 +818,7 @@ jobs:
           prerelease: true
           files: dist/**
           body: |
-            ## Internal Builds (Dev, Staging, Beta)
+            ## Internal Builds (Dev, Staging)
 
             **Note:** These builds are for internal testing only.
 
@@ -946,23 +828,22 @@ jobs:
             |-------------|------------------|-------------------|----------------------|---------------|-------|
             | Development | `AIExpediteTerminal-Dev-Setup.exe` | `aiexpedite-terminal-dev-windows-amd64.exe` | `aiexpedite-terminal-dev-darwin-arm64.dmg` | `aiexpedite-terminal-dev-darwin-amd64.dmg` | `aiexpedite-terminal-dev-linux-amd64.AppImage` |
             | Staging | `AIExpediteTerminal-Stg-Setup.exe` | `aiexpedite-terminal-stg-windows-amd64.exe` | `aiexpedite-terminal-stg-darwin-arm64.dmg` | `aiexpedite-terminal-stg-darwin-amd64.dmg` | `aiexpedite-terminal-stg-linux-amd64.AppImage` |
-            | Beta | `AIExpediteTerminal-Beta-Setup.exe` | `aiexpedite-terminal-beta-windows-amd64.exe` | `aiexpedite-terminal-beta-darwin-arm64.dmg` | `aiexpedite-terminal-beta-darwin-amd64.dmg` | `aiexpedite-terminal-beta-linux-amd64.AppImage` |
+
+            Beta builds are on the [`latest-beta`](https://github.com/${{ github.repository }}/releases/tag/latest-beta) release.
 
             All environments can run side-by-side on the same machine.
 
   ###############################################################################
   # Create environment-specific releases (non-prerelease for auto-update checking)
   #
-  # NOTE on `needs:`. This depends on the WHOLE build-nonprod matrix (all
-  # envs) succeeding, even though each channel only consumes its own artifacts.
-  # If a build fails, channel releases are blocked.
-  # GHA doesn't natively support per-matrix-entry `needs:` — the current
-  # behavior is acceptable: failed runs are uncommon and the operator can
-  # re-run only the failed matrix entry from the GH UI.
+  # One channel's failed build must not block another. GHA has no `needs:` for a
+  # single matrix entry, so these jobs run whatever the builds' results were,
+  # and the publish action first checks that its own channel's files exist.
   ###############################################################################
   release-channel:
     name: Publish ${{ matrix.channel }} release for auto-update
-    needs: [build-nonprod, build-nonprod-darwin, finalize-nonprod-beta-darwin, build-nonprod-linux]
+    needs: [build-nonprod, build-nonprod-darwin, build-nonprod-linux]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -984,14 +865,6 @@ jobs:
             dmg_intel: "aiexpedite-terminal-stg-darwin-amd64.dmg"
             dmg_arm: "aiexpedite-terminal-stg-darwin-arm64.dmg"
             appimage: "aiexpedite-terminal-stg-linux-amd64.AppImage"
-          - channel: beta
-            name: "Beta"
-            title: "Beta Build"
-            exe: "aiexpedite-terminal-beta-windows-amd64.exe"
-            installer: "AIExpediteTerminal-Beta-Setup.exe"
-            dmg_intel: "aiexpedite-terminal-beta-darwin-amd64.dmg"
-            dmg_arm: "aiexpedite-terminal-beta-darwin-arm64.dmg"
-            appimage: "aiexpedite-terminal-beta-linux-amd64.AppImage"
     permissions:
       contents: write
       id-token: write
@@ -999,68 +872,39 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download ${{ matrix.channel }} binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Publish latest-${{ matrix.channel }}
+        uses: ./.github/actions/publish-channel
         with:
-          pattern: nonprod-${{ matrix.channel }}-*
-          path: dist
-          merge-multiple: true
+          channel: ${{ matrix.channel }}
+          name: ${{ matrix.name }}
+          title: ${{ matrix.title }}
+          exe: ${{ matrix.exe }}
+          installer: ${{ matrix.installer }}
+          dmg-intel: ${{ matrix.dmg_intel }}
+          dmg-arm: ${{ matrix.dmg_arm }}
+          appimage: ${{ matrix.appimage }}
 
-      - name: Generate SHA-256 checksums
-        run: |
-          cd dist
-          sha256sum * > SHA256SUMS
+  # Beta apart from dev and stg: it is published only after a signed build.
+  release-beta:
+    name: Publish beta release for auto-update
+    needs: [build-beta-windows, finalize-nonprod-beta-darwin, build-nonprod-linux]
+    if: ${{ !cancelled() && needs.build-beta-windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Generate build provenance attestation (${{ matrix.channel }} artifacts)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - name: Publish latest-beta
+        uses: ./.github/actions/publish-channel
         with:
-          subject-path: |
-            dist/${{ matrix.exe }}
-            dist/${{ matrix.installer }}
-            dist/${{ matrix.dmg_intel }}
-            dist/${{ matrix.dmg_arm }}
-            dist/${{ matrix.appimage }}
-
-      - name: Get short SHA
-        id: sha
-        run: echo "short_sha=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
-
-      - name: Extract version from agent.go
-        id: version
-        run: |
-          VERSION=$(grep -oP '(const|var) Version = "v\K[0-9]+\.[0-9]+\.[0-9]+' agent.go)
-          [ -n "$VERSION" ] || { echo "version extraction from agent.go failed"; exit 1; }
-          echo "version=v${VERSION}" >> $GITHUB_OUTPUT
-
-      - name: Delete existing ${{ matrix.channel }} release and recreate tag
-        run: |
-          gh release delete latest-${{ matrix.channel }} --yes || true
-          git push origin :refs/tags/latest-${{ matrix.channel }} || true
-          git tag -d latest-${{ matrix.channel }} || true
-          git tag latest-${{ matrix.channel }}
-          git push origin latest-${{ matrix.channel }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish ${{ matrix.channel }} release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
-        with:
-          tag_name: latest-${{ matrix.channel }}
-          name: "${{ matrix.title }} ${{ steps.version.outputs.version }} (${{ steps.sha.outputs.short_sha }})"
-          draft: false
-          prerelease: true
-          files: dist/**
-          body: |
-            ## ${{ matrix.name }} Build
-
-            Auto-update target for ${{ matrix.channel }} environment.
-
-            **Version:** ${{ steps.version.outputs.version }}
-            **Commit:** ${{ github.sha }}
-
-            | Platform | Download |
-            |----------|----------|
-            | Windows | `${{ matrix.exe }}` |
-            | macOS (Apple Silicon) | `${{ matrix.dmg_arm }}` |
-            | macOS (Intel) | `${{ matrix.dmg_intel }}` |
-            | Linux | `${{ matrix.appimage }}` |
+          channel: beta
+          name: "Beta"
+          title: "Beta Build"
+          exe: "aiexpedite-terminal-beta-windows-amd64.exe"
+          installer: "AIExpediteTerminal-Beta-Setup.exe"
+          dmg-intel: "aiexpedite-terminal-beta-darwin-amd64.dmg"
+          dmg-arm: "aiexpedite-terminal-beta-darwin-arm64.dmg"
+          appimage: "aiexpedite-terminal-beta-linux-amd64.AppImage"

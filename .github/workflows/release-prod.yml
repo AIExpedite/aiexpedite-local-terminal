@@ -83,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Same PATH fix as nonprod — see comment in release-nonprod.yml for why.
+      # Same PATH fix as nonprod — see .github/actions/build-windows-installer for why.
       - name: Ensure Git Bash on PATH
         shell: pwsh
         run: |
@@ -105,7 +105,7 @@ jobs:
           go-version: "1.26"
           # Self-hosted runner keeps GOMODCACHE + GOCACHE on disk between runs;
           # the GHA cache save took 60 min on a key miss (2026-09-21). Same
-          # reasoning as the beta leg in release-nonprod.yml.
+          # reasoning as in .github/actions/build-windows-installer.
           cache: false
 
       - name: Download Go modules

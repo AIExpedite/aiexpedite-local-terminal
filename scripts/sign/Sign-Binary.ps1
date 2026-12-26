@@ -6,7 +6,8 @@
 #
 # Used by:
 #   - Local: pwsh Sign-Binary.ps1 -Path .\dist\foo.exe
-#   - CI:    invoked by .github/workflows/release-prod.yml on the self-hosted runner
+#   - CI:    invoked on the self-hosted runner by .github/workflows/release-prod.yml and
+#             .github/actions/build-windows-installer
 #
 # Requires:
 #   - signtool.exe (Windows 10/11 SDK)
