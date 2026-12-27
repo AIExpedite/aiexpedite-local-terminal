@@ -1,0 +1,41 @@
+{
+  "comment": "Shared by aiexpedite-local-terminal and terminal-service (testdata/agent_messaging_signature_vectors.json in both): keep identical. signedBody = coding-sessions:<operation>:<sha256hex(rawBody)>; signature = hex HMAC-SHA256(agentSecret, agentId:timestamp:sha256hex(signedBody)). rawBody is the exact UTF-8 bytes of the request body.",
+  "vectors": [
+    {
+      "agentId": "agent-1",
+      "agentSecret": "secret",
+      "timestamp": 1800000000000,
+      "operation": "list",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-1\",\"callerSessionId\":\"session-1\",\"nonce\":\"00112233445566778899aabbccddeeff\",\"provider\":\"claudeCode\",\"includeEnded\":true}",
+      "signedBody": "coding-sessions:list:f1b89ed27405d18ec3d97d0f80ae0390b9704d9152df09764f08cf2e766bf142",
+      "signature": "10cb1361951dbe5afb1525d85a7819da4053af8064268c8999d0fa8caed7d601"
+    },
+    {
+      "agentId": "agent-1",
+      "agentSecret": "secret",
+      "timestamp": 1800000000001,
+      "operation": "read",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-1\",\"callerSessionId\":\"session-1\",\"nonce\":\"0123456789abcdef0123456789abcdef\",\"sessionKey\":\"0123456789abcdef0123456789abcdef\"}",
+      "signedBody": "coding-sessions:read:f6042389bc7aabb022129c7ee63a01b0c8efadab1d7c373a8759f7701d8c0458",
+      "signature": "7a935dd2c96ce64276818bef512e07015ded41a1cc9ea1ff79f11adb1b1709ed"
+    },
+    {
+      "agentId": "a9f3c2d1-7b64-4e0a-9c55-2f1e8d7a6b40",
+      "agentSecret": "c0ffee-Secret_with.symbols/+=",
+      "timestamp": 1798329600123,
+      "operation": "send",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-ünï\",\"callerSessionId\":\"session-2\",\"nonce\":\"ffeeddccbbaa99887766554433221100\",\"title\":\"Fix the “login” page\",\"provider\":\"codex\",\"computer\":\"MacBook-Pro\",\"text\":\"Grüße! 你好 👋 Are the <tests> green & \\\"done\\\"?\\nLine two — naïve café.\",\"idempotencyKey\":\"review-42_A\"}",
+      "signedBody": "coding-sessions:send:e45c7c13049c4d69e92b9077e9ad24f3e489acbdb6d8c44ac9b041d581867638",
+      "signature": "8abbaf3fd6d85ffe984f9bc239be6b9643d80270a4f761beb7b79bf0cad47d1e"
+    },
+    {
+      "agentId": "agent-1",
+      "agentSecret": "secret",
+      "timestamp": 1800000000002,
+      "operation": "continue",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-1\",\"callerSessionId\":\"session-1\",\"nonce\":\"89abcdef0123456789abcdef01234567\",\"messageId\":\"am_0123456789abcdef0123456789abcdef01234567\"}",
+      "signedBody": "coding-sessions:continue:3a3a0b70dd496042da69ff595f68b711f7bbe4036604096843293fa42c2c90cf",
+      "signature": "46ecaeeb97d5519ff163d5e48bbee1a9ec338bf714f4fafc940dee4d8df78e9d"
+    }
+  ]
+}

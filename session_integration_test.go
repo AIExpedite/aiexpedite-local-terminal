@@ -75,6 +75,11 @@ const mockGrokSmokeHangPidEnv = "TEST_MOCK_GROK_SMOKE_HANG_PID_FILE"
 // mockSessionKillChildPidEnv names the file the `session-kill-tree` mode's
 // grok-smoke-hang descendant writes its pid into once it is in the hang.
 const mockSessionKillChildPidEnv = "TEST_MOCK_SESSION_KILL_CHILD_PID_FILE"
+
+// mockLedgerTreeChildOwnerEnv, when set, is the owner marker the
+// `ledger-tree-on-stdin` mode gives its descendant in place of the one it
+// would inherit: a process that changed its own marker.
+const mockLedgerTreeChildOwnerEnv = "TEST_MOCK_LEDGER_TREE_CHILD_OWNER"
 const mockGrokVendorHomeEnv = "TEST_MOCK_GROK_VENDOR_HOME"
 const mockGrokProjectRootEnv = "TEST_MOCK_GROK_PROJECT_ROOT"
 
@@ -294,6 +299,9 @@ func runMockCLI(mode string) {
 
 	case mockMSPSleeperMode:
 		runMockMSPSleeper()
+
+	case mockAgentMessagingCallerMode:
+		runMockAgentMessagingCaller()
 
 	case "opencode":
 		// The OpenCode usage parser probes `opencode models` and
@@ -931,6 +939,9 @@ func runMockCLI(mode string) {
 		child := exec.Command(self)
 		env := setEnvVar(os.Environ(), mockCLIEnvVar, "grok-smoke-hang")
 		child.Env = setEnvVar(env, mockGrokSmokeHangPidEnv, os.Getenv(mockSessionKillChildPidEnv))
+		if owner, changed := os.LookupEnv(mockLedgerTreeChildOwnerEnv); changed {
+			child.Env = setEnvVar(child.Env, sessionOwnerEnvVar, owner)
+		}
 		if err := child.Start(); err != nil {
 			os.Exit(1)
 		}

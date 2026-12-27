@@ -22,6 +22,10 @@
 // When a session ends normally the job's kill-on-close limit is cleared
 // before the handle is closed, so a clean end keeps exactly the behaviour it
 // had before Job Objects (session teardown owns what happens to the tree).
+//
+// The same jobs answer the opposite question for cross-session messaging:
+// which session does THIS process belong to (findOwningSession)? A process is
+// a session's when the session's Job Object holds it.
 // -----------------------------------------------------------------------------
 
 package main
@@ -231,4 +235,50 @@ func releaseSessionJob(job uintptr) {
 	h := windows.Handle(job)
 	_ = setJobKillOnClose(h, false)
 	_ = windows.CloseHandle(h)
+}
+
+var procIsProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+
+// processHandleInJob reports whether the process behind h runs in job.
+func processHandleInJob(h, job windows.Handle) (bool, error) {
+	if err := procIsProcessInJob.Find(); err != nil {
+		return false, err
+	}
+	var inJob int32
+	ok, _, callErr := procIsProcessInJob.Call(uintptr(h), uintptr(job), uintptr(unsafe.Pointer(&inJob)))
+	if ok == 0 {
+		return false, callErr
+	}
+	return inJob != 0, nil
+}
+
+// findOwningSession names the session that process pid belongs to, among the
+// session processes this agent boot recorded (spawnLedger.SessionOfProcess):
+// the one whose Job Object holds it. Everything a session process starts is in
+// its job from the moment it is created and cannot leave it, so membership is
+// the kernel's own answer; a process the agent did not start, and a session
+// whose job assignment failed (job == 0), have none. The caller holds the
+// ledger's lock, so no job handle is closed while it is asked.
+//
+// The owner marker is not read here: Windows offers no supported way to read
+// another process's environment. The messaging endpoint compares the marker
+// the caller declares with this answer (agentMessagingIdentifier.identify).
+func findOwningSession(pid int, owned []ownedSessionProcess, bootID string) (string, bool) {
+	if pid <= 0 || len(owned) == 0 {
+		return "", false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return "", false
+	}
+	defer windows.CloseHandle(h)
+	for _, o := range owned {
+		if o.Job == 0 {
+			continue
+		}
+		if in, err := processHandleInJob(h, windows.Handle(o.Job)); err == nil && in {
+			return o.SessionID, true
+		}
+	}
+	return "", false
 }

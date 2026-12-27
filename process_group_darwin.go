@@ -3,8 +3,12 @@
 // File: process_group_darwin.go
 // -----------------------------------------------------------------------------
 // macOS: the members of a process group (sysctl kern.proc.pgrp), and a
-// process's environment (sysctl kern.procargs2). Used only to prove a leftover
+// process's environment (sysctl kern.procargs2). Used to prove a leftover
 // group is a session's own before it is ended (endLeftoverProcessTree).
+//
+// Also a process's parent (sysctl kern.proc.pid) and the process at the other
+// end of a Unix socket: how the local messaging endpoint finds the session a
+// caller belongs to (findOwningSession, agent_messaging_endpoint_unix.go).
 // -----------------------------------------------------------------------------
 
 package main
@@ -81,4 +85,33 @@ func parseProcArgs2Env(raw []byte) ([]string, error) {
 		rest = rest[j+1:]
 	}
 	return env, nil
+}
+
+// processParentPID returns the parent of a live process.
+func processParentPID(pid int) (int, error) {
+	if pid <= 0 {
+		return 0, errors.New("invalid pid")
+	}
+	kp, err := kinfoForPID(pid)
+	if err != nil {
+		return 0, err
+	}
+	if int(kp.Proc.P_pid) != pid {
+		return 0, errors.New("sysctl answered another pid")
+	}
+	return int(kp.Eproc.Ppid), nil
+}
+
+// socketPeerProcess returns the process id and the user id of the process at
+// the other end of a connected Unix socket, as the kernel recorded them.
+func socketPeerProcess(fd int) (pid, uid int, err error) {
+	pid, err = unix.GetsockoptInt(fd, unix.SOL_LOCAL, unix.LOCAL_PEERPID)
+	if err != nil {
+		return 0, 0, err
+	}
+	cred, err := unix.GetsockoptXucred(fd, unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
+	if err != nil {
+		return 0, 0, err
+	}
+	return pid, int(cred.Uid), nil
 }

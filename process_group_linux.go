@@ -3,8 +3,12 @@
 // File: process_group_linux.go
 // -----------------------------------------------------------------------------
 // Linux: the members of a process group, and a process's environment, read
-// from /proc. Used only to prove a leftover group is a session's own before it
-// is ended (endLeftoverProcessTree).
+// from /proc. Used to prove a leftover group is a session's own before it is
+// ended (endLeftoverProcessTree).
+//
+// Also a process's parent (/proc/<pid>/stat) and the process at the other end
+// of a Unix socket: how the local messaging endpoint finds the session a
+// caller belongs to (findOwningSession, agent_messaging_endpoint_unix.go).
 // -----------------------------------------------------------------------------
 
 package main
@@ -15,6 +19,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // processGroupMembers lists the processes whose process group is pgid, each
@@ -74,4 +80,30 @@ func processEnviron(pid int) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// processParentPID returns the parent of a live process.
+func processParentPID(pid int) (int, error) {
+	if pid <= 0 {
+		return 0, errors.New("invalid pid")
+	}
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, err
+	}
+	_, ppid, ok := parseProcStatParent(raw)
+	if !ok {
+		return 0, errors.New("malformed /proc stat")
+	}
+	return ppid, nil
+}
+
+// socketPeerProcess returns the process id and the user id of the process at
+// the other end of a connected Unix socket, as the kernel recorded them.
+func socketPeerProcess(fd int) (pid, uid int, err error) {
+	cred, err := unix.GetsockoptUcred(fd, unix.SOL_SOCKET, unix.SO_PEERCRED)
+	if err != nil {
+		return 0, 0, err
+	}
+	return int(cred.Pid), int(cred.Uid), nil
 }
