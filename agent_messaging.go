@@ -245,16 +245,15 @@ func defaultAgentMessagingDeps() agentMessagingDeps {
 	}
 }
 
-// agentMessagingJSON encodes v the way the request bodies are encoded: no HTML
-// escaping, no trailing newline.
+// agentMessagingJSON encodes v the way every signed device body is encoded
+// (encodeBrowserJSON: no HTML escaping, no trailing newline). The values it is
+// given are this file's own structs, which always encode.
 func agentMessagingJSON(v any) []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	raw, err := encodeBrowserJSON(v)
+	if err != nil {
 		return []byte(`{}`)
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n")
+	return raw
 }
 
 // agentMessagingRefusal is a refusal this computer makes, in the shape the
