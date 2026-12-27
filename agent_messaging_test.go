@@ -430,6 +430,32 @@ func TestSessionsCommandAnswersInJSON(t *testing.T) {
 	}
 }
 
+// Input past the read limit is refused, also when the part that was read ends
+// in line endings: trimming those would send the start and drop the rest.
+func TestSessionsSendRefusesInputCutInsideLineEndings(t *testing.T) {
+	broker := newMessagingBroker(t)
+	deps := messagingDeps(newTestMessagingEndpoint(t, broker), testMessagingPID, nil)
+	padded := "hello" + strings.Repeat("\n", agentMessagingStdinReadBytes-len("hello"))
+
+	code, stdout, _ := runSessions(t, deps, padded+"\n\nand the rest", "send", testMessagingPeerKey, "--key", "k")
+	var answer struct{ DeliveryStatus, Code string }
+	if err := json.Unmarshal([]byte(stdout), &answer); err != nil {
+		t.Fatalf("stdout %q: %v", stdout, err)
+	}
+	if code != agentMessagingExitRefused || answer.Code != "AGENT_MESSAGE_TOO_LARGE" || answer.DeliveryStatus != "notSent" {
+		t.Fatalf("exit %d, answer %+v", code, answer)
+	}
+
+	// Input that was read whole still only loses its line endings. The broker
+	// having exactly one request also shows that the refused one never left.
+	if code, _, _ := runSessions(t, deps, padded, "send", testMessagingPeerKey, "--key", "k"); code != agentMessagingExitOK {
+		t.Fatalf("input of exactly %d bytes exited %d", len(padded), code)
+	}
+	if got := broker.only().Body["text"]; got != "hello" {
+		t.Fatalf("the broker got %v", got)
+	}
+}
+
 // The message comes from standard input, never from the arguments, and the
 // line ending a shell adds is not part of it.
 func TestSessionsSendReadsTheMessageFromStandardInput(t *testing.T) {

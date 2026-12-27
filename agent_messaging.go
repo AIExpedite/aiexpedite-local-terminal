@@ -493,10 +493,15 @@ func parseAgentMessagingArgs(args []string) (string, agentMessagingParams, error
 // readAgentMessageText reads a send's message from standard input. The line
 // ending a shell adds after it is not part of the message; nothing else is
 // removed. A text over the limit comes back as it is, so the caller refuses it.
+// Input past the read limit is not trimmed: its unread rest would be lost, and
+// trimming could bring what was read back under the message limit.
 func readAgentMessageText(stdin io.Reader) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(stdin, agentMessagingStdinReadBytes))
+	raw, err := io.ReadAll(io.LimitReader(stdin, agentMessagingStdinReadBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(raw) > agentMessagingStdinReadBytes {
+		return string(raw), nil
 	}
 	return strings.TrimRight(string(raw), "\r\n"), nil
 }
