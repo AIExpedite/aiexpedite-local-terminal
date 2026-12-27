@@ -998,6 +998,11 @@ func (m *ClaudeNativeManager) readStream(session *ClaudeNativeSession, publishFn
 			if session.consumeSettingsResponse(trimmed) {
 				continue
 			}
+			// The answer to one of the device's own turn-interrupt requests:
+			// swallowed here so it never reaches the chat or resets turnSettled.
+			if session.consumeInterruptResponse(trimmed) {
+				continue
+			}
 			// The child is producing again, so any earlier `result` no longer
 			// describes the end of the run — a new turn is under way. Cleared here
 			// rather than at the result site so every frame counts, including the

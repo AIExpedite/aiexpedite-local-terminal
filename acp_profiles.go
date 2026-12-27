@@ -729,9 +729,10 @@ var scheduleACPDriversRefresh = func() { go refreshACPDriversCapability() }
 func refreshACPDriversCapability() bool {
 	caps := newACPDriversCapability()
 	mspCaps := newMSPDriversCapability()
-	// The installed `claude` decides the effort-change list too, and is
-	// re-read here with the drivers' CLIs.
+	// The installed `claude` decides the effort-change list and turn-interrupt
+	// support too, and is re-read here with the drivers' CLIs.
 	effortCaps := newSessionEffortChangeCapability()
+	claudeInterrupt := claudeTurnInterruptSupported()
 	machineInfoMu.Lock()
 	// The chat path's built-in level follows the drivers (permission_modes.go).
 	permCaps := newPermissionModesCapability(shutdownConfig)
@@ -739,6 +740,7 @@ func refreshACPDriversCapability() bool {
 		(sameACPDrivers(machineInfoCache.Capabilities.ACPDrivers, caps) &&
 			sameACPDrivers(machineInfoCache.Capabilities.MSPDrivers, mspCaps) &&
 			sameACPDrivers(machineInfoCache.Capabilities.SessionEffortChange, effortCaps) &&
+			machineInfoCache.Capabilities.ClaudeTurnInterrupt == claudeInterrupt &&
 			samePermissionModesCapability(machineInfoCache.Capabilities.PermissionModes, permCaps)) {
 		machineInfoMu.Unlock()
 		return false
@@ -748,6 +750,7 @@ func refreshACPDriversCapability() bool {
 	updatedCaps.ACPDrivers = caps
 	updatedCaps.MSPDrivers = mspCaps
 	updatedCaps.SessionEffortChange = effortCaps
+	updatedCaps.ClaudeTurnInterrupt = claudeInterrupt
 	updatedCaps.PermissionModes = permCaps
 	updated.Capabilities = &updatedCaps
 	machineInfoCache = &updated

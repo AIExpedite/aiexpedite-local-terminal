@@ -570,7 +570,7 @@ func isWorkContinuationCommand(cmd commandMsg) bool {
 	case relayFollowUpCommandType, relayFollowUpQueryCommandType,
 		"session_input", "session_signal", "session_end",
 		"codex_appserver_send", "codex_appserver_end",
-		"claude_native_send", "claude_native_end", "claude_native_control",
+		"claude_native_send", "claude_native_end", "claude_native_control", claudeNativeInterruptCommandType,
 		"grok_acp_send", "grok_acp_end",
 		"opencode_acp_send", "opencode_acp_end",
 		"antigravity_acp_send", "antigravity_acp_end",

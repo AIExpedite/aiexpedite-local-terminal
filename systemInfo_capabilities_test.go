@@ -91,6 +91,14 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 				t.Fatalf("caps = %+v, want sessionEffortChange with the one-shot kinds", *caps)
 			}
 			effortRaw, _ := json.Marshal(effort)
+			// claudeTurnInterrupt tracks the same installed `claude` minimum.
+			if caps.ClaudeTurnInterrupt != slices.Contains(effort.Agents, claudeCodeCliAgentID) {
+				t.Fatalf("caps.ClaudeTurnInterrupt = %v, want match with sessionEffortChange claudeCode (%v)", caps.ClaudeTurnInterrupt, effort.Agents)
+			}
+			claudeInterruptField := ""
+			if caps.ClaudeTurnInterrupt {
+				claudeInterruptField = `,"claudeTurnInterrupt":true`
+			}
 			raw, _ := json.Marshal(caps)
 			// The literal IS the assertion: this pins the exact wire shape, so
 			// adding a capability has to be a deliberate edit here rather than
@@ -124,11 +132,13 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// only on a build whose probe works, Linux and macOS (the process
 			// scan) and Windows (the rename to trash), and `trash` with the
 			// rename to trash and its reaper (worktree_trash.go);
+			// `claudeTurnInterrupt` with in-place Claude turn interrupts
+			// (claude_native_interrupt.go);
 			// `permissionModes` with the signed coding-agent permission level
 			// (permission_modes.go): off and the built-in levels here, as no
 			// config is loaded and no driver CLI qualifies.
 			scopedBusy := scopedBusyOnThisBuild()
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})

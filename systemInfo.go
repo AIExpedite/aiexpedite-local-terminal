@@ -301,6 +301,11 @@ type capabilitiesInfo struct {
 	// meets sessionEffortChangeMinClaudeVersion, the one-shot kinds always.
 	// Re-read with the drivers after every CLI usage refresh.
 	SessionEffortChange *sessionEffortChangeCapability `json:"sessionEffortChange,omitempty"`
+	// ClaudeTurnInterrupt (DEVICE_RELAY_CAPABILITIES.CLAUDE_TURN_INTERRUPT,
+	// claude_native_interrupt.go): true when this build can send
+	// `claude_native_interrupt` and the installed `claude` meets
+	// claudeTurnInterruptMinClaudeVersion. Re-read after every CLI usage refresh.
+	ClaudeTurnInterrupt bool `json:"claudeTurnInterrupt,omitempty"`
 	// PermissionModes (`capabilities.permissionModes`, shared-constants
 	// CODING_AGENT_PERMISSION_CAPABILITY_VERSION, permission_modes.go): this
 	// build verifies a SIGNED `permissionMode` on a coding agent's START and
@@ -498,6 +503,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		ACPDrivers:               acpDrivers,
 		MSPDrivers:               mspDrivers,
 		SessionEffortChange:      newSessionEffortChangeCapability(),
+		ClaudeTurnInterrupt:      claudeTurnInterruptSupported(),
 		PermissionModes:          newPermissionModesCapability(shutdownConfig),
 	}
 }
