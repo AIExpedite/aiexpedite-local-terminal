@@ -425,17 +425,6 @@ func (e *agentMessagingEndpoint) handle(conn agentMessagingConn) {
 	defer watchdog.Stop()
 	defer conn.Close()
 
-	if e.callers.Add(1) > agentMessagingMaxCallers {
-		e.callers.Add(-1)
-		e.reply(conn, agentMessagingLocalResponse{
-			Outcome: agentMessagingLocalFailed,
-			Code:    agentMessagingCodeUnavailable,
-			Message: "Too many requests at once. Nothing was sent; try again in a moment.",
-		})
-		return
-	}
-	defer e.callers.Add(-1)
-
 	pid, pidErr := conn.PeerPID()
 	line, err := readAgentMessagingLine(conn, agentMessagingLocalMaxRequestBytes)
 	if err != nil {
@@ -454,7 +443,24 @@ func (e *agentMessagingEndpoint) handle(conn agentMessagingConn) {
 	if pidErr != nil {
 		pid = 0
 	}
-	e.reply(conn, e.answer(pid, request))
+	e.reply(conn, e.answerInTurn(pid, request))
+}
+
+// answerInTurn answers one request as one of the callers the endpoint serves
+// at once. The count covers the work only (the checks and the signed request):
+// a caller that connects and sends nothing, or leaves its end open after the
+// answer, is ended by its own timer and takes no one's turn meanwhile.
+func (e *agentMessagingEndpoint) answerInTurn(pid int, request agentMessagingLocalRequest) agentMessagingLocalResponse {
+	if e.callers.Add(1) > agentMessagingMaxCallers {
+		e.callers.Add(-1)
+		return agentMessagingLocalResponse{
+			Outcome: agentMessagingLocalFailed,
+			Code:    agentMessagingCodeUnavailable,
+			Message: "Too many requests at once. Nothing was sent; try again in a moment.",
+		}
+	}
+	defer e.callers.Add(-1)
+	return e.answer(pid, request)
 }
 
 // reply writes the one answer line and waits, briefly, for the caller to close

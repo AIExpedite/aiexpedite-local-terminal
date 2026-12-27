@@ -740,6 +740,44 @@ func (l *failingListener) Close() error {
 // An Accept that fails for a moment (no file descriptor left) does not end the
 // endpoint; a row of failures does, and then the listener is closed so a
 // caller learns at once that nothing is listening.
+// A caller's turn covers the work, not the connection: callers that connect
+// and send nothing, and callers that were answered and keep their end open,
+// leave every turn free for the next request.
+func TestAgentMessagingEndpoint_IdleCallersTakeNoOnesTurn(t *testing.T) {
+	broker := newMessagingBroker(t)
+	endpoint := newTestMessagingEndpoint(t, broker)
+	deps := messagingDeps(endpoint, testMessagingPID, nil)
+	list := `{"v":1,"operation":"list","owner":"` + testMessagingOwner() + `","params":{}}`
+
+	for i := 0; i < agentMessagingMaxCallers+4; i++ {
+		silent, err := deps.dial("", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer silent.Close()
+
+		lingering, err := deps.dial("", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lingering.Close()
+		if _, err := lingering.Write([]byte(list + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readAgentMessagingLine(lingering, agentMessagingLocalMaxResponseBytes); err != nil {
+			t.Fatalf("no answer line: %v", err)
+		}
+	}
+
+	response := askEndpoint(t, endpoint, testMessagingPID, nil, list)
+	if response.Outcome == agentMessagingLocalFailed || response.Code == agentMessagingCodeUnavailable {
+		t.Fatalf("a request behind idle callers was turned away: %+v", response)
+	}
+	if got := endpoint.callers.Load(); got != 0 {
+		t.Fatalf("%d turns still taken with no request under way", got)
+	}
+}
+
 func TestAgentMessagingEndpoint_ServeOutlastsAPassingAcceptFailure(t *testing.T) {
 	previous := agentMessagingAcceptBackoff
 	agentMessagingAcceptBackoff = time.Millisecond

@@ -173,6 +173,8 @@ func (l *windowsAgentMessagingListener) Accept() (agentMessagingConn, error) {
 			l.finish()
 			return nil, err
 		}
+		// A failure here is not lost: with nothing pending, the next Accept
+		// makes the instance itself (takePending) and reports what it gets.
 		if next, err := l.newInstance(false); err == nil {
 			l.mu.Lock()
 			l.pending = next
@@ -199,6 +201,9 @@ func (l *windowsAgentMessagingListener) Close() error {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+	// Nobody was in Accept to see the close: the waiting instance is given up
+	// here, so the name is released with the listener and not at exit.
+	l.finish()
 	return nil
 }
 

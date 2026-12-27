@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -632,6 +634,54 @@ func TestAgentMessagingSelectorsAreCountedInUTF16Units(t *testing.T) {
 	}
 	if problem := (agentMessagingParams{Title: strings.Repeat("é", agentMessagingSelectorMaxChars)}).invalid(agentMessagingOpList); problem != "" {
 		t.Errorf("a title of exactly the limit was refused: %s", problem)
+	}
+}
+
+// The tools' schemas allow no other argument. One that is sent anyway (a
+// misspelt sessionKey, for one) is said, and the call is not run without it.
+func TestMCPToolCallRefusesAnArgumentNoToolHas(t *testing.T) {
+	broker := newMessagingBroker(t)
+	endpoint := newTestMessagingEndpoint(t, broker)
+	deps := messagingDeps(endpoint, testMessagingPID, nil)
+	input := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"` + agentMessagingToolSend +
+		`","arguments":{"session_key":"` + testMessagingPeerKey + `","text":"hello","idempotencyKey":"k"}}}`
+
+	responses := runMCP(t, deps, input)
+	if len(responses) != 1 || responses[0].Error == nil || responses[0].Error.Code != mcpErrorInvalidParams {
+		t.Fatalf("want one invalid-params error, got %+v", responses)
+	}
+	if sent := broker.seen(); len(sent) != 0 {
+		t.Fatalf("the call was run anyway: %d request(s) sent", len(sent))
+	}
+}
+
+// A client that sends without end has no more than agentMessagingMCPMaxCalls
+// messages answered at once; the rest wait unread and are all answered.
+func TestMCPServerAnswersABoundedNumberAtOnce(t *testing.T) {
+	broker := newMessagingBroker(t)
+	endpoint := newTestMessagingEndpoint(t, broker)
+	var atOnce, most atomic.Int32
+	broker.setAnswer(func(operation string, body map[string]any) (int, string) {
+		now := atOnce.Add(1)
+		for seen := most.Load(); now > seen && !most.CompareAndSwap(seen, now); seen = most.Load() {
+		}
+		time.Sleep(20 * time.Millisecond)
+		atOnce.Add(-1)
+		return defaultMessagingAnswer(operation, body)
+	})
+	deps := messagingDeps(endpoint, testMessagingPID, nil)
+	const total = agentMessagingMCPMaxCalls * 3
+	var input strings.Builder
+	for i := 1; i <= total; i++ {
+		fmt.Fprintf(&input, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"%s","arguments":{}}}`+"\n", i, agentMessagingToolList)
+	}
+
+	responses := runMCP(t, deps, input.String())
+	if len(responses) != total {
+		t.Fatalf("%d answers, want %d", len(responses), total)
+	}
+	if got := most.Load(); got > agentMessagingMCPMaxCalls {
+		t.Fatalf("%d calls ran at once, want at most %d", got, agentMessagingMCPMaxCalls)
 	}
 }
 

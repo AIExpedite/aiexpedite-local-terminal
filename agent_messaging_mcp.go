@@ -41,6 +41,9 @@ const (
 	agentMessagingMCPServerInfoName = "aiexpedite"
 	// A request line is a tool call's arguments at most.
 	agentMessagingMCPMaxLineBytes = 1024 * 1024
+	// Messages answered at once: more than a client sends side by side, and a
+	// bound on what one that sends without end can start.
+	agentMessagingMCPMaxCalls = 16
 
 	// JSON-RPC 2.0 error codes.
 	mcpErrorParse          = -32700
@@ -170,7 +173,11 @@ func agentMessagingMCPToolCall(rawParams json.RawMessage, deps agentMessagingDep
 	}
 	var params agentMessagingParams
 	if len(call.Arguments) > 0 && string(call.Arguments) != "null" {
-		if err := json.Unmarshal(call.Arguments, &params); err != nil {
+		// As the tools' schemas say (additionalProperties: false): an argument
+		// no tool has is said, never dropped and the call run without it.
+		arguments := json.NewDecoder(bytes.NewReader(call.Arguments))
+		arguments.DisallowUnknownFields()
+		if err := arguments.Decode(&params); err != nil {
 			return nil, &mcpError{Code: mcpErrorInvalidParams, Message: "the arguments do not fit the tool's schema"}
 		}
 	}
@@ -242,6 +249,7 @@ func runAgentMessagingMCPServer(stdin io.Reader, stdout io.Writer, deps agentMes
 		defer writing.Unlock()
 		_, _ = stdout.Write(append(agentMessagingJSON(response), '\n'))
 	}
+	slots := make(chan struct{}, agentMessagingMCPMaxCalls)
 	reader := bufio.NewReaderSize(stdin, 64*1024)
 	for {
 		line, tooLong, err := readAgentMessagingMCPLine(reader)
@@ -252,9 +260,13 @@ func runAgentMessagingMCPServer(stdin io.Reader, stdout io.Writer, deps agentMes
 			write(&mcpResponse{JSONRPC: "2.0", ID: json.RawMessage("null"),
 				Error: &mcpError{Code: mcpErrorParse, Message: "the message is too large"}})
 		case len(line) > 0:
+			// No more at once than a client has reason to send: past that the
+			// next line waits here, unread, for one to finish.
+			slots <- struct{}{}
 			calls.Add(1)
 			go func() {
 				defer calls.Done()
+				defer func() { <-slots }()
 				write(agentMessagingMCPHandle(line, deps))
 			}()
 		}
