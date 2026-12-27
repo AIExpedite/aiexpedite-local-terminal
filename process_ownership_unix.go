@@ -250,6 +250,11 @@ func findOwningSession(pid int, owned []ownedSessionProcess, bootID string) (str
 	}
 	recorded := make(map[int]ownedSessionProcess, len(owned))
 	for _, o := range owned {
+		// Two records with one PID: a kept record of a process that is gone,
+		// and the process that got its number. The live one is the PID's.
+		if earlier, taken := recorded[o.Process.PID]; taken && ownershipProbe(earlier.Process) == processOurs {
+			continue
+		}
 		recorded[o.Process.PID] = o
 	}
 	self := os.Getpid()

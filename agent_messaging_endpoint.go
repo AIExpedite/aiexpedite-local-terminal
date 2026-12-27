@@ -26,9 +26,9 @@ package main
 //
 // When a send answers `reconnecting: true`, the ended session it was sent to is
 // being reconnected. The agent's command has its queued answer already; the app
-// itself then posts a signed `continue` for that message and keeps that request
-// open in the background until it answers. If the app stops, terminal-service's
-// outbox job carries on.
+// itself then posts a signed `continue` for that message in the background, and
+// again while the answer says the reconnect is still under way. If the app
+// stops, terminal-service's outbox job carries on.
 //
 // The computer is the trust boundary: any program running as the person can
 // already read the device secret. This check stops one agent posing as another
@@ -47,6 +47,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -80,9 +81,24 @@ const (
 	agentMessagingMaxCallers = 32
 )
 
-// agentMessagingContinueRetryDelay is the pause before a `continue` that never
-// reached terminal-service is posted again. A variable for tests.
+// agentMessagingContinueRetryDelay is the pause before a `continue` is posted
+// again: one that never reached terminal-service, or one answered while the
+// reconnect is still somebody else's to finish. A variable for tests.
 var agentMessagingContinueRetryDelay = 10 * time.Second
+
+// agentMessagingReconnectDeadline is how long this computer keeps coming back
+// for one message: as long as terminal-service lets a reconnect run
+// (AGENT_MESSAGING_LIMITS.reconnectDeadlineMs). Past it the server's own
+// recovery settles the message. A variable for tests.
+var agentMessagingReconnectDeadline = 10 * time.Minute
+
+// An Accept that fails is tried again after a short, growing pause; after
+// this many failures in a row the endpoint closes, so a caller is told at
+// once that it is not running instead of waiting on a socket nobody reads.
+const agentMessagingAcceptFailures = 8
+
+// agentMessagingAcceptBackoff is the first of those pauses. A variable for tests.
+var agentMessagingAcceptBackoff = 50 * time.Millisecond
 
 // The sentences of this computer's own refusals. Safe: none names a session,
 // a folder or a person.
@@ -360,14 +376,37 @@ func agentMessagingRootCause(err error) error {
 	}
 }
 
-// serve accepts callers until the listener closes.
+// serve accepts callers until the listener closes. A failure that is not the
+// close (no file descriptor left, for one) is passing more often than not:
+// it is tried again, and only a row of them ends the endpoint, which then
+// closes its listener rather than leave it open with nobody accepting.
 func (e *agentMessagingEndpoint) serve() {
+	failures := 0
 	for {
 		conn, err := e.listener.Accept()
-		if err != nil {
+		if err == nil {
+			failures = 0
+			go e.handle(conn)
+			continue
+		}
+		if errors.Is(err, net.ErrClosed) || e.ctx.Err() != nil {
 			return
 		}
-		go e.handle(conn)
+		failures++
+		if failures >= agentMessagingAcceptFailures {
+			logAgentMessaging("listen", "stopped")
+			_ = e.listener.Close()
+			return
+		}
+		pause := agentMessagingAcceptBackoff << (failures - 1)
+		if pause > time.Second {
+			pause = time.Second
+		}
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-time.After(pause):
+		}
 	}
 }
 
@@ -482,6 +521,11 @@ func (e *agentMessagingEndpoint) answer(pid int, request agentMessagingLocalRequ
 			return failed(agentMessagingCodeUnavailable, agentMessagingNoAnswerSentence(operation))
 		}
 		return failed(agentMessagingCodeUnavailable, "AI Expedite could not be reached. Nothing was sent; try again.")
+	case operation == agentMessagingOpSend && result.status >= http.StatusInternalServerError:
+		// The request was taken, and what became of it is not known: the
+		// message may be on record. "Try again" would send it twice under a
+		// new key; the same key tells.
+		return failed(agentMessagingCodeUnavailable, agentMessagingNoAnswerSentence(operation))
 	case result.status != http.StatusOK:
 		code, message := agentMessagingTransportRefusal(result.status, result.raw)
 		logAgentMessaging(operation, code)
@@ -656,8 +700,8 @@ func stripAgentMessagingPrivateKeys(value any) {
 }
 
 // continueInBackground posts `continue` for a message whose recipient is being
-// reconnected and keeps the request open until it answers. One per message:
-// a repeat of the same send finds the first still open.
+// reconnected, until the reconnect is settled (continueMessage). One per
+// message: a repeat of the same send finds the first still under way.
 func (e *agentMessagingEndpoint) continueInBackground(caller agentMessagingCaller, messageID string) {
 	e.continuingMu.Lock()
 	if _, open := e.continuing[messageID]; open {
@@ -679,11 +723,21 @@ func (e *agentMessagingEndpoint) continueInBackground(caller agentMessagingCalle
 	}()
 }
 
-// continueMessage holds one `continue` open and returns the code it ended
-// with. The message id makes a repeat find the first attempt, so a request
-// that never got an answer is posted again, each time newly signed.
+// continueMessage sees one message's reconnect through and returns the code it
+// ended with. The message id makes a repeat find the first attempt, so a
+// request that never got an answer is posted again, each time newly signed.
+// An answer that still says `reconnecting` is not the end either: another
+// request holds the reconnect, or its start is not confirmed yet, and
+// terminal-service expects this computer to come back, until the reconnect's
+// own deadline. Nothing is posted while the person has the app disconnected
+// from the cloud.
 func (e *agentMessagingEndpoint) continueMessage(caller agentMessagingCaller, messageID string) string {
-	for attempt := 1; ; attempt++ {
+	deadline := time.Now().Add(agentMessagingReconnectDeadline)
+	failures := 0
+	for {
+		if e.offline() {
+			return "offline"
+		}
 		result := e.post(e.ctx, e.continueClient, agentMessagingOpContinue, caller,
 			agentMessagingRequestBody{MessageID: messageID})
 		switch {
@@ -693,8 +747,13 @@ func (e *agentMessagingEndpoint) continueMessage(caller agentMessagingCaller, me
 			var answer struct {
 				DeliveryStatus string `json:"deliveryStatus"`
 				Code           string `json:"code"`
+				Reconnecting   bool   `json:"reconnecting"`
 			}
 			_ = json.Unmarshal(result.raw, &answer)
+			if answer.Reconnecting && time.Now().Before(deadline) {
+				failures = 0
+				break
+			}
 			if answer.Code != "" {
 				return answer.Code
 			}
@@ -705,9 +764,11 @@ func (e *agentMessagingEndpoint) continueMessage(caller agentMessagingCaller, me
 		case result.err == nil && result.status < http.StatusInternalServerError && result.status != http.StatusTooManyRequests:
 			code, _ := agentMessagingTransportRefusal(result.status, result.raw)
 			return code
-		}
-		if attempt >= agentMessagingContinueAttempts {
-			return agentMessagingCodeUnavailable
+		default:
+			failures++
+			if failures >= agentMessagingContinueAttempts {
+				return agentMessagingCodeUnavailable
+			}
 		}
 		select {
 		case <-e.ctx.Done():

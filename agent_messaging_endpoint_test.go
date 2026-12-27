@@ -615,6 +615,176 @@ func TestAgentMessagingEndpoint_ContinueRetriesOnlyWhatDidNotArrive(t *testing.T
 	}
 }
 
+// An answer that still says `reconnecting` is not the end: another request
+// holds the reconnect, and terminal-service expects this computer to come
+// back. It does, newly signed each time, until the message is settled or the
+// reconnect's own deadline has passed; and it posts nothing while the person
+// has the app disconnected from the cloud.
+func TestAgentMessagingEndpoint_ContinueComesBackWhileTheReconnectIsUnderWay(t *testing.T) {
+	previousDelay, previousDeadline := agentMessagingContinueRetryDelay, agentMessagingReconnectDeadline
+	agentMessagingContinueRetryDelay = time.Millisecond
+	defer func() {
+		agentMessagingContinueRetryDelay, agentMessagingReconnectDeadline = previousDelay, previousDeadline
+	}()
+	caller := agentMessagingCaller{SessionID: testMessagingSession, WorkspaceID: testMessagingWorkspace}
+	const underWay = `{"contractVersion":1,"deliveryStatus":"queued","reconnecting":true,"code":null}`
+
+	broker := newMessagingBroker(t)
+	endpoint := newTestMessagingEndpoint(t, broker)
+	var attempts atomic.Int32
+	broker.setAnswer(func(string, map[string]any) (int, string) {
+		// More answers than a request that never arrived would be repeated.
+		if attempts.Add(1) <= agentMessagingContinueAttempts+2 {
+			return 200, underWay
+		}
+		return 200, `{"contractVersion":1,"deliveryStatus":"delivered","code":null}`
+	})
+	if got := endpoint.continueMessage(caller, testMessagingMessageID); got != "delivered" ||
+		attempts.Load() != agentMessagingContinueAttempts+3 {
+		t.Fatalf("continue ended with %q after %d attempts", got, attempts.Load())
+	}
+	nonces := map[any]bool{}
+	for _, request := range broker.seen() {
+		if request.Operation != agentMessagingOpContinue || request.Body["messageId"] != testMessagingMessageID {
+			t.Fatalf("unexpected request %s %v", request.Operation, request.Body)
+		}
+		nonces[request.Body["nonce"]] = true
+	}
+	if len(nonces) != int(attempts.Load()) {
+		t.Fatalf("%d requests carried %d nonces", attempts.Load(), len(nonces))
+	}
+
+	// Past the reconnect's deadline the server's own recovery settles it.
+	agentMessagingReconnectDeadline = 0
+	attempts.Store(0)
+	broker.setAnswer(func(string, map[string]any) (int, string) {
+		attempts.Add(1)
+		return 200, underWay
+	})
+	if got := endpoint.continueMessage(caller, testMessagingMessageID); got != "queued" || attempts.Load() != 1 {
+		t.Fatalf("past the deadline continue ended with %q after %d attempts", got, attempts.Load())
+	}
+
+	agentMessagingReconnectDeadline = previousDeadline
+	attempts.Store(0)
+	endpoint.offline = func() bool { return true }
+	if got := endpoint.continueMessage(caller, testMessagingMessageID); got != "offline" || attempts.Load() != 0 {
+		t.Fatalf("disconnected from the cloud, continue ended with %q after %d requests", got, attempts.Load())
+	}
+}
+
+// A send the server took and then failed on may be on record: "try again"
+// would send it twice under a new key. The agent is told to ask with the same
+// key, as when no answer arrived at all. Reading has nothing to repeat twice.
+func TestAgentMessagingEndpoint_ASendAnsweredWithAServerErrorMayHaveBeenAccepted(t *testing.T) {
+	broker := newMessagingBroker(t)
+	endpoint := newTestMessagingEndpoint(t, broker)
+	owner := testMessagingOwner()
+	send, _ := json.Marshal(agentMessagingLocalRequest{Version: 1, Operation: "send", Owner: owner,
+		Params: agentMessagingParams{SessionKey: testMessagingPeerKey, Text: "hello", IdempotencyKey: "k"}})
+	list := `{"v":1,"operation":"list","owner":"` + owner + `","params":{}}`
+
+	for _, c := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusInternalServerError, `{"code":"INTERNAL_ERROR","message":"That could not be done right now."}`},
+		{http.StatusBadGateway, ``},
+		{http.StatusGatewayTimeout, `<html>upstream timed out</html>`},
+	} {
+		broker.setAnswer(func(string, map[string]any) (int, string) { return c.status, c.body })
+		response := askEndpoint(t, endpoint, testMessagingPID, nil, string(send))
+		if response.Outcome != agentMessagingLocalFailed || response.Code != agentMessagingCodeUnavailable ||
+			response.Message != agentMessagingNoAnswerSentence(agentMessagingOpSend) || len(response.Answer) != 0 {
+			t.Errorf("send answered %d: %+v", c.status, response)
+		}
+		if response := askEndpoint(t, endpoint, testMessagingPID, nil, list); response.Outcome != agentMessagingLocalFailed ||
+			response.Message == agentMessagingNoAnswerSentence(agentMessagingOpSend) || response.Status != c.status {
+			t.Errorf("list answered %d: %+v", c.status, response)
+		}
+	}
+	// A refusal is still the server's own word.
+	broker.setAnswer(func(string, map[string]any) (int, string) {
+		return http.StatusConflict, `{"code":"AGENT_MESSAGING_DISABLED","message":"Cross-session messaging is off."}`
+	})
+	if response := askEndpoint(t, endpoint, testMessagingPID, nil, string(send)); response.Code != "AGENT_MESSAGING_DISABLED" ||
+		response.Message != "Cross-session messaging is off." {
+		t.Errorf("a refused send: %+v", response)
+	}
+}
+
+// failingListener answers Accept from a script: an error, or a caller.
+type failingListener struct {
+	script chan error
+	conns  chan agentMessagingConn
+	closed atomic.Bool
+}
+
+func (l *failingListener) Accept() (agentMessagingConn, error) {
+	if l.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	if err, more := <-l.script; more && err != nil {
+		return nil, err
+	} else if !more {
+		return nil, net.ErrClosed
+	}
+	return <-l.conns, nil
+}
+
+func (l *failingListener) Close() error {
+	l.closed.Store(true)
+	return nil
+}
+
+// An Accept that fails for a moment (no file descriptor left) does not end the
+// endpoint; a row of failures does, and then the listener is closed so a
+// caller learns at once that nothing is listening.
+func TestAgentMessagingEndpoint_ServeOutlastsAPassingAcceptFailure(t *testing.T) {
+	previous := agentMessagingAcceptBackoff
+	agentMessagingAcceptBackoff = time.Millisecond
+	defer func() { agentMessagingAcceptBackoff = previous }()
+
+	broker := newMessagingBroker(t)
+	endpoint := newTestMessagingEndpoint(t, broker)
+	listener := &failingListener{script: make(chan error, 64), conns: make(chan agentMessagingConn, 1)}
+	endpoint.listener = listener
+	served := make(chan struct{})
+	go func() {
+		endpoint.serve()
+		close(served)
+	}()
+
+	for i := 0; i < agentMessagingAcceptFailures-1; i++ {
+		listener.script <- syscall.EMFILE
+	}
+	client, server := net.Pipe()
+	listener.conns <- &tappedConn{Conn: server, pid: testMessagingPID, tap: &wireTap{}}
+	listener.script <- nil
+	if _, err := client.Write([]byte(`{"v":1,"operation":"list","owner":"` + testMessagingOwner() + `","params":{}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAgentMessagingLine(client, agentMessagingLocalMaxResponseBytes); err != nil {
+		t.Fatalf("the caller after the failures got no answer: %v", err)
+	}
+	client.Close()
+	if listener.closed.Load() {
+		t.Fatal("passing failures closed the endpoint")
+	}
+
+	for i := 0; i < agentMessagingAcceptFailures; i++ {
+		listener.script <- syscall.EMFILE
+	}
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a row of failures did not end the endpoint")
+	}
+	if !listener.closed.Load() {
+		t.Fatal("the endpoint stopped accepting and left its listener open")
+	}
+}
+
 // The listener is the person's own: on macOS and Linux a socket of mode 0600.
 // It replaces a socket a dead app left behind, leaves a live one alone, and
 // never removes a file that is no socket.

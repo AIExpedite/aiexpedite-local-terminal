@@ -585,6 +585,56 @@ func TestSessionsExitCodeFollowsTheAnswer(t *testing.T) {
    The MCP server
    -------------------------------------------------------------------------- */
 
+// A message over the size limit is answered with an error and dropped; the
+// server goes on with the next one. Ending there would take the tools away
+// for the rest of the session without a word.
+func TestMCPServerOutlastsAnOversizeMessage(t *testing.T) {
+	broker := newMessagingBroker(t)
+	endpoint := newTestMessagingEndpoint(t, broker)
+	deps := messagingDeps(endpoint, testMessagingPID, nil)
+	oversize := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"` + strings.Repeat("x", agentMessagingMCPMaxLineBytes) + `"}}`
+	input := oversize + "\n" + `{"jsonrpc":"2.0","id":2,"method":"ping"}` + "\r\n" + `{"jsonrpc":"2.0","id":3,"method":"ping"}`
+
+	responses := runMCP(t, deps, input)
+	if len(responses) != 3 {
+		t.Fatalf("%d answers, want 3: %+v", len(responses), responses)
+	}
+	answered := map[string]bool{}
+	tooLarge := 0
+	for _, response := range responses {
+		switch {
+		case response.Error != nil:
+			if response.Error.Code != mcpErrorParse || string(response.ID) != "null" {
+				t.Errorf("the oversize message was answered %+v (id %s)", response.Error, response.ID)
+			}
+			tooLarge++
+		default:
+			answered[string(response.ID)] = true
+		}
+	}
+	if tooLarge != 1 || !answered["2"] || !answered["3"] {
+		t.Fatalf("answers = %+v", responses)
+	}
+	if n := len(broker.seen()); n != 0 {
+		t.Fatalf("%d requests reached the broker", n)
+	}
+}
+
+// A selector is counted as terminal-service counts it, in UTF-16 units: one
+// the app let through would come back as a bare "invalid request".
+func TestAgentMessagingSelectorsAreCountedInUTF16Units(t *testing.T) {
+	astral := strings.Repeat("😀", agentMessagingSelectorMaxChars/2)
+	if problem := (agentMessagingParams{Query: astral}).invalid(agentMessagingOpList); problem != "" {
+		t.Errorf("a query of exactly the limit was refused: %s", problem)
+	}
+	if problem := (agentMessagingParams{Query: astral + "😀"}).invalid(agentMessagingOpList); problem == "" {
+		t.Error("a query over the limit in UTF-16 units passed")
+	}
+	if problem := (agentMessagingParams{Title: strings.Repeat("é", agentMessagingSelectorMaxChars)}).invalid(agentMessagingOpList); problem != "" {
+		t.Errorf("a title of exactly the limit was refused: %s", problem)
+	}
+}
+
 func TestMCPServerOffersExactlyTheThreeTools(t *testing.T) {
 	deps := agentMessagingDeps{address: func() string { return "" }, owner: func() string { return "" }, timeout: time.Second,
 		dial: func(string, time.Duration) (io.ReadWriteCloser, error) { return nil, errors.New("not dialed here") }}

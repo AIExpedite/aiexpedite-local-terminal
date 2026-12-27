@@ -40,6 +40,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -145,7 +146,8 @@ func (p agentMessagingParams) invalid(operation string) string {
 	for _, selector := range []struct{ name, value string }{
 		{"provider", p.Provider}, {"computer", p.Computer}, {"query", p.Query}, {"title", p.Title},
 	} {
-		if utf8.RuneCountInString(selector.value) > agentMessagingSelectorMaxChars {
+		// Counted as terminal-service counts it: in UTF-16 units.
+		if len(utf16.Encode([]rune(selector.value))) > agentMessagingSelectorMaxChars {
 			return fmt.Sprintf("%s is longer than %d characters", selector.name, agentMessagingSelectorMaxChars)
 		}
 	}

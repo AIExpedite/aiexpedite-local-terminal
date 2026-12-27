@@ -22,6 +22,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"sync"
@@ -241,19 +242,46 @@ func runAgentMessagingMCPServer(stdin io.Reader, stdout io.Writer, deps agentMes
 		defer writing.Unlock()
 		_, _ = stdout.Write(append(agentMessagingJSON(response), '\n'))
 	}
-	scanner := bufio.NewScanner(stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), agentMessagingMCPMaxLineBytes)
-	for scanner.Scan() {
-		line := append([]byte(nil), scanner.Bytes()...)
-		if len(line) == 0 {
-			continue
+	reader := bufio.NewReaderSize(stdin, 64*1024)
+	for {
+		line, tooLong, err := readAgentMessagingMCPLine(reader)
+		switch {
+		case tooLong:
+			// Said, never silent: a server that ended here would take the
+			// tools away for the rest of the session with no error.
+			write(&mcpResponse{JSONRPC: "2.0", ID: json.RawMessage("null"),
+				Error: &mcpError{Code: mcpErrorParse, Message: "the message is too large"}})
+		case len(line) > 0:
+			calls.Add(1)
+			go func() {
+				defer calls.Done()
+				write(agentMessagingMCPHandle(line, deps))
+			}()
 		}
-		calls.Add(1)
-		go func() {
-			defer calls.Done()
-			write(agentMessagingMCPHandle(line, deps))
-		}()
+		if err != nil {
+			break
+		}
 	}
 	calls.Wait()
 	return agentMessagingExitOK
+}
+
+// readAgentMessagingMCPLine reads one message: a line without its end. A line
+// over agentMessagingMCPMaxLineBytes is read to its end and dropped
+// (tooLong), so the next message starts where it should. err is the reader's:
+// the last line of an input may come with it.
+func readAgentMessagingMCPLine(reader *bufio.Reader) (line []byte, tooLong bool, err error) {
+	for {
+		part, readErr := reader.ReadSlice('\n')
+		if !tooLong {
+			line = append(line, part...)
+			if len(line) > agentMessagingMCPMaxLineBytes+1 {
+				line, tooLong = nil, true
+			}
+		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		return bytes.TrimRight(line, "\r\n"), tooLong, readErr
+	}
 }

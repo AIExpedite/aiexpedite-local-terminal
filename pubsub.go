@@ -7349,7 +7349,7 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		allowCommand = "codex"
 		allowArgs = buildCodexAppServerLaunchArgs(
 			codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode),
-			codexAgentMessagingArgs(cmd.AgentMessagingEnabled, cmd.ReadOnly),
+			codexAgentMessagingArgs(signedAgentMessagingEnabled(cfg, cmd), cmd.ReadOnly),
 		)
 		dialogArgs = allowArgs
 		denyOutput = "codex app-server denied by user: not in allow list"
@@ -8004,7 +8004,7 @@ func handleCodexAppServerCommand(ctx context.Context, topic *pubsub.Publisher, c
 			cmd.SessionID,
 			cmd.Cwd,
 			codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode),
-			codexAgentMessagingArgs(cmd.AgentMessagingEnabled, cmd.ReadOnly),
+			codexAgentMessagingArgs(signedAgentMessagingEnabled(cfg, cmd), cmd.ReadOnly),
 			cmd.WorkspaceID,
 			cmd.UID,
 			publishFn,

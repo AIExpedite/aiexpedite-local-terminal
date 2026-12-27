@@ -1556,6 +1556,8 @@ func codexAgentMessagingEnvVars(goos string, getenv func(string) string) []strin
 // content and gets no way to reach another session. Codex's tool list is fixed
 // at launch, so this is also what turning messaging on or off changes at the
 // next start or reconnect.
+//
+// "Signed" is the caller's to establish: signedAgentMessagingEnabled.
 func codexAgentMessagingArgs(enabled, readOnly bool) []string {
 	if !enabled || readOnly {
 		return nil
@@ -1576,6 +1578,14 @@ func codexAgentMessagingArgs(enabled, readOnly bool) []string {
 		"-c", prefix + "args=['" + agentMessagingMCPArg + "']",
 		"-c", prefix + "env_vars=[" + strings.Join(envVars, ", ") + "]",
 	}
+}
+
+// signedAgentMessagingEnabled is a start's agentMessagingEnabled, when the
+// start was signed. A computer with no command secret checks no signature, so
+// there the flag is inside no signed payload and counts for nothing: the
+// session starts without the messaging tools.
+func signedAgentMessagingEnabled(cfg *Config, cmd commandMsg) bool {
+	return cmd.AgentMessagingEnabled && cfg != nil && cfg.CommandSecret != ""
 }
 
 // codexConfigKeyNamesMessagingServer reports a `key=value` config override

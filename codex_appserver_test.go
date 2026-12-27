@@ -171,6 +171,28 @@ func TestCodexAgentMessagingArgs_OnlyWithTheSignedFlagAndNeverReadOnly(t *testin
 
 // A path the override cannot carry leaves the session without the tools
 // instead of starting it with a broken or re-read value.
+// The flag counts only inside a signed start. A computer with no command
+// secret checks no signature, so there it is anybody's to set: such a start
+// gets no messaging tools.
+func TestSignedAgentMessagingEnabled_NeedsACommandSecret(t *testing.T) {
+	on := commandMsg{AgentMessagingEnabled: true}
+	for _, c := range []struct {
+		name string
+		cfg  *Config
+		cmd  commandMsg
+		want bool
+	}{
+		{"signed mode, flag set", &Config{CommandSecret: "secret"}, on, true},
+		{"signed mode, flag absent", &Config{CommandSecret: "secret"}, commandMsg{}, false},
+		{"unsigned mode, flag set", &Config{}, on, false},
+		{"no config", nil, on, false},
+	} {
+		if got := signedAgentMessagingEnabled(c.cfg, c.cmd); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestCodexAgentMessagingArgs_NoneWhenTheAppPathCannotBeWritten(t *testing.T) {
 	for _, path := range []string{"", "/opt/ai\nexpedite"} {
 		stubCodexMessagingExecutable(t, path)

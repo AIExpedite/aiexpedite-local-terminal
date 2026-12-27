@@ -407,6 +407,33 @@ func TestFindOwningSession_RejectsADetachedProcess(t *testing.T) {
 	}
 }
 
+// TestFindOwningSession_APIDTwoRecordsNameIsTheLiveOnes: a kept record of a
+// process that is gone and a new session's process that got its number. The
+// stale record must not hide the live session, whichever comes first.
+func TestFindOwningSession_APIDTwoRecordsNameIsTheLiveOnes(t *testing.T) {
+	ledger := newOwningSessionLedger(t)
+	cmd, childPID := startOwnedSessionTree(t, ledger, "s-a")
+	live := ownedSessionProcess{SessionID: "s-a", Process: recordedProcess(t, cmd.Process)}
+	stale := live
+	stale.SessionID = "s-gone"
+	stale.Process.StartTime = "an earlier process of this number"
+
+	for name, owned := range map[string][]ownedSessionProcess{
+		"the stale record last":  {live, stale},
+		"the stale record first": {stale, live},
+	} {
+		for _, pid := range []int{cmd.Process.Pid, childPID} {
+			if got, ok := findOwningSession(pid, owned, owningSessionBootID); !ok || got != "s-a" {
+				t.Errorf("%s: pid %d: session = %q, %v; want s-a", name, pid, got, ok)
+			}
+		}
+	}
+	// Alone, the stale record names nobody.
+	if got, ok := findOwningSession(childPID, []ownedSessionProcess{stale}, owningSessionBootID); ok {
+		t.Errorf("a record of a process that is gone was taken for session %q", got)
+	}
+}
+
 // TestFindOwningSession_RejectsAProcessOfAnotherSession: a process is only
 // ever its own session's, and a process the agent did not start is nobody's
 // whatever marker it carries.

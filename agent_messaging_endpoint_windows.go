@@ -157,9 +157,17 @@ func (l *windowsAgentMessagingListener) Accept() (agentMessagingConn, error) {
 			return nil, net.ErrClosed
 		}
 		if err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+			if errors.Is(err, windows.ERROR_NO_DATA) && windows.DisconnectNamedPipe(h) == nil {
+				// The client connected and left before we looked. The same
+				// instance waits for the next one: closing it first would
+				// leave the name free for a moment, for anyone to take.
+				l.mu.Lock()
+				l.pending = h
+				l.mu.Unlock()
+				continue
+			}
 			_ = windows.CloseHandle(h)
 			if errors.Is(err, windows.ERROR_NO_DATA) {
-				// The client connected and left before we looked.
 				continue
 			}
 			l.finish()
