@@ -327,6 +327,14 @@ type capabilitiesInfo struct {
 	// (memory_question.go), run through the same `aiexpedite` command. A brief
 	// names it only to a computer that reports it.
 	MemoryQuestions *memoryQuestionCapability `json:"memoryQuestions,omitempty"`
+	// AgentMessaging (shared-constants AGENT_MESSAGING_CAPABILITY_KEY,
+	// deviceSupportsAgentMessaging): this build serves cross-session messaging
+	// at `contractVersion` — the `sessions` and `mcp` subcommands and the local
+	// endpoint they reach the broker through (agent_messaging_endpoint.go).
+	// Reported only while that endpoint is listening. terminal-service signs
+	// `agentMessagingEnabled` on a Codex start only to a computer that reports
+	// it, and shows one without it as unavailable.
+	AgentMessaging *agentMessagingCapability `json:"agentMessaging,omitempty"`
 }
 
 type relayFollowUpsCapability struct {
@@ -486,6 +494,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		BrowserControl:           currentBrowserControlCapability(),
 		WebPull:                  currentWebPullCapability(),
 		MemoryQuestions:          currentMemoryQuestionCapability(),
+		AgentMessaging:           currentAgentMessagingCapability(),
 		ACPDrivers:               acpDrivers,
 		MSPDrivers:               mspDrivers,
 		SessionEffortChange:      newSessionEffortChangeCapability(),

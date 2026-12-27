@@ -45,6 +45,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -552,6 +553,15 @@ func NewCodexAppServerManager(cfg *Config) *CodexAppServerManager {
 //   - `codex_appserver_error`   when codex emits a non-JSON line (protocol bug)
 //   - `codex_appserver_ended`   when the process exits, carrying ExitCode
 func (m *CodexAppServerManager) Start(id, cwd string, extraArgs []string, workspaceID, uid string, publishFn PublishFunc) error {
+	return m.StartWithMessaging(id, cwd, extraArgs, nil, workspaceID, uid, publishFn)
+}
+
+// StartWithMessaging is Start with the launch override that registers the
+// cross-session messaging MCP server (codexAgentMessagingArgs): nil for a
+// session that does not get the tools. messagingArgs are the app's own and are
+// appended AFTER extraArgs was sanitized, so nothing a caller sends can stand
+// in for them or change them.
+func (m *CodexAppServerManager) StartWithMessaging(id, cwd string, extraArgs, messagingArgs []string, workspaceID, uid string, publishFn PublishFunc) error {
 	if id == "" {
 		return fmt.Errorf("sessionID is required")
 	}
@@ -594,10 +604,12 @@ func (m *CodexAppServerManager) Start(id, cwd string, extraArgs []string, worksp
 
 	executable := resolveExecutable("codex")
 	launchedVersion, launchedKey := cliLaunchVersion(codexCliAgentID, executable)
-	args := buildCodexAppServerArgs(extraArgs)
+	args := buildCodexAppServerLaunchArgs(extraArgs, messagingArgs)
 
-	fmt.Printf("%s[codex-appserver] Starting session %s: %s %s%s\n",
-		colorCyan, id, executable, strings.Join(args, " "), colorReset)
+	// The messaging override holds this app's own path: the line says only
+	// whether the session got it.
+	fmt.Printf("%s[codex-appserver] Starting session %s: %s %s (messaging tools: %t)%s\n",
+		colorCyan, id, executable, strings.Join(args[:len(args)-len(messagingArgs)], " "), len(messagingArgs) > 0, colorReset)
 
 	proc := exec.Command(executable, args...)
 	hideWindow(proc)
@@ -1467,6 +1479,122 @@ func buildCodexAppServerArgs(extraArgs []string) []string {
 	return args
 }
 
+// buildCodexAppServerLaunchArgs is the argv a session really starts with:
+// buildCodexAppServerArgs, then the app's own messaging override
+// (codexAgentMessagingArgs; nil for none). The override comes last and after
+// the caller's arguments were sanitized, which removed every caller override
+// of the same server (codexConfigKeyNamesMessagingServer).
+func buildCodexAppServerLaunchArgs(extraArgs, messagingArgs []string) []string {
+	return append(buildCodexAppServerArgs(extraArgs), messagingArgs...)
+}
+
+// codexAgentMessagingServerName is the name the cross-session messaging MCP
+// server is registered under in a Codex session's launch config. Reserved: a
+// caller's override of it never reaches Codex.
+const codexAgentMessagingServerName = "aiexpedite"
+
+// codexAgentMessagingExecutable is the binary Codex starts as the MCP server:
+// this app itself, by its real path. A variable for tests.
+var codexAgentMessagingExecutable = func() string {
+	exePath, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+	return exePath
+}
+
+// codexTOMLString writes s as a TOML string for a `-c key=value` override: a
+// literal string ('…', nothing escaped, so a Windows path stays as it is and
+// the value holds no double quote for a shell shim to mangle), or a basic
+// string when s itself holds a single quote. ok is false for a value neither
+// can hold (a control character).
+func codexTOMLString(s string) (string, bool) {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	if !strings.Contains(s, "'") {
+		return "'" + s + "'", true
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`, true
+}
+
+// codexAgentMessagingEnvVars are the variables Codex hands on to the MCP
+// server besides its default few. Codex does not pass its whole environment
+// to a server, and `aiexpedite mcp` needs two things from it: the session's
+// owner marker, which the app's local endpoint compares with the session it
+// finds for the connecting process (agent_messaging_endpoint.go), and whatever
+// names the app's config directory, where that endpoint is (paths.go).
+func codexAgentMessagingEnvVars(goos string, getenv func(string) string) []string {
+	vars := []string{sessionOwnerEnvVar}
+	var configDir string
+	switch goos {
+	case "windows":
+		configDir = "APPDATA"
+	case "darwin":
+		// HOME is among Codex's defaults.
+	default:
+		configDir = "XDG_CONFIG_HOME"
+	}
+	if configDir != "" && getenv(configDir) != "" {
+		vars = append(vars, configDir)
+	}
+	return vars
+}
+
+// codexAgentMessagingArgs is the launch override that gives a Codex session
+// the cross-session messaging tools: `-c mcp_servers.aiexpedite.…` entries that
+// register `<this app> mcp` (agent_messaging_mcp.go) for this one launch. The
+// person's own Codex config file is never touched.
+//
+// It is nil unless the SIGNED start says agentMessagingEnabled, and nil for a
+// read-only session whatever else is signed: such a session reviews untrusted
+// content and gets no way to reach another session. Codex's tool list is fixed
+// at launch, so this is also what turning messaging on or off changes at the
+// next start or reconnect.
+func codexAgentMessagingArgs(enabled, readOnly bool) []string {
+	if !enabled || readOnly {
+		return nil
+	}
+	command, ok := codexTOMLString(codexAgentMessagingExecutable())
+	if !ok || command == "''" {
+		fmt.Printf("%s[codex-appserver] This app's own path cannot be written into a launch override: the session starts without the messaging tools%s\n",
+			colorYellow, colorReset)
+		return nil
+	}
+	envVars := codexAgentMessagingEnvVars(runtime.GOOS, os.Getenv)
+	for i, name := range envVars {
+		envVars[i] = "'" + name + "'"
+	}
+	prefix := "mcp_servers." + codexAgentMessagingServerName + "."
+	return []string{
+		"-c", prefix + "command=" + command,
+		"-c", prefix + "args=['" + agentMessagingMCPArg + "']",
+		"-c", prefix + "env_vars=[" + strings.Join(envVars, ", ") + "]",
+	}
+}
+
+// codexConfigKeyNamesMessagingServer reports a `key=value` config override
+// that would set the reserved messaging server, or the whole table it lives
+// in: `mcp_servers.aiexpedite`, anything below it, and `mcp_servers` itself
+// (an inline table could carry the entry). Quotes around a key part and the
+// case of the letters make no difference to what is refused.
+func codexConfigKeyNamesMessagingServer(override string) bool {
+	key, _, _ := strings.Cut(override, "=")
+	var parts []string
+	for _, part := range strings.Split(key, ".") {
+		parts = append(parts, strings.ToLower(strings.Trim(strings.TrimSpace(part), `"'`)))
+	}
+	if parts[0] != "mcp_servers" {
+		return false
+	}
+	return len(parts) == 1 || parts[1] == codexAgentMessagingServerName
+}
+
 func sanitizeCodexAppServerExtraArgs(extraArgs []string) []string {
 	// codex flags whose NEXT token is their value, not a positional. We must not
 	// interpret such a value as a transport override: a caller passing
@@ -1481,7 +1609,7 @@ func sanitizeCodexAppServerExtraArgs(extraArgs []string) []string {
 	cleaned := make([]string, 0, len(extraArgs))
 	skipNext := false // skip the value of a stripped --listen
 	keepNext := false // pass through the value of a valued flag verbatim
-	for _, a := range extraArgs {
+	for i, a := range extraArgs {
 		if skipNext {
 			skipNext = false
 			continue
@@ -1494,6 +1622,15 @@ func sanitizeCodexAppServerExtraArgs(extraArgs []string) []string {
 		lower := strings.ToLower(a)
 		switch {
 		case lower == "app-server":
+			continue
+		case (lower == "-c" || lower == "--config") && i+1 < len(extraArgs) &&
+			codexConfigKeyNamesMessagingServer(extraArgs[i+1]):
+			// The messaging MCP server is the app's own to register
+			// (codexAgentMessagingArgs): a caller's override of it is dropped
+			// with its flag, whether or not this launch gets the server.
+			skipNext = true
+			continue
+		case codexInlineConfigNamesMessagingServer(a):
 			continue
 		case lower == "--listen":
 			// `--listen ws://...` would swap us onto WebSocket transport,
@@ -1510,6 +1647,22 @@ func sanitizeCodexAppServerExtraArgs(extraArgs []string) []string {
 		cleaned = append(cleaned, a)
 	}
 	return cleaned
+}
+
+// codexInlineConfigNamesMessagingServer is codexConfigKeyNamesMessagingServer
+// for an override written as one token: `--config=key=value`, `-c=key=value`
+// or `-ckey=value`.
+func codexInlineConfigNamesMessagingServer(arg string) bool {
+	lower := strings.ToLower(arg)
+	for _, prefix := range []string{"--config=", "-c="} {
+		if strings.HasPrefix(lower, prefix) {
+			return codexConfigKeyNamesMessagingServer(arg[len(prefix):])
+		}
+	}
+	if strings.HasPrefix(lower, "-c") && !strings.HasPrefix(lower, "--") && len(arg) > 2 {
+		return codexConfigKeyNamesMessagingServer(arg[2:])
+	}
+	return false
 }
 
 // sanitizeCodexAppServerEnv strips environment variables that would confuse

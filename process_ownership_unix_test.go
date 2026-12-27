@@ -303,3 +303,156 @@ func waitForPIDFree(t *testing.T, pid int, within time.Duration) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+/* --------------------------------------------------------------------------
+   Which session does a process belong to (cross-session messaging)
+   -------------------------------------------------------------------------- */
+
+const owningSessionBootID = "boot-owning"
+
+// startOwnedSessionTree starts a session process that carries sessionID's
+// owner marker, records it in ledger, and has it start one descendant (with
+// childOwner as its marker when given, else the inherited one). It returns
+// the session process and the descendant's pid.
+func startOwnedSessionTree(t *testing.T, ledger *spawnLedger, sessionID string, childOwner ...string) (*exec.Cmd, int) {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	env := []string{
+		mockSessionKillChildPidEnv, pidFile,
+		sessionOwnerEnvVar, sessionOwnerValue(owningSessionBootID, sessionID),
+	}
+	if len(childOwner) > 0 {
+		env = append(env, mockLedgerTreeChildOwnerEnv, childOwner[0])
+	}
+	cmd, stdin := startLedgerChild(t, "ledger-tree-on-stdin", env...)
+	ledger.BeginSpawn(sessionID)
+	ledger.TrackProcess(sessionID, cmd.Process, startedSuspended(cmd))
+	if _, err := stdin.Write([]byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	childPID := readPIDFile(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+	return cmd, childPID
+}
+
+func newOwningSessionLedger(t *testing.T) *spawnLedger {
+	t.Helper()
+	return newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), owningSessionBootID)
+}
+
+// TestFindOwningSession_AProcessTheSessionStarted: the session process and
+// what it started belong to the session; the marker they inherited agrees.
+func TestFindOwningSession_AProcessTheSessionStarted(t *testing.T) {
+	ledger := newOwningSessionLedger(t)
+	cmd, childPID := startOwnedSessionTree(t, ledger, "s-a")
+
+	for name, pid := range map[string]int{"the session process": cmd.Process.Pid, "its descendant": childPID} {
+		if got, ok := ledger.SessionOfProcess(pid); !ok || got != "s-a" {
+			t.Errorf("%s: session = %q, %v; want s-a", name, got, ok)
+		}
+	}
+}
+
+// TestFindOwningSession_RejectsAChangedMarker: a process in one session's
+// tree that changed its marker is nobody's. It is not the session the marker
+// names (the tree says otherwise) and no longer the session of its tree (the
+// marker says otherwise). A removed marker is the same.
+func TestFindOwningSession_RejectsAChangedMarker(t *testing.T) {
+	ledger := newOwningSessionLedger(t)
+	// s-b is a real open session of this boot, with a process of its own.
+	startOwnedSessionTree(t, ledger, "s-b")
+
+	for name, marker := range map[string]string{
+		"another session's marker": sessionOwnerValue(owningSessionBootID, "s-b"),
+		"another boot's marker":    sessionOwnerValue("boot-earlier", "s-a"),
+		"no marker":                "",
+	} {
+		cmd, childPID := startOwnedSessionTree(t, ledger, "s-a", marker)
+		// The session process above it is found, so only the marker decides.
+		if got, ok := ledger.SessionOfProcess(cmd.Process.Pid); !ok || got != "s-a" {
+			t.Fatalf("%s: the session process itself = %q, %v", name, got, ok)
+		}
+		if got, ok := ledger.SessionOfProcess(childPID); ok {
+			t.Errorf("%s: the process was taken for session %q", name, got)
+		}
+	}
+}
+
+// TestFindOwningSession_RejectsADetachedProcess: the session process is gone
+// and its descendant was handed to init. It still carries the right marker,
+// and the marker alone proves nothing.
+func TestFindOwningSession_RejectsADetachedProcess(t *testing.T) {
+	ledger := newOwningSessionLedger(t)
+	cmd, childPID := startOwnedSessionTree(t, ledger, "s-a")
+	root := recordedProcess(t, cmd.Process)
+	if got, ok := ledger.SessionOfProcess(childPID); !ok || got != "s-a" {
+		t.Fatalf("before the session process ended: session = %q, %v", got, ok)
+	}
+
+	if err := syscall.Kill(root.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	waitForProbe(t, root, processGone, 5*time.Second)
+	waitForPIDFree(t, root.PID, 5*time.Second)
+	if !pidAlive(childPID) {
+		t.Fatal("the descendant did not outlive the session process")
+	}
+	env, err := processEnviron(childPID)
+	if err != nil || !envHasSessionOwner(env, sessionOwnerValue(owningSessionBootID, "s-a")) {
+		t.Fatalf("the detached process lost its marker (err = %v)", err)
+	}
+
+	if got, ok := ledger.SessionOfProcess(childPID); ok {
+		t.Fatalf("a detached process was taken for session %q", got)
+	}
+}
+
+// TestFindOwningSession_RejectsAProcessOfAnotherSession: a process is only
+// ever its own session's, and a process the agent did not start is nobody's
+// whatever marker it carries.
+func TestFindOwningSession_RejectsAProcessOfAnotherSession(t *testing.T) {
+	ledger := newOwningSessionLedger(t)
+	rootA, childA := startOwnedSessionTree(t, ledger, "s-a")
+	rootB, childB := startOwnedSessionTree(t, ledger, "s-b")
+
+	for pid, want := range map[int]string{
+		rootA.Process.Pid: "s-a", childA: "s-a",
+		rootB.Process.Pid: "s-b", childB: "s-b",
+	} {
+		if got, ok := ledger.SessionOfProcess(pid); !ok || got != want {
+			t.Errorf("pid %d: session = %q, %v; want %s", pid, got, ok, want)
+		}
+	}
+
+	// Asked about s-a's processes only, s-b's are not found at all.
+	onlyA := []ownedSessionProcess{{SessionID: "s-a", Process: recordedProcess(t, rootA.Process)}}
+	for _, pid := range []int{rootB.Process.Pid, childB} {
+		if got, ok := findOwningSession(pid, onlyA, owningSessionBootID); ok {
+			t.Errorf("pid %d of s-b was taken for session %q", pid, got)
+		}
+	}
+
+	// Started by this test and not recorded: it carries s-a's marker and has
+	// no session.
+	stranger, _ := startLedgerChild(t, "grok-smoke-hang", sessionOwnerEnvVar, sessionOwnerValue(owningSessionBootID, "s-a"))
+	recordedProcess(t, stranger.Process)
+	if got, ok := ledger.SessionOfProcess(stranger.Process.Pid); ok {
+		t.Fatalf("a process the agent did not start was taken for session %q", got)
+	}
+}
+
+// TestFindOwningSession_NeverMatchesAReusedPID: the recorded session process
+// exited and another process now has its PID. Nothing below it is the
+// session's.
+func TestFindOwningSession_NeverMatchesAReusedPID(t *testing.T) {
+	cmd, _ := startLedgerChild(t, "grok-smoke-hang", sessionOwnerEnvVar, sessionOwnerValue(owningSessionBootID, "s-a"))
+	rec := recordedProcess(t, cmd.Process)
+	if got, ok := findOwningSession(rec.PID, []ownedSessionProcess{{SessionID: "s-a", Process: rec}}, owningSessionBootID); !ok || got != "s-a" {
+		t.Fatalf("the recorded process itself: session = %q, %v", got, ok)
+	}
+	reused := rec
+	reused.StartTime = "another-start-time"
+	if got, ok := findOwningSession(rec.PID, []ownedSessionProcess{{SessionID: "s-a", Process: reused}}, owningSessionBootID); ok {
+		t.Fatalf("a reused PID was taken for session %q", got)
+	}
+}

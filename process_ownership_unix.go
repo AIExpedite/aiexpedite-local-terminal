@@ -14,6 +14,11 @@
 // can outlive a crashed agent; the next boot ends it from the spawn ledger,
 // signalling its group only after proving the leader is still the recorded
 // process (same start time).
+//
+// The same records answer the opposite question for cross-session messaging:
+// which session does THIS process belong to (findOwningSession)? Its parent
+// processes are walked up to a recorded session process, and the session's
+// owner marker in the process's own environment has to agree.
 // -----------------------------------------------------------------------------
 
 package main
@@ -210,4 +215,65 @@ func endRecordedProcess(rec ledgerProcess, wait time.Duration) processProbeResul
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// sessionAncestryMaxDepth bounds the walk from a caller up to its session
+// process: a CLI, its shell, the launcher script and the command are four.
+const sessionAncestryMaxDepth = 64
+
+// Seams for tests.
+var (
+	ownershipParentPID = processParentPID
+	ownershipEnviron   = processEnviron
+	ownershipProbe     = probeRecordedProcess
+)
+
+// findOwningSession names the session that process pid belongs to, among the
+// session processes this agent boot recorded (spawnLedger.SessionOfProcess):
+//
+//   - pid, or one of its parent processes, IS a recorded session process, still
+//     the recorded one (same start time, so a reused PID never matches). A
+//     process that detached, whose parent exited so that it was handed to init,
+//     or that the agent did not start reaches no recorded process and has no
+//     session;
+//   - pid's own environment carries that session's owner marker
+//     (session_owner.go). The marker alone proves nothing, because a child can
+//     change it; here it has to AGREE with the process tree. A process in one
+//     session's tree that carries another session's marker, or none, has no
+//     session either.
+//
+// Nothing is signalled and nothing but pid's parent chain and pid's own
+// environment is read.
+func findOwningSession(pid int, owned []ownedSessionProcess, bootID string) (string, bool) {
+	if pid <= 0 || len(owned) == 0 {
+		return "", false
+	}
+	recorded := make(map[int]ownedSessionProcess, len(owned))
+	for _, o := range owned {
+		recorded[o.Process.PID] = o
+	}
+	self := os.Getpid()
+	current := pid
+	for depth := 0; depth <= sessionAncestryMaxDepth; depth++ {
+		// init, launchd and the agent itself are everybody's ancestors.
+		if current <= 1 || current == self {
+			return "", false
+		}
+		if o, ok := recorded[current]; ok {
+			if ownershipProbe(o.Process) != processOurs {
+				return "", false
+			}
+			env, err := ownershipEnviron(pid)
+			if err != nil || !envHasSessionOwner(env, sessionOwnerValue(bootID, o.SessionID)) {
+				return "", false
+			}
+			return o.SessionID, true
+		}
+		parent, err := ownershipParentPID(current)
+		if err != nil || parent == current {
+			return "", false
+		}
+		current = parent
+	}
+	return "", false
 }

@@ -914,7 +914,8 @@ func isSigFailRateLimited() bool {
 // Field order must match: id, command, args, ts, type, sessionID, input, signal,
 // refreshId, riskLevel, executionId, cwd, conversationId, ackedTurnIds,
 // cliAgentCatalog, deliveryExpiresAt, cwdFence, approvalDefault,
-// approvalDisposition, instructionId, permissionMode, readOnly
+// approvalDisposition, instructionId, permissionMode, agentMessagingEnabled,
+// readOnly
 //
 // That list is a contract, not a description. Go marshals struct fields in
 // DECLARATION order, so moving any line below changes the canonical bytes and
@@ -1069,6 +1070,20 @@ type signaturePayload struct {
 	// without it and rejects the command. Pinned by
 	// TestSignedPermissionMode_SitsBetweenInstructionIdAndReadOnly.
 	PermissionMode string `json:"permissionMode,omitempty"`
+	// agentMessagingEnabled tells a `codex_appserver_start` to register the
+	// cross-session messaging MCP server for that launch (commandMsg
+	// AgentMessagingEnabled, codexAgentMessagingArgs). Signed, because it
+	// decides whether the session gets tools that reach the person's other
+	// sessions: an injected `true` would hand them to a session whose policy
+	// says no, a stripped one would quietly take them away. Node's signCommand
+	// appends `canonical.agentMessagingEnabled = true` after permissionMode
+	// and before readOnly, and only when exactly true; omitempty drops false
+	// here, so every other command keeps its byte-identical canonical.
+	// terminal-service sends it only to a device reporting
+	// capabilities.agentMessaging — an older agent computes a canonical
+	// without it and rejects the command. Pinned by
+	// TestSignedAgentMessagingEnabled_SitsBetweenPermissionModeAndReadOnly.
+	AgentMessagingEnabled bool `json:"agentMessagingEnabled,omitempty"`
 	// readOnly asks for an ENFORCED read-only session (readonly_session.go).
 	// Signed so it can be neither stripped (a read-only review would run
 	// writable) nor injected. Node's signCommand appends `canonical.readOnly =
@@ -1133,7 +1148,9 @@ func signatureCanonical(cmd commandMsg) ([]byte, error) {
 		ApprovalDisposition: cmd.ApprovalDisposition,
 		InstructionID:       cmd.InstructionID,
 		PermissionMode:      cmd.PermissionMode,
-		ReadOnly:            cmd.ReadOnly,
+		// Ungated: Node signs the flag whenever the command carries it as true.
+		AgentMessagingEnabled: cmd.AgentMessagingEnabled,
+		ReadOnly:              cmd.ReadOnly,
 	}
 
 	// Use json.NewEncoder with SetEscapeHTML(false) to match Node.js JSON.stringify behavior.
@@ -1372,6 +1389,15 @@ type commandMsg struct {
 	// once the person allowed remote permission modes here; a lowering always
 	// applies. SIGNED (see signaturePayload.PermissionMode).
 	PermissionMode string `json:"permissionMode,omitempty"`
+
+	// AgentMessagingEnabled on a `codex_appserver_start` registers the
+	// cross-session messaging MCP server for that launch (`aiexpedite mcp`,
+	// codexAgentMessagingArgs): Codex's tool list is fixed when it starts, so
+	// terminal-service decides it per start from the session's policy. Absent
+	// or false, and on a read-only start, the session gets no such tools.
+	// Every other command type ignores it. SIGNED (see
+	// signaturePayload.AgentMessagingEnabled).
+	AgentMessagingEnabled bool `json:"agentMessagingEnabled,omitempty"`
 
 	// ReadOnly asks for an ENFORCED read-only coding-agent session
 	// (readonly_session.go): only a generic session_start of the bare `claude`
@@ -7321,7 +7347,10 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		// app-server access without operators having to maintain a parallel
 		// allowlist for the new entry kind.
 		allowCommand = "codex"
-		allowArgs = buildCodexAppServerArgs(codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode))
+		allowArgs = buildCodexAppServerLaunchArgs(
+			codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode),
+			codexAgentMessagingArgs(cmd.AgentMessagingEnabled, cmd.ReadOnly),
+		)
 		dialogArgs = allowArgs
 		denyOutput = "codex app-server denied by user: not in allow list"
 	case "claude_native_start":
@@ -7969,10 +7998,13 @@ func handleCodexAppServerCommand(ctx context.Context, topic *pubsub.Publisher, c
 
 		// The signed coding-agent level becomes the launch's approval and
 		// sandbox defaults (permission_modes.go); empty keeps today's argv.
-		err := globalCodexAppServerManager.Start(
+		// The signed messaging flag adds the app's own MCP server override,
+		// after everything the caller sent (codexAgentMessagingArgs).
+		err := globalCodexAppServerManager.StartWithMessaging(
 			cmd.SessionID,
 			cmd.Cwd,
 			codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode),
+			codexAgentMessagingArgs(cmd.AgentMessagingEnabled, cmd.ReadOnly),
 			cmd.WorkspaceID,
 			cmd.UID,
 			publishFn,

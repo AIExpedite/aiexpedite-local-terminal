@@ -55,6 +55,23 @@ func main() {
 		os.Exit(runMemoryQuestionCommand(os.Args[2:], stdout, stderr, defaultWebPullDeps()))
 	}
 
+	// Cross-session messaging: `<binary> sessions list|read|send` asks the
+	// running app, over its local endpoint, for the person's other coding-agent
+	// sessions (agent_messaging.go). Unlike the pull and the memory it reads no
+	// device secret: the app signs. Before the log tee for the same reason:
+	// neither a message nor an answer belongs in agent.log.
+	if len(os.Args) > 1 && os.Args[1] == agentMessagingArg {
+		stdout, stderr := promptOutput()
+		os.Exit(runAgentMessagingCommand(os.Args[2:], os.Stdin, stdout, stderr, defaultAgentMessagingDeps()))
+	}
+
+	// The same three operations as an MCP server on stdio, for Codex:
+	// `<binary> mcp` (agent_messaging_mcp.go). Stdout carries the protocol and
+	// nothing else.
+	if len(os.Args) > 1 && os.Args[1] == agentMessagingMCPArg {
+		os.Exit(runAgentMessagingMCPServer(os.Stdin, os.Stdout, defaultAgentMessagingDeps()))
+	}
+
 	// Print version and exit. Used by CI smoke tests (and humans) to verify
 	// the binary loads and the build embedded the expected version string.
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {

@@ -15,8 +15,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var procIsProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
-
 func processInJob(t *testing.T, pid int, job windows.Handle) bool {
 	t.Helper()
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))

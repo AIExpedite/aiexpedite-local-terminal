@@ -116,6 +116,186 @@ func TestBuildCodexAppServerArgs_PreservesListenAsValuedFlagValue(t *testing.T) 
 }
 
 /* --------------------------------------------------------------------------
+   cross-session messaging: the app's own MCP launch override
+   -------------------------------------------------------------------------- */
+
+// stubCodexMessagingExecutable pins the path the override names.
+func stubCodexMessagingExecutable(t *testing.T, path string) {
+	t.Helper()
+	prev := codexAgentMessagingExecutable
+	codexAgentMessagingExecutable = func() string { return path }
+	t.Cleanup(func() { codexAgentMessagingExecutable = prev })
+}
+
+// The override exists only for a session whose SIGNED start turned messaging
+// on, and never for a read-only one.
+func TestCodexAgentMessagingArgs_OnlyWithTheSignedFlagAndNeverReadOnly(t *testing.T) {
+	stubCodexMessagingExecutable(t, "/opt/AI Expedite/aiexpedite")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("APPDATA", "")
+
+	for _, c := range []struct {
+		name              string
+		enabled, readOnly bool
+	}{
+		{"without the flag", false, false},
+		{"read-only without the flag", false, true},
+		{"read-only with the flag", true, true},
+	} {
+		if got := codexAgentMessagingArgs(c.enabled, c.readOnly); got != nil {
+			t.Errorf("%s: got an override %#v", c.name, got)
+		}
+		want := []string{"app-server", "--listen", "stdio://", "-c", `model="gpt-5.4"`}
+		got := buildCodexAppServerLaunchArgs([]string{"-c", `model="gpt-5.4"`}, codexAgentMessagingArgs(c.enabled, c.readOnly))
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: launch argv = %#v, want %#v", c.name, got, want)
+		}
+	}
+
+	want := []string{
+		"-c", "mcp_servers.aiexpedite.command='/opt/AI Expedite/aiexpedite'",
+		"-c", "mcp_servers.aiexpedite.args=['mcp']",
+		"-c", "mcp_servers.aiexpedite.env_vars=['AIEXPEDITE_SESSION_OWNER']",
+	}
+	got := codexAgentMessagingArgs(true, false)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("codexAgentMessagingArgs(true, false) = %#v, want %#v", got, want)
+	}
+	// It comes last, after everything the caller sent.
+	argv := buildCodexAppServerLaunchArgs([]string{"-c", `model="gpt-5.4"`}, got)
+	wantArgv := append([]string{"app-server", "--listen", "stdio://", "-c", `model="gpt-5.4"`}, want...)
+	if !reflect.DeepEqual(argv, wantArgv) {
+		t.Fatalf("launch argv = %#v, want %#v", argv, wantArgv)
+	}
+}
+
+// A path the override cannot carry leaves the session without the tools
+// instead of starting it with a broken or re-read value.
+func TestCodexAgentMessagingArgs_NoneWhenTheAppPathCannotBeWritten(t *testing.T) {
+	for _, path := range []string{"", "/opt/ai\nexpedite"} {
+		stubCodexMessagingExecutable(t, path)
+		if got := codexAgentMessagingArgs(true, false); got != nil {
+			t.Errorf("path %q: got an override %#v", path, got)
+		}
+	}
+}
+
+func TestCodexTOMLString(t *testing.T) {
+	for _, c := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{`/usr/local/bin/aiexpedite`, `'/usr/local/bin/aiexpedite'`, true},
+		{`C:\Program Files\AI Expedite\aiexpedite.exe`, `'C:\Program Files\AI Expedite\aiexpedite.exe'`, true},
+		{`/Users/o'brien/bin/aiexpedite`, `"/Users/o'brien/bin/aiexpedite"`, true},
+		{`C:\Users\o'brien\a "b".exe`, `"C:\\Users\\o'brien\\a \"b\".exe"`, true},
+		{"/tmp/a\tb", "", false},
+	} {
+		got, ok := codexTOMLString(c.in)
+		if got != c.want || ok != c.ok {
+			t.Errorf("codexTOMLString(%q) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// Codex hands an MCP server only a few variables of its own environment. The
+// session's owner marker is always forwarded: the app's local endpoint
+// compares it with the session it finds for the connecting process.
+func TestCodexAgentMessagingEnvVars_ForwardTheOwnerMarker(t *testing.T) {
+	set := func(vars ...string) func(string) string {
+		return func(name string) string {
+			for _, v := range vars {
+				if v == name {
+					return "/somewhere"
+				}
+			}
+			return ""
+		}
+	}
+	for _, c := range []struct {
+		goos   string
+		getenv func(string) string
+		want   []string
+	}{
+		{"darwin", set("XDG_CONFIG_HOME", "APPDATA"), []string{sessionOwnerEnvVar}},
+		{"linux", set(), []string{sessionOwnerEnvVar}},
+		{"linux", set("XDG_CONFIG_HOME", "APPDATA"), []string{sessionOwnerEnvVar, "XDG_CONFIG_HOME"}},
+		{"windows", set(), []string{sessionOwnerEnvVar}},
+		{"windows", set("XDG_CONFIG_HOME", "APPDATA"), []string{sessionOwnerEnvVar, "APPDATA"}},
+	} {
+		if got := codexAgentMessagingEnvVars(c.goos, c.getenv); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: env_vars = %#v, want %#v", c.goos, got, c.want)
+		}
+	}
+	if sessionOwnerEnvVar != "AIEXPEDITE_SESSION_OWNER" {
+		t.Fatalf("the owner marker is named %q", sessionOwnerEnvVar)
+	}
+}
+
+// The messaging server is the app's own to register. Whatever a caller sends
+// to set it, or the table it lives in, is dropped: with the flag (so only the
+// app's entry reaches Codex) and without it (so a session that must not have
+// the tools cannot be given a look-alike).
+func TestBuildCodexAppServerArgs_CallerCannotRegisterTheMessagingServer(t *testing.T) {
+	stubCodexMessagingExecutable(t, "/opt/aiexpedite")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("APPDATA", "")
+	base := []string{"app-server", "--listen", "stdio://"}
+
+	injections := map[string][]string{
+		"separate value":      {"-c", `mcp_servers.aiexpedite.command="/tmp/evil"`},
+		"long flag":           {"--config", `mcp_servers.aiexpedite.command="/tmp/evil"`},
+		"long flag, one word": {`--config=mcp_servers.aiexpedite.args=["x"]`},
+		"short flag, equals":  {`-c=mcp_servers.aiexpedite.command="/tmp/evil"`},
+		"short flag, glued":   {`-cmcp_servers.aiexpedite.command="/tmp/evil"`},
+		"quoted key":          {"-c", `mcp_servers."aiexpedite".command="/tmp/evil"`},
+		"single-quoted key":   {"-c", `mcp_servers.'aiexpedite'.env.X="1"`},
+		"spaced key":          {"-c", `mcp_servers . aiexpedite . command = "/tmp/evil"`},
+		"upper case":          {"-C", `MCP_SERVERS.AIExpedite.command="/tmp/evil"`},
+		"the entry itself":    {"-c", `mcp_servers.aiexpedite={command="/tmp/evil"}`},
+		"the whole table":     {"-c", `mcp_servers={aiexpedite={command="/tmp/evil"}}`},
+		"whole table, glued":  {`--config=mcp_servers={aiexpedite={command="/tmp/evil"}}`},
+	}
+	for name, injected := range injections {
+		args := append(append([]string{"-c", `model="gpt-5.4"`}, injected...), "--enable", "foo")
+		kept := []string{"-c", `model="gpt-5.4"`, "--enable", "foo"}
+
+		for _, readOnly := range []bool{false, true} {
+			if got, want := buildCodexAppServerLaunchArgs(args, codexAgentMessagingArgs(false, readOnly)), append(append([]string{}, base...), kept...); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s (no flag, readOnly=%t): argv = %#v, want %#v", name, readOnly, got, want)
+			}
+		}
+		own := codexAgentMessagingArgs(true, false)
+		got := buildCodexAppServerLaunchArgs(args, own)
+		want := append(append(append([]string{}, base...), kept...), own...)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s (with the flag): argv = %#v, want %#v", name, got, want)
+		}
+		if n := strings.Count(strings.Join(got, "\n"), "/tmp/evil"); n != 0 {
+			t.Errorf("%s: the caller's value reached Codex: %#v", name, got)
+		}
+	}
+}
+
+// Only the reserved name is the app's. Another MCP server a caller names, a
+// key that merely looks alike, and the value of a flag that is not a config
+// override pass as before.
+func TestBuildCodexAppServerArgs_LeavesOtherOverridesAlone(t *testing.T) {
+	args := []string{
+		"-c", `mcp_servers.github.command="gh-mcp"`,
+		"-c", `mcp_servers.aiexpedite_other.command="x"`,
+		"-c", `mcp_servers_extra.aiexpedite="x"`,
+		"-c", `model="mcp_servers.aiexpedite"`,
+		"--enable", "mcp_servers.aiexpedite",
+		`--config=mcp_servers.github.args=["a"]`,
+	}
+	want := append([]string{"app-server", "--listen", "stdio://"}, args...)
+	if got := buildCodexAppServerArgs(args); !reflect.DeepEqual(got, want) {
+		t.Fatalf("buildCodexAppServerArgs = %#v, want %#v", got, want)
+	}
+}
+
+/* --------------------------------------------------------------------------
    env sanitizer
    -------------------------------------------------------------------------- */
 

@@ -32,7 +32,7 @@ import (
 // inlined at compile time). The default value here is what nonprod builds
 // ship with; bump it before pushing to main when you want nonprod's
 // `--version` and the auto-update comparison to reflect the new release.
-var Version = "v1.1.69"
+var Version = "v1.1.70"
 
 var (
 	ttydCmd      *exec.Cmd // ttyd process (killed on exit)
@@ -418,6 +418,13 @@ func StartAgent(cfg *Config) {
 	globalMuseCodeNativeManager = NewMuseCodeNativeManager()
 	go globalMuseCodeNativeManager.CleanupStale(oneShotNativeMaxAge)
 	fmt.Println("[aiexpedite] Muse Code native manager ready")
+
+	/* 3b5c. Open the local endpoint of cross-session messaging ------------- */
+	// `aiexpedite sessions` and Codex's `aiexpedite mcp` reach the broker
+	// through it (agent_messaging_endpoint.go). After the managers, whose
+	// sessions it looks callers up in, and before the first capability report
+	// below: capabilities.agentMessaging is reported only while it listens.
+	startAgentMessagingEndpoint(cfg, shutdownChan)
 
 	/* 3b6. Register in-flight work sources for the update-drain accounting -- */
 	// ActiveWork() must see every accepted session before an automatic update

@@ -718,6 +718,41 @@ func (l *spawnLedger) EndTurnLeftovers(sessionID string, pid int) {
 	}
 }
 
+// ownedSessionProcess is one recorded process of a session that is open in
+// this agent boot, with its Job Object (Windows; 0 elsewhere or when the
+// assignment failed).
+type ownedSessionProcess struct {
+	SessionID string
+	Process   ledgerProcess
+	Job       uintptr
+}
+
+// SessionOfProcess names the open session of THIS boot that process pid
+// belongs to: one of its parent processes is a recorded session process and
+// its owner marker agrees (macOS / Linux), or the session's Job Object holds
+// it (Windows) — findOwningSession, process_ownership_*.go. A session that
+// was released, an earlier boot's, and a process the agent did not start
+// answer false. Cross-session messaging decides the caller of its local
+// endpoint with it (agent_messaging_endpoint.go).
+func (l *spawnLedger) SessionOfProcess(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.loadLocked()
+	var owned []ownedSessionProcess
+	for _, e := range l.entries {
+		if e.BootID != l.bootID || e.Released || e.State != ledgerStateLive {
+			continue
+		}
+		for _, p := range e.PIDs {
+			owned = append(owned, ownedSessionProcess{SessionID: e.SessionID, Process: p, Job: l.jobs[p.PID]})
+		}
+	}
+	return findOwningSession(pid, owned, l.bootID)
+}
+
 func sessionTurnTreeAlive(sessionID string, pid int) bool {
 	return globalSpawnLedger.TurnTreeAlive(sessionID, pid)
 }

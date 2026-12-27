@@ -94,6 +94,12 @@ type CLISession struct {
 	UID         string
 	TimeoutMs   int64 // Per-session timeout in ms (0 = no timeout, use stale cleanup)
 
+	// readOnly: the session was started in its ENFORCED read-only mode
+	// (readonly_session.go). Set once at start. Such a session reviews
+	// untrusted content, so it is never a caller of cross-session messaging
+	// (agent_messaging_endpoint.go).
+	readOnly bool
+
 	// promptFile is the path to a temp file holding grok's prompt, set when
 	// rewriteGrokPromptToFile relocated the argv `-p <prompt>` pair to
 	// `--prompt-file <path>` to dodge the Windows command-line-length cap.
@@ -1195,6 +1201,7 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 		WorkspaceID:                  workspaceID,
 		UID:                          uid,
 		TimeoutMs:                    timeoutMs,
+		readOnly:                     readOnly,
 		promptFile:                   promptFile,
 		isolatedGrokHome:             isolatedGrokHome,
 		persistentGrokHome:           persistentGrokHome,
