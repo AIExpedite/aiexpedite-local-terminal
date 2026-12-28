@@ -118,6 +118,11 @@ func (s *ClaudeNativeSession) consumeInterruptResponse(line string) bool {
 // Interrupt asks a running Claude session to halt its current turn while
 // keeping the session alive for subsequent turns. It is a no-op when the
 // session is absent, ended, or currently idle (turnSettled == true).
+//
+// Each interruptID acts at most once per session: Pub/Sub can redeliver a Stop
+// after the turn it named has settled and a follow-up has started. The id is
+// consumed even when the session is idle, because that Stop's redelivery would
+// otherwise stop the next turn.
 func (m *ClaudeNativeManager) Interrupt(id, interruptID string) error {
 	line, err := claudeInterruptRequestLine(interruptID)
 	if err != nil {
@@ -127,16 +132,26 @@ func (m *ClaudeNativeManager) Interrupt(id, interruptID string) error {
 	if session == nil || session.Status() == "ended" {
 		return nil
 	}
-	if session.turnSettled.Load() {
+	session.stdinMu.Lock()
+	defer session.stdinMu.Unlock()
+	if session.Status() == "ended" || !session.consumeInterruptLocked(interruptID) || session.turnSettled.Load() {
 		return nil
 	}
 	if v := session.launchedVersion; v != "" && !claudeTurnInterruptCertified(v) {
 		return fmt.Errorf("this session's claude %s predates the certified %s", v, claudeTurnInterruptMinClaudeVersion)
 	}
-	session.stdinMu.Lock()
-	defer session.stdinMu.Unlock()
-	if session.Status() == "ended" || session.turnSettled.Load() {
-		return nil
-	}
 	return writeClaudeControlLocked(session, line)
+}
+
+// consumeInterruptLocked records interruptID and reports whether this is its
+// first delivery to the session (caller holds stdinMu).
+func (s *ClaudeNativeSession) consumeInterruptLocked(interruptID string) bool {
+	if _, seen := s.consumedInterrupts[interruptID]; seen {
+		return false
+	}
+	if s.consumedInterrupts == nil {
+		s.consumedInterrupts = make(map[string]struct{})
+	}
+	s.consumedInterrupts[interruptID] = struct{}{}
+	return true
 }

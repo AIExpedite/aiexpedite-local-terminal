@@ -52,6 +52,47 @@ func TestClaudeInterrupt_WritesControlRequestConsumesResponseAndAllowsNextTurn(t
 	}
 }
 
+// A Stop redelivered after a follow-up has started must not stop that turn,
+// whether its first delivery interrupted a turn or found the session idle. A
+// new Stop still works.
+func TestClaudeInterrupt_RedeliveredIDNeverStopsALaterTurn(t *testing.T) {
+	for name, idleAtFirstDelivery := range map[string]bool{"first interrupted a turn": false, "first found it idle": true} {
+		t.Run(name, func(t *testing.T) {
+			m := NewClaudeNativeManager(nil)
+			child := newFakeClaudeChildLaunched(t, m, "s-redeliver", "2.1.330")
+			child.session.turnSettled.Store(idleAtFirstDelivery)
+
+			if err := m.Interrupt("s-redeliver", "stop-first"); err != nil {
+				t.Fatalf("first delivery failed: %v", err)
+			}
+			if !idleAtFirstDelivery {
+				if got := child.next(); !strings.Contains(got, "aix-interrupt-stop-first") {
+					t.Fatalf("first delivery wrote %s, want its interrupt", got)
+				}
+			}
+			child.session.turnSettled.Store(true)
+			if err := m.Send("s-redeliver", "follow-up"); err != nil {
+				t.Fatalf("Send failed: %v", err)
+			}
+			if got := child.next(); !strings.Contains(got, "follow-up") {
+				t.Fatalf("expected the follow-up turn, got %s", got)
+			}
+
+			if err := m.Interrupt("s-redeliver", "stop-first"); err != nil {
+				t.Fatalf("redelivery should be a no-op, got %v", err)
+			}
+			if err := m.Interrupt("s-redeliver", "stop-second"); err != nil {
+				t.Fatalf("new Stop failed: %v", err)
+			}
+			// Frames arrive in write order, so a redelivered interrupt would
+			// be read here before the new one.
+			if got := child.next(); !strings.Contains(got, "aix-interrupt-stop-second") {
+				t.Fatalf("next frame = %s, want only the new Stop's interrupt", got)
+			}
+		})
+	}
+}
+
 func TestClaudeInterrupt_NoOpWhenIdleOrEndedOrMissing(t *testing.T) {
 	m := NewClaudeNativeManager(nil)
 	if err := m.Interrupt("does-not-exist", "stop-12345"); err != nil {

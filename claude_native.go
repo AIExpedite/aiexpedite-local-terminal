@@ -142,6 +142,11 @@ type ClaudeNativeSession struct {
 	// and never forwards it. Guarded by settingsMu.
 	settingsMu      sync.Mutex
 	settingsWaiters map[string]chan claudeControlAnswer
+	// consumedInterrupts holds the interruptId of every Stop this session has
+	// already acted on, so a redelivered one cannot stop a later turn
+	// (claude_native_interrupt.go). One entry per Stop, dropped with the
+	// session. Guarded by stdinMu.
+	consumedInterrupts map[string]struct{}
 	// terminalPublishState reserves this session's ID while its claude_native_ended
 	// frame is in flight — see end_confirm.go.
 	terminalPublishState
