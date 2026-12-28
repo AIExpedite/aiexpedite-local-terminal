@@ -8096,7 +8096,7 @@ func publishCodexAppServerError(ctx context.Context, topic *pubsub.Publisher, cm
 // command kinds. Same shape as isCodexAppServerCommand / isGrokACPCommand.
 func isClaudeNativeCommand(cmdType string) bool {
 	switch cmdType {
-	case "claude_native_start", "claude_native_send", "claude_native_end", "claude_native_control":
+	case "claude_native_start", "claude_native_send", "claude_native_end", "claude_native_control", claudeNativeInterruptCommandType:
 		return true
 	}
 	return false
@@ -8193,6 +8193,24 @@ func handleClaudeNativeCommand(ctx context.Context, topic *pubsub.Publisher, cmd
 		}
 		if err := globalClaudeNativeManager.SendControl(cmd.SessionID, cmd.Input); err != nil {
 			publishClaudeNativeError(ctx, topic, cmd, fmt.Sprintf("failed to answer claude native approval: %v", err))
+			return
+		}
+
+	case claudeNativeInterruptCommandType:
+		if cmd.SessionID == "" || cmd.Input == "" {
+			fmt.Printf("%s[claude-native] Ignoring %s: sessionID and input are required%s\n",
+				colorYellow, claudeNativeInterruptCommandType, colorReset)
+			return
+		}
+		in, err := parseClaudeInterruptInput(cmd.Input)
+		if err != nil {
+			fmt.Printf("%s[claude-native] Ignoring %s for %s: %v%s\n",
+				colorYellow, claudeNativeInterruptCommandType, cmd.SessionID, err, colorReset)
+			return
+		}
+		if err := globalClaudeNativeManager.Interrupt(cmd.SessionID, in.InterruptID); err != nil {
+			fmt.Printf("%s[claude-native] Interrupt failed for %s: %v%s\n",
+				colorYellow, cmd.SessionID, err, colorReset)
 			return
 		}
 
