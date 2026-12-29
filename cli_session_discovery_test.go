@@ -849,8 +849,8 @@ func TestCliSessionEnginesAndSourcesMatchSharedConstants(t *testing.T) {
 			t.Errorf("source %q, want %q", got, want)
 		}
 	}
-	if cliSessionDiscoveryProtocol != 3 {
-		t.Fatalf("protocol = %d, want shared-constants CLI_SESSION_MULTI_ENGINE_PROTOCOL (3)", cliSessionDiscoveryProtocol)
+	if cliSessionDiscoveryProtocol != 4 {
+		t.Fatalf("protocol = %d, want shared-constants CLI_SESSION_PAGED_DISCOVERY_PROTOCOL (4)", cliSessionDiscoveryProtocol)
 	}
 	if cliSessionErrProviderUnsupported != "providerUnsupported" || cliSessionErrNotInstalled != "notInstalled" {
 		t.Fatal("error codes must spell shared-constants CLI_SESSION_DISCOVERY_STATUS_REASONS")
@@ -865,7 +865,7 @@ func TestCliSessionEnginesAndSourcesMatchSharedConstants(t *testing.T) {
 func TestCapabilityListsEveryEngineClaudeFirst(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	got := newCliSessionDiscoveryCapability()
-	want := `{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":3}`
+	want := `{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4}`
 	if raw, _ := json.Marshal(got); string(raw) != want {
 		t.Fatalf("capability = %s, want %s", raw, want)
 	}

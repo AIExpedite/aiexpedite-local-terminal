@@ -87,6 +87,7 @@ const (
 //     which AI Expedite continues in place (cli_session_outside_writer.go),
 //     and a watcher's current state is published again on every Pub/Sub
 //     reconnect, so a missed `idle` never holds a message for good.
+//
 // 4 is shared-constants CLI_SESSION_PAGED_DISCOVERY_PROTOCOL:
 //   - DISCOVER accepts an optional fourth signed argument `before` ("<unixMs>:<sessionId>")
 //     to continue strictly older than that position (time DESC, session id ASC);
