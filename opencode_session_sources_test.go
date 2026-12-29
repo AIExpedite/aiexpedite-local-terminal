@@ -462,3 +462,33 @@ func TestOpenCodeWatcherReadsAWriteStillOnlyInTheOwnersLog(t *testing.T) {
 		t.Fatalf("the immutable read left %v beside the store", got)
 	}
 }
+
+func TestOpenCodePagingWalksAllSessionsOnce(t *testing.T) {
+	pinCliSessionProcesses(t, func() []cliSessionProcess { return nil })
+	root, now := openCodeFixture(t)
+	seen := []string{}
+	var before *cliSessionCursor
+	for step := 0; step < 10; step++ {
+		req := newCliSessionDiscoverRequest(30, 1).withBefore(before)
+		req.now = now
+		res := discoverOpenCodeSessions(context.Background(), root, req)
+		for _, r := range res.Rows {
+			seen = append(seen, r.SessionID)
+		}
+		if res.Next == "" {
+			if res.Truncated {
+				t.Fatalf("step %d truncated without next: %+v", step, res)
+			}
+			break
+		}
+		c, ok := parseCliSessionCursor(res.Next)
+		if !ok {
+			t.Fatalf("step %d bad next %q", step, res.Next)
+		}
+		before = &c
+	}
+	want := strings.Join([]string{ocBoth, ocV2, ocNew, ocLeg, ocV1}, ",")
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged OpenCode sessions = %v, want %s", seen, want)
+	}
+}

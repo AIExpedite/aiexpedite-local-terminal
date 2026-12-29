@@ -373,4 +373,46 @@ func TestCodexListingIsNewestFirstAndACutListingStillAnswers(t *testing.T) {
 	if !cut.Truncated || skipReason(cut, cliSessionSourceCodexStore) != cliSessionSkipTimeout {
 		t.Fatalf("cut listing = %+v, want truncated and timed out", cut)
 	}
+	if cut.Next != "" {
+		t.Fatalf("cut listing next = %q, want empty", cut.Next)
+	}
+}
+
+func TestCodexPagingWalksAllThreadsOnce(t *testing.T) {
+	pinCliSessionProcesses(t, func() []cliSessionProcess { return nil })
+	home := t.TempDir()
+	now := time.Now().Truncate(time.Second)
+	day := now.Add(-26 * time.Hour)
+	spawned := map[string]any{"source": map[string]any{"subagent": map[string]any{"thread_spawn": map[string]any{"parent_thread_id": cxA}}}}
+	writeCodexSessionRollout(t, home, cxA, day, now.Add(-time.Hour), nil, codexUserEvent("one"))
+	// Sub-agent sitting between cxA and cxB must not cause cxB to be skipped or repeated.
+	writeCodexSessionRollout(t, home, cxC, day, now.Add(-90*time.Minute), spawned, codexUserEvent("sub"))
+	writeCodexSessionRollout(t, home, cxB, day, now.Add(-2*time.Hour), nil, codexUserEvent("two"))
+	writeCodexSessionRollout(t, home, cxD, day, now.Add(-2*time.Hour), nil, codexUserEvent("three-same-time"))
+
+	seen := []string{}
+	var before *cliSessionCursor
+	for step := 0; step < 5; step++ {
+		req := newCliSessionDiscoverRequest(30, 1).withBefore(before)
+		req.now = now
+		res := discoverCodexSessions(context.Background(), home, req)
+		for _, r := range res.Rows {
+			seen = append(seen, r.SessionID)
+		}
+		if res.Next == "" {
+			if res.Truncated {
+				t.Fatalf("step %d truncated without next: %+v", step, res)
+			}
+			break
+		}
+		c, ok := parseCliSessionCursor(res.Next)
+		if !ok {
+			t.Fatalf("step %d bad next %q", step, res.Next)
+		}
+		before = &c
+	}
+	want := strings.Join([]string{cxA, cxB, cxD}, ",")
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged Codex threads = %v, want %s", seen, want)
+	}
 }

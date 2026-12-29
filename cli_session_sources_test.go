@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // putUnreadableFile puts a folder where path's file would be: it is there (it
@@ -79,5 +82,62 @@ func TestCliSessionDirNamesSaysWhenAFolderCouldNotBeListed(t *testing.T) {
 	makeUnlistable(t, filepath.Join(dir, "2026"))
 	if _, err := cliSessionDirNames(filepath.Join(dir, "2026")); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a folder that could not be listed = %v, want its read error", err)
+	}
+}
+
+// Walking all pages of Claude Code transcripts returns every session once,
+// settles equal mtimes by id, and skips editor/registry lookups on later steps.
+func TestClaudeStorePagingAndLaterStepsSkipExtraLookups(t *testing.T) {
+	configDir, vscode := t.TempDir(), t.TempDir()
+	now := time.Now().Truncate(time.Second)
+	s1 := "11111111-1111-4111-8111-111111111111"
+	s2 := "22222222-2222-4222-8222-222222222222"
+	s3 := "33333333-3333-4333-8333-333333333333"
+	s4 := "44444444-4444-4444-8444-444444444444"
+	tabOnly := "55555555-5555-4555-8555-555555555555"
+
+	writeTranscript(t, configDir, "-w", s1, now.Add(-time.Hour), userRecord("/w", "first"))
+	// s2 and s3 share the exact same mtime; ascending id settles them.
+	writeTranscript(t, configDir, "-w", s3, now.Add(-2*time.Hour), userRecord("/w", "third-id"))
+	writeTranscript(t, configDir, "-w", s2, now.Add(-2*time.Hour), userRecord("/w", "second-id"))
+	writeTranscript(t, configDir, "-w", s4, now.Add(-3*time.Hour), userRecord("/w", "fourth"))
+	// Old transcript referenced only by an open VS Code tab (outside 30d window).
+	writeTranscript(t, configDir, "-w", tabOnly, now.Add(-45*24*time.Hour), userRecord("/w", "old open tab"))
+	tabs, _ := json.Marshal(map[string]any{"panelTabSessions": []map[string]any{{"sessionId": tabOnly, "title": "Old tab"}}})
+	writeEditorState(t, vscode, "ws1", string(tabs))
+
+	seen := []string{}
+	var before *cliSessionCursor
+	for step := 0; step < 5; step++ {
+		env := testDiscoveryEnv(configDir, map[string]string{cliSessionSourceVSCode: vscode})
+		env.now = now
+		env.maxRows = 2
+		env.before = before
+		res := discoverClaudeSessions(context.Background(), env)
+		if step > 0 {
+			for _, src := range res.SourcesChecked {
+				if src == cliSessionSourceVSCode || src == cliSessionSourceClaudeRegistry {
+					t.Fatalf("step %d checked %s on a later step", step, src)
+				}
+			}
+		}
+		for _, r := range res.Rows {
+			seen = append(seen, r.SessionID)
+		}
+		if res.Next == "" {
+			if res.Truncated {
+				t.Fatalf("step %d ended truncated without next: %+v", step, res)
+			}
+			break
+		}
+		c, ok := parseCliSessionCursor(res.Next)
+		if !ok {
+			t.Fatalf("step %d bad next cursor %q", step, res.Next)
+		}
+		before = &c
+	}
+	want := strings.Join([]string{s1, s2, s3, s4}, ",")
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged Claude rows = %v, want %s", seen, want)
 	}
 }

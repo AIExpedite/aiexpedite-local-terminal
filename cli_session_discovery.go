@@ -87,7 +87,11 @@ const (
 //     which AI Expedite continues in place (cli_session_outside_writer.go),
 //     and a watcher's current state is published again on every Pub/Sub
 //     reconnect, so a missed `idle` never holds a message for good.
-const cliSessionDiscoveryProtocol = 3
+// 4 is shared-constants CLI_SESSION_PAGED_DISCOVERY_PROTOCOL:
+//   - DISCOVER accepts an optional fourth signed argument `before` ("<unixMs>:<sessionId>")
+//     to continue strictly older than that position (time DESC, session id ASC);
+//   - the result carries `next` when the listing completed and more entries remain.
+const cliSessionDiscoveryProtocol = 4
 
 // Sources (shared-constants CLI_SESSION_SOURCES).
 const (
@@ -231,13 +235,124 @@ type cliSessionSkip struct {
 }
 
 type cliSessionsDiscoverResult struct {
-	Engine         string           `json:"engine"`
-	Rows           []cliSessionRow  `json:"rows"`
-	SourcesChecked []string         `json:"sourcesChecked"`
-	SourcesSkipped []cliSessionSkip `json:"sourcesSkipped"`
-	Truncated      bool             `json:"truncated"`
-	ScannedAt      int64            `json:"scannedAt"`
-	Error          string           `json:"error,omitempty"`
+	Engine            string           `json:"engine"`
+	Rows              []cliSessionRow  `json:"rows"`
+	SourcesChecked    []string         `json:"sourcesChecked"`
+	SourcesSkipped    []cliSessionSkip `json:"sourcesSkipped"`
+	Truncated         bool             `json:"truncated"`
+	ScannedAt         int64            `json:"scannedAt"`
+	Next              string           `json:"next,omitempty"`
+	Error             string           `json:"error,omitempty"`
+	listingIncomplete bool
+}
+
+/* -------------------------------------------------------------------------- */
+/* Paging cursors                                                             */
+/* -------------------------------------------------------------------------- */
+
+const cliSessionCursorMaxLen = 160
+
+// cliSessionCursor names one position in the newest-first discovery order
+// (LastActiveAt descending, SessionID ascending for equal timestamps).
+type cliSessionCursor struct {
+	Ts int64
+	ID string
+}
+
+func formatCliSessionCursor(ts int64, id string) string {
+	if ts < 0 || id == "" {
+		return ""
+	}
+	return strconv.FormatInt(ts, 10) + ":" + id
+}
+
+func parseCliSessionCursor(raw string) (cliSessionCursor, bool) {
+	if raw == "" || len(raw) > cliSessionCursorMaxLen || !utf8.ValidString(raw) {
+		return cliSessionCursor{}, false
+	}
+	tsStr, id, ok := strings.Cut(raw, ":")
+	if !ok || tsStr == "" || id == "" {
+		return cliSessionCursor{}, false
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || ts < 0 || strconv.FormatInt(ts, 10) != tsStr {
+		return cliSessionCursor{}, false
+	}
+	for _, r := range id {
+		if !unicode.IsPrint(r) || unicode.IsSpace(r) {
+			return cliSessionCursor{}, false
+		}
+	}
+	return cliSessionCursor{Ts: ts, ID: id}, true
+}
+
+func cliSessionCursorIsOlder(ts int64, id string, before *cliSessionCursor) bool {
+	if before == nil {
+		return true
+	}
+	if ts != before.Ts {
+		return ts < before.Ts
+	}
+	return id > before.ID
+}
+
+// cliSessionNewerCursor returns whichever cursor comes earlier in newest-first
+// order, so paging from it never skips entries between the two positions.
+func cliSessionNewerCursor(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	ca, oka := parseCliSessionCursor(a)
+	cb, okb := parseCliSessionCursor(b)
+	if !oka {
+		return b
+	}
+	if !okb {
+		return a
+	}
+	if ca.Ts != cb.Ts {
+		if ca.Ts > cb.Ts {
+			return a
+		}
+		return b
+	}
+	if ca.ID <= cb.ID {
+		return a
+	}
+	return b
+}
+
+// cliSessionPageEntries orders items by time descending then session id
+// ascending, keeps only entries strictly older than before when set, and
+// returns up to maxRows items (unlimited when maxRows <= 0), whether more
+// entries remain, and the cursor of the last returned item.
+func cliSessionPageEntries[T any](items []T, before *cliSessionCursor, maxRows int, tsOf func(T) int64, idOf func(T) string) (page []T, hasMore bool, lastCursor string) {
+	filtered := make([]T, 0, len(items))
+	for _, item := range items {
+		if !cliSessionCursorIsOlder(tsOf(item), idOf(item), before) {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		ti, tj := tsOf(filtered[i]), tsOf(filtered[j])
+		if ti != tj {
+			return ti > tj
+		}
+		return idOf(filtered[i]) < idOf(filtered[j])
+	})
+	if maxRows > 0 && len(filtered) > maxRows {
+		hasMore = true
+		filtered = filtered[:maxRows]
+	}
+	if len(filtered) > 0 {
+		last := filtered[len(filtered)-1]
+		lastCursor = formatCliSessionCursor(tsOf(last), idOf(last))
+	}
+	return filtered, hasMore, lastCursor
 }
 
 /* -------------------------------------------------------------------------- */
@@ -417,9 +532,10 @@ type claudeDiscoveryEnv struct {
 	now          time.Time
 	lookBack     time.Duration
 	maxRows      int
+	before       *cliSessionCursor
 	isOwnSession func(string) bool
 	isOwnPID     func(int) bool
-	// readStore reads the transcript store; nil is readClaudeStore. A seam
+	// readStore reads the transcript store; nil is readClaudeStorePaged. A seam
 	// for tests (a scan still running at the deadline).
 	readStore claudeStoreReader
 }
@@ -437,6 +553,7 @@ func claudeDiscoveryEnvFor(req cliSessionDiscoverRequest) claudeDiscoveryEnv {
 		now:          req.now,
 		lookBack:     req.lookBack,
 		maxRows:      req.maxRows,
+		before:       req.before,
 		isOwnSession: isClaudeOwnSessionID,
 		isOwnPID:     isClaudeOwnPID,
 	}
@@ -458,6 +575,7 @@ type claudeSourceOutcome struct {
 	// transcript at all.
 	pathsComplete bool
 	trunc         bool
+	next          string
 }
 
 // claudeSourceContext is the context the source readers run under: it ends
@@ -491,27 +609,33 @@ func claudeSourceContext(ctx context.Context) (context.Context, context.CancelFu
 func discoverClaudeSessions(ctx context.Context, env claudeDiscoveryEnv) cliSessionsDiscoverResult {
 	srcCtx, cancelSources := claudeSourceContext(ctx)
 	defer cancelSources()
-	readStore := env.readStore
-	if readStore == nil {
-		readStore = readClaudeStore
-	}
+	laterStep := env.before != nil
 
 	type job struct {
 		source string
 		run    func() claudeSourceOutcome
 	}
 	jobs := []job{}
-	for _, src := range []string{cliSessionSourceVSCode, cliSessionSourceVSCodeInsiders, cliSessionSourceCursor} {
-		src := src
-		root := env.editorRoots[src]
-		jobs = append(jobs, job{src, func() claudeSourceOutcome {
-			return readEditorClaudeTabs(srcCtx, src, root, env.now.Add(-env.lookBack))
-		}})
+	// On later paging steps, skip the separate lookups for open editor tabs
+	// and running processes: the first step already covers them.
+	if !laterStep {
+		for _, src := range []string{cliSessionSourceVSCode, cliSessionSourceVSCodeInsiders, cliSessionSourceCursor} {
+			src := src
+			root := env.editorRoots[src]
+			jobs = append(jobs, job{src, func() claudeSourceOutcome {
+				return readEditorClaudeTabs(srcCtx, src, root, env.now.Add(-env.lookBack))
+			}})
+		}
+		jobs = append(jobs,
+			job{cliSessionSourceClaudeRegistry, func() claudeSourceOutcome { return readClaudeRegistry(env.configDir) }},
+		)
 	}
 	jobs = append(jobs,
-		job{cliSessionSourceClaudeRegistry, func() claudeSourceOutcome { return readClaudeRegistry(env.configDir) }},
 		job{cliSessionSourceClaudeStore, func() claudeSourceOutcome {
-			return readStore(srcCtx, env.configDir, env.now.Add(-env.lookBack), env.maxRows)
+			if env.readStore != nil {
+				return env.readStore(srcCtx, env.configDir, env.now.Add(-env.lookBack), env.maxRows)
+			}
+			return readClaudeStorePaged(srcCtx, env.configDir, env.now.Add(-env.lookBack), env.maxRows, env.before)
 		}},
 	)
 
@@ -568,39 +692,46 @@ collect:
 	// without all of it (no answer at all, a scan cut by the budget, or more
 	// transcripts than maxRows) may be missing sessions.
 	res.Truncated = !storeAnswered || storeOutcome.trunc || storeOutcome.skip == cliSessionSkipTimeout
-	tabsByID := map[string][]claudeEditorTab{}
-	for _, src := range []string{cliSessionSourceVSCode, cliSessionSourceVSCodeInsiders, cliSessionSourceCursor} {
-		for _, t := range outcomes[src].tabs {
-			tabsByID[t.SessionID] = append(tabsByID[t.SessionID], t)
-		}
-	}
-	runningByID := map[string][]claudeRegistryEntry{}
-	for _, r := range outcomes[cliSessionSourceClaudeRegistry].running {
-		runningByID[r.SessionID] = append(runningByID[r.SessionID], r)
-	}
+	// A listing cut short (no store answer, or store truncated without a safe
+	// next cursor) cannot safely resume from a position.
+	res.listingIncomplete = !storeAnswered || ((storeOutcome.trunc || storeOutcome.skip == cliSessionSkipTimeout) && storeOutcome.next == "")
 
-	// A session an editor tab or a running process names but the windowed
-	// store scan did not parse is looked up on its own (bounded): an open tab
-	// is offered whatever its age.
+	tabsByID := map[string][]claudeEditorTab{}
+	runningByID := map[string][]claudeRegistryEntry{}
 	ids := map[string]bool{}
 	for id := range store {
 		ids[id] = true
 	}
-	lookups := 0
-	for _, set := range []map[string]bool{keysOf(tabsByID), keysOf(runningByID)} {
-		for id := range set {
-			if ids[id] {
-				continue
+	if !laterStep {
+		for _, src := range []string{cliSessionSourceVSCode, cliSessionSourceVSCodeInsiders, cliSessionSourceCursor} {
+			for _, t := range outcomes[src].tabs {
+				tabsByID[t.SessionID] = append(tabsByID[t.SessionID], t)
 			}
-			ids[id] = true
-			if lookups >= cliSessionMaxExtraLookups || ctx.Err() != nil {
-				// Unread: its row is dropped, or reported not resumable.
-				res.Truncated = true
-				continue
-			}
-			lookups++
-			if info := lookupClaudeTranscript(env.configDir, storeOutcome, id); info != nil {
-				store[id] = info
+		}
+		for _, r := range outcomes[cliSessionSourceClaudeRegistry].running {
+			runningByID[r.SessionID] = append(runningByID[r.SessionID], r)
+		}
+
+		// A session an editor tab or a running process names but the windowed
+		// store scan did not parse is looked up on its own (bounded): an open tab
+		// is offered whatever its age.
+		lookups := 0
+		for _, set := range []map[string]bool{keysOf(tabsByID), keysOf(runningByID)} {
+			for id := range set {
+				if ids[id] {
+					continue
+				}
+				ids[id] = true
+				if lookups >= cliSessionMaxExtraLookups || ctx.Err() != nil {
+					// Unread: its row is dropped, or reported not resumable.
+					res.Truncated = true
+					res.listingIncomplete = true
+					continue
+				}
+				lookups++
+				if info := lookupClaudeTranscript(env.configDir, storeOutcome, id); info != nil {
+					store[id] = info
+				}
 			}
 		}
 	}
@@ -620,6 +751,16 @@ collect:
 	if len(res.Rows) > env.maxRows {
 		res.Rows = res.Rows[:env.maxRows]
 		res.Truncated = true
+		if !res.listingIncomplete && len(res.Rows) > 0 {
+			last := res.Rows[len(res.Rows)-1]
+			res.Next = cliSessionNewerCursor(storeOutcome.next, formatCliSessionCursor(last.LastActiveAt, last.SessionID))
+		}
+	} else if !res.listingIncomplete && storeOutcome.next != "" {
+		res.Next = storeOutcome.next
+		res.Truncated = true
+	}
+	if res.listingIncomplete {
+		res.Next = ""
 	}
 	return res
 }
@@ -756,6 +897,13 @@ type cliSessionDiscoverRequest struct {
 	now      time.Time
 	lookBack time.Duration
 	maxRows  int
+	before   *cliSessionCursor
+}
+
+// withBefore returns a copy of r continuing strictly older than before.
+func (r cliSessionDiscoverRequest) withBefore(before *cliSessionCursor) cliSessionDiscoverRequest {
+	r.before = before
+	return r
 }
 
 // since is the oldest last activity the request asks for.
@@ -886,6 +1034,7 @@ func (res *cliSessionsDiscoverResult) skip(source, reason string) {
 func (r *cliSessionReader) failedResult(now time.Time, reason string) cliSessionsDiscoverResult {
 	res := newCliSessionsResult(r.engine, now)
 	res.Truncated = true
+	res.listingIncomplete = true
 	for _, s := range r.sources {
 		res.skip(s, reason)
 	}
@@ -905,6 +1054,13 @@ func finishCliSessionRows(res *cliSessionsDiscoverResult, maxRows int) {
 	if maxRows > 0 && len(res.Rows) > maxRows {
 		res.Rows = res.Rows[:maxRows]
 		res.Truncated = true
+		if !res.listingIncomplete && len(res.Rows) > 0 {
+			last := res.Rows[len(res.Rows)-1]
+			res.Next = cliSessionNewerCursor(res.Next, formatCliSessionCursor(last.LastActiveAt, last.SessionID))
+		}
+	}
+	if res.listingIncomplete {
+		res.Next = ""
 	}
 }
 
@@ -1000,8 +1156,8 @@ func runCliSessionProbe(ctx context.Context, reader *cliSessionReader, req cliSe
 /* Command handlers                                                           */
 /* -------------------------------------------------------------------------- */
 
-// parseDiscoverArgs reads the signed args [engine, lookBackDays, maxRows].
-func parseDiscoverArgs(args []string) (engine string, lookBackDays, maxRows int) {
+// parseDiscoverArgs reads the signed args [engine, lookBackDays, maxRows, before?].
+func parseDiscoverArgs(args []string) (engine string, lookBackDays, maxRows int, before string) {
 	engine = cliSessionEngineClaudeCode
 	if len(args) > 0 && args[0] != "" {
 		engine = args[0]
@@ -1012,7 +1168,10 @@ func parseDiscoverArgs(args []string) (engine string, lookBackDays, maxRows int)
 	if len(args) > 2 {
 		maxRows, _ = strconv.Atoi(args[2])
 	}
-	return engine, lookBackDays, maxRows
+	if len(args) > 3 {
+		before = args[3]
+	}
+	return engine, lookBackDays, maxRows, before
 }
 
 func cliSessionResultBase(cmd commandMsg, cfg *Config, resultType string) resultMsg {
@@ -1034,7 +1193,9 @@ func cliSessionResultBase(cmd commandMsg, cfg *Config, resultType string) result
 }
 
 // fitDiscoverResult drops the oldest rows until the marshaled result fits the
-// publish budget (marked truncated).
+// publish budget (marked truncated). When the listing completed, `Next` is set
+// to the last row kept so dropped rows can be fetched on the next page; after
+// a listing cut short, `Next` stays empty.
 func fitDiscoverResult(res *cliSessionsDiscoverResult) {
 	for len(res.Rows) > 0 {
 		b, err := json.Marshal(res)
@@ -1047,6 +1208,15 @@ func fitDiscoverResult(res *cliSessionsDiscoverResult) {
 		}
 		res.Rows = res.Rows[:len(res.Rows)-cut]
 		res.Truncated = true
+		if res.listingIncomplete || len(res.Rows) == 0 {
+			res.Next = ""
+		} else {
+			last := res.Rows[len(res.Rows)-1]
+			res.Next = formatCliSessionCursor(last.LastActiveAt, last.SessionID)
+		}
+	}
+	if res.listingIncomplete {
+		res.Next = ""
 	}
 }
 
@@ -1059,7 +1229,7 @@ func handleCliSessionsDiscoverCommand(ctx context.Context, topic *pubsub.Publish
 		res.CliSessions = &payload
 		return publishMsg(ctx, topic, res)
 	}
-	engine, lookBackDays, maxRows := parseDiscoverArgs(cmd.Args)
+	engine, lookBackDays, maxRows, beforeRaw := parseDiscoverArgs(cmd.Args)
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Printf("%s[pubsub] panic in cli session discovery: %v%s\n", colorRed, r, colorReset)
@@ -1075,9 +1245,19 @@ func handleCliSessionsDiscoverCommand(ctx context.Context, topic *pubsub.Publish
 		unsupported.Error = cliSessionErrEngineNotSupported
 		return publish(unsupported, "error")
 	}
+	var before *cliSessionCursor
+	if beforeRaw != "" {
+		c, ok := parseCliSessionCursor(beforeRaw)
+		if !ok {
+			bad := newCliSessionsResult(engine, time.Now())
+			bad.Error = cliSessionErrBadRequest
+			return publish(bad, "error")
+		}
+		before = &c
+	}
 	runCtx, cancel := context.WithTimeout(ctx, cliSessionDiscoverBudget)
 	defer cancel()
-	res := runCliSessionDiscover(runCtx, reader, newCliSessionDiscoverRequest(lookBackDays, maxRows))
+	res := runCliSessionDiscover(runCtx, reader, newCliSessionDiscoverRequest(lookBackDays, maxRows).withBefore(before))
 	fitDiscoverResult(&res)
 	if err := publish(res, "success"); err != nil {
 		fmt.Printf("%s[pubsub] Failed to publish cli session discovery: %v%s\n", colorRed, err, colorReset)

@@ -262,20 +262,24 @@ func TestDiscoverAndProbeAreInternalDemandCommands(t *testing.T) {
 // (cliSessionDiscoveryEnginesOf).
 func TestCapabilityAdvertisesClaudeDiscovery(t *testing.T) {
 	caps := newMachineCapabilities()
-	if caps.CliSessionDiscovery == nil || caps.CliSessionDiscovery.Protocol != 3 ||
+	if caps.CliSessionDiscovery == nil || caps.CliSessionDiscovery.Protocol != 4 ||
 		len(caps.CliSessionDiscovery.Engines) == 0 || caps.CliSessionDiscovery.Engines[0] != "claudeCode" {
 		t.Fatalf("capability = %+v", caps.CliSessionDiscovery)
 	}
 	b, _ := json.Marshal(caps)
-	if !strings.Contains(string(b), `"cliSessionDiscovery":{"engines":["claudeCode",`) || !strings.Contains(string(b), `],"protocol":3}`) {
+	if !strings.Contains(string(b), `"cliSessionDiscovery":{"engines":["claudeCode",`) || !strings.Contains(string(b), `],"protocol":4}`) {
 		t.Fatalf("wire shape: %s", b)
 	}
 }
 
 func TestParseDiscoverArgsBounds(t *testing.T) {
-	engine, days, rows := parseDiscoverArgs([]string{"claudeCode", "30", "500"})
-	if engine != "claudeCode" || days != 30 || rows != 500 {
-		t.Fatalf("got %s %d %d", engine, days, rows)
+	engine, days, rows, before := parseDiscoverArgs([]string{"claudeCode", "30", "500"})
+	if engine != "claudeCode" || days != 30 || rows != 500 || before != "" {
+		t.Fatalf("got %s %d %d %q", engine, days, rows, before)
+	}
+	engine, days, rows, before = parseDiscoverArgs([]string{"codex", "90", "300", "1730000000000:abc"})
+	if engine != "codex" || days != 90 || rows != 300 || before != "1730000000000:abc" {
+		t.Fatalf("got %s %d %d %q", engine, days, rows, before)
 	}
 	env := defaultClaudeDiscoveryEnv(9999, 99999)
 	if env.lookBack != cliSessionMaxLookBackDays*24*time.Hour || env.maxRows != cliSessionMaxRows {
@@ -923,6 +927,134 @@ func TestDiscoverCommandDispatchesByEngine(t *testing.T) {
 	last := frames[len(frames)-1]
 	if last.Status != "error" || last.CliSessions.Error != cliSessionErrEngineNotSupported || last.CliSessions.Engine != "someNewAgent" {
 		t.Fatalf("unknown engine = %+v / %+v, want engineNotSupported", last, last.CliSessions)
+	}
+}
+
+func TestCliSessionPagingHelperAndCursors(t *testing.T) {
+	type entry struct {
+		ts int64
+		id string
+	}
+	// Equal timestamps must be settled deterministically by ascending session id.
+	items := []entry{
+		{ts: 1000, id: "b-id"},
+		{ts: 2000, id: "z-id"},
+		{ts: 1000, id: "a-id"},
+		{ts: 1000, id: "c-id"},
+		{ts: 500, id: "d-id"},
+	}
+	var seen []string
+	var cursor *cliSessionCursor
+	for step := 0; step < 10; step++ {
+		page, hasMore, last := cliSessionPageEntries(
+			items,
+			cursor,
+			2,
+			func(e entry) int64 { return e.ts },
+			func(e entry) string { return e.id },
+		)
+		for _, e := range page {
+			seen = append(seen, e.id)
+		}
+		if !hasMore {
+			break
+		}
+		c, ok := parseCliSessionCursor(last)
+		if !ok {
+			t.Fatalf("step %d: invalid cursor %q", step, last)
+		}
+		cursor = &c
+	}
+	want := "z-id,a-id,b-id,c-id,d-id"
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("walked %v, want %s (every entry once)", seen, want)
+	}
+
+	// Malformed cursors are rejected; missing cursor starts from newest.
+	for _, bad := range []string{"", "not-a-cursor", "-1:abc", "100:", ":abc", "0100:abc", "100:has space", "100:a\nb", "100:" + strings.Repeat("x", cliSessionCursorMaxLen)} {
+		if _, ok := parseCliSessionCursor(bad); ok {
+			t.Fatalf("parseCliSessionCursor(%q) = ok, want false", bad)
+		}
+	}
+	if c, ok := parseCliSessionCursor("0:abc"); !ok || c.Ts != 0 || c.ID != "abc" {
+		t.Fatalf("parseCliSessionCursor(0:abc) = %+v, %v", c, ok)
+	}
+}
+
+func TestHandleDiscoverCommandRejectsMalformedBefore(t *testing.T) {
+	published := capturePublished(t)
+	if err := handleCliSessionsDiscoverCommand(context.Background(), nil, discoverCmd("claudeCode", "90", "300", "bad-cursor"), nil); err != nil {
+		t.Fatal(err)
+	}
+	frames := published()
+	if len(frames) != 1 || frames[0].Status != "error" || frames[0].CliSessions == nil || frames[0].CliSessions.Error != cliSessionErrBadRequest {
+		t.Fatalf("malformed before = %+v, want badRequest", frames)
+	}
+}
+
+func TestFitDiscoverResultUpdatesNextCorrectly(t *testing.T) {
+	makeLargeRows := func(n int) []cliSessionRow {
+		rows := make([]cliSessionRow, n)
+		pad := strings.Repeat("a", 5000)
+		for i := 0; i < n; i++ {
+			rows[i] = cliSessionRow{
+				Engine:       cliSessionEngineClaudeCode,
+				SessionID:    fmt.Sprintf("sess-%04d", i),
+				Cwd:          "/" + pad,
+				Title:        "Row",
+				TitleSource:  cliSessionTitleSavedTitle,
+				LastActiveAt: int64(10000 - i),
+				Editors:      []cliSessionEditorRef{},
+			}
+		}
+		return rows
+	}
+
+	// Middle page: Next already set, fitDiscoverResult drops rows -> Next moves to last kept row.
+	mid := cliSessionsDiscoverResult{
+		Engine:    cliSessionEngineClaudeCode,
+		Rows:      makeLargeRows(250),
+		Truncated: true,
+		Next:      "9751:sess-0249",
+	}
+	fitDiscoverResult(&mid)
+	if !mid.Truncated || len(mid.Rows) == 0 || len(mid.Rows) >= 250 {
+		t.Fatalf("middle page rows = %d truncated=%v", len(mid.Rows), mid.Truncated)
+	}
+	lastMid := mid.Rows[len(mid.Rows)-1]
+	wantMid := formatCliSessionCursor(lastMid.LastActiveAt, lastMid.SessionID)
+	if mid.Next != wantMid {
+		t.Fatalf("middle page next = %q, want %q", mid.Next, wantMid)
+	}
+
+	// Last page: listing reached its end (Next=="", Truncated==false), fitDiscoverResult drops rows -> Next MUST be set to last kept row.
+	lastPage := cliSessionsDiscoverResult{
+		Engine:    cliSessionEngineClaudeCode,
+		Rows:      makeLargeRows(250),
+		Truncated: false,
+		Next:      "",
+	}
+	fitDiscoverResult(&lastPage)
+	if !lastPage.Truncated || len(lastPage.Rows) == 0 || len(lastPage.Rows) >= 250 {
+		t.Fatalf("last page rows = %d truncated=%v", len(lastPage.Rows), lastPage.Truncated)
+	}
+	lastKept := lastPage.Rows[len(lastPage.Rows)-1]
+	wantLast := formatCliSessionCursor(lastKept.LastActiveAt, lastKept.SessionID)
+	if lastPage.Next != wantLast {
+		t.Fatalf("last page next = %q, want %q", lastPage.Next, wantLast)
+	}
+
+	// After a listing cut short (listingIncomplete==true): Next MUST stay empty.
+	cut := cliSessionsDiscoverResult{
+		Engine:            cliSessionEngineClaudeCode,
+		Rows:              makeLargeRows(250),
+		Truncated:         true,
+		Next:              "",
+		listingIncomplete: true,
+	}
+	fitDiscoverResult(&cut)
+	if !cut.Truncated || cut.Next != "" {
+		t.Fatalf("cut listing next = %q truncated=%v, want empty next", cut.Next, cut.Truncated)
 	}
 }
 
