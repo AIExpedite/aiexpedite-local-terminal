@@ -1193,9 +1193,10 @@ func cliSessionResultBase(cmd commandMsg, cfg *Config, resultType string) result
 }
 
 // fitDiscoverResult drops the oldest rows until the marshaled result fits the
-// publish budget (marked truncated). When the listing completed, `Next` is set
-// to the last row kept so dropped rows can be fetched on the next page; after
-// a listing cut short, `Next` stays empty.
+// publish budget (marked truncated). When the listing completed, `Next` moves
+// back to the last row kept so dropped rows can be fetched on the next page,
+// unless the reader already set a newer `Next` (entries it has not read yet lie
+// past it). After a listing cut short, `Next` stays empty.
 func fitDiscoverResult(res *cliSessionsDiscoverResult) {
 	for len(res.Rows) > 0 {
 		b, err := json.Marshal(res)
@@ -1212,7 +1213,7 @@ func fitDiscoverResult(res *cliSessionsDiscoverResult) {
 			res.Next = ""
 		} else {
 			last := res.Rows[len(res.Rows)-1]
-			res.Next = formatCliSessionCursor(last.LastActiveAt, last.SessionID)
+			res.Next = cliSessionNewerCursor(res.Next, formatCliSessionCursor(last.LastActiveAt, last.SessionID))
 		}
 	}
 	if res.listingIncomplete {

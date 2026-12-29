@@ -1027,6 +1027,22 @@ func TestFitDiscoverResultUpdatesNextCorrectly(t *testing.T) {
 		t.Fatalf("middle page next = %q, want %q", mid.Next, wantMid)
 	}
 
+	// The reader's Next is newer than every row that fits (unread transcripts lie
+	// past it, older editor rows fill the page) -> dropping rows must not move it.
+	newer := cliSessionsDiscoverResult{
+		Engine:    cliSessionEngineClaudeCode,
+		Rows:      makeLargeRows(250),
+		Truncated: true,
+		Next:      "9999:sess-0001",
+	}
+	fitDiscoverResult(&newer)
+	if len(newer.Rows) < 3 || len(newer.Rows) >= 250 {
+		t.Fatalf("newer cursor page rows = %d, want some dropped", len(newer.Rows))
+	}
+	if newer.Next != "9999:sess-0001" {
+		t.Fatalf("newer cursor next = %q, want the reader's own 9999:sess-0001", newer.Next)
+	}
+
 	// Last page: listing reached its end (Next=="", Truncated==false), fitDiscoverResult drops rows -> Next MUST be set to last kept row.
 	lastPage := cliSessionsDiscoverResult{
 		Engine:    cliSessionEngineClaudeCode,
