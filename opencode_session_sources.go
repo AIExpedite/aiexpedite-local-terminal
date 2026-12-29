@@ -570,6 +570,32 @@ func discoverOpenCodeSessions(ctx context.Context, root string, req cliSessionDi
 		}
 	}
 	legacy, haveLegacy, complete, _ := openCodeLegacySessions(ctx, root, "")
+	if req.before != nil && haveDB && recognised && len(legacy) > 0 {
+		candidates := map[string]openCodeSession{}
+		for id, s := range legacy {
+			if s.updated < since || s.child || s.archived || !cliSessionCursorIsOlder(s.updated, s.id, req.before) {
+				continue
+			}
+			if prev, seen := merged[id]; seen && prev.updated >= s.updated {
+				continue
+			}
+			candidates[id] = s
+		}
+		if len(candidates) > 0 {
+			stale, err := openCodeSQLiteNewerIDs(ctx, dbPath, candidates)
+			if err != nil {
+				if ctx.Err() != nil {
+					timedOut = true
+				} else {
+					res.skip(src, cliSessionSkipUnreadable)
+					return res
+				}
+			}
+			for id := range stale {
+				delete(legacy, id)
+			}
+		}
+	}
 	add(legacy)
 	if !complete {
 		timedOut = true
@@ -630,6 +656,52 @@ func discoverOpenCodeSessions(ctx context.Context, root string, req cliSessionDi
 		res.skip(src, cliSessionSkipTimeout)
 	}
 	return res
+}
+
+// openCodeSQLiteNewerIDs reports which candidate legacy session IDs have a
+// strictly newer record in opencode.db (for example one filtered out by a
+// `before` cursor, or an archived/child row), so a stale legacy JSON copy
+// cannot resurface on a later page.
+func openCodeSQLiteNewerIDs(ctx context.Context, dbPath string, candidates map[string]openCodeSession) (map[string]bool, error) {
+	db, err := openCliSessionSQLite(ctx, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	stale := map[string]bool{}
+	for _, table := range openCodeSessionTables {
+		cols, cerr := sqliteTableColumns(ctx, db, table)
+		if cerr != nil {
+			if ctx.Err() != nil {
+				return stale, ctx.Err()
+			}
+			continue
+		}
+		if !hasAll(cols, "id", "time_updated") {
+			continue
+		}
+		stmt, perr := db.PrepareContext(ctx, fmt.Sprintf(`SELECT 1 FROM %q WHERE id = ? AND COALESCE(time_updated, 0) > ? LIMIT 1`, table))
+		if perr != nil {
+			if ctx.Err() != nil {
+				return stale, ctx.Err()
+			}
+			return stale, perr
+		}
+		for id, cand := range candidates {
+			if stale[id] {
+				continue
+			}
+			var hit int
+			if qerr := stmt.QueryRowContext(ctx, id, cand.updated).Scan(&hit); qerr == nil {
+				stale[id] = true
+			} else if ctx.Err() != nil {
+				_ = stmt.Close()
+				return stale, ctx.Err()
+			}
+		}
+		_ = stmt.Close()
+	}
+	return stale, nil
 }
 
 // probeOpenCodeSession answers the probe of one session: found is there (and

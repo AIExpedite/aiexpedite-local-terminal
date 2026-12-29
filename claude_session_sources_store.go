@@ -561,9 +561,10 @@ func readClaudeStore(ctx context.Context, configDir string, since time.Time, max
 // examined; a listing cut short leaves `next` empty.
 func readClaudeStorePaged(ctx context.Context, configDir string, since time.Time, maxRows int, before *cliSessionCursor) claudeSourceOutcome {
 	out := claudeSourceOutcome{
-		source: cliSessionSourceClaudeStore,
-		store:  map[string]*claudeTranscriptInfo{},
-		paths:  map[string]string{},
+		source:    cliSessionSourceClaudeStore,
+		store:     map[string]*claudeTranscriptInfo{},
+		paths:     map[string]string{},
+		pathTimes: map[string]int64{},
 	}
 	newest := map[string]time.Time{}
 	if configDir == "" {
@@ -607,6 +608,7 @@ func readClaudeStorePaged(ctx context.Context, configDir string, since time.Time
 			if at, seen := newest[id]; !seen || fi.ModTime().After(at) {
 				newest[id] = fi.ModTime()
 				out.paths[id] = path
+				out.pathTimes[id] = fi.ModTime().UnixMilli()
 			}
 			if fi.ModTime().Before(since) {
 				continue

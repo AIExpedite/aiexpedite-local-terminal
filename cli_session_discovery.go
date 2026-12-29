@@ -569,9 +569,11 @@ type claudeSourceOutcome struct {
 	running []claudeRegistryEntry
 	store   map[string]*claudeTranscriptInfo
 	// Every transcript the store scan listed (any age): session id -> newest
-	// path. Lets a session an editor or process names be found without
-	// another walk of every project folder.
-	paths map[string]string
+	// path and mtime (unix ms). Lets a session an editor or process names be
+	// found without another walk of every project folder, and lets later pages
+	// skip extra lookups for transcripts already newer than `before`.
+	paths     map[string]string
+	pathTimes map[string]int64
 	// pathsComplete: the listing finished, so an id missing from paths has no
 	// transcript at all.
 	pathsComplete bool
@@ -610,28 +612,21 @@ func claudeSourceContext(ctx context.Context) (context.Context, context.CancelFu
 func discoverClaudeSessions(ctx context.Context, env claudeDiscoveryEnv) cliSessionsDiscoverResult {
 	srcCtx, cancelSources := claudeSourceContext(ctx)
 	defer cancelSources()
-	laterStep := env.before != nil
 
 	type job struct {
 		source string
 		run    func() claudeSourceOutcome
 	}
 	jobs := []job{}
-	// On later paging steps, skip the separate lookups for open editor tabs
-	// and running processes: the first step already covers them.
-	if !laterStep {
-		for _, src := range []string{cliSessionSourceVSCode, cliSessionSourceVSCodeInsiders, cliSessionSourceCursor} {
-			src := src
-			root := env.editorRoots[src]
-			jobs = append(jobs, job{src, func() claudeSourceOutcome {
-				return readEditorClaudeTabs(srcCtx, src, root, env.now.Add(-env.lookBack))
-			}})
-		}
-		jobs = append(jobs,
-			job{cliSessionSourceClaudeRegistry, func() claudeSourceOutcome { return readClaudeRegistry(env.configDir) }},
-		)
+	for _, src := range []string{cliSessionSourceVSCode, cliSessionSourceVSCodeInsiders, cliSessionSourceCursor} {
+		src := src
+		root := env.editorRoots[src]
+		jobs = append(jobs, job{src, func() claudeSourceOutcome {
+			return readEditorClaudeTabs(srcCtx, src, root, env.now.Add(-env.lookBack))
+		}})
 	}
 	jobs = append(jobs,
+		job{cliSessionSourceClaudeRegistry, func() claudeSourceOutcome { return readClaudeRegistry(env.configDir) }},
 		job{cliSessionSourceClaudeStore, func() claudeSourceOutcome {
 			if env.readStore != nil {
 				return env.readStore(srcCtx, env.configDir, env.now.Add(-env.lookBack), env.maxRows)
@@ -703,36 +698,40 @@ collect:
 	for id := range store {
 		ids[id] = true
 	}
-	if !laterStep {
-		for _, src := range []string{cliSessionSourceVSCode, cliSessionSourceVSCodeInsiders, cliSessionSourceCursor} {
-			for _, t := range outcomes[src].tabs {
-				tabsByID[t.SessionID] = append(tabsByID[t.SessionID], t)
-			}
+	for _, src := range []string{cliSessionSourceVSCode, cliSessionSourceVSCodeInsiders, cliSessionSourceCursor} {
+		for _, t := range outcomes[src].tabs {
+			tabsByID[t.SessionID] = append(tabsByID[t.SessionID], t)
 		}
-		for _, r := range outcomes[cliSessionSourceClaudeRegistry].running {
-			runningByID[r.SessionID] = append(runningByID[r.SessionID], r)
-		}
+	}
+	for _, r := range outcomes[cliSessionSourceClaudeRegistry].running {
+		runningByID[r.SessionID] = append(runningByID[r.SessionID], r)
+	}
 
-		// A session an editor tab or a running process names but the windowed
-		// store scan did not parse is looked up on its own (bounded): an open tab
-		// is offered whatever its age.
-		lookups := 0
-		for _, set := range []map[string]bool{keysOf(tabsByID), keysOf(runningByID)} {
-			for id := range set {
-				if ids[id] {
+	// A session an editor tab or a running process names but the windowed
+	// store scan did not parse is looked up on its own (bounded): an open tab
+	// is offered whatever its age. On later pages, skip transcripts whose
+	// mtime is already at or newer than `before` (covered on earlier pages).
+	lookups := 0
+	for _, set := range []map[string]bool{keysOf(tabsByID), keysOf(runningByID)} {
+		for id := range set {
+			if ids[id] {
+				continue
+			}
+			if env.before != nil && storeOutcome.pathsComplete && len(runningByID[id]) == 0 {
+				if mtime, ok := storeOutcome.pathTimes[id]; ok && !cliSessionCursorIsOlder(mtime, id, env.before) {
 					continue
 				}
-				ids[id] = true
-				if lookups >= cliSessionMaxExtraLookups || ctx.Err() != nil {
-					// Unread: its row is dropped, or reported not resumable.
-					res.Truncated = true
-					res.listingIncomplete = true
-					continue
-				}
-				lookups++
-				if info := lookupClaudeTranscript(env.configDir, storeOutcome, id); info != nil {
-					store[id] = info
-				}
+			}
+			ids[id] = true
+			if lookups >= cliSessionMaxExtraLookups || ctx.Err() != nil {
+				// Unread: its row is dropped, or reported not resumable.
+				res.Truncated = true
+				res.listingIncomplete = true
+				continue
+			}
+			lookups++
+			if info := lookupClaudeTranscript(env.configDir, storeOutcome, id); info != nil {
+				store[id] = info
 			}
 		}
 	}
@@ -743,18 +742,18 @@ collect:
 			res.Rows = append(res.Rows, row)
 		}
 	}
-	sort.SliceStable(res.Rows, func(i, j int) bool {
-		if res.Rows[i].LastActiveAt != res.Rows[j].LastActiveAt {
-			return res.Rows[i].LastActiveAt > res.Rows[j].LastActiveAt
-		}
-		return res.Rows[i].SessionID < res.Rows[j].SessionID
-	})
-	if len(res.Rows) > env.maxRows {
-		res.Rows = res.Rows[:env.maxRows]
+	page, hasMore, lastCursor := cliSessionPageEntries(
+		res.Rows,
+		env.before,
+		env.maxRows,
+		func(r cliSessionRow) int64 { return r.LastActiveAt },
+		func(r cliSessionRow) string { return r.SessionID },
+	)
+	res.Rows = page
+	if hasMore {
 		res.Truncated = true
-		if !res.listingIncomplete && len(res.Rows) > 0 {
-			last := res.Rows[len(res.Rows)-1]
-			res.Next = cliSessionNewerCursor(storeOutcome.next, formatCliSessionCursor(last.LastActiveAt, last.SessionID))
+		if !res.listingIncomplete && lastCursor != "" {
+			res.Next = cliSessionNewerCursor(storeOutcome.next, lastCursor)
 		}
 	} else if !res.listingIncomplete && storeOutcome.next != "" {
 		res.Next = storeOutcome.next

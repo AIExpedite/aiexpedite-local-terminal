@@ -86,8 +86,9 @@ func TestCliSessionDirNamesSaysWhenAFolderCouldNotBeListed(t *testing.T) {
 }
 
 // Walking all pages of Claude Code transcripts returns every session once,
-// settles equal mtimes by id, and skips editor/registry lookups on later steps.
-func TestClaudeStorePagingAndLaterStepsSkipExtraLookups(t *testing.T) {
+// settles equal mtimes by id, and preserves overflowed editor-tab sessions
+// across pages even when their transcript is outside the look-back window.
+func TestClaudeStorePagingPreservesOverflowedEditorSessions(t *testing.T) {
 	configDir, vscode := t.TempDir(), t.TempDir()
 	now := time.Now().Truncate(time.Second)
 	s1 := "11111111-1111-4111-8111-111111111111"
@@ -114,13 +115,6 @@ func TestClaudeStorePagingAndLaterStepsSkipExtraLookups(t *testing.T) {
 		env.maxRows = 2
 		env.before = before
 		res := discoverClaudeSessions(context.Background(), env)
-		if step > 0 {
-			for _, src := range res.SourcesChecked {
-				if src == cliSessionSourceVSCode || src == cliSessionSourceClaudeRegistry {
-					t.Fatalf("step %d checked %s on a later step", step, src)
-				}
-			}
-		}
 		for _, r := range res.Rows {
 			seen = append(seen, r.SessionID)
 		}
@@ -136,7 +130,7 @@ func TestClaudeStorePagingAndLaterStepsSkipExtraLookups(t *testing.T) {
 		}
 		before = &c
 	}
-	want := strings.Join([]string{s1, s2, s3, s4}, ",")
+	want := strings.Join([]string{s1, s2, s3, s4, tabOnly}, ",")
 	if strings.Join(seen, ",") != want {
 		t.Fatalf("paged Claude rows = %v, want %s", seen, want)
 	}
