@@ -573,3 +573,52 @@ func TestClaudeCodeParser_DebtForcedGathersDuringAHoldIssueNoRequests(t *testing
 		t.Fatalf("the gathers moved the schedule:\nbooked %+v\nafter  %+v", booked, after)
 	}
 }
+
+// The credential file's time stands for "the login was renewed" only while the
+// token in it still works; a Keychain login has no file to stamp.
+func TestClaudeCodeUsageParser_CredentialsUpdatedAt(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	written := now.Add(-10 * time.Minute)
+	credential := func(expiresAt time.Time) map[string]any {
+		return map[string]any{"claudeAiOauth": map[string]any{
+			"accessToken": "sk-ant-oat-access", "refreshToken": "sk-ant-ort-refresh",
+			"expiresAt": expiresAt.UnixMilli(),
+		}}
+	}
+	for _, tc := range []struct {
+		name      string
+		expiresAt time.Time
+		keychain  bool
+		want      int64
+	}{
+		{name: "file login", expiresAt: now.Add(time.Hour), want: written.UnixMilli()},
+		{name: "expired access token", expiresAt: now.Add(-time.Hour)},
+		{name: "Keychain login", expiresAt: now.Add(time.Hour), keychain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
+			seedClaudeRateLimitCache(t, nil, time.Time{}, "")
+			stubClaudeProbes(t, true, true)
+			home := t.TempDir()
+			path := filepath.Join(home, ".claude", ".credentials.json")
+			helperWriteJSON(t, path, credential(tc.expiresAt))
+			if err := os.Chtimes(path, written, written); err != nil {
+				t.Fatal(err)
+			}
+			if tc.keychain {
+				raw, err := json.Marshal(credential(tc.expiresAt))
+				if err != nil {
+					t.Fatal(err)
+				}
+				claudeKeychainReader = func(context.Context) ([]byte, bool) { return raw, true }
+			}
+			usage, ok := claudeCodeUsageParser{}.Parse(home, detectedCLIAgent{Detected: true}, now)
+			if !ok || usage == nil {
+				t.Fatalf("expected usage, got ok=%v", ok)
+			}
+			if usage.CredentialsUpdatedAt != tc.want {
+				t.Fatalf("CredentialsUpdatedAt = %d, want %d", usage.CredentialsUpdatedAt, tc.want)
+			}
+		})
+	}
+}

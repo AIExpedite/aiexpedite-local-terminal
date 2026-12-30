@@ -118,6 +118,11 @@ type cliAgentUsage struct {
 	Notice         string `json:"notice,omitempty"`
 	NoticeSeverity string `json:"noticeSeverity,omitempty"`
 	NoticeURL      string `json:"noticeUrl,omitempty"`
+	// CredentialsUpdatedAt is when this CLI's stored login was last renewed,
+	// epoch milliseconds; omitted when unknown. The backend stops skipping a CLI
+	// that refused work for being signed out once the login is newer than the
+	// refusal. A time only: never a path, an account or anything of the login.
+	CredentialsUpdatedAt int64 `json:"credentialsUpdatedAt,omitempty"`
 	// UsageGeneration identifies the device-side capture state these metrics
 	// were read from: Codex's rate-limit cache
 	// (codexMetricsAndGenerationFromCache), Claude's claudeRateLimitView.generation,

@@ -87,6 +87,9 @@ type canonicalCLIUsageProvider struct {
 	Notice               string                         `json:"notice,omitempty"`
 	NoticeSeverity       string                         `json:"noticeSeverity,omitempty"`
 	NoticeURL            string                         `json:"noticeUrl,omitempty"`
+	// CredentialsUpdatedAt is additive like UsageGeneration, and precedes it in
+	// terminal-service's field order too: the two must stay in step.
+	CredentialsUpdatedAt int64 `json:"credentialsUpdatedAt,omitempty"`
 	// UsageGeneration is signed so the backend records the capture generation
 	// it applied from this receipt. Absent stays absent: a receipt without it
 	// canonicalises byte-identically to one from an agent that predates it.
@@ -172,7 +175,8 @@ func canonicalProvider(agent cliAgentUsage) (canonicalCLIUsageProvider, error) {
 			return canonicalCLIUsageProvider{}, errors.New("invalid receipt bounds")
 		}
 	}
-	if len(agent.ModelDetails) > cliUsageMaxModelsPerProvider || !validCLIUsageGeneration(agent.UsageGeneration) {
+	if len(agent.ModelDetails) > cliUsageMaxModelsPerProvider || !validCLIUsageGeneration(agent.UsageGeneration) ||
+		agent.CredentialsUpdatedAt < 0 || agent.CredentialsUpdatedAt > cliUsageMaxSafeInteger {
 		return canonicalCLIUsageProvider{}, errors.New("invalid receipt bounds")
 	}
 	var modelDetails []canonicalCLIUsageModelDetail
@@ -234,7 +238,8 @@ func canonicalProvider(agent cliAgentUsage) (canonicalCLIUsageProvider, error) {
 		Authenticated: agent.Authenticated, AuthState: agent.AuthState,
 		LoginExpiresAt: agent.LoginExpiresAt, LoginExpirationState: agent.LoginExpirationState,
 		Notice: agent.Notice, NoticeSeverity: agent.NoticeSeverity, NoticeURL: agent.NoticeURL,
-		UsageGeneration: agent.UsageGeneration,
+		CredentialsUpdatedAt: agent.CredentialsUpdatedAt,
+		UsageGeneration:      agent.UsageGeneration,
 	}, nil
 }
 

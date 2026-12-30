@@ -62,6 +62,41 @@ func TestDetectClaudeAuthFailure(t *testing.T) {
 			wantCategory: "",
 		},
 		{
+			name:         "result is_error with an expired session that could not be refreshed",
+			line:         `{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}`,
+			wantCategory: "invalid_api_key",
+		},
+		{
+			name:         "expired session as an errors string",
+			line:         `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Failed to authenticate: OAuth session expired and could not be refreshed"]}`,
+			wantCategory: "invalid_api_key",
+		},
+		{
+			name:         "expired session as an errors object",
+			line:         `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":[{"message":"OAuth session expired and could not be refreshed"}]}`,
+			wantCategory: "invalid_api_key",
+		},
+		{
+			name:         "another process holding the refresh lock must not stop the session",
+			line:         `{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth token could not be refreshed because another Claude Code process is refreshing it or exited mid-refresh. Try again; if it persists, sign in again."}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a locked Keychain must not stop the session",
+			line:         `{"type":"result","is_error":true,"errors":["Claude Code can't save to the Keychain. Run security unlock-keychain, then sign in again."]}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a full disk must not stop the session",
+			line:         `{"type":"result","is_error":true,"errors":["OAuth token could not be saved: the disk that holds the Claude Code config directory is full"]}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a successful result quoting the wording is not an auth failure",
+			line:         `{"type":"result","is_error":false,"result":"The log says: OAuth session expired and could not be refreshed"}`,
+			wantCategory: "",
+		},
+		{
 			name:         "successful result is not an auth failure",
 			line:         `{"type":"result","is_error":false,"result":"done"}`,
 			wantCategory: "",

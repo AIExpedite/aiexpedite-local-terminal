@@ -93,3 +93,38 @@ func TestRunCLISmoke_CodexAPIKeyUserReplaysTheCooldown(t *testing.T) {
 		t.Fatalf("an API-key user spent %d turns across 3 smokes, want 1", *calls)
 	}
 }
+
+// auth.json's own last_refresh says when the login was renewed; the file's time
+// never does, and a missing value or file reports nothing.
+func TestCodexUsageParser_CredentialsUpdatedAt(t *testing.T) {
+	refreshed := time.Date(2026, 12, 30, 9, 15, 30, 123456700, time.UTC)
+	for _, tc := range []struct {
+		name string
+		auth map[string]any
+		want int64
+	}{
+		{name: "last_refresh", auth: map[string]any{"last_refresh": refreshed.Format(time.RFC3339Nano)}, want: refreshed.UnixMilli()},
+		{name: "no last_refresh", auth: map[string]any{}},
+		{name: "unreadable last_refresh", auth: map[string]any{"last_refresh": "yesterday"}},
+		{name: "no auth.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("CODEX_HOME", home)
+			t.Setenv("OPENAI_API_KEY", "")
+			t.Setenv("AIEXPEDITE_CODEX_RL_CACHE", filepath.Join(t.TempDir(), "rl.json"))
+			stubCodexLogin(t, true, true)
+			if tc.auth != nil {
+				tc.auth["tokens"] = map[string]any{"refresh_token": "refresh"}
+				helperWriteJSON(t, filepath.Join(home, "auth.json"), tc.auth)
+			}
+			usage, _ := codexUsageParser{}.Parse(home, detectedCLIAgent{Detected: true, Path: "codex"}, time.Now())
+			if usage == nil {
+				t.Fatal("expected usage")
+			}
+			if usage.CredentialsUpdatedAt != tc.want {
+				t.Fatalf("CredentialsUpdatedAt = %d, want %d", usage.CredentialsUpdatedAt, tc.want)
+			}
+		})
+	}
+}

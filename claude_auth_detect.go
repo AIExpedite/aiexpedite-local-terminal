@@ -59,6 +59,12 @@ var claudeAuthResultMarkers = []string{
 	"not authenticated",
 	"oauth_org_not_allowed",
 	"authentication_error",
+	// The login ran out and the CLI could not renew it (Claude Code 2.1.358).
+	// The whole sentence, because the CLI also reports failures to renew for a
+	// LOCAL or passing reason — another process refreshing the token, a locked
+	// Keychain, a full disk — and those must leave the session alone even when
+	// their text goes on to suggest signing in again.
+	"oauth session expired and could not be refreshed",
 }
 
 // detectClaudeAuthFailure inspects one Claude Code stream-json line and returns
@@ -104,50 +110,61 @@ func detectClaudeAuthFailure(line string) *claudeAuthFailure {
 const claudeResultFailureDetailMaxLen = 500
 
 // claudeResultFailureDetail describes a failed `result` event that carries no
-// error text: its `errors` entries (strings, or objects with a `message`),
-// else its `subtype` (`error_during_execution`, `error_max_turns`, …). Only
+// error text: its `errors` entries (claudeResultErrorsText), else its `subtype` (`error_during_execution`, `error_max_turns`, …). Only
 // those two fields are read, so nothing else in the event — the session id
 // in particular — can reach the output. Empty when neither says anything.
 func claudeResultFailureDetail(event map[string]interface{}) string {
-	var parts []string
-	if errs, ok := event["errors"].([]interface{}); ok {
-		for _, e := range errs {
-			switch v := e.(type) {
-			case string:
-				if s := strings.TrimSpace(v); s != "" {
-					parts = append(parts, s)
-				}
-			case map[string]interface{}:
-				if s, _ := v["message"].(string); strings.TrimSpace(s) != "" {
-					parts = append(parts, strings.TrimSpace(s))
-				}
-			}
-		}
-	}
-	detail := strings.Join(parts, "; ")
+	detail := claudeResultErrorsText(event)
 	if detail == "" {
 		if subtype, _ := event["subtype"].(string); subtype != "" && subtype != "success" {
 			detail = subtype
 		}
 	}
-	if len(detail) > claudeResultFailureDetailMaxLen {
-		detail = detail[:claudeResultFailureDetailMaxLen]
-		for !utf8.ValidString(detail) {
-			detail = detail[:len(detail)-1]
+	return boundClaudeResultDetail(detail)
+}
+
+// claudeResultErrorsText joins a result's `errors` entries: strings, or objects
+// with a `message`. Empty when there are none.
+func claudeResultErrorsText(event map[string]interface{}) string {
+	var parts []string
+	errs, _ := event["errors"].([]interface{})
+	for _, e := range errs {
+		var text string
+		switch v := e.(type) {
+		case string:
+			text = v
+		case map[string]interface{}:
+			text, _ = v["message"].(string)
 		}
-		detail += "…"
+		if text = strings.TrimSpace(text); text != "" {
+			parts = append(parts, text)
+		}
 	}
-	return detail
+	return strings.Join(parts, "; ")
+}
+
+// boundClaudeResultDetail cuts detail to claudeResultFailureDetailMaxLen on a
+// rune boundary.
+func boundClaudeResultDetail(detail string) string {
+	if len(detail) <= claudeResultFailureDetailMaxLen {
+		return detail
+	}
+	detail = detail[:claudeResultFailureDetailMaxLen]
+	for !utf8.ValidString(detail) {
+		detail = detail[:len(detail)-1]
+	}
+	return detail + "…"
 }
 
 // claudeResultErrorText pulls the human-readable error text out of a terminal
 // `result` event, tolerating the field names Claude Code has used for it across
-// versions (`result`, `error`, `message`).
+// versions (`result`, `error`, `message`), else its bounded `errors` list,
+// where a turn that failed before it produced any text puts the reason.
 func claudeResultErrorText(event map[string]interface{}) string {
 	for _, key := range []string{"result", "error", "message"} {
 		if v, ok := event[key].(string); ok && v != "" {
 			return v
 		}
 	}
-	return ""
+	return boundClaudeResultDetail(claudeResultErrorsText(event))
 }
