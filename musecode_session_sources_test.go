@@ -235,3 +235,46 @@ func TestMuseCodeProbeOfAPartialListingNeverSaysGone(t *testing.T) {
 		t.Fatalf("a session past the partial listing = %+v, want an error (not checked), never gone or resumable", later)
 	}
 }
+
+// Muse Code pages within what the host lists; when the provider says more exist
+// (nextCursor), the answer stays truncated with no `next` cursor.
+func TestMuseCodePagingAndHonestPartialAnswer(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	host := &fakeMuseListingHost{list: museListing(now)}
+	useMuseListingHost(t, host, true)
+	pinCliSessionProcesses(t, func() []cliSessionProcess { return nil })
+
+	seen := []string{}
+	var before *cliSessionCursor
+	for step := 0; step < 5; step++ {
+		req := newCliSessionDiscoverRequest(30, 1).withBefore(before)
+		req.now = now
+		res := discoverMuseCodeSessions(context.Background(), req)
+		for _, r := range res.Rows {
+			seen = append(seen, r.SessionID)
+		}
+		if res.Next == "" {
+			if res.Truncated {
+				t.Fatalf("step %d truncated without next: %+v", step, res)
+			}
+			break
+		}
+		c, ok := parseCliSessionCursor(res.Next)
+		if !ok {
+			t.Fatalf("step %d bad next %q", step, res.Next)
+		}
+		before = &c
+	}
+	want := strings.Join([]string{muA, muB, muC}, ",")
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged Muse sessions = %v, want %s", seen, want)
+	}
+
+	partial := museListing(now)
+	partial["nextCursor"] = "c2"
+	host.list = partial
+	res := discoverMuseCodeSessions(context.Background(), newCliSessionDiscoverRequest(30, 1))
+	if !res.Truncated || res.Next != "" {
+		t.Fatalf("partial Muse listing = %+v, want truncated with empty next", res)
+	}
+}

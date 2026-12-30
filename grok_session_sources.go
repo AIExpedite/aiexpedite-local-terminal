@@ -34,7 +34,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -299,30 +298,42 @@ func discoverGrokSessions(ctx context.Context, home string, req cliSessionDiscov
 	}
 	res.SourcesChecked = append(res.SourcesChecked, src)
 	since := req.since().UnixMilli()
-	kept := folders[:0]
+	newestByID := map[string]grokSessionFolder{}
 	for _, f := range folders {
-		if f.modified >= since {
-			kept = append(kept, f)
+		if f.modified < since {
+			continue
+		}
+		if prev, seen := newestByID[f.sessionID]; !seen || f.modified > prev.modified {
+			newestByID[f.sessionID] = f
 		}
 	}
-	sort.Slice(kept, func(i, j int) bool { return kept[i].modified > kept[j].modified })
-	if len(kept) > req.maxRows {
-		kept = kept[:req.maxRows]
+	kept := make([]grokSessionFolder, 0, len(newestByID))
+	for _, f := range newestByID {
+		kept = append(kept, f)
+	}
+	kept, hasMore, _ := cliSessionPageEntries(
+		kept,
+		req.before,
+		req.maxRows,
+		func(f grokSessionFolder) int64 { return f.modified },
+		func(f grokSessionFolder) string { return f.sessionID },
+	)
+	if hasMore {
 		res.Truncated = true
 	}
 	docs := readGrokSessionDocs(ctx, root)
 	running := cliSessionRunningByID(grokWriterEvidence)
 	timedOut := !complete
-	seen := map[string]bool{}
+	res.listingIncomplete = !complete
 	parsed, unrecognised, failed := 0, 0, 0
+	lastExamined := ""
 	for _, f := range kept {
 		if ctx.Err() != nil {
 			timedOut = true
+			hasMore = true
 			break
 		}
-		if seen[f.sessionID] {
-			continue
-		}
+		lastExamined = formatCliSessionCursor(f.modified, f.sessionID)
 		info, err := readGrokSessionFolder(f.path, f.sessionID)
 		switch {
 		case errors.Is(err, errCliSessionUnrecognised):
@@ -333,7 +344,6 @@ func discoverGrokSessions(ctx context.Context, home string, req cliSessionDiscov
 			continue
 		}
 		parsed++
-		seen[f.sessionID] = true
 		doc := docs[f.sessionID]
 		row := cliSessionRow{
 			SessionID:    f.sessionID,
@@ -346,6 +356,9 @@ func discoverGrokSessions(ctx context.Context, home string, req cliSessionDiscov
 		row.Title, row.TitleSource, row.TitleSavedAt = grokRowTitle(info, doc)
 		row.Model, row.Effort = info.model, info.effort
 		res.Rows = append(res.Rows, row)
+	}
+	if complete && hasMore && lastExamined != "" {
+		res.Next = lastExamined
 	}
 	switch {
 	case timedOut:

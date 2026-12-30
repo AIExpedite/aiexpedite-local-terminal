@@ -46,7 +46,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -236,10 +235,10 @@ func openCodeFillMessageModels(ctx context.Context, db *sql.DB, sessions map[str
 // may be where the session is kept, so its absence from what was read proves
 // nothing (the other table is still read, and a row it gives still counts). A
 // listing skips such a table or row, as it always has.
-func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, listable int, onlyID string) (sessions map[string]openCodeSession, recognised, cut bool, err error) {
+func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, listable int, onlyID string, before *cliSessionCursor) (sessions map[string]openCodeSession, recognised, cut, hitMaxRows bool, err error) {
 	db, err := openCliSessionSQLite(ctx, dbPath)
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, false, false, err
 	}
 	defer db.Close()
 	sessions = map[string]openCodeSession{}
@@ -257,13 +256,14 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 			openCodeFillMessageModels(ctx, db, sessions, listedIDs)
 		}
 	}()
+	var hasV2 bool
 	for _, table := range openCodeSessionTables {
 		// An absent table reads as no columns and no error; an error is a
 		// table that may be there but could not be read.
 		cols, cerr := sqliteTableColumns(ctx, db, table)
 		if cerr != nil {
 			if ctx.Err() != nil {
-				return sessions, recognised, cut, ctx.Err()
+				return sessions, recognised, cut, hitMaxRows, ctx.Err()
 			}
 			noteUnread(cerr)
 		}
@@ -271,6 +271,9 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 			continue
 		}
 		recognised = true
+		if table == "session_v2" {
+			hasV2 = true
+		}
 		col := func(name, fallback string) string {
 			if cols[name] {
 				return name
@@ -286,6 +289,16 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 		if onlyID != "" {
 			query += ` WHERE id = ?`
 			args = append(args, onlyID)
+		} else if before != nil {
+			query += ` WHERE time_updated >= ? AND (time_updated < ? OR (time_updated = ? AND id > ?))`
+			args = append(args, sinceMs, before.Ts, before.Ts, before.ID)
+			if table == "session" && hasV2 {
+				// Never let a frozen 1.x row resurface on a later page when a
+				// newer copy of the same session exists in session_v2.
+				query += ` AND NOT EXISTS (SELECT 1 FROM "session_v2" v2 WHERE v2.id = "session".id AND COALESCE(v2.time_updated, 0) > COALESCE("session".time_updated, 0))`
+			}
+			query += ` ORDER BY time_updated DESC, id LIMIT ?`
+			args = append(args, openCodeSQLiteMaxRows)
 		} else {
 			query += ` WHERE time_updated >= ? ORDER BY time_updated DESC, id LIMIT ?`
 			args = append(args, sinceMs, openCodeSQLiteMaxRows)
@@ -293,7 +306,7 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 		rows, qerr := db.QueryContext(ctx, query, args...)
 		if qerr != nil {
 			if ctx.Err() != nil {
-				return sessions, recognised, cut, ctx.Err()
+				return sessions, recognised, cut, hitMaxRows, ctx.Err()
 			}
 			noteUnread(qerr)
 			continue
@@ -333,16 +346,17 @@ func openCodeSQLiteSessions(ctx context.Context, dbPath string, sinceMs int64, l
 		rerr := rows.Err()
 		rows.Close()
 		if rerr != nil && ctx.Err() != nil {
-			return sessions, recognised, cut, ctx.Err()
+			return sessions, recognised, cut, hitMaxRows, ctx.Err()
 		}
 		if rerr != nil {
 			noteUnread(rerr)
 		}
 		if onlyID == "" && read >= openCodeSQLiteMaxRows {
 			cut = true
+			hitMaxRows = true
 		}
 	}
-	return sessions, recognised, cut, unread
+	return sessions, recognised, cut, hitMaxRows, unread
 }
 
 // openCodeTextColumn is a column read as text (” for NULL, or when the table
@@ -462,7 +476,7 @@ func readOpenCodeSession(ctx context.Context, root, id string) (best openCodeSes
 	}
 	dbPath := filepath.Join(root, "opencode.db")
 	if fi, statErr := os.Stat(dbPath); statErr == nil && fi.Mode().IsRegular() {
-		rows, recognised, _, dbErr := openCodeSQLiteSessions(ctx, dbPath, 0, 0, id)
+		rows, recognised, _, _, dbErr := openCodeSQLiteSessions(ctx, dbPath, 0, 0, id, nil)
 		if s, ok := rows[id]; ok {
 			best, found = s, true
 		}
@@ -537,11 +551,11 @@ func discoverOpenCodeSessions(ctx context.Context, root string, req cliSessionDi
 		}
 	}
 	dbPath := filepath.Join(root, "opencode.db")
-	haveDB, recognised, timedOut, capped := fileExists(dbPath), false, false, false
+	haveDB, recognised, timedOut, capped, hitMaxRows := fileExists(dbPath), false, false, false, false
 	if haveDB {
 		// One listable session past the cap tells a store holding more of them
 		// than maxRows.
-		rows, ok, cut, err := openCodeSQLiteSessions(ctx, dbPath, since, req.maxRows+1, "")
+		rows, ok, cut, maxHit, err := openCodeSQLiteSessions(ctx, dbPath, since, req.maxRows+1, "", req.before)
 		switch {
 		case err != nil && ctx.Err() != nil:
 			timedOut = true
@@ -551,11 +565,37 @@ func discoverOpenCodeSessions(ctx context.Context, root string, req cliSessionDi
 			res.skip(src, cliSessionSkipUnreadable)
 			return res
 		default:
-			recognised, capped = ok, cut
+			recognised, capped, hitMaxRows = ok, cut, maxHit
 			add(rows)
 		}
 	}
 	legacy, haveLegacy, complete, _ := openCodeLegacySessions(ctx, root, "")
+	if req.before != nil && haveDB && recognised && len(legacy) > 0 {
+		candidates := map[string]openCodeSession{}
+		for id, s := range legacy {
+			if s.updated < since || s.child || s.archived || !cliSessionCursorIsOlder(s.updated, s.id, req.before) {
+				continue
+			}
+			if prev, seen := merged[id]; seen && prev.updated >= s.updated {
+				continue
+			}
+			candidates[id] = s
+		}
+		if len(candidates) > 0 {
+			stale, err := openCodeSQLiteNewerIDs(ctx, dbPath, candidates)
+			if err != nil {
+				if ctx.Err() != nil {
+					timedOut = true
+				} else {
+					res.skip(src, cliSessionSkipUnreadable)
+					return res
+				}
+			}
+			for id := range stale {
+				delete(legacy, id)
+			}
+		}
+	}
 	add(legacy)
 	if !complete {
 		timedOut = true
@@ -568,6 +608,7 @@ func discoverOpenCodeSessions(ctx context.Context, root string, req cliSessionDi
 		// A database of neither family: whatever the legacy tree holds is
 		// listed, and the answer says the newest sessions may be missing.
 		res.skip(src, cliSessionSkipUnrecognised)
+		res.listingIncomplete = true
 		if !haveLegacy {
 			return res
 		}
@@ -580,20 +621,21 @@ func discoverOpenCodeSessions(ctx context.Context, root string, req cliSessionDi
 			sessions = append(sessions, s)
 		}
 	}
-	sort.Slice(sessions, func(i, j int) bool {
-		if sessions[i].updated != sessions[j].updated {
-			return sessions[i].updated > sessions[j].updated
-		}
-		return sessions[i].id < sessions[j].id
-	})
+	page, hasMore, lastCursor := cliSessionPageEntries(
+		sessions,
+		req.before,
+		req.maxRows,
+		func(s openCodeSession) int64 { return s.updated },
+		func(s openCodeSession) string { return s.id },
+	)
+	if timedOut || hitMaxRows {
+		res.listingIncomplete = true
+	}
 	// A table read that stopped at its cap may have left sessions unread.
-	if len(sessions) > req.maxRows || capped {
+	if hasMore || capped {
 		res.Truncated = true
 	}
-	if len(sessions) > req.maxRows {
-		sessions = sessions[:req.maxRows]
-	}
-	for _, s := range sessions {
+	for _, s := range page {
 		row := cliSessionRow{
 			SessionID:    s.id,
 			Cwd:          s.directory,
@@ -606,11 +648,60 @@ func discoverOpenCodeSessions(ctx context.Context, root string, req cliSessionDi
 		row.Model, row.Effort = s.model, s.effort
 		res.Rows = append(res.Rows, row)
 	}
+	if !res.listingIncomplete && (hasMore || capped) && lastCursor != "" {
+		res.Next = lastCursor
+	}
 	if timedOut {
 		res.Truncated = true
 		res.skip(src, cliSessionSkipTimeout)
 	}
 	return res
+}
+
+// openCodeSQLiteNewerIDs reports which candidate legacy session IDs have a
+// strictly newer record in opencode.db (for example one filtered out by a
+// `before` cursor, or an archived/child row), so a stale legacy JSON copy
+// cannot resurface on a later page.
+func openCodeSQLiteNewerIDs(ctx context.Context, dbPath string, candidates map[string]openCodeSession) (map[string]bool, error) {
+	db, err := openCliSessionSQLite(ctx, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	stale := map[string]bool{}
+	for _, table := range openCodeSessionTables {
+		cols, cerr := sqliteTableColumns(ctx, db, table)
+		if cerr != nil {
+			if ctx.Err() != nil {
+				return stale, ctx.Err()
+			}
+			continue
+		}
+		if !hasAll(cols, "id", "time_updated") {
+			continue
+		}
+		stmt, perr := db.PrepareContext(ctx, fmt.Sprintf(`SELECT 1 FROM %q WHERE id = ? AND COALESCE(time_updated, 0) > ? LIMIT 1`, table))
+		if perr != nil {
+			if ctx.Err() != nil {
+				return stale, ctx.Err()
+			}
+			return stale, perr
+		}
+		for id, cand := range candidates {
+			if stale[id] {
+				continue
+			}
+			var hit int
+			if qerr := stmt.QueryRowContext(ctx, id, cand.updated).Scan(&hit); qerr == nil {
+				stale[id] = true
+			} else if ctx.Err() != nil {
+				_ = stmt.Close()
+				return stale, ctx.Err()
+			}
+		}
+		_ = stmt.Close()
+	}
+	return stale, nil
 }
 
 // probeOpenCodeSession answers the probe of one session: found is there (and

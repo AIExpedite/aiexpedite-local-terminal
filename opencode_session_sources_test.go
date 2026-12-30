@@ -462,3 +462,122 @@ func TestOpenCodeWatcherReadsAWriteStillOnlyInTheOwnersLog(t *testing.T) {
 		t.Fatalf("the immutable read left %v beside the store", got)
 	}
 }
+
+func TestOpenCodePagingWalksAllSessionsOnce(t *testing.T) {
+	pinCliSessionProcesses(t, func() []cliSessionProcess { return nil })
+	root, now := openCodeFixture(t)
+	seen := []string{}
+	var before *cliSessionCursor
+	for step := 0; step < 10; step++ {
+		req := newCliSessionDiscoverRequest(30, 1).withBefore(before)
+		req.now = now
+		res := discoverOpenCodeSessions(context.Background(), root, req)
+		for _, r := range res.Rows {
+			seen = append(seen, r.SessionID)
+		}
+		if res.Next == "" {
+			if res.Truncated {
+				t.Fatalf("step %d truncated without next: %+v", step, res)
+			}
+			break
+		}
+		c, ok := parseCliSessionCursor(res.Next)
+		if !ok {
+			t.Fatalf("step %d bad next %q", step, res.Next)
+		}
+		before = &c
+	}
+	want := strings.Join([]string{ocBoth, ocV2, ocNew, ocLeg, ocV1}, ",")
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged OpenCode sessions = %v, want %s", seen, want)
+	}
+}
+
+func TestOpenCodePagingDeduplicatesLegacyAgainstNewerAndArchivedSQLite(t *testing.T) {
+	pinCliSessionProcesses(t, func() []cliSessionProcess { return nil })
+	root := t.TempDir()
+	now := time.Now().Truncate(time.Second)
+
+	// ocBoth: legacy copy is older (-4h), SQLite copy is newer (-1h) -> listed once on page 1.
+	// ocNew: legacy copy is older (-3h), SQLite copy is newer (-2h) and archived -> never listed.
+	// ocLeg: legacy-only (-5h) -> listed on page 2.
+	db, err := sql.Open("sqlite", filepath.Join(root, "opencode.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE session_v2 (
+			id TEXT PRIMARY KEY,
+			title TEXT,
+			directory TEXT,
+			time_created INTEGER,
+			time_updated INTEGER,
+			parent_id TEXT,
+			time_archived INTEGER
+		);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_v2 VALUES (?, 'Newer SQLite', '/w/a', ?, ?, '', NULL)`,
+		ocBoth, now.Add(-4*time.Hour).UnixMilli(), now.Add(-1*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session_v2 VALUES (?, 'Archived in SQLite', '/w/b', ?, ?, '', ?)`,
+		ocNew, now.Add(-3*time.Hour).UnixMilli(), now.Add(-2*time.Hour).UnixMilli(), now.Add(-2*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	putLegacy := func(id, title string, updated time.Time) {
+		t.Helper()
+		dir := filepath.Join(root, "storage", "session", "prj_legacy")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(map[string]any{
+			"id":        id,
+			"title":     title,
+			"directory": "/w/leg",
+			"time": map[string]any{
+				"created": updated.UnixMilli(),
+				"updated": updated.UnixMilli(),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, id+".json"), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putLegacy(ocBoth, "Stale legacy copy", now.Add(-4*time.Hour))
+	putLegacy(ocNew, "Stale unarchived legacy copy", now.Add(-3*time.Hour))
+	putLegacy(ocLeg, "Legacy only", now.Add(-5*time.Hour))
+
+	seen := []string{}
+	var before *cliSessionCursor
+	for step := 0; step < 5; step++ {
+		req := newCliSessionDiscoverRequest(30, 1).withBefore(before)
+		req.now = now
+		res := discoverOpenCodeSessions(context.Background(), root, req)
+		for _, r := range res.Rows {
+			seen = append(seen, r.SessionID)
+		}
+		if res.Next == "" {
+			if res.Truncated {
+				t.Fatalf("step %d truncated without next: %+v", step, res)
+			}
+			break
+		}
+		c, ok := parseCliSessionCursor(res.Next)
+		if !ok {
+			t.Fatalf("step %d bad next %q", step, res.Next)
+		}
+		before = &c
+	}
+	want := strings.Join([]string{ocBoth, ocLeg}, ",")
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged OpenCode sessions = %v, want %s", seen, want)
+	}
+}

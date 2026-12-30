@@ -29,7 +29,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -551,14 +550,21 @@ type claudeTranscriptFile struct {
 }
 
 // readClaudeStore lists transcripts modified since `since`, newest first, and
-// parses at most maxRows of them. When ctx ends first it stops and returns
-// what it has, marked `trunc` and skipped as `timeout`: the listing may miss
-// sessions and the newest-first parse may have stopped short of maxRows.
+// parses at most maxRows of them.
 func readClaudeStore(ctx context.Context, configDir string, since time.Time, maxRows int) claudeSourceOutcome {
+	return readClaudeStorePaged(ctx, configDir, since, maxRows, nil)
+}
+
+// readClaudeStorePaged lists transcripts modified since `since`, newest first
+// (strictly older than `before` when set), and parses at most maxRows of them.
+// When the listing completed and entries remain, `next` holds the last entry
+// examined; a listing cut short leaves `next` empty.
+func readClaudeStorePaged(ctx context.Context, configDir string, since time.Time, maxRows int, before *cliSessionCursor) claudeSourceOutcome {
 	out := claudeSourceOutcome{
-		source: cliSessionSourceClaudeStore,
-		store:  map[string]*claudeTranscriptInfo{},
-		paths:  map[string]string{},
+		source:    cliSessionSourceClaudeStore,
+		store:     map[string]*claudeTranscriptInfo{},
+		paths:     map[string]string{},
+		pathTimes: map[string]int64{},
 	}
 	newest := map[string]time.Time{}
 	if configDir == "" {
@@ -570,12 +576,13 @@ func readClaudeStore(ctx context.Context, configDir string, since time.Time, max
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			out.checked = true // no history yet
+			out.pathsComplete = true
 			return out
 		}
 		out.skip = cliSessionSkipUnreadable
 		return out
 	}
-	files := []claudeTranscriptFile{}
+	byID := map[string]claudeTranscriptFile{}
 	for _, p := range projects {
 		if !p.IsDir() || ctx.Err() != nil {
 			continue
@@ -601,26 +608,41 @@ func readClaudeStore(ctx context.Context, configDir string, since time.Time, max
 			if at, seen := newest[id]; !seen || fi.ModTime().After(at) {
 				newest[id] = fi.ModTime()
 				out.paths[id] = path
+				out.pathTimes[id] = fi.ModTime().UnixMilli()
 			}
 			if fi.ModTime().Before(since) {
 				continue
 			}
-			files = append(files, claudeTranscriptFile{id, path, fi.ModTime()})
+			if prev, seen := byID[id]; !seen || fi.ModTime().After(prev.modified) {
+				byID[id] = claudeTranscriptFile{id, path, fi.ModTime()}
+			}
 		}
 	}
 	out.pathsComplete = ctx.Err() == nil
 	timedOut := !out.pathsComplete
-	sort.Slice(files, func(i, j int) bool { return files[i].modified.After(files[j].modified) })
-	if len(files) > maxRows {
-		files = files[:maxRows]
+	files := make([]claudeTranscriptFile, 0, len(byID))
+	for _, f := range byID {
+		files = append(files, f)
+	}
+	page, hasMore, _ := cliSessionPageEntries(
+		files,
+		before,
+		maxRows,
+		func(f claudeTranscriptFile) int64 { return f.modified.UnixMilli() },
+		func(f claudeTranscriptFile) string { return f.sessionID },
+	)
+	if hasMore {
 		out.trunc = true
 	}
 	parsed, failed, unrecognised := 0, 0, 0
-	for _, f := range files {
+	lastExamined := ""
+	for _, f := range page {
 		if ctx.Err() != nil {
 			timedOut = true
+			hasMore = true
 			break
 		}
+		lastExamined = formatCliSessionCursor(f.modified.UnixMilli(), f.sessionID)
 		if prev, ok := out.store[f.sessionID]; ok && prev.ModifiedAt >= f.modified.UnixMilli() {
 			continue
 		}
@@ -639,6 +661,9 @@ func readClaudeStore(ctx context.Context, configDir string, since time.Time, max
 	out.checked = true
 	if timedOut {
 		out.trunc = true
+	}
+	if out.pathsComplete && hasMore && lastExamined != "" {
+		out.next = lastExamined
 	}
 	switch {
 	case timedOut:

@@ -259,7 +259,37 @@ func TestAntigravityListingCutShortStillAnswersWhatItListed(t *testing.T) {
 		t.Fatal(err)
 	}
 	pinCliSessionListing(t, 1)
-	if res := discoverAntigravitySessions(context.Background(), base, newCliSessionDiscoverRequest(30, 500)); skipReason(res, cliSessionSourceAntigravityStore) != cliSessionSkipTimeout || !res.Truncated {
-		t.Fatalf("a listing cut after an unknown file = %+v, want truncated and timed out, not unrecognised", res)
+	if res := discoverAntigravitySessions(context.Background(), base, newCliSessionDiscoverRequest(30, 500)); skipReason(res, cliSessionSourceAntigravityStore) != cliSessionSkipTimeout || !res.Truncated || res.Next != "" {
+		t.Fatalf("a listing cut after an unknown file = %+v, want truncated, timed out, empty next", res)
+	}
+}
+
+func TestAntigravityPagingWalksAllConversationsOnce(t *testing.T) {
+	base, now := antigravityFixture(t)
+	pinCliSessionProcesses(t, func() []cliSessionProcess { return nil })
+	seen := []string{}
+	var before *cliSessionCursor
+	for step := 0; step < 10; step++ {
+		req := newCliSessionDiscoverRequest(30, 1).withBefore(before)
+		req.now = now
+		res := discoverAntigravitySessions(context.Background(), base, req)
+		for _, r := range res.Rows {
+			seen = append(seen, r.SessionID)
+		}
+		if res.Next == "" {
+			if res.Truncated {
+				t.Fatalf("step %d truncated without next: %+v", step, res)
+			}
+			break
+		}
+		c, ok := parseCliSessionCursor(res.Next)
+		if !ok {
+			t.Fatalf("step %d bad next %q", step, res.Next)
+		}
+		before = &c
+	}
+	want := strings.Join([]string{agA, agB, agC, agG}, ",")
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged Antigravity conversations = %v, want %s", seen, want)
 	}
 }

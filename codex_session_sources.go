@@ -44,7 +44,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -497,34 +496,48 @@ func discoverCodexSessions(ctx context.Context, home string, req cliSessionDisco
 			kept = append(kept, f)
 		}
 	}
-	sort.Slice(kept, func(i, j int) bool { return kept[i].modified > kept[j].modified })
+	kept, _, _ = cliSessionPageEntries(
+		kept,
+		req.before,
+		0,
+		func(f codexRolloutFile) int64 { return f.modified },
+		func(f codexRolloutFile) string { return f.threadID },
+	)
 	names := readCodexThreadNames(home)
 	running := cliSessionRunningByID(codexWriterEvidence)
 	timedOut := !complete
+	res.listingIncomplete = !complete
 	parsed, unrecognised, failed := 0, 0, 0
+	hasMore := false
+	lastExamined := ""
 	// maxRows counts the threads listed, not the rollouts read: a sub-agent's
 	// rollout, or one that is no thread, never takes a person's thread's
 	// place, and the answer is truncated only when a listable thread is left.
 	for _, f := range kept {
 		if ctx.Err() != nil {
 			timedOut = true
+			hasMore = true
 			break
 		}
 		head, err := readCodexRolloutHead(f.path)
 		switch {
 		case errors.Is(err, errCliSessionUnrecognised):
 			unrecognised++
+			lastExamined = formatCliSessionCursor(f.modified, f.threadID)
 			continue
 		case err != nil:
 			failed++
+			lastExamined = formatCliSessionCursor(f.modified, f.threadID)
 			continue
 		}
 		parsed++
 		if head.subagent || head.threadID != f.threadID {
+			lastExamined = formatCliSessionCursor(f.modified, f.threadID)
 			continue
 		}
 		if len(res.Rows) == req.maxRows {
 			res.Truncated = true
+			hasMore = true
 			break
 		}
 		row := cliSessionRow{
@@ -542,6 +555,10 @@ func discoverCodexSessions(ctx context.Context, home string, req cliSessionDisco
 		row.Title, row.TitleSource, row.TitleSavedAt = codexRowTitle(head, names)
 		row.Model, row.Effort = codexRolloutModel(f.path, head)
 		res.Rows = append(res.Rows, row)
+		lastExamined = formatCliSessionCursor(f.modified, f.threadID)
+	}
+	if complete && hasMore && lastExamined != "" {
+		res.Next = lastExamined
 	}
 	switch {
 	case timedOut:

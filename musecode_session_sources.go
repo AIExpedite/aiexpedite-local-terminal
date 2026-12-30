@@ -49,7 +49,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -225,7 +224,10 @@ func discoverMuseCodeSessions(ctx context.Context, req cliSessionDiscoverRequest
 		return res
 	}
 	res.SourcesChecked = append(res.SourcesChecked, src)
+	// When the provider says more exist behind its own cursor, the listing is
+	// incomplete: keep truncated and return no `next`.
 	res.Truncated = listing.more
+	res.listingIncomplete = listing.more
 	since := req.since().UnixMilli()
 	sessions := listing.sessions[:0]
 	for _, s := range listing.sessions {
@@ -233,9 +235,21 @@ func discoverMuseCodeSessions(ctx context.Context, req cliSessionDiscoverRequest
 			sessions = append(sessions, s)
 		}
 	}
-	sort.SliceStable(sessions, func(i, j int) bool { return sessions[i].updated > sessions[j].updated })
+	page, hasMore, lastCursor := cliSessionPageEntries(
+		sessions,
+		req.before,
+		req.maxRows,
+		func(s museCodeListedSession) int64 { return s.updated },
+		func(s museCodeListedSession) string { return s.id },
+	)
+	if hasMore {
+		res.Truncated = true
+	}
+	if !listing.more && hasMore && lastCursor != "" {
+		res.Next = lastCursor
+	}
 	running := cliSessionRunningByID(museCodeWriterEvidence)
-	for _, s := range sessions {
+	for _, s := range page {
 		row := cliSessionRow{
 			SessionID:    s.id,
 			Cwd:          s.cwd,

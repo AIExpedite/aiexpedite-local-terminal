@@ -387,4 +387,37 @@ func TestGrokListingCutShortStillAnswersWhatItListed(t *testing.T) {
 	if !res.Truncated || skipReason(res, cliSessionSourceGrokStore) != cliSessionSkipTimeout {
 		t.Fatalf("cut listing = %+v, want truncated and timed out", res)
 	}
+	if res.Next != "" {
+		t.Fatalf("cut listing next = %q, want empty", res.Next)
+	}
+}
+
+func TestGrokPagingWalksAllSessionsOnce(t *testing.T) {
+	home, now := grokFixture(t)
+	pinCliSessionProcesses(t, func() []cliSessionProcess { return nil })
+	seen := []string{}
+	var before *cliSessionCursor
+	for step := 0; step < 5; step++ {
+		req := newCliSessionDiscoverRequest(30, 1).withBefore(before)
+		req.now = now
+		res := discoverGrokSessions(context.Background(), home, req)
+		for _, r := range res.Rows {
+			seen = append(seen, r.SessionID)
+		}
+		if res.Next == "" {
+			if res.Truncated {
+				t.Fatalf("step %d truncated without next: %+v", step, res)
+			}
+			break
+		}
+		c, ok := parseCliSessionCursor(res.Next)
+		if !ok {
+			t.Fatalf("step %d bad next %q", step, res.Next)
+		}
+		before = &c
+	}
+	want := strings.Join([]string{gkS1, gkS2, gkS3}, ",")
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged Grok sessions = %v, want %s", seen, want)
+	}
 }

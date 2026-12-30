@@ -35,7 +35,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -298,20 +297,33 @@ func discoverAntigravitySessions(ctx context.Context, base string, req cliSessio
 		res.skip(src, cliSessionSkipUnrecognised)
 		return res
 	}
-	sort.Slice(found, func(i, j int) bool { return found[i].modified > found[j].modified })
+	listingComplete := !timedOut
+	res.listingIncomplete = !listingComplete
+	found, _, _ = cliSessionPageEntries(
+		found,
+		req.before,
+		0,
+		func(c antigravityConversation) int64 { return c.modified },
+		func(c antigravityConversation) string { return c.id },
+	)
 	meta := readAntigravityMetadata(ctx, base)
 	running := cliSessionRunningByID(antigravityWriterEvidence)
+	hasMore := false
+	lastExamined := ""
 	for _, c := range found {
 		if ctx.Err() != nil {
 			timedOut = true
+			hasMore = true
 			break
 		}
 		e := meta.of(c.id)
 		if e.hidden {
+			lastExamined = formatCliSessionCursor(c.modified, c.id)
 			continue
 		}
 		if len(res.Rows) == req.maxRows {
 			res.Truncated = true
+			hasMore = true
 			break
 		}
 		row := cliSessionRow{
@@ -324,6 +336,10 @@ func discoverAntigravitySessions(ctx context.Context, base string, req cliSessio
 		}
 		row.Title, row.TitleSource, row.TitleSavedAt = antigravityRowTitle(e)
 		res.Rows = append(res.Rows, row)
+		lastExamined = formatCliSessionCursor(c.modified, c.id)
+	}
+	if listingComplete && hasMore && lastExamined != "" {
+		res.Next = lastExamined
 	}
 	if timedOut {
 		res.Truncated = true
