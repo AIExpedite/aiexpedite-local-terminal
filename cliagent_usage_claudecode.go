@@ -382,6 +382,19 @@ func claudeCredentialExpiry(creds claudeOAuthCredentials) (deadlineMs int64, ren
 	return oauth.ExpiresAt, oauth.RefreshToken != ""
 }
 
+// claudeCredentialsUpdatedAt is when the stored claude.ai login was last
+// renewed, epoch milliseconds: the credential file's own time, but only while
+// the access token in it is unexpired. The file can be rewritten without a
+// working login, so its time alone proves nothing. 0 (unknown) for a Keychain
+// login, which has no file to stamp.
+func claudeCredentialsUpdatedAt(creds claudeOAuthCredentials, stamp claudeCredStamp, now time.Time) int64 {
+	oauth := creds.ClaudeAiOauth
+	if stamp.isZero() || oauth.AccessToken == "" || oauth.ExpiresAt <= now.UnixMilli() {
+		return 0
+	}
+	return max(time.Unix(0, stamp.modNs).UnixMilli(), 0)
+}
+
 // claudeAuthNotice returns a card notice + severity when the credential ITSELF
 // proves the login is unusable — an access-token-only credential (no refresh
 // token) whose token has already expired, which nothing can renew.
@@ -536,6 +549,7 @@ func (p claudeCodeUsageParser) ParseContext(ctx context.Context, home string, de
 			}
 			oauthAccessToken = creds.ClaudeAiOauth.AccessToken
 			oauthExpiresAtMs = creds.ClaudeAiOauth.ExpiresAt
+			usage.CredentialsUpdatedAt = claudeCredentialsUpdatedAt(creds, stamp, now)
 
 			// Auth notice for a credential that cannot renew itself. Chat-direct
 			// Claude spawns `claude --output-format stream-json` with env

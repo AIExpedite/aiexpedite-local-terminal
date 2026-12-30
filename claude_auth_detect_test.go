@@ -62,6 +62,81 @@ func TestDetectClaudeAuthFailure(t *testing.T) {
 			wantCategory: "",
 		},
 		{
+			name:         "result is_error with an expired session that could not be refreshed",
+			line:         `{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}`,
+			wantCategory: "invalid_api_key",
+		},
+		{
+			name:         "expired session as an errors string",
+			line:         `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Failed to authenticate: OAuth session expired and could not be refreshed"]}`,
+			wantCategory: "invalid_api_key",
+		},
+		{
+			name:         "expired session as an errors object",
+			line:         `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":[{"message":"OAuth session expired and could not be refreshed"}]}`,
+			wantCategory: "invalid_api_key",
+		},
+		{
+			name:         "another process holding the refresh lock must not stop the session",
+			line:         `{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth token could not be refreshed because another Claude Code process is refreshing it or exited mid-refresh. Try again; if it persists, sign in again."}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a locked Keychain must not stop the session",
+			line:         `{"type":"result","is_error":true,"errors":["Claude Code can't save to the Keychain. Run security unlock-keychain, then sign in again."]}`,
+			wantCategory: "",
+		},
+		{
+			name:         "not logged in because the Keychain is locked must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Not logged in, so this conversation can't be resumed. Log in to the organization it's from with claude auth login or /login, then resume it. If you are logged in, Claude Code couldn't read your login: unlock the keychain (on a Mac, security unlock-keychain) or fix access to the credentials file, then try again."}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a full disk must not stop the session",
+			line:         `{"type":"result","is_error":true,"errors":["OAuth token could not be saved: the disk that holds the Claude Code config directory is full"]}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a full disk that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: the disk that holds the Claude Code config directory is full. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "ENOSPC that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: ENOSPC: write failed. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "no space left that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: write credentials: no space left on device. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a locked Keychain that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: the Keychain is locked. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "an unreadable Keychain that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: couldn’t read the macOS Keychain. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "unavailable credential storage that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: credential storage is unavailable. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a failed credential read that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: credential read failed. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a successful result quoting the wording is not an auth failure",
+			line:         `{"type":"result","is_error":false,"result":"The log says: OAuth session expired and could not be refreshed"}`,
+			wantCategory: "",
+		},
+		{
 			name:         "successful result is not an auth failure",
 			line:         `{"type":"result","is_error":false,"result":"done"}`,
 			wantCategory: "",

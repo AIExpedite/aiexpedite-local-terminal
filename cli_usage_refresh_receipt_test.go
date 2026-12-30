@@ -73,8 +73,8 @@ func TestCLIUsageRefreshReceiptFormatsMetricsAsDecimalStrings(t *testing.T) {
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatal(err)
 	}
-	if len(vectors.Vectors) != 7 {
-		t.Fatal("expected seven shared vectors")
+	if len(vectors.Vectors) != 8 {
+		t.Fatal("expected eight shared vectors")
 	}
 	if string(canonical) != vectors.Vectors[0].Canonical {
 		t.Fatalf("unexpected canonical bytes: %s", canonical)
@@ -181,8 +181,8 @@ func TestCLIUsageRefreshReceiptProtocolErrorCarriesNoMessage(t *testing.T) {
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatal(err)
 	}
-	if len(vectors.Vectors) != 7 {
-		t.Fatal("expected seven shared vectors")
+	if len(vectors.Vectors) != 8 {
+		t.Fatal("expected eight shared vectors")
 	}
 	if text != vectors.Vectors[2].Canonical {
 		t.Fatalf("unexpected protocol canonical bytes: %s", text)
@@ -267,6 +267,50 @@ func TestCLIUsageRefreshReceiptSignsUsageGeneration(t *testing.T) {
 			if _, _, _, err := canonicalCLIUsageRefreshReceipt(v.RefreshID, v.ChallengeTs, true, []cliAgentUsage{agent}, nil); err == nil {
 				t.Fatalf("%s: generation %+v must be refused", tc.vector, bad)
 			}
+		}
+	}
+}
+
+// credentialsUpdatedAt is signed immediately before usageGeneration, and a
+// receipt without it is byte-identical to one from an agent that predates it.
+func TestCLIUsageRefreshReceiptSignsCredentialsUpdatedAt(t *testing.T) {
+	data, err := os.ReadFile("testdata/cli_usage_refresh_receipt_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct{ Name, Canonical, Signature string } `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	vector := file.Vectors[len(file.Vectors)-1]
+	if vector.Name != "credentials-updated-at" {
+		t.Fatalf("unexpected vector %q", vector.Name)
+	}
+	agent := cliAgentUsage{
+		Provider: codexUsageProvider, CollectedAt: "now",
+		CredentialsUpdatedAt: 1798600000123,
+		UsageGeneration:      &cliUsageGeneration{Epoch: 4503599627370497, Counter: 8},
+	}
+	canonical, _, _, err := canonicalCLIUsageRefreshReceipt("r8", 8, true, []cliAgentUsage{agent}, nil)
+	if err != nil || string(canonical) != vector.Canonical {
+		t.Fatalf("canonical = %s (%v), want %s", canonical, err, vector.Canonical)
+	}
+	signature, _, _, err := signCLIUsageRefreshReceipt("secret", "r8", 8, true, []cliAgentUsage{agent}, nil)
+	if err != nil || signature != vector.Signature {
+		t.Fatalf("signature = %s (%v), want %s", signature, err, vector.Signature)
+	}
+
+	agent.CredentialsUpdatedAt = 0
+	without, _, _, err := canonicalCLIUsageRefreshReceipt("r8", 8, true, []cliAgentUsage{agent}, nil)
+	if err != nil || strings.Contains(string(without), "credentialsUpdatedAt") {
+		t.Fatalf("an unknown time must stay absent: %s (%v)", without, err)
+	}
+	for _, bad := range []int64{-1, cliUsageMaxSafeInteger + 1} {
+		agent.CredentialsUpdatedAt = bad
+		if _, _, _, err := canonicalCLIUsageRefreshReceipt("r8", 8, true, []cliAgentUsage{agent}, nil); err == nil {
+			t.Fatalf("credentialsUpdatedAt %d must be refused", bad)
 		}
 	}
 }

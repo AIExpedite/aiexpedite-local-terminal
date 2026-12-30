@@ -151,6 +151,20 @@ type codexAuth struct {
 		AccountID    string `json:"account_id"`
 		RefreshToken string `json:"refresh_token"`
 	} `json:"tokens"`
+	// LastRefresh is when Codex last obtained these tokens, by login or by
+	// refresh (RFC 3339).
+	LastRefresh string `json:"last_refresh"`
+}
+
+// credentialsUpdatedAt is LastRefresh in epoch milliseconds, 0 when it is
+// missing or unreadable. Never the file's time: Codex can rewrite auth.json
+// without a working login.
+func (a codexAuth) credentialsUpdatedAt() int64 {
+	refreshed, err := time.Parse(time.RFC3339, a.LastRefresh)
+	if err != nil {
+		return 0
+	}
+	return max(refreshed.UnixMilli(), 0)
 }
 
 type codexIDTokenClaims struct {
@@ -264,6 +278,7 @@ func (p codexUsageParser) ParseContext(ctx context.Context, home string, detecte
 		if firstNonEmpty(auth.APIKey, auth.Tokens.IDToken, auth.Tokens.RefreshToken) != "" {
 			usage.Authenticated = authBoolPtr(true)
 			usage.AuthState = "authenticated"
+			usage.CredentialsUpdatedAt = auth.credentialsUpdatedAt()
 			if auth.Tokens.RefreshToken != "" {
 				usage.LoginExpirationState = loginExpirationRefreshable
 			} else {
