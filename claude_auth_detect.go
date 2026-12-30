@@ -23,6 +23,7 @@ package main
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -67,18 +68,29 @@ var claudeAuthResultMarkers = []string{
 	"oauth session expired and could not be refreshed",
 }
 
-// claudeLocalCredentialMarkers are lowercased substrings of the CLI's own text
-// for a login it could not read or renew for a LOCAL or passing reason. They
-// override claudeAuthResultMarkers: Claude Code 2.1.358 says "Not logged in …
-// If you are logged in, Claude Code couldn't read your login: unlock the
-// keychain (on a Mac, security unlock-keychain)". A match ends the session and
-// takes Claude Code out of routing on this computer, so a doubtful text must
-// not match. shared-constants cliSignInWording.js holds the same rule.
-var claudeLocalCredentialMarkers = []string{
-	"unlock-keychain",
-	"process is refreshing",
-	"exited mid-refresh",
-}
+// claudeLocalCredentialFailure matches the CLI's own text for a login it could
+// not read or renew for a LOCAL or passing reason: another process holds the
+// refresh lock, the Keychain is locked, the disk is full, the credential store
+// cannot be read. It overrides claudeAuthResultMarkers, because those texts go
+// on to suggest signing in: Claude Code 2.1.358 says "Not logged in … If you
+// are logged in, Claude Code couldn't read your login: unlock the keychain (on
+// a Mac, security unlock-keychain)". A match on the markers ends the session
+// and takes Claude Code out of routing on this computer, so a doubtful text
+// must not match.
+//
+// The same pattern as LOCAL_CREDENTIAL_FAILURE_TEXT in shared-constants
+// cliSignInWording.js. Change both together.
+var claudeLocalCredentialFailure = regexp.MustCompile(
+	`(?i)\banother (?:claude code |codex )?process is refreshing\b` +
+		`|\bexited mid-refresh\b` +
+		`|\bunlock-keychain\b` +
+		`|\bkeychain (?:is|may be) locked\b` +
+		`|\b(?:can['’]t|cannot|could not|couldn['’]t) (?:save to|write to|read|access) the (?:mac(?:os|['’]s)? )?keychain\b` +
+		`|\bdisk\b[^.]{0,160}\bis full\b` +
+		`|\bno space left on device\b` +
+		`|\bENOSPC\b` +
+		`|\bcredential storage is unavailable\b` +
+		`|\bcredential read failed\b`)
 
 func containsAnyMarker(text string, markers []string) bool {
 	for _, marker := range markers {
@@ -115,7 +127,7 @@ func detectClaudeAuthFailure(line string) *claudeAuthFailure {
 		// {"type":"result","is_error":true,"result":"Invalid API key · Please run /login"}
 		if isErr, _ := event["is_error"].(bool); isErr {
 			text := strings.ToLower(claudeResultErrorText(event))
-			if containsAnyMarker(text, claudeAuthResultMarkers) && !containsAnyMarker(text, claudeLocalCredentialMarkers) {
+			if containsAnyMarker(text, claudeAuthResultMarkers) && !claudeLocalCredentialFailure.MatchString(text) {
 				return &claudeAuthFailure{Category: "invalid_api_key"}
 			}
 		}

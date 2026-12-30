@@ -97,6 +97,41 @@ func TestDetectClaudeAuthFailure(t *testing.T) {
 			wantCategory: "",
 		},
 		{
+			name:         "a full disk that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: the disk that holds the Claude Code config directory is full. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "ENOSPC that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: ENOSPC: write failed. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "no space left that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: write credentials: no space left on device. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a locked Keychain that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: the Keychain is locked. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "an unreadable Keychain that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: couldn’t read the macOS Keychain. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "unavailable credential storage that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: credential storage is unavailable. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
+			name:         "a failed credential read that suggests /login must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Failed to refresh OAuth token: credential read failed. Please run /login"}`,
+			wantCategory: "",
+		},
+		{
 			name:         "a successful result quoting the wording is not an auth failure",
 			line:         `{"type":"result","is_error":false,"result":"The log says: OAuth session expired and could not be refreshed"}`,
 			wantCategory: "",
