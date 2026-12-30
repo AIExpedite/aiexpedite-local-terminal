@@ -67,6 +67,28 @@ var claudeAuthResultMarkers = []string{
 	"oauth session expired and could not be refreshed",
 }
 
+// claudeLocalCredentialMarkers are lowercased substrings of the CLI's own text
+// for a login it could not read or renew for a LOCAL or passing reason. They
+// override claudeAuthResultMarkers: Claude Code 2.1.358 says "Not logged in …
+// If you are logged in, Claude Code couldn't read your login: unlock the
+// keychain (on a Mac, security unlock-keychain)". A match ends the session and
+// takes Claude Code out of routing on this computer, so a doubtful text must
+// not match. shared-constants cliSignInWording.js holds the same rule.
+var claudeLocalCredentialMarkers = []string{
+	"unlock-keychain",
+	"process is refreshing",
+	"exited mid-refresh",
+}
+
+func containsAnyMarker(text string, markers []string) bool {
+	for _, marker := range markers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // detectClaudeAuthFailure inspects one Claude Code stream-json line and returns
 // a non-nil descriptor when the line reports an authentication/login failure.
 // Best-effort: returns nil on any non-JSON or unrelated line, so it is safe to
@@ -92,13 +114,9 @@ func detectClaudeAuthFailure(line string) *claudeAuthFailure {
 	case "result":
 		// {"type":"result","is_error":true,"result":"Invalid API key · Please run /login"}
 		if isErr, _ := event["is_error"].(bool); isErr {
-			if text := claudeResultErrorText(event); text != "" {
-				lower := strings.ToLower(text)
-				for _, marker := range claudeAuthResultMarkers {
-					if strings.Contains(lower, marker) {
-						return &claudeAuthFailure{Category: "invalid_api_key"}
-					}
-				}
+			text := strings.ToLower(claudeResultErrorText(event))
+			if containsAnyMarker(text, claudeAuthResultMarkers) && !containsAnyMarker(text, claudeLocalCredentialMarkers) {
+				return &claudeAuthFailure{Category: "invalid_api_key"}
 			}
 		}
 	}
@@ -109,18 +127,15 @@ func detectClaudeAuthFailure(line string) *claudeAuthFailure {
 // the chunk stream.
 const claudeResultFailureDetailMaxLen = 500
 
-// claudeResultFailureDetail describes a failed `result` event that carries no
-// error text: its `errors` entries (claudeResultErrorsText), else its `subtype` (`error_during_execution`, `error_max_turns`, …). Only
-// those two fields are read, so nothing else in the event — the session id
-// in particular — can reach the output. Empty when neither says anything.
-func claudeResultFailureDetail(event map[string]interface{}) string {
-	detail := claudeResultErrorsText(event)
-	if detail == "" {
-		if subtype, _ := event["subtype"].(string); subtype != "" && subtype != "success" {
-			detail = subtype
-		}
+// claudeResultFailureSubtype names a failed `result` event that carries no error
+// text (claudeResultErrorText) by its `subtype` (`error_during_execution`,
+// `error_max_turns`, …). Empty when that says nothing either.
+func claudeResultFailureSubtype(event map[string]interface{}) string {
+	subtype, _ := event["subtype"].(string)
+	if subtype == "success" {
+		return ""
 	}
-	return boundClaudeResultDetail(detail)
+	return boundClaudeResultDetail(subtype)
 }
 
 // claudeResultErrorsText joins a result's `errors` entries: strings, or objects
@@ -159,7 +174,9 @@ func boundClaudeResultDetail(detail string) string {
 // claudeResultErrorText pulls the human-readable error text out of a terminal
 // `result` event, tolerating the field names Claude Code has used for it across
 // versions (`result`, `error`, `message`), else its bounded `errors` list,
-// where a turn that failed before it produced any text puts the reason.
+// where a turn that failed before it produced any text puts the reason. Only
+// those fields are read, so nothing else in the event — the session id in
+// particular — can reach the output.
 func claudeResultErrorText(event map[string]interface{}) string {
 	for _, key := range []string{"result", "error", "message"} {
 		if v, ok := event[key].(string); ok && v != "" {

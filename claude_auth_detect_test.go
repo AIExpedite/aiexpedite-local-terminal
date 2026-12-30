@@ -87,6 +87,11 @@ func TestDetectClaudeAuthFailure(t *testing.T) {
 			wantCategory: "",
 		},
 		{
+			name:         "not logged in because the Keychain is locked must not stop the session",
+			line:         `{"type":"result","is_error":true,"result":"Not logged in, so this conversation can't be resumed. Log in to the organization it's from with claude auth login or /login, then resume it. If you are logged in, Claude Code couldn't read your login: unlock the keychain (on a Mac, security unlock-keychain) or fix access to the credentials file, then try again."}`,
+			wantCategory: "",
+		},
+		{
 			name:         "a full disk must not stop the session",
 			line:         `{"type":"result","is_error":true,"errors":["OAuth token could not be saved: the disk that holds the Claude Code config directory is full"]}`,
 			wantCategory: "",

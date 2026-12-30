@@ -338,7 +338,7 @@ func extractClaudeFlatEvent(raw map[string]interface{}, eventType string) string
 		// empty — the orchestrator saw "empty output", could not tell a broken
 		// CLI from a quiet one, and backed off 54 times over 16 hours.
 		//
-		// Auth-class failures never reach here: detectClaudeAuthFailure runs
+		// A failure detectClaudeAuthFailure recognises never reaches here: it runs
 		// first in the read loop and `continue`s after publishing its own
 		// actionable message. What surfaces here is every OTHER fatal turn
 		// error — quota exhaustion, context overflow, a killed subprocess.
@@ -346,11 +346,11 @@ func extractClaudeFlatEvent(raw map[string]interface{}, eventType string) string
 			if text := claudeResultErrorText(raw); text != "" {
 				return fmt.Sprintf("\n[Claude turn failed: %s]\n", text)
 			}
-			// No text: the result's own `errors` / `subtype` still say what
-			// kind of failure it was. Prod 2026-09-24: a turn the platform
+			// No text: the result's own `subtype` still says what kind of
+			// failure it was. Prod 2026-09-24: a turn the platform
 			// interrupted surfaced only as "no error detail", and the
 			// orchestrator read an interrupted turn as a broken CLI.
-			if detail := claudeResultFailureDetail(raw); detail != "" {
+			if detail := claudeResultFailureSubtype(raw); detail != "" {
 				return fmt.Sprintf("\n[Claude turn failed: %s]\n", detail)
 			}
 			// is_error with no text still beats silence: the orchestrator
