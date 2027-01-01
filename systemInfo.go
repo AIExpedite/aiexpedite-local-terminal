@@ -471,9 +471,10 @@ func republishRelayFollowUpCapability() bool {
 // advertised yet, waits on one background goroutine for the ledger AND the
 // relay-turn inbox to become ownable, republishing as soon as both are. The
 // wait only starts when one of them is owned elsewhere — the overlapping
-// process is transitional (an automatic update handing over), so a short poll closes the window the 6h refresh cadence would otherwise
-// leave. Each poll is one non-blocking flock attempt. Giving up after the
-// window is safe: queued delivery keeps working, and the next gather retries.
+// process is transitional (an automatic update handing over), so a short poll
+// closes the window the 6h refresh cadence would otherwise leave. Each poll is
+// one non-blocking flock attempt. Giving up after the window is safe: queued
+// delivery keeps working, and the next gather retries.
 func watchRelayFollowUpLedgerOwnership() {
 	if republishRelayFollowUpCapability() {
 		return

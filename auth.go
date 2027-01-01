@@ -127,8 +127,9 @@ var lastTokenSource atomic.Pointer[WIFTokenSource]
 // changed in the cached MachineInfo after that request (the follow-up ledger
 // becoming owned once an overlapping process exits, or a recovered CLI version)
 // reaches the backend instead of waiting for an unrelated token refresh. It
-// also consumes a pending bare-request re-send, which this request supersedes. Before any request has gone
-// out there is nothing to repeat: the first one reads the updated cache.
+// also consumes a pending bare-request re-send, which this request supersedes.
+// Before any request has gone out there is nothing to repeat: the first one
+// reads the updated cache.
 func resendTokenRequestWithCapabilityChange() {
 	ts := tokenSourceAwaitingMachineInfo.Swap(nil)
 	if ts == nil {
