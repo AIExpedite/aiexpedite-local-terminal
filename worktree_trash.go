@@ -573,7 +573,11 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	if checkClean {
 		run := trashEntryStatus
 		if snap != nil {
-			if serr := snap.checkRecord(ctx); serr != nil {
+			serr := snap.checkFolders(wt.Abs, entry)
+			if serr == nil {
+				serr = snap.checkRecord(ctx)
+			}
+			if serr != nil {
 				return putBack(serr.Error())
 			}
 			run = snapshotStatusRunner(snap.index)

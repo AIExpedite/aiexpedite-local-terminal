@@ -765,27 +765,48 @@ func TestSnapshotKeepsANestedRepository(t *testing.T) {
 		res := mustRemove(t, fx.snapshotReq())
 		assertSnapshotKept(t, fx, res, path, keptCodeNestedRepository)
 	})
-	// Here git says nothing at all: every file is committed and unchanged. The
-	// second one is made after the add.
-	for _, late := range []bool{false, true} {
-		t.Run(fmt.Sprintf("one over committed files nobody changed, late %v", late), func(t *testing.T) {
+	// Here git says nothing at all: every file is committed and unchanged.
+	for _, made := range []struct {
+		when string
+		set  func(t *testing.T, worktree string, makeIn func(worktree string))
+		late bool // after the last look before the rename
+	}{
+		{"before the removal", func(t *testing.T, worktree string, makeIn func(string)) { makeIn(worktree) }, false},
+		{"after the add", func(t *testing.T, _ string, makeIn func(string)) { onSnapshotAdd(t, makeIn) }, false},
+		{"before the rename", func(t *testing.T, worktree string, makeIn func(string)) {
+			onSnapshotRef(t, func(string) { makeIn(worktree) })
+		}, true},
+		{"after the rename", func(t *testing.T, _ string, makeIn func(string)) { onTrashRename(t, makeIn) }, true},
+	} {
+		t.Run("one over committed files nobody changed, "+made.when, func(t *testing.T) {
 			fx, path := snapshotFixture(t, "feature/snapshot-nested-unchanged", map[string]string{"lib/src/a.txt": "a\n"}, nil)
 			wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n")
-			lib := filepath.Join(path, "lib")
-			makeIt := func(string) {
+			ran := false
+			made.set(t, path, func(worktree string) {
+				if ran {
+					return
+				}
+				ran = true
+				lib := filepath.Join(worktree, "lib")
 				wtMustGit(t, lib, "init", "-q")
 				wtConfigRepo(t, lib)
 				wtMustGit(t, lib, "add", "-A")
 				wtMustGit(t, lib, "commit", "-q", "-m", "nested")
-			}
-			if late {
-				onSnapshotAdd(t, makeIt)
-			} else {
-				makeIt("")
-			}
+			})
 			res := mustRemove(t, fx.snapshotReq())
+			if !ran {
+				t.Fatal("the premise never ran")
+			}
+			if made.late {
+				assertRemoveBusy(t, res, worktreeBusyChanging)
+				assertNotSnapshotted(t, fx, res, path)
+				if !strings.Contains(res.Detail, "lib in ") || strings.Contains(res.Detail, worktreeTrashSegment) {
+					t.Errorf("detail = %q, want the repository named, at the worktree's own path", res.Detail)
+				}
+				res = mustRemove(t, fx.snapshotReq()) // the next one sees it at once
+			}
 			assertSnapshotKept(t, fx, res, path, keptCodeNestedRepository)
-			if got := wtMustGit(t, lib, "log", "-1", "--format=%s"); got != "nested" {
+			if got := wtMustGit(t, filepath.Join(path, "lib"), "log", "-1", "--format=%s"); got != "nested" {
 				t.Fatalf("the repository's last commit is %q", got)
 			}
 		})

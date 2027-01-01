@@ -127,6 +127,9 @@ type worktreeSnapshot struct {
 	head       string
 	stagedTree string
 
+	// folders is every folder that holds a file of W (checkFolders).
+	folders []string
+
 	paths          []string
 	pathCount      int
 	bytes          int64
@@ -457,7 +460,7 @@ func measureUncommittedWork(ctx context.Context, worktree, index string) (int64,
 			files = append(files, fields[8])
 		}
 	}
-	nested, err := folderWithItsOwnGit(worktree, named)
+	nested, err := folderWithItsOwnGit(worktree, foldersOf(named))
 	if err != nil {
 		return 0, snapshotFailure(step, err)
 	}
@@ -501,24 +504,33 @@ func changedTrackedFiles(ctx context.Context, call snapshotGitCall, paths ...str
 	return entries, nil
 }
 
-// folderWithItsOwnGit is the first folder above one of paths, below the
-// worktree's own, that holds a `.git`, or "". git calls such a folder a
-// repository only when it can read that `.git` and tracks no file in the folder;
-// otherwise it lists the files one by one, or not at all when nobody changed
-// them, and never mentions the `.git`, whose history would go unsaved.
-func folderWithItsOwnGit(worktree string, paths []string) (string, error) {
+// foldersOf is every folder above one of paths, below the worktree's own.
+func foldersOf(paths []string) []string {
 	seen := map[string]bool{}
+	var folders []string
 	for _, p := range paths {
 		for dir := path.Dir(p); dir != "." && !seen[dir]; dir = path.Dir(dir) {
 			seen[dir] = true
-			_, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(dir), ".git"))
-			if err == nil {
-				return dir, nil
-			}
-			// ENOTDIR: a tracked folder that is a file now.
-			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				return "", err
-			}
+			folders = append(folders, dir)
+		}
+	}
+	return folders
+}
+
+// folderWithItsOwnGit is the first of folders that holds a `.git`, or "". git
+// calls such a folder a repository only when it can read that `.git` and tracks
+// no file in the folder; otherwise it lists the files one by one, or not at all
+// when nobody changed them, and never mentions the `.git`, whose history would
+// go unsaved.
+func folderWithItsOwnGit(worktree string, folders []string) (string, error) {
+	for _, dir := range folders {
+		_, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(dir), ".git"))
+		if err == nil {
+			return dir, nil
+		}
+		// ENOTDIR: a tracked folder that is a file now.
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", err
 		}
 	}
 	return "", nil
@@ -621,14 +633,25 @@ func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 	if out, err = call.run(ctx, "ls-files", "-z"); err != nil {
 		return snapshotFailure(step, err)
 	}
-	nested, err := folderWithItsOwnGit(worktree, splitNul(out))
+	s.folders = foldersOf(splitNul(out))
+	if err := s.checkFolders(worktree, worktree); err != nil {
+		return err
+	}
+	return s.checkRecord(ctx)
+}
+
+// checkFolders proves that no folder of W's files is a repository of its own.
+// worktree is the path the answer names and at is where its files are, which
+// differ after the rename to trash: no status there shows such a repository.
+func (s *worktreeSnapshot) checkFolders(worktree, at string) error {
+	nested, err := folderWithItsOwnGit(at, s.folders)
 	if err != nil {
-		return snapshotFailure(step, err)
+		return snapshotFailure("checking what was saved", err)
 	}
 	if nested != "" {
 		return nestedRepositoryError(worktree, nested)
 	}
-	return s.checkRecord(ctx)
+	return nil
 }
 
 // checkRecord proves that the worktree's HEAD and its real index still hold what
