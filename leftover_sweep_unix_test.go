@@ -144,13 +144,11 @@ func TestListOwnProcesses(t *testing.T) {
 	if !found {
 		t.Fatalf("PID %d is not in the list of %d", want.PID, len(procs))
 	}
-	if os.Getuid() == 0 {
-		return
-	}
-	for _, p := range procs {
-		if p.PID == 1 {
-			t.Fatal("the list has another user's process")
-		}
+	// Signal 0 is only the question whether PID 1 is another user's. In a
+	// container it can be ours.
+	if errors.Is(syscall.Kill(1, 0), syscall.EPERM) &&
+		slices.ContainsFunc(procs, func(p sweptProcess) bool { return p.PID == 1 }) {
+		t.Fatal("the list has another user's process")
 	}
 }
 
