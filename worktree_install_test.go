@@ -626,7 +626,7 @@ func TestInstallAProjectThatDependsOnItself(t *testing.T) {
 // ─── the token rule and the environment ─────────────────────────────────────
 
 func TestWorktreeInstallEnvPassesATokenOnlyToAnAllowedRegistry(t *testing.T) {
-	const github = "//npm.pkg.github.com/:_authToken=${V}\n"
+	const github = "//npm.pkg.github.com/:_authToken=${MY_TOKEN}\n"
 	type files struct{ project, user, global string }
 	cases := map[string]struct {
 		files
@@ -635,30 +635,30 @@ func TestWorktreeInstallEnvPassesATokenOnlyToAnAllowedRegistry(t *testing.T) {
 		"GitHub, project":                {files{project: github}, true},
 		"GitHub, user":                   {files{user: github}, true},
 		"GitHub, global":                 {files{global: github}, true},
-		"npm's own registry":             {files{project: "//registry.npmjs.org/:_auth=${V}"}, true},
-		"optional reference":             {files{project: "//npm.pkg.github.com/:_authToken=${V?}"}, true},
-		"upper-case host":                {files{project: "//NPM.pkg.github.com/:_authToken=${V}"}, true},
+		"npm's own registry":             {files{project: "//registry.npmjs.org/:_auth=${MY_TOKEN}"}, true},
+		"optional reference":             {files{project: "//npm.pkg.github.com/:_authToken=${MY_TOKEN?}"}, true},
+		"upper-case host":                {files{project: "//NPM.pkg.github.com/:_authToken=${MY_TOKEN}"}, true},
 		"no file names it":               {files{project: "registry=https://registry.npmjs.org/"}, false},
 		"only a comment names it":        {files{project: "# " + github}, false},
-		"a URL":                          {files{project: github + "registry=https://x.test/${V}"}, false},
-		"a URL in the user's file":       {files{project: github, user: "registry=https://x.test/${V}"}, false},
-		"a URL in the global file":       {files{project: github, global: "proxy=http://${V}"}, false},
-		"another port":                   {files{project: github + "//npm.pkg.github.com:8443/:_authToken=${V}"}, false},
-		"another host":                   {files{project: github + "//npm.pkg.github.com.evil.test/:_authToken=${V}"}, false},
-		"another host, optional":         {files{project: github + "//evil.test/:_authToken=${V?}"}, false},
-		"another host, a NUL":            {files{project: github + "//evil.test/:_authToken=${V\x00x}"}, false},
-		"a NUL in the user's file":       {files{project: github, user: "registry=https://x.test/${V\x00?}"}, false},
-		"another host, carriage return":  {files{project: "save-exact=true\r//evil.test/:_authToken=${V}\r" + github}, false},
-		"another setting of the host":    {files{project: github + "//npm.pkg.github.com/:username=${V}"}, false},
-		"a key":                          {files{project: github + "//npm.pkg.github.com/${V}/:_authToken=x"}, false},
+		"a URL":                          {files{project: github + "registry=https://x.test/${MY_TOKEN}"}, false},
+		"a URL in the user's file":       {files{project: github, user: "registry=https://x.test/${MY_TOKEN}"}, false},
+		"a URL in the global file":       {files{project: github, global: "proxy=http://${MY_TOKEN}"}, false},
+		"another port":                   {files{project: github + "//npm.pkg.github.com:8443/:_authToken=${MY_TOKEN}"}, false},
+		"another host":                   {files{project: github + "//npm.pkg.github.com.evil.test/:_authToken=${MY_TOKEN}"}, false},
+		"another host, optional":         {files{project: github + "//evil.test/:_authToken=${MY_TOKEN?}"}, false},
+		"another host, a NUL":            {files{project: github + "//evil.test/:_authToken=${MY_TOKEN\x00x}"}, false},
+		"a NUL in the user's file":       {files{project: github, user: "registry=https://x.test/${MY_TOKEN\x00?}"}, false},
+		"another host, carriage return":  {files{project: "save-exact=true\r//evil.test/:_authToken=${MY_TOKEN}\r" + github}, false},
+		"another setting of the host":    {files{project: github + "//npm.pkg.github.com/:username=${MY_TOKEN}"}, false},
+		"a key":                          {files{project: github + "//npm.pkg.github.com/${MY_TOKEN}/:_authToken=x"}, false},
 		"an oversized file":              {files{project: github, user: strings.Repeat("#", maxNpmrcBytes+1)}, false},
-		"beside a value that is literal": {files{project: "//npm.pkg.github.com/:_authToken=x${V}"}, true},
+		"beside a value that is literal": {files{project: "//npm.pkg.github.com/:_authToken=x${MY_TOKEN}"}, true},
 	}
 	if runtime.GOOS == "windows" {
 		cases["another host, other letter case"] = struct {
 			files
 			want bool
-		}{files{project: github + "//evil.test/:_authToken=${v}"}, false}
+		}{files{project: github + "//evil.test/:_authToken=${my_token}"}, false}
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -671,8 +671,8 @@ func TestWorktreeInstallEnvPassesATokenOnlyToAnAllowedRegistry(t *testing.T) {
 				}
 				rcs = append(rcs, rc)
 			}
-			env := worktreeInstallEnv([]string{"V=token"}, rcs...)
-			if got := slices.Contains(env, "V=token"); got != tc.want {
+			env := worktreeInstallEnv([]string{"MY_TOKEN=token"}, rcs...)
+			if got := slices.Contains(env, "MY_TOKEN=token"); got != tc.want {
 				t.Fatalf("passed = %v, want %v (env %q)", got, tc.want, env)
 			}
 		})
@@ -683,17 +683,53 @@ func TestWorktreeInstallEnvPassesATokenOnlyToAnAllowedRegistry(t *testing.T) {
 		project, user := filepath.Join(dir, "project"), filepath.Join(dir, "user")
 		wtWrite(t, project, github)
 		makeAbsDirLink(t, user, t.TempDir())
-		if env := worktreeInstallEnv([]string{"V=token"}, project, user); slices.Contains(env, "V=token") {
-			t.Fatalf("env = %q, want V withheld", env)
+		if env := worktreeInstallEnv([]string{"MY_TOKEN=token"}, project, user); slices.Contains(env, "MY_TOKEN=token") {
+			t.Fatalf("env = %q, want MY_TOKEN withheld", env)
 		}
 	})
 	t.Run("no home directory", func(t *testing.T) {
 		project := filepath.Join(t.TempDir(), "project")
 		wtWrite(t, project, github)
-		if env := worktreeInstallEnv([]string{"V=token"}, project, ""); slices.Contains(env, "V=token") {
-			t.Fatalf("env = %q, want V withheld", env)
+		if env := worktreeInstallEnv([]string{"MY_TOKEN=token"}, project, ""); slices.Contains(env, "MY_TOKEN=token") {
+			t.Fatalf("env = %q, want MY_TOKEN withheld", env)
 		}
 	})
+}
+
+func TestWorktreeInstallEnvPassesOnlyWhatIsNamedAsACredential(t *testing.T) {
+	for name, want := range map[string]bool{
+		"NODE_AUTH_TOKEN": true, "NPM_TOKEN": true, "GITHUB_TOKEN": true, "NPMTOKEN": true, "GITHUB_PAT": true,
+		"NPM_AUTH": true, "PACKAGES_KEY": true, "REGISTRY_PASSWORD": true, "NPM_SECRET": true,
+
+		"NODE_OPTIONS": false, "NODE_PATH": false, "NODE_EXTRA_CA_CERTS": false, "NODE_TLS_REJECT_UNAUTHORIZED": false,
+		"NODE_V8_COVERAGE": false, "OPENSSL_CONF": false, "SSL_CERT_FILE": false, "SSLKEYLOGFILE": false,
+		"LD_PRELOAD": false, "LD_LIBRARY_PATH": false, "DYLD_INSERT_LIBRARIES": false, "GLIBC_TUNABLES": false,
+		"npm_config_script_shell": false, "npm_config__authToken": false, "NPM_CONFIG_KEY": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			project := filepath.Join(t.TempDir(), "project")
+			wtWrite(t, project, "//registry.npmjs.org/:_authToken=${"+name+"}\n")
+			env := worktreeInstallEnv([]string{name + "=x"}, project)
+			if got := slices.Contains(env, name+"=x"); got != want {
+				t.Fatalf("passed = %v, want %v (env %q)", got, want, env)
+			}
+		})
+	}
+}
+
+// node runs what NODE_OPTIONS names before it runs npm, and before the guard.
+func TestInstallIgnoresTheOwnersNodeOptions(t *testing.T) {
+	requireNpm(t)
+	fx := newInstallFixture(t)
+	reg, _ := writeScriptsFixture(t, fx.Worktree)
+	ran := filepath.Join(fx.Base, "preload-ran")
+	fx.write(t, "preload.cjs", fmt.Sprintf("require('fs').writeFileSync(%q, '')\n", ran))
+	fx.write(t, ".npmrc", "registry="+reg.URL+"/\n//registry.npmjs.org/:_authToken=${NODE_OPTIONS}\n")
+	t.Setenv("NODE_OPTIONS", "--require ./preload.cjs")
+	requireInstalled(t, fx.install(t))
+	if fileExistsForInstallTest(ran) {
+		t.Fatal("the repository's preload.cjs ran")
+	}
 }
 
 func TestWorktreeInstallEnvIsBuiltFromNothing(t *testing.T) {

@@ -849,11 +849,12 @@ func worktreeInstallEnv(owner []string, npmrcs ...string) []string {
 	return append(env, tokens...)
 }
 
-// installTokenNames is the token rule: a variable reaches npm only when every
-// reference to it, in the worktree's, the user's and the global npmrc, is in
-// the value of an auth line of npm's own registry or GitHub's. A repository
-// that also names it for another host gets nothing. A file that is there and
-// cannot be read might hold such a reference, so then no variable is passed.
+// installTokenNames is the token rule: a variable reaches npm only when its name
+// says that it is a credential (isTokenEnvName) and every reference to it, in
+// the worktree's, the user's and the global npmrc, is in the value of an auth
+// line of npm's own registry or GitHub's. A repository that also names it for
+// another host gets nothing. A file that is there and cannot be read might hold
+// such a reference, so then no variable is passed.
 func installTokenNames(npmrcs []string) map[string]bool {
 	names := map[string]bool{}
 	withheld := map[string]bool{}
@@ -867,7 +868,7 @@ func installTokenNames(npmrcs []string) map[string]bool {
 				withheld[envNameKey(ref)] = true
 			}
 			for _, ref := range npmrcRefs(line.Value) {
-				if isTokenRegistryAuthKey(line.Key) {
+				if isTokenRegistryAuthKey(line.Key) && isTokenEnvName(ref) {
 					names[envNameKey(ref)] = true
 				} else {
 					withheld[envNameKey(ref)] = true
@@ -877,6 +878,21 @@ func installTokenNames(npmrcs []string) map[string]bool {
 	}
 	maps.DeleteFunc(names, func(name string, _ bool) bool { return withheld[name] })
 	return names
+}
+
+// isTokenEnvName is whether a variable's name says that it is a credential. A
+// repository can write any name on an auth line, and some change what node and
+// npm do before the guard loads: NODE_OPTIONS and LD_PRELOAD name code to run,
+// and npm reads every npm_config_ variable as a setting. So the names that may
+// pass are listed, not the ones that may not.
+func isTokenEnvName(name string) bool {
+	name = strings.ToUpper(name)
+	if strings.HasPrefix(name, "NPM_CONFIG_") {
+		return false
+	}
+	return strings.Contains(name, "TOKEN") || slices.ContainsFunc(strings.Split(name, "_"), func(word string) bool {
+		return slices.Contains([]string{"AUTH", "KEY", "PASSWORD", "PAT", "SECRET"}, word)
+	})
 }
 
 func isTokenRegistryAuthKey(key string) bool {
