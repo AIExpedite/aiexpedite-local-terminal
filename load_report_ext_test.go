@@ -221,6 +221,7 @@ func treeLedger(t *testing.T) *spawnLedger {
 	t.Helper()
 	l := newTestLedger(t, t.TempDir(), "boot-now")
 	l.treeGone = func(ledgerProcess, uintptr) bool { return false }
+	l.probe = func(ledgerProcess) processProbeResult { return processOurs }
 	return l
 }
 
@@ -252,20 +253,40 @@ func TestSessionTreesListThisBootsSessionsReleasedOnesFlagged(t *testing.T) {
 	}
 }
 
-func TestTreeOfIsKnownOnlyWhenEveryProcessIs(t *testing.T) {
-	recorded := []ledgerProcess{{PID: 1}, {PID: 2}}
-	pids, known := treeOf(recorded, map[int][]int{1: {1, 5, 6}, 2: {2, 6}})
-	if !known || !reflect.DeepEqual(pids, []int{1, 5, 6, 2}) {
-		t.Fatalf("tree = %v known %v, want each process once", pids, known)
+// Without a job or a group only the recorded process can be counted, and only
+// while the PID is still its own.
+func TestSessionTreesLeaveOutAPIDThatIsNoLongerTheRecordedProcess(t *testing.T) {
+	l := treeLedger(t)
+	l.TrackProcess("open", proc(11), false)
+	l.TrackProcess("open", proc(12), false)
+	l.TrackProcess("open", proc(13), false)
+	l.probe = func(p ledgerProcess) processProbeResult {
+		return map[int]processProbeResult{11: processOurs, 12: processGone, 13: processUnknown}[p.PID]
 	}
-	pids, known = treeOf(recorded, map[int][]int{1: {1, 5}})
-	if known || !reflect.DeepEqual(pids, []int{1, 5, 2}) {
-		t.Fatalf("tree = %v known %v, want the unread one counted alone", pids, known)
+	want := []sessionTree{{SessionID: "open", PIDs: []int{11}}}
+	if trees := l.sessionTrees(); !reflect.DeepEqual(trees, want) {
+		t.Fatalf("trees = %+v, want %+v", trees, want)
 	}
-	// The recorded process exited and what it started did not.
-	pids, known = treeOf(recorded[:1], map[int][]int{1: {5}})
-	if !known || !reflect.DeepEqual(pids, []int{5}) {
-		t.Fatalf("tree = %v known %v, want only the child", pids, known)
+}
+
+func TestJoinTreesIsKnownOnlyWhenEveryTreeIs(t *testing.T) {
+	whole := processTree{PIDs: []int{1, 5, 6}, Known: true}
+	over := processTree{Known: true, Over: true}
+	for _, c := range []struct {
+		name  string
+		parts []processTree
+		pids  []int
+		known bool
+	}{
+		{"two known, each process once", []processTree{whole, {PIDs: []int{2, 6}, Known: true}}, []int{1, 5, 6, 2}, true},
+		{"one alone", []processTree{whole, {PIDs: []int{2}}}, []int{1, 5, 6, 2}, false},
+		{"one unproved", []processTree{{}, whole}, []int{1, 5, 6}, false},
+		{"one over", []processTree{over, whole}, []int{1, 5, 6}, true},
+		{"no process", nil, nil, false},
+	} {
+		if pids, known := joinTrees(c.parts); known != c.known || !reflect.DeepEqual(pids, c.pids) {
+			t.Errorf("%s: %v known %v, want %v known %v", c.name, pids, known, c.pids, c.known)
+		}
 	}
 }
 
@@ -273,6 +294,7 @@ func TestTreeOfIsKnownOnlyWhenEveryProcessIs(t *testing.T) {
 func TestSessionTreesWhileSessionsComeAndGo(t *testing.T) {
 	l := newTestLedger(t, t.TempDir(), "boot-now")
 	l.writeFile = func(string, []byte) error { return nil }
+	l.probe = func(ledgerProcess) processProbeResult { return processOurs }
 	var wg sync.WaitGroup
 	for s := range 4 {
 		wg.Add(1)

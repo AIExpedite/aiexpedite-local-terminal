@@ -46,9 +46,9 @@
 // sessionsReaped is signed into the /online body (bootReportSignature,
 // deregister.go) and a reaped entry is dropped only after an /online carrying
 // it was accepted. The ledger never enumerates other processes (sessionTrees
-// lists the members of a session's own job or group), never reads any process's
-// environment, and never signals anything but a recorded PID whose start time
-// still matches.
+// lists the members of a session's own job or group), reads a process's
+// environment only for the session's owner marker (session_owner.go), and never
+// signals anything but a recorded PID whose start time still matches.
 // -----------------------------------------------------------------------------
 
 package main
@@ -63,7 +63,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -188,6 +187,9 @@ type spawnLedger struct {
 	prevBootID string
 	entries    []*ledgerEntry
 	jobs       map[int]uintptr // pid → Job Object handle (Windows)
+	// overTrees holds the records whose whole tree sessionTrees saw gone. Their
+	// PIDs and group ids may be anybody's now. Replaced, never changed.
+	overTrees map[ledgerProcess]bool
 
 	reapStarted bool
 	reapDone    chan struct{}
@@ -1154,49 +1156,80 @@ type sessionTree struct {
 	Released bool
 	PIDs     []int
 	// Known: PIDs is the whole Job Object (Windows) or process group (Unix) of
-	// every process recorded. Otherwise it holds at least one recorded process
-	// alone, whose children are missing.
+	// every process recorded. Otherwise something is missing: the children of a
+	// process that is listed alone, or a tree that could not be proved to be the
+	// session's and is left out.
 	Known bool
 }
 
+// processTree is what is left of one recorded process and what it started.
+type processTree struct {
+	PIDs []int
+	// Known as in sessionTree, for this process.
+	Known bool
+	// Over: nothing of it is left, and nothing can be again.
+	Over bool
+}
+
 // sessionTrees lists, for each session of this boot, the processes of its tree
-// and not only the recorded ones. Read-only, like loadCounts.
+// and not only the recorded ones. It changes no entry, like loadCounts.
 //
 // The lock is held while Job Objects are read, because their handles are closed
-// under it, and never while process groups are.
+// under it, and never while a process or a process group is.
 func (l *spawnLedger) sessionTrees() []sessionTree {
 	var trees []sessionTree
-	var recorded [][]ledgerProcess
+	var counts []int
+	var owned []ownedSessionProcess
 	l.mu.Lock()
 	for _, e := range l.entries {
-		if e.BootID == l.bootID {
-			trees = append(trees, sessionTree{SessionID: e.SessionID, Released: e.Released})
-			recorded = append(recorded, slices.Clone(e.PIDs))
+		if e.BootID != l.bootID {
+			continue
+		}
+		trees = append(trees, sessionTree{SessionID: e.SessionID, Released: e.Released})
+		counts = append(counts, len(e.PIDs))
+		for _, p := range e.PIDs {
+			owned = append(owned, ownedSessionProcess{SessionID: e.SessionID, Process: p, Job: l.jobs[p.PID]})
 		}
 	}
-	all := slices.Concat(recorded...)
-	members := jobTreeMembers(all, l.jobs)
+	jobs := jobTreeMembers(owned)
+	over := l.overTrees
 	l.mu.Unlock()
-	if members == nil {
-		members = groupTreeMembers(all)
+
+	parts := l.processTrees(owned, jobs, over)
+	nowOver := map[ledgerProcess]bool{}
+	for i, part := range parts {
+		if part.Over {
+			nowOver[owned[i].Process] = true
+		}
 	}
-	for i := range trees {
-		trees[i].PIDs, trees[i].Known = treeOf(recorded[i], members)
+	l.mu.Lock()
+	l.overTrees = nowOver
+	l.mu.Unlock()
+
+	for i, n := range counts {
+		trees[i].PIDs, trees[i].Known = joinTrees(parts[:n])
+		parts = parts[n:]
 	}
 	return trees
 }
 
-// treeOf joins the trees of a session's recorded processes. A session with no
+// treeAlone is the tree of a process whose job or group could not be read: the
+// process itself, and nothing when its PID is not provably still its own.
+func (l *spawnLedger) treeAlone(p ledgerProcess) processTree {
+	if l.probe(p) != processOurs {
+		return processTree{}
+	}
+	return processTree{PIDs: []int{p.PID}}
+}
+
+// joinTrees joins the trees of a session's recorded processes. A session with no
 // process (between two turns) has nothing that could be known.
-func treeOf(recorded []ledgerProcess, members map[int][]int) (pids []int, known bool) {
+func joinTrees(parts []processTree) (pids []int, known bool) {
 	seen := map[int]bool{}
-	known = len(recorded) > 0
-	for _, p := range recorded {
-		tree, ok := members[p.PID]
-		if !ok {
-			tree, known = []int{p.PID}, false
-		}
-		for _, pid := range tree {
+	known = len(parts) > 0
+	for _, part := range parts {
+		known = known && part.Known
+		for _, pid := range part.PIDs {
 			if pid > 0 && !seen[pid] {
 				seen[pid] = true
 				pids = append(pids, pid)

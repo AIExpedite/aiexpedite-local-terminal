@@ -380,6 +380,34 @@ func TestSessionTreesListTheWholeJob(t *testing.T) {
 	}
 }
 
+// TestSessionTreesNeverTakeAReusedPIDForTheSession: a kept record names a PID
+// that another process has now. Without a job the process is not listed, and
+// the job of another session's process with that PID is not the record's.
+func TestSessionTreesNeverTakeAReusedPIDForTheSession(t *testing.T) {
+	l := newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), "boot-reused")
+	cmd, _ := startOwnedChild(t, "grok-smoke-hang")
+	pid := cmd.Process.Pid
+	stale := recordedProcess(t, cmd.Process)
+	stale.StartTime += "1"
+	l.OpenLogicalSession("s-old")
+	l.mu.Lock()
+	l.entries[0].PIDs = []ledgerProcess{stale}
+	l.mu.Unlock()
+	if tree := l.sessionTrees()[0]; tree.Known || len(tree.PIDs) != 0 {
+		t.Fatalf("tree = %+v, want nothing of the process that has the PID now", tree)
+	}
+
+	l.BeginSpawn("s-new")
+	l.TrackProcess("s-new", cmd.Process, startedSuspended(cmd))
+	trees := l.sessionTrees()
+	if len(trees) != 2 || trees[0].Known || len(trees[0].PIDs) != 0 {
+		t.Fatalf("trees = %+v, want the old session without the other's job", trees)
+	}
+	if !trees[1].Known || !slices.Contains(trees[1].PIDs, pid) {
+		t.Fatalf("trees = %+v, want the new session to keep its job", trees)
+	}
+}
+
 // TestJobProcessIDsGrowsToTheWholeList: more processes than the first buffer
 // holds are still all listed.
 func TestJobProcessIDsGrowsToTheWholeList(t *testing.T) {
