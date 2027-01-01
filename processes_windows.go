@@ -4,9 +4,8 @@
 // File: processes_windows.go
 // -----------------------------------------------------------------------------
 // Windows OS process scanner. Queries the local process table for processes
-// that match the orphan-scanner allowlist (claude/codex/agy/grok). Used by
-// orphanScanner.go to identify candidate orphans, and — through the CHECKED
-// variants — by the Antigravity utilization index, which must tell "nothing is
+// that match an allowlist of CLI image names. Used by the Antigravity
+// utilization index, through the CHECKED variants, which must tell "nothing is
 // running" from "the table could not be read".
 //
 // Data source: Microsoft deprecated WMIC starting with Windows 11 24H2 and it
@@ -144,7 +143,7 @@ func scanProcessesChecked(backend scanBackend, filter, wmicWhere string) ([]Proc
 		if !ok {
 			// Log once per scan — helps diagnose Win11 24H2 rollouts breaking
 			// the backend assumption silently.
-			fmt.Printf("%s[orphan-scanner] PowerShell scan failed: %v%s\n", colorRed, err, colorReset)
+			fmt.Printf("%s[process-scan] PowerShell scan failed: %v%s\n", colorRed, err, colorReset)
 		}
 		return procs, ok
 	case backendWMIC:
@@ -152,7 +151,7 @@ func scanProcessesChecked(backend scanBackend, filter, wmicWhere string) ([]Proc
 			"get", "ProcessId,ParentProcessId,Name,CreationDate", "/format:csv")
 		procs, ok := interpretWMICScan(stdout, stderr, err)
 		if !ok {
-			fmt.Printf("%s[orphan-scanner] wmic scan failed: %v%s\n", colorRed, err, colorReset)
+			fmt.Printf("%s[process-scan] wmic scan failed: %v%s\n", colorRed, err, colorReset)
 		}
 		return procs, ok
 	default:
@@ -168,18 +167,18 @@ func selectScanBackend() scanBackend {
 		// Prefer PowerShell (pwsh preferred, but any powershell works).
 		if _, err := exec.LookPath("powershell.exe"); err == nil {
 			scanBackendValue.Store(int32(backendPowerShell))
-			fmt.Printf("%s[orphan-scanner] Using PowerShell Get-CimInstance as process scan backend%s\n",
+			fmt.Printf("%s[process-scan] Using PowerShell Get-CimInstance as process scan backend%s\n",
 				colorCyan, colorReset)
 			return
 		}
 		if _, err := exec.LookPath("wmic"); err == nil {
 			scanBackendValue.Store(int32(backendWMIC))
-			fmt.Printf("%s[orphan-scanner] PowerShell not available — falling back to deprecated wmic%s\n",
+			fmt.Printf("%s[process-scan] PowerShell not available — falling back to deprecated wmic%s\n",
 				colorYellow, colorReset)
 			return
 		}
 		scanBackendValue.Store(int32(backendNone))
-		fmt.Printf("%s[orphan-scanner] Neither PowerShell nor wmic available — scanner disabled%s\n",
+		fmt.Printf("%s[process-scan] Neither PowerShell nor wmic available — scanner disabled%s\n",
 			colorRed, colorReset)
 	})
 	return scanBackend(scanBackendValue.Load())

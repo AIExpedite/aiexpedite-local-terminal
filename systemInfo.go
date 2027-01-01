@@ -147,6 +147,10 @@ type capabilitiesInfo struct {
 	// It says which computers CAN send it; whether they do is negotiated by the
 	// load answer's signedVersionMax. Never omitempty, like LoadReport.
 	LoadReportExt bool `json:"loadReportExt"`
+	// OrphanMarkerSweep (§9.5): this build counts what finished sessions left
+	// running by proof of origin, and never by process name (leftover_sweep.go).
+	// Never omitempty, like LoadReport.
+	OrphanMarkerSweep bool `json:"orphanMarkerSweep"`
 	// RelayAckWatermark (DEVICE_RELAY_CAPABILITIES.ACK_WATERMARK): the agent
 	// verifies a SIGNED `ackedTurnIds` watermark on a session command and
 	// deletes exactly those inbox rows. terminal-service attaches the field
@@ -488,6 +492,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		RelayTurnInbox:           true,
 		LoadReport:               true,
 		LoadReportExt:            true,
+		OrphanMarkerSweep:        true,
 		RelayFollowUps:           newRelayFollowUpsCapability(),
 		RelayAckWatermark:        true,
 		RelayPermissionPrompts:   true,

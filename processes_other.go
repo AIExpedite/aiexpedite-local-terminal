@@ -3,10 +3,9 @@
 
 // File: processes_other.go
 // -----------------------------------------------------------------------------
-// Cross-platform stub for non-Windows builds. The orphan scanner is a no-op
-// on macOS/Linux for now — the immediate problem is Windows-specific (claude
-// CLI processes detached from their parent terminal session). The scanner
-// loop in orphanScanner.go will see an empty process list and never act.
+// Cross-platform stub for non-Windows builds: no scan by image name here. What
+// finished sessions leave running is found by proof of origin instead
+// (leftover_sweep.go).
 //
 // ScanCLIProcessesChecked reports ok=false: an unimplemented scan is not an
 // empty process table, and the Antigravity index must never read it as one.
@@ -48,7 +47,7 @@ func unixProcessAncestry(procs []ProcessInfo, rootPID int) []ProcessInfo {
 }
 
 // KillProcessTree is a no-op on non-Windows platforms (returns an error so
-// callers can log it; the scanner ignores the result).
+// callers can log it).
 func KillProcessTree(pid int) error {
 	_ = pid
 	return fmt.Errorf("KillProcessTree not implemented on this platform")

@@ -258,6 +258,8 @@ type deviceLoadReportResponse struct {
 	ChangePercent    *int64 `json:"changePercent"`
 	// SignedVersionMax is the newest canonical this server verifies.
 	SignedVersionMax *int64 `json:"signedVersionMax"`
+	// OrphanCleanupMode is what the leftover sweep may do (leftover_sweep.go).
+	OrphanCleanupMode *string `json:"orphanCleanupMode"`
 	// Code names the reason of a refusal.
 	Code *string `json:"code"`
 }
@@ -736,7 +738,7 @@ func (r *loadReporter) tick(ctx context.Context) {
 	if extAdvertised && !now.Before(extHeldUntil) {
 		report.SignedVersion = loadReportSignedVersionExt
 		report.volumes, report.sessions = loadProbeVolumes(now), sessions
-		report.Ext = buildLoadReportExt(report.volumes, report.sessions)
+		report.Ext = buildLoadReportExt(report.volumes, report.sessions, loadProbeOrphans())
 	}
 
 	due := sentAt.IsZero() || now.Sub(sentAt) >= maxInterval
@@ -793,6 +795,9 @@ func (r *loadReporter) holdExtIfRefused(report deviceLoadReport, status int, ans
 func (r *loadReporter) applyAnswer(answer deviceLoadReportResponse) {
 	if answer.PresenceEnabled != nil {
 		setPresenceAllowedByOwner(*answer.PresenceEnabled)
+	}
+	if answer.OrphanCleanupMode != nil {
+		globalLeftoverSweep.adoptMode(*answer.OrphanCleanupMode)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

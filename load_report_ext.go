@@ -1,7 +1,8 @@
 // File: load_report_ext.go
 // -----------------------------------------------------------------------------
-// The load report's signed extension: the computer's volumes and what each
-// coding-agent session uses (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md
+// The load report's signed extension: the computer's volumes, what each
+// coding-agent session uses, and how many processes finished sessions left
+// running (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md
 // §6.1, §9.5). It travels as JSON text inside a v3 report, which signs a digest
 // of exactly that text, so neither side needs a canonical form for it.
 //
@@ -45,18 +46,35 @@ type loadSession struct {
 	Read   int64 `json:"read"`
 }
 
+// loadOrphans is what the last finished leftover sweep counted
+// (leftover_sweep.go).
+type loadOrphans struct {
+	// Mode is the one that sweep ran in.
+	Mode string `json:"mode"`
+	Seen int64  `json:"seen"`
+	// WouldEnd counts the candidates of a dry run. In enforce they are InUse.
+	WouldEnd int64 `json:"wouldEnd"`
+	// Ended is always 0: the sweep ends nothing.
+	Ended int64 `json:"ended"`
+	InUse int64 `json:"inUse"`
+}
+
 type loadReportExt struct {
 	V               int64         `json:"v"`
 	Volumes         []loadVolume  `json:"volumes"`
 	VolumesOmitted  int           `json:"volumesOmitted"`
 	Sessions        []loadSession `json:"sessions"`
 	SessionsOmitted int           `json:"sessionsOmitted"`
+	// Orphans is absent until a sweep finished. A change in it is not worth a
+	// report of its own.
+	Orphans *loadOrphans `json:"orphans,omitempty"`
 }
 
 // Probe seams. Vars so tests never read the real machine.
 var (
 	loadProbeVolumes      = newVolumeSampler().sample
 	loadProbeSessionTrees = func() []sessionTree { return globalSpawnLedger.sessionTrees() }
+	loadProbeOrphans      = func() *loadOrphans { return globalLeftoverSweep.lastCounts() }
 )
 
 // measureSessions reads each open session's memory and keeps its running peak.
@@ -108,7 +126,7 @@ func measureRSS(pids []int, limit int) (rss uint64, read int) {
 // buildLoadReportExt renders the extension, the largest sessions first, within
 // the entry and byte bounds. What does not fit is counted, sessions dropped
 // before volumes.
-func buildLoadReportExt(volumes []loadVolume, sessions []loadSession) string {
+func buildLoadReportExt(volumes []loadVolume, sessions []loadSession, orphans *loadOrphans) string {
 	sessions = slices.Clone(sessions)
 	slices.SortStableFunc(sessions, func(a, b loadSession) int { return cmp.Compare(b.RssMB, a.RssMB) })
 	keepVolumes := min(len(volumes), loadReportExtMaxVolumes)
@@ -121,6 +139,7 @@ func buildLoadReportExt(volumes []loadVolume, sessions []loadSession) string {
 			VolumesOmitted:  len(volumes) - keepVolumes,
 			Sessions:        append([]loadSession{}, sessions[:keepSessions]...),
 			SessionsOmitted: len(sessions) - keepSessions,
+			Orphans:         orphans,
 		})
 		if err != nil {
 			return ""

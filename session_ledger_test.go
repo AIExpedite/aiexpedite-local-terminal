@@ -215,6 +215,75 @@ func TestSpawnLedgerIsBounded(t *testing.T) {
 	}
 }
 
+func TestBootHistoryRemembersTheLastBoots(t *testing.T) {
+	dir := t.TempDir()
+	// A file that a build without the history wrote.
+	writeLedgerFixture(t, dir, ledgerFileData{Version: spawnLedgerVersion, BootID: "boot-old"})
+	l := newTestLedger(t, dir, "boot-0")
+	first := l.BootHistory()
+	if len(first) != 2 || first[0] != (bootHistoryEntry{BootID: "boot-old"}) ||
+		first[1].BootID != "boot-0" || first[1].StartedAtMs <= 0 {
+		t.Fatalf("history = %+v, want the previous boot without a start time, then this one", first)
+	}
+	first[0].BootID = "changed"
+	if got := l.BootHistory()[0].BootID; got != "boot-old" {
+		t.Fatalf("a caller changed the history to %q", got)
+	}
+	l.OpenLogicalSession("s")
+	if got := readLedgerFile(t, dir).BootHistory; !reflect.DeepEqual(got, l.BootHistory()) {
+		t.Fatalf("persisted history = %+v, want %+v", got, l.BootHistory())
+	}
+
+	for i := 1; i <= 40; i++ {
+		l = newTestLedger(t, dir, fmt.Sprintf("boot-%d", i))
+		l.OpenLogicalSession("s")
+	}
+	got := readLedgerFile(t, dir).BootHistory
+	if len(got) != 32 || got[0].BootID != "boot-9" || got[31].BootID != "boot-40" {
+		t.Fatalf("history = %+v, want the last 32 boots, oldest first", got)
+	}
+	for _, b := range got {
+		if b.StartedAtMs <= 0 {
+			t.Fatalf("a boot that is in the history lost its start time: %+v", b)
+		}
+	}
+}
+
+func TestBootHistoryStartsWithThisBootWhenTheFileIsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, spawnLedgerFileName)
+	if err := os.WriteFile(path, []byte(`{"bootId":"boot-torn","bootHistory":[{"bootId":"x"}],"entries":7}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := newTestLedger(t, dir, "boot-now").BootHistory(); len(got) != 1 || got[0].BootID != "boot-now" {
+		t.Fatalf("history = %+v, want this boot alone", got)
+	}
+}
+
+func TestCurrentBootFullyRecorded(t *testing.T) {
+	l := newTestLedger(t, t.TempDir(), "boot-1")
+	for i := range spawnLedgerMaxEntries {
+		l.OpenLogicalSession(fmt.Sprintf("s%03d", i))
+	}
+	if !l.CurrentBootFullyRecorded() {
+		t.Fatal("a ledger with every session read as incomplete")
+	}
+	l.BeginSpawn("one-too-many")
+	l.ReleaseSession("s000") // room again, but the session is still missing
+	if l.CurrentBootFullyRecorded() {
+		t.Fatal("a ledger that refused a session read as complete")
+	}
+
+	owned := newTestLedger(t, t.TempDir(), "boot-2")
+	owned.acquireOwnership = func() bool { return false }
+	if owned.CurrentBootFullyRecorded() {
+		t.Fatal("a ledger that another process owns read as complete")
+	}
+	if got := owned.BootHistory(); len(got) != 0 {
+		t.Fatalf("history of a ledger that another process owns = %+v", got)
+	}
+}
+
 // TestBootReapClassification pins reaped / surviving / unknown: only
 // recorded PIDs are probed, only ones still ours are ended, and an
 // undeterminable session is never listed.

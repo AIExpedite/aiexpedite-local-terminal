@@ -50,7 +50,7 @@ func TestBuildLoadReportExtMatchesTheSharedVector(t *testing.T) {
 		}
 	}
 	ext := readExt(t, want)
-	if got := buildLoadReportExt(ext.Volumes, ext.Sessions); got != want {
+	if got := buildLoadReportExt(ext.Volumes, ext.Sessions, ext.Orphans); got != want {
 		t.Fatalf("ext:\n got %s\nwant %s", got, want)
 	}
 }
@@ -58,7 +58,7 @@ func TestBuildLoadReportExtMatchesTheSharedVector(t *testing.T) {
 func TestBuildLoadReportExtKeepsTheLargestSessionsAndTheFirstVolumes(t *testing.T) {
 	sessions := someSessions(40)
 	first := sessions[0]
-	raw := buildLoadReportExt(someVolumes(30, "/mnt/"), sessions)
+	raw := buildLoadReportExt(someVolumes(30, "/mnt/"), sessions, nil)
 	if len(raw) > loadReportExtMaxBytes {
 		t.Fatalf("%d bytes, over the limit", len(raw))
 	}
@@ -85,7 +85,7 @@ func TestBuildLoadReportExtKeepsTheLargestSessionsAndTheFirstVolumes(t *testing.
 
 func TestBuildLoadReportExtFitsTheByteLimit(t *testing.T) {
 	// Sessions are dropped first, and here that is enough.
-	raw := buildLoadReportExt(someVolumes(14, "/"+strings.Repeat("m", 480)), someSessions(16))
+	raw := buildLoadReportExt(someVolumes(14, "/"+strings.Repeat("m", 480)), someSessions(16), nil)
 	ext := readExt(t, raw)
 	if len(raw) > loadReportExtMaxBytes {
 		t.Fatalf("%d bytes, over the limit", len(raw))
@@ -98,7 +98,7 @@ func TestBuildLoadReportExtFitsTheByteLimit(t *testing.T) {
 	}
 
 	// Here it is not, so volumes go as well.
-	raw = buildLoadReportExt(someVolumes(16, "/"+strings.Repeat("m", 1000)), someSessions(3))
+	raw = buildLoadReportExt(someVolumes(16, "/"+strings.Repeat("m", 1000)), someSessions(3), &loadOrphans{Mode: leftoverModeDryRun})
 	ext = readExt(t, raw)
 	if len(raw) > loadReportExtMaxBytes {
 		t.Fatalf("%d bytes, over the limit", len(raw))
@@ -109,11 +109,25 @@ func TestBuildLoadReportExtFitsTheByteLimit(t *testing.T) {
 	if len(ext.Volumes) == 0 || len(ext.Volumes)+ext.VolumesOmitted != 16 {
 		t.Fatalf("volumes = %d and %d omitted, want some of 16", len(ext.Volumes), ext.VolumesOmitted)
 	}
+	if ext.Orphans == nil {
+		t.Fatal("the leftover counts were dropped to make room")
+	}
 }
 
 func TestBuildLoadReportExtRendersEmptyLists(t *testing.T) {
 	want := `{"v":1,"volumes":[],"volumesOmitted":0,"sessions":[],"sessionsOmitted":0}`
-	if got := buildLoadReportExt(nil, nil); got != want {
+	if got := buildLoadReportExt(nil, nil, nil); got != want {
+		t.Fatalf("ext = %s, want %s", got, want)
+	}
+}
+
+// Contract pin: the keys are the ones shared-constants normalizeLoadReportExt
+// reads, and it keeps the counts only when every one is a number.
+func TestBuildLoadReportExtCarriesTheLeftoverCounts(t *testing.T) {
+	want := `{"v":1,"volumes":[],"volumesOmitted":0,"sessions":[],"sessionsOmitted":0,` +
+		`"orphans":{"mode":"dryrun","seen":3,"wouldEnd":1,"ended":0,"inUse":2}}`
+	got := buildLoadReportExt(nil, nil, &loadOrphans{Mode: leftoverModeDryRun, Seen: 3, WouldEnd: 1, InUse: 2})
+	if got != want {
 		t.Fatalf("ext = %s, want %s", got, want)
 	}
 }
