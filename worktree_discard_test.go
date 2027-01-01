@@ -1011,6 +1011,31 @@ func ownRepository(t *testing.T, dir string, pushed bool) {
 	}
 }
 
+// bareRepository makes dir a bare repository with one commit. With pushed a
+// remote-tracking branch holds that commit too.
+func bareRepository(t *testing.T, dir string, pushed bool) {
+	t.Helper()
+	from := filepath.Join(t.TempDir(), "from")
+	ownRepository(t, from, false)
+	wtMustGit(t, from, "clone", "-q", "--bare", from, dir)
+	wtConfigRepo(t, dir)
+	if pushed {
+		wtMustGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	}
+}
+
+// bareFixture is a bare repository whose files are committed in the worktree at path
+// and pushed, as a test's fixture is.
+func bareFixture(t *testing.T, path string) string {
+	t.Helper()
+	dir := filepath.Join(path, "testdata", "repo.git")
+	bareRepository(t, dir, false)
+	wtMustGit(t, path, "add", "testdata")
+	wtMustGit(t, path, "commit", "-q", "-m", "a fixture")
+	wtMustGit(t, path, "push", "-q", "origin", "HEAD")
+	return dir
+}
+
 // repositoryOverFiles makes a folder of the worktree's own, pushed files a
 // repository too. git's status is clean, and never names it.
 func repositoryOverFiles(t *testing.T, path string, pushed bool) string {
@@ -1100,6 +1125,18 @@ func TestDiscardUncommittedKeepsARepositoryWithACommitOfItsOwn(t *testing.T) {
 			ownRepository(t, dir, true)
 			wtWrite(t, filepath.Join(dir, ".git", "HEAD"), "")
 		},
+		"a bare one": func(t *testing.T, _ wtFixture, path string) {
+			bareRepository(t, filepath.Join(path, "backups", "nested.git"), false)
+		},
+		"a bare one that is only staged here": func(t *testing.T, _ wtFixture, path string) {
+			bareRepository(t, filepath.Join(path, "nested.git"), false)
+			wtMustGit(t, path, "add", "nested.git")
+		},
+		"a bare one that is committed here, and has a commit since": func(t *testing.T, _ wtFixture, path string) {
+			dir := bareFixture(t, path)
+			since := wtMustGit(t, dir, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "since")
+			wtMustGit(t, dir, "update-ref", "HEAD", since)
+		},
 		"a worktree with a detached HEAD": func(t *testing.T, fx wtFixture, path string) {
 			dir := filepath.Join(path, "side")
 			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "--detach", dir)
@@ -1151,6 +1188,11 @@ func TestDiscardUncommittedOfARepositoryWhoseCommitsAreKept(t *testing.T) {
 		},
 		"pushed, over files of the worktree": func(t *testing.T, _ wtFixture, path string) string {
 			repositoryOverFiles(t, path, true)
+			return ""
+		},
+		"bare": func(t *testing.T, _ wtFixture, path string) string {
+			bareRepository(t, filepath.Join(path, "nested.git"), true)
+			bareFixture(t, path)
 			return ""
 		},
 		"with no commit": func(t *testing.T, _ wtFixture, path string) string {

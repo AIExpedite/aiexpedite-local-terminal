@@ -58,7 +58,9 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -392,17 +394,32 @@ func submoduleWorkOf(ctx context.Context, sub submoduleGitDir, wtAbs string, pin
 // own git directory, whose submodules have their own proof (wtSubmoduleWork).
 func wtNestedWork(ctx context.Context, wtAbs, adminDir string) (string, error) {
 	type checkout struct{ dir, gitDir string }
-	checkouts := []checkout{{wtAbs, adminDir}}
+	checkouts, found := []checkout{{wtAbs, adminDir}}, 0
+	lost := func(dir, gitDir, commonDir string) (string, error) {
+		commit, err := nestedRepositoryCommit(ctx, wtAbs, dir, gitDir, commonDir)
+		if err != nil {
+			return fmt.Sprintf("could not prove that %s, a git repository of its own, is pushed: %v", dir, err), wtTimeoutOnly(err)
+		}
+		if commit != "" {
+			return fmt.Sprintf("%s is a git repository of its own, with a commit that only it holds (%s)", dir, shortCommit(commit)), nil
+		}
+		return "", nil
+	}
 	for i := 0; i < len(checkouts); i++ {
 		at := checkouts[i]
-		nested, err := nestedRepositories(ctx, at.dir)
+		nested, bare, err := nestedRepositories(ctx, at.dir)
 		if err != nil {
 			return "", fmt.Errorf("could not look for git repositories in %s: %w", at.dir, err)
 		}
-		for _, dir := range nested {
-			if len(checkouts) > maxNestedRepositories {
-				return fmt.Sprintf("more git repositories in %s than this check proves (%d)", wtAbs, maxNestedRepositories), nil
+		if found += len(nested) + len(bare); found > maxNestedRepositories {
+			return fmt.Sprintf("more git repositories in %s than this check proves (%d)", wtAbs, maxNestedRepositories), nil
+		}
+		for _, dir := range bare {
+			if why, err := lost(dir, dir, dir); why != "" {
+				return why, err
 			}
+		}
+		for _, dir := range nested {
 			gitDir, commonDir, ok := resolveGitDirs(dir)
 			if !ok {
 				return fmt.Sprintf("could not read the .git of %s", dir), nil
@@ -414,12 +431,8 @@ func wtNestedWork(ctx context.Context, wtAbs, adminDir string) (string, error) {
 			if dirWithin(filepath.Join(at.gitDir, "modules"), gitDir) {
 				continue
 			}
-			commit, err := nestedRepositoryCommit(ctx, wtAbs, dir, gitDir, commonDir)
-			if err != nil {
-				return fmt.Sprintf("could not prove that %s, a git repository of its own, is pushed: %v", dir, err), wtTimeoutOnly(err)
-			}
-			if commit != "" {
-				return fmt.Sprintf("%s is a git repository of its own, with a commit that only it holds (%s)", dir, shortCommit(commit)), nil
+			if why, err := lost(dir, gitDir, commonDir); why != "" {
+				return why, err
 			}
 		}
 	}
@@ -459,27 +472,52 @@ func nestedRepositoryCommit(ctx context.Context, wtAbs, dir, gitDir, commonDir s
 	return commit, err
 }
 
-// nestedRepositories is every folder in the checkout at dir that holds a `.git`,
-// but not one that git ignores. git names a repository, whole, only when its index
-// has no file of that folder, so it is asked with an index that does not exist. One
-// that it cannot read it lists file by file.
-func nestedRepositories(ctx context.Context, dir string) ([]string, error) {
+// nestedRepositories is every folder in the checkout at dir that holds a `.git`, and
+// every one that is a git directory itself, such as a bare repository, but nothing
+// that git ignores. git names a repository, whole, only when its index has no file of
+// that folder, so it is asked with an index that does not exist. One that it cannot
+// read, and a bare one, it lists file by file.
+//
+// A bare one whose files are all committed here goes uncounted: a test's fixture stays
+// in that commit.
+func nestedRepositories(ctx context.Context, dir string) (nested, bare []string, err error) {
 	env := append([]string{"GIT_INDEX_FILE=" + filepath.Join(os.TempDir(), "aix-no-such-index")}, wtReadOnlyGitEnv...)
 	out, err := wtRunGitRaw(ctx, dir, wtGitTimeout, env, wtReadOnlyGitArgs([]string{"ls-files", "-z", "--others", "--exclude-standard"})...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var nested []string
-	for _, folder := range foldersOf(splitNul(out)) {
+	files := splitNul(out)
+	for _, folder := range foldersOf(files) {
 		there, err := isOnDisk(dir, folder+"/.git")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if there {
 			nested = append(nested, filepath.Join(dir, filepath.FromSlash(folder)))
 		}
 	}
-	return nested, nil
+	var gitDirs []string
+	for _, file := range files {
+		folder := path.Dir(file)
+		if path.Base(file) == "HEAD" && isGitDirectory(filepath.Join(dir, filepath.FromSlash(folder))) {
+			gitDirs = append(gitDirs, folder)
+		}
+	}
+	if gitDirs == nil {
+		return nested, nil, nil
+	}
+	out, err = wtGitReadRaw(ctx, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, folder := range gitDirs {
+		if slices.ContainsFunc(splitNul(out), func(entry string) bool { // two letters, a space and the path
+			return len(entry) > 3 && (folder == "." || strings.HasPrefix(entry[3:], folder+"/"))
+		}) {
+			bare = append(bare, filepath.Join(dir, filepath.FromSlash(folder)))
+		}
+	}
+	return nested, bare, nil
 }
 
 // submoduleUnpublishedCommit is one commit of the submodule repository at dir
