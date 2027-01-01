@@ -309,50 +309,58 @@ func wtSubmoduleWork(ctx context.Context, wtAbs, adminDir string, pins submodule
 			Detail: fmt.Sprintf("more submodule repositories than this check proves (%d) or nested past its bounds", maxSubmoduleGitDirs)}
 	}
 	for _, sub := range dirs {
-		commit, used, gerr := subtractSubmodulePins(ctx, sub, wtAbs, pins)
-		if gerr != nil {
-			return &submoduleWork{KeptReason: keptReasonUnpushedWork, TimedOut: wtGitTimedOut(gerr),
-				Detail: fmt.Sprintf("could not prove submodule %s is pushed: %v", sub.Name, gerr)}
+		if work := submoduleWorkOf(ctx, sub, wtAbs, pins, checkFiles); work != nil {
+			return work
 		}
-		if commit != "" {
-			detail := fmt.Sprintf("submodule %s has commits on no remote (%s)", sub.Name, shortCommit(commit))
-			for i, pin := range used {
-				sep := ", nor of "
-				if i == 0 {
-					sep = ", and not in the history of "
-				}
-				detail += sep + shortCommit(pin.Commit) + ", " + pin.About
+	}
+	return nil
+}
+
+// submoduleWorkOf is wtSubmoduleWork for the one submodule repository sub.
+func submoduleWorkOf(ctx context.Context, sub submoduleGitDir, wtAbs string, pins submodulePinSource, checkFiles bool) *submoduleWork {
+	commit, used, gerr := subtractSubmodulePins(ctx, sub, wtAbs, pins)
+	if gerr != nil {
+		return &submoduleWork{KeptReason: keptReasonUnpushedWork, TimedOut: wtGitTimedOut(gerr),
+			Detail: fmt.Sprintf("could not prove submodule %s is pushed: %v", sub.Name, gerr)}
+	}
+	if commit != "" {
+		detail := fmt.Sprintf("submodule %s has commits on no remote (%s)", sub.Name, shortCommit(commit))
+		for i, pin := range used {
+			sep := ", nor of "
+			if i == 0 {
+				sep = ", and not in the history of "
 			}
-			return &submoduleWork{KeptReason: keptReasonUnpushedWork, Detail: detail}
+			detail += sep + shortCommit(pin.Commit) + ", " + pin.About
 		}
-		if !checkFiles {
-			continue
-		}
-		workTree, ok, terr := submoduleWorkTree(ctx, sub, wtAbs)
-		if terr != nil {
-			return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(terr),
-				Detail: fmt.Sprintf("could not find the files of submodule %s: %v", sub.Name, terr)}
-		}
-		if !ok {
-			// No checkout of this submodule: there are no files to lose.
-			continue
-		}
-		// A read (wtGitRead), as the worktree's own status is: no optional
-		// locks, so status never rewrites the submodule's index (a write inside
-		// the folder being judged, and the lock taken from a person's git
-		// there), and no fsmonitor, so it never starts git's daemon or runs a
-		// configured monitor program in that folder. Both are inherited by the
-		// nested submodules' status git runs for --ignore-submodules=none.
-		// Trimmed is fine: the lines are only counted.
-		status, serr := wtGitRead(ctx, workTree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
-		if serr != nil {
-			return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(serr),
-				Detail: fmt.Sprintf("could not read the status of submodule %s: %v", sub.Name, serr)}
-		}
-		if dirty := nonEmptyLines(status); len(dirty) > 0 {
-			return &submoduleWork{KeptReason: keptReasonUncommittedWork,
-				Detail: fmt.Sprintf("submodule %s has %d uncommitted or untracked path(s)", sub.Name, len(dirty))}
-		}
+		return &submoduleWork{KeptReason: keptReasonUnpushedWork, Detail: detail}
+	}
+	if !checkFiles {
+		return nil
+	}
+	workTree, ok, terr := submoduleWorkTree(ctx, sub, wtAbs)
+	if terr != nil {
+		return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(terr),
+			Detail: fmt.Sprintf("could not find the files of submodule %s: %v", sub.Name, terr)}
+	}
+	if !ok {
+		// No checkout of this submodule: there are no files to lose.
+		return nil
+	}
+	// A read (wtGitRead), as the worktree's own status is: no optional
+	// locks, so status never rewrites the submodule's index (a write inside
+	// the folder being judged, and the lock taken from a person's git
+	// there), and no fsmonitor, so it never starts git's daemon or runs a
+	// configured monitor program in that folder. Both are inherited by the
+	// nested submodules' status git runs for --ignore-submodules=none.
+	// Trimmed is fine: the lines are only counted.
+	status, serr := wtGitRead(ctx, workTree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+	if serr != nil {
+		return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(serr),
+			Detail: fmt.Sprintf("could not read the status of submodule %s: %v", sub.Name, serr)}
+	}
+	if dirty := nonEmptyLines(status); len(dirty) > 0 {
+		return &submoduleWork{KeptReason: keptReasonUncommittedWork,
+			Detail: fmt.Sprintf("submodule %s has %d uncommitted or untracked path(s)", sub.Name, len(dirty))}
 	}
 	return nil
 }

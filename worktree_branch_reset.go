@@ -14,7 +14,8 @@
 // branch the request names, and only after this call fetched the target. Nothing
 // is lost by it: a dirty tree and a file the move would overwrite refuse it, and
 // an old tip that no remote ref holds is saved on a local `aix/rescue/...`
-// branch first, which is never pushed.
+// branch first, which is never pushed. Its submodules are moved along with it
+// (worktree_reset_submodules.go).
 // -----------------------------------------------------------------------------
 
 package main
@@ -35,9 +36,11 @@ import (
 type worktreeResetTarget struct {
 	Ref string // `<remote>/<branch>`
 	Sha string
-	// OthersStale: this call's fetch did not refresh the clone's other tracking
-	// refs, so one that holds a commit does not show that the remote does.
-	OthersStale bool
+	// Remote is set when this call's fetch refreshed, and pruned, every
+	// refs/remotes/<Remote>/* of the clone: one of those that holds a commit shows
+	// that the remote does. Empty, only the target itself does. Another remote's
+	// tracking refs never do: nothing here fetched them.
+	Remote string
 }
 
 // freshWorktreeResetTarget is the remote's own branch, or else its default
@@ -77,7 +80,11 @@ func freshWorktreeResetTarget(ctx context.Context, mainRepo, remote, branch, def
 			return worktreeResetTarget{}, rerr
 		}
 		if sha != "" {
-			return worktreeResetTarget{Ref: ref, Sha: sha, OthersStale: !fetchesAll}, nil
+			target := worktreeResetTarget{Ref: ref, Sha: sha}
+			if fetchesAll {
+				target.Remote = remote
+			}
+			return target, nil
 		}
 	}
 	return worktreeResetTarget{}, nil
@@ -113,11 +120,19 @@ func noWorktreeResetTargetError(remote, branch, defaultBranch string) error {
 // (wtReadStateStrict) of wt, on the branch the request named.
 //
 // A branch already at the target is synced and is not looked at further, so
-// uncommitted files there refuse nothing.
+// uncommitted files there refuse nothing. In a worktree this ensure created, no
+// submodule is checked out yet: they are, at the target, once this returns.
 func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
-	target worktreeResetTarget, state wtWorktreeState, res *worktreeEnsureResult) (wtWorktreeState, error) {
+	req worktreeEnsureRequest, target worktreeResetTarget, state wtWorktreeState, res *worktreeEnsureResult) (wtWorktreeState, error) {
 	if state.Head == "" {
 		return state, errors.New("the worktree's HEAD could not be read, so its branch was not reset")
+	}
+	if !res.Created {
+		finished, err := finishEarlierReset(ctx, mainRepo, wt, req, state, res)
+		if err != nil {
+			return state, err
+		}
+		state = finished
 	}
 	if state.Head == target.Sha {
 		res.BranchSynced = true
@@ -127,9 +142,18 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	if state.Dirty {
 		return state, policyRefusal(ruleResetBlockedDirty, "uncommitted or untracked files: "+dirtySample(state))
 	}
+	submodules := &submoduleReset{}
+	if !res.Created {
+		var err error
+		submodules, err = planSubmoduleReset(ctx, mainRepo, wt, req, state.Head, target.Sha, false)
+		defer submodules.discardScratch()
+		if err != nil {
+			return state, err
+		}
+	}
 	// --keep protects changes to tracked files only: git overwrites an ignored
 	// file without a word, and that may be a `.env` nobody has a copy of.
-	inTheWay, err := pathsAResetWouldOverwrite(ctx, wt.Abs, state.Head, target.Sha)
+	inTheWay, err := pathsAResetWouldOverwrite(ctx, wt.Abs, state.Head, target.Sha, submodules.goesAway)
 	if err != nil {
 		return state, err
 	}
@@ -137,9 +161,15 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		return state, policyRefusal(ruleResetBlockedIgnoredOverwrite, fmt.Sprintf(
 			"%s adds files at paths already on disk: %s", target.Ref, strings.Join(inTheWay, ", ")))
 	}
-	onRemote := "--remotes"
-	if target.OthersStale {
-		onRemote = target.Sha
+	if err := submodules.haveAdded(ctx); err != nil {
+		return state, err
+	}
+	// The pattern stands for refs/remotes/<Remote>/* and nothing else: git fetches
+	// no remote whose name holds a glob character, and the fetch pruned what a
+	// remote named `<Remote>/<more>` keeps in there.
+	onRemote := target.Sha
+	if target.Remote != "" {
+		onRemote = "--remotes=" + target.Remote
 	}
 	unsaved, err := wtGitRead(ctx, wt.Abs, "rev-list", "-n", "1", state.Head, "--not", onRemote)
 	if err != nil {
@@ -166,13 +196,24 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	// file-system monitor: --keep must look at the files themselves, and a daemon
 	// must not be started in the worktree (wtReadOnlyGitConfig).
 	moving := context.WithoutCancel(ctx)
-	_, resetErr := wtGitNetwork(moving, wt.Abs,
-		slices.Concat(wtReadOnlyGitConfig, []string{"reset", "--keep", target.Sha})...)
+	if err := submodules.prepare(moving); err != nil {
+		return state, err
+	}
+	_, resetErr := wtRunGitEnv(moving, wt.Abs, wtGitNetworkTimeout, []string{"GIT_REFLOG_ACTION=" + resetReflogAction},
+		slices.Concat(wtReadOnlyGitConfig, []string{"reset", "--keep", "--no-recurse-submodules", target.Sha})...)
+	var left []string
+	if head, err := wtRevParse(moving, wt.Abs, "HEAD"); err == nil && head == target.Sha {
+		left = submodules.finish(moving)
+	} else if err == nil && head == state.Head {
+		if err := submodules.putBack(moving); err != nil {
+			left = append(left, err.Error())
+		}
+	}
 	// What the worktree holds now decides, not git's exit code: on Windows a
 	// reset can stop part-way on a file another process holds open.
 	after, readErr := wtReadStateStrict(moving, wt.Abs)
-	if readErr != nil || after.Head != target.Sha || after.Dirty {
-		var found []string
+	if readErr != nil || after.Head != target.Sha || after.Dirty || len(left) > 0 {
+		found := left
 		if resetErr != nil {
 			found = append(found, "git reset failed: "+worktreeGitDetail(wt.Abs, resetErr))
 		}
@@ -189,6 +230,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 			"the branch was at %s (%s) and did not end clean at %s: %s",
 			state.Head, oldTip, target.Ref, strings.Join(found, "; ")))
 	}
+	submodules.noteGit(res)
 	res.BranchSynced, res.BranchReset = true, true
 	res.BranchResetFrom, res.BranchResetTo, res.BranchResetTarget = state.Head, target.Sha, target.Ref
 	return after, nil
@@ -207,10 +249,12 @@ func dirtySample(state wtWorktreeState) string {
 // pathsAResetWouldOverwrite is up to wtMaxDirtySample paths on disk that stand
 // where target adds a file, or where it needs a folder for one. The tree is
 // clean, so git has no copy of what stands there: it is ignored. Files the
-// target removes do not count (resetRemovesAllOf). On a volume that folds case, a
+// target removes do not count (resetRemovesAllOf), nor does what goesAway reports:
+// a submodule's files the reset takes out itself. On a volume that folds case, a
 // file target renames by case only is reported too, which loses nothing.
-func pathsAResetWouldOverwrite(ctx context.Context, worktree, head, target string) ([]string, error) {
-	out, err := wtGitReadRaw(ctx, worktree, "diff", "-z", "--name-status", "--no-renames", "--diff-filter=AD", head, target)
+func pathsAResetWouldOverwrite(ctx context.Context, worktree, head, target string, goesAway func(string) bool) ([]string, error) {
+	out, err := wtGitReadRaw(ctx, worktree, "diff", "-z", "--name-status", "--no-renames", "--ignore-submodules=none",
+		"--diff-filter=AD", head, target)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +271,7 @@ func pathsAResetWouldOverwrite(ctx context.Context, worktree, head, target strin
 	var inTheWay []string
 	folders := map[string]bool{}
 	for _, rel := range added {
-		p, err := pathInTheWayOf(worktree, rel, folders, removed)
+		p, err := pathInTheWayOf(worktree, rel, folders, removed, goesAway)
 		if err != nil {
 			return nil, err
 		}
@@ -246,7 +290,7 @@ func pathsAResetWouldOverwrite(ctx context.Context, worktree, head, target strin
 // parent that is not a real folder, a link to one included. "" when nothing
 // does, or when the reset takes it away. folders remembers the parents already
 // seen to be folders.
-func pathInTheWayOf(worktree, rel string, folders, removed map[string]bool) (string, error) {
+func pathInTheWayOf(worktree, rel string, folders, removed map[string]bool, goesAway func(string) bool) (string, error) {
 	parts := strings.Split(rel, "/")
 	for i := range parts {
 		sub := strings.Join(parts[:i+1], "/")
@@ -254,6 +298,9 @@ func pathInTheWayOf(worktree, rel string, folders, removed map[string]bool) (str
 			continue
 		}
 		full := filepath.Join(worktree, filepath.FromSlash(sub))
+		if goesAway(full) {
+			return "", nil
+		}
 		info, err := os.Lstat(full)
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", nil
@@ -262,7 +309,7 @@ func pathInTheWayOf(worktree, rel string, folders, removed map[string]bool) (str
 			return "", fmt.Errorf("checking whether the reset would overwrite %s: %w", sub, err)
 		}
 		if i == len(parts)-1 || !info.IsDir() || isWorktreeLink(info, full) {
-			if ours, err := resetRemovesAllOf(worktree, full, removed); err != nil || ours {
+			if ours, err := resetRemovesAllOf(worktree, full, removed, goesAway); err != nil || ours {
 				return "", err
 			}
 			return sub, nil
@@ -276,9 +323,12 @@ func pathInTheWayOf(worktree, rel string, folders, removed map[string]bool) (str
 // full is a tracked one that the target removes: the old branch had a folder
 // where the target has a file, or the other way round. git has those, so they
 // are in nobody's way. No link is followed.
-func resetRemovesAllOf(worktree, full string, removed map[string]bool) (bool, error) {
+func resetRemovesAllOf(worktree, full string, removed map[string]bool, goesAway func(string) bool) (bool, error) {
 	all := true
 	err := filepath.WalkDir(full, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() && goesAway(path) {
+			return fs.SkipDir
+		}
 		if err != nil || entry.IsDir() {
 			return err
 		}

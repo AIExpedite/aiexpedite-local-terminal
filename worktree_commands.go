@@ -697,7 +697,7 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if resetTarget.Sha == "" {
 			return res, noWorktreeResetTargetError(remote, branch, defaultBranch)
 		}
-		if state, err = resetWorktreeBranchToRemote(ctx, mainRepo, wt, resetTarget, state, &res); err != nil {
+		if state, err = resetWorktreeBranchToRemote(ctx, mainRepo, wt, req, resetTarget, state, &res); err != nil {
 			return res, err
 		}
 	}
@@ -719,15 +719,10 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	// Step 4: seeding — ONCE, at creation only.
 	if res.Created {
 		res.SeededNow, res.Notes = seedAllowlistedFiles(mainRepo, wt, req.CopyUntracked, res.Notes)
-		gitVersion, parsed := worktreeGitVersion()
-		if !parsed {
-			gitVersion = "unknown"
-		}
-		unpatched := !parsed || !gitSubmoduleSafe(gitVersion, currentGOOS())
+		_, unpatched := submoduleGitVersion()
 		res.Submodules = initSubmodules(ctx, wt, req.Submodules, unpatched && req.EnforceGitFloor)
-		if unpatched && res.Submodules.attempted() {
-			res.Notes = append(res.Notes, fmt.Sprintf("%s: git %s lacks a submodule security fix",
-				submoduleReasonGitUnpatched, gitVersion))
+		if res.Submodules.attempted() {
+			noteUnpatchedSubmoduleGit(&res)
 		}
 	}
 	res.SeedReports = reportSeededFiles(mainRepo, wt, req.Seeded)

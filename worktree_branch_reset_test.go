@@ -317,7 +317,7 @@ func TestPathsAResetWouldOverwriteIsBounded(t *testing.T) {
 	}
 	target := fx.seedCommit(t, "last.txt")
 	wtMustGit(t, fx.MainRepo, "fetch", "origin")
-	got, err := pathsAResetWouldOverwrite(context.Background(), path, "HEAD", target)
+	got, err := pathsAResetWouldOverwrite(context.Background(), path, "HEAD", target, func(string) bool { return false })
 	if err != nil || len(got) != wtMaxDirtySample {
 		t.Fatalf("paths = %q, %v; want the first %d", got, err, wtMaxDirtySample)
 	}
@@ -517,7 +517,7 @@ func TestResetOutlivesACallerThatStoppedWaiting(t *testing.T) {
 		stopped <- false
 	}()
 	var res worktreeEnsureResult
-	after, err := resetWorktreeBranchToRemote(ctx, fx.MainRepo, wt,
+	after, err := resetWorktreeBranchToRemote(ctx, fx.MainRepo, wt, fx.resetReq(),
 		worktreeResetTarget{Ref: "origin/" + resetTestBranch, Sha: target}, state, &res)
 	if !<-stopped {
 		t.Fatal("premise: the reset never ran the filter")

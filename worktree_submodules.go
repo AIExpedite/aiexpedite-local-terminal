@@ -49,6 +49,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,6 +85,25 @@ const (
 	// (gitSubmoduleSafe).
 	submoduleReasonGitUnpatched = "git_unpatched"
 )
+
+// submoduleGitVersion is this computer's git, and whether it lacks a fix that
+// makes it safe with a repository's submodules (gitSubmoduleSafe).
+func submoduleGitVersion() (version string, unpatched bool) {
+	version, parsed := worktreeGitVersion()
+	if !parsed {
+		return "unknown", true
+	}
+	return version, !gitSubmoduleSafe(version, currentGOOS())
+}
+
+// noteUnpatchedSubmoduleGit notes that git ran on submodules although it lacks a
+// fix for them.
+func noteUnpatchedSubmoduleGit(res *worktreeEnsureResult) {
+	if version, unpatched := submoduleGitVersion(); unpatched {
+		res.Notes = append(res.Notes, fmt.Sprintf("%s: git %s lacks a submodule security fix",
+			submoduleReasonGitUnpatched, version))
+	}
+}
 
 // initSubmodules checks out the submodules a new worktree declares. With
 // refuseUnpatched, which is for a git that is not safe to do it with, it only
