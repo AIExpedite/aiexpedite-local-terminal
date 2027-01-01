@@ -56,6 +56,11 @@
 // a path outside the registered worktree, nor a submodule commit that no
 // remote ref and no default-branch pin reach. A request that also sets
 // `snapshotUncommitted` saves, and its `discardChanges` is ignored.
+//
+// An owner's own discards are worktree_discard.go's, and keep more:
+// `discardUncommitted` gives up only the files its review showed, never a
+// commit, and `discardUnregistered` a folder that is no registered worktree.
+// `reportOnly` is that review.
 // -----------------------------------------------------------------------------
 
 package main
@@ -118,6 +123,19 @@ type worktreeRemoveRequest struct {
 	// DiscardChanges: saving is the safe reading of a request that asks for
 	// both.
 	SnapshotUncommitted bool `json:"snapshotUncommitted"`
+	// ReportOnly asks what is in the folder now, and changes nothing. It wins
+	// over every other field.
+	ReportOnly bool `json:"reportOnly"`
+	// DiscardUncommitted is the owner's Discard of what the review with
+	// ExpectDigest and ExpectHead showed (worktree_discard.go). It wins over
+	// DiscardChanges, which keeps less.
+	DiscardUncommitted bool         `json:"discardUncommitted"`
+	ExpectDigest       string       `json:"expectDigest"`
+	ExpectHead         expectedHead `json:"expectHead,omitzero"`
+	// DiscardUnregistered is the owner's Delete folder: it applies only to a
+	// folder whose registration check fails in this call
+	// (discardUnregisteredFolder).
+	DiscardUnregistered bool `json:"discardUnregistered"`
 	// ClaimedAt is when the server claimed this removal, in epoch milliseconds
 	// of its own clock. Read only when the folder is already gone, to tell a
 	// snapshot this claim took from an earlier removal's (findSavedSnapshot).
@@ -156,8 +174,9 @@ type worktreeRemoveResult struct {
 	BusyObservedAgeMs int64  `json:"busyObservedAgeMs,omitempty"`
 	KeptReason        string `json:"keptReason,omitempty"`
 	// KeptCode is the finer cause beside a kept reason: `operation_in_progress`
-	// or `submodule_work` (worktree_remove_proofs.go), or why a snapshot could
-	// not be taken (worktree_snapshot.go).
+	// or `submodule_work` (worktree_remove_proofs.go), why a snapshot could not
+	// be taken (worktree_snapshot.go), which registration check failed, or
+	// `changed_since_review` (worktree_discard.go).
 	// Additive: an older server stores the reason and the detail and ignores it.
 	KeptCode        string `json:"keptCode,omitempty"`
 	Detail          string `json:"detail,omitempty"`
@@ -216,8 +235,12 @@ type worktreeRemoveResult struct {
 	ChecksPassed []string `json:"checksPassed,omitempty"`
 	DirtyPaths   []string `json:"dirtyPaths,omitempty"`
 	// ChangesDiscarded is true when DiscardChanges removed a tree that held
-	// uncommitted or unpushed work.
+	// uncommitted or unpushed work, or may have, because its state could not be
+	// read; and for every folder an owner discarded.
 	ChangesDiscarded bool `json:"changesDiscarded,omitempty"`
+	// Report is what is in the folder now: the answer to ReportOnly, with
+	// Removed, Kept and Busy all false, and beside `changed_since_review`.
+	Report *worktreeRemoveReport `json:"report,omitempty"`
 	// FeatureDirRemoved is whether the FEATURE directory above this worktree
 	// was empty afterwards and went too. Additive: no caller has to read it.
 	FeatureDirRemoved bool `json:"featureDirRemoved,omitempty"`
@@ -234,6 +257,13 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 
 	mainRepo, err := resolveMainRepoPath(req.MainRepo)
 	if err != nil {
+		return res, err
+	}
+
+	if req.ReportOnly {
+		return reportWorktreeOnly(ctx, mainRepo, wt, req, res), nil
+	}
+	if err := req.reviewBindingMissingError(); err != nil {
 		return res, err
 	}
 
@@ -313,20 +343,55 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 			return res, nil
 		}
-		res.Kept, res.KeptReason, res.Detail = true, keptReasonNotRegistered, err.Error()
+		code := wtRegistrationCodeOf(err)
+		if req.discardsUnregistered() && registrationCodeDiscardable(code) {
+			return discardUnregisteredFolder(ctx, wt, mainRepo, req, res)
+		}
+		res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonNotRegistered, code, err.Error()
 		return res, nil
 	}
 	res.AdminDir = adminDir
 	res.ChecksPassed = append(res.ChecksPassed, "registered_admin_dir")
 
-	state, err := removeWorktreeReadState(ctx, wt.Abs)
-	if err != nil {
-		if wtGitTimedOut(err) {
-			res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
+	discardReviewed := req.discardsUncommitted()
+	discard := req.DiscardChanges && !req.SnapshotUncommitted && !discardReviewed
+
+	// A status that cannot be read stops every removal that needs it. A discard
+	// does not: HEAD and the branch were read before it, and are in state.
+	state, stateErr := removeWorktreeReadState(ctx, wt.Abs)
+	if stateErr != nil {
+		if wtGitTimedOut(stateErr) {
+			res.setBusy(worktreeBusyStatusTimeout, 0, stateErr.Error())
 			return res, nil
 		}
-		res.Kept, res.KeptReason, res.Detail = true, keptReasonStateUnreadable, err.Error()
-		return res, nil
+		if !discard && !discardReviewed {
+			res.Kept, res.KeptReason, res.Detail = true, keptReasonStateUnreadable, stateErr.Error()
+			return res, nil
+		}
+	}
+	// Where a submodule's pins are read (worktree_remove_proofs.go): the commits
+	// the main repository's default branch records for it, now and at its merge
+	// base with this worktree's HEAD.
+	pins := submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch, Head: state.Head}
+
+	var reviewed *reviewedDiscard
+	if discardReviewed {
+		reviewed = &reviewedDiscard{digest: req.ExpectDigest, head: req.ExpectHead.head, pins: pins}
+		why, now, rerr := reviewed.bind(ctx, wt.Abs)
+		if rerr != nil {
+			if wtGitTimedOut(rerr) {
+				res.setBusy(worktreeBusyStatusTimeout, 0, rerr.Error())
+				return res, nil
+			}
+			return res, rerr
+		}
+		if why == "" && now.head != state.Head {
+			why = "its HEAD moved while it was being read"
+		}
+		if why != "" {
+			return reviewed.keepChanged(ctx, wt, adminDir, why, res), nil
+		}
+		res.ChecksPassed = append(res.ChecksPassed, "unchanged_since_review")
 	}
 	if minIdle > 0 && state.Dirty {
 		// A dirty file edited inside the window is work in progress, asked
@@ -354,12 +419,6 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "head_and_branch_match")
 
-	// Where a submodule's pins are read (worktree_remove_proofs.go): the commits
-	// the main repository's default branch records for it, now and at its merge
-	// base with this worktree's HEAD.
-	pins := submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch, Head: state.Head}
-
-	discard := req.DiscardChanges && !req.SnapshotUncommitted
 	var snap *worktreeSnapshot
 	if discard {
 		// A confirmed feature delete: the person was told the worktree goes
@@ -379,7 +438,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			return res, nil
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "submodule_commits_pushed")
-		if state.Dirty {
+		if state.Dirty || stateErr != nil {
 			res.DirtyPaths = state.DirtyPaths
 			res.ChangesDiscarded = true
 		}
@@ -393,69 +452,71 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "changes_discarded_on_request")
 	} else {
-		// FIRST, a git operation stopped part-way. Its state lives in this
-		// worktree's admin directory, which the delete removes, and a stopped
-		// `rebase --autostash` holds the person's edits there while `git status`
-		// reads clean, so the dirty proof below cannot see it.
-		//
-		// Here and in every proof below, a git call that ran out of time
-		// answers busy `status_timeout`: git was stopped, it did not say there
-		// is work, so the folder is asked about again later rather than kept
-		// for a person.
-		worktreeRemoveBeforeCheck("no_operation_in_progress")
-		operation, oerr := wtOperationInProgress(ctx, wt.Abs)
-		if oerr != nil {
-			detail := "could not check for a git operation in progress: " + oerr.Error()
-			if wtGitTimedOut(oerr) {
-				res.setBusy(worktreeBusyStatusTimeout, 0, detail)
+		if reviewed == nil {
+			// FIRST, a git operation stopped part-way. Its state lives in this
+			// worktree's admin directory, which the delete removes, and a stopped
+			// `rebase --autostash` holds the person's edits there while `git status`
+			// reads clean, so the dirty proof below cannot see it.
+			//
+			// Here and in every proof below, a git call that ran out of time
+			// answers busy `status_timeout`: git was stopped, it did not say there
+			// is work, so the folder is asked about again later rather than kept
+			// for a person.
+			worktreeRemoveBeforeCheck("no_operation_in_progress")
+			operation, oerr := wtOperationInProgress(ctx, wt.Abs)
+			if oerr != nil {
+				detail := "could not check for a git operation in progress: " + oerr.Error()
+				if wtGitTimedOut(oerr) {
+					res.setBusy(worktreeBusyStatusTimeout, 0, detail)
+					return res, nil
+				}
+				res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, detail
 				return res, nil
 			}
-			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, detail
-			return res, nil
-		}
-		if operation != "" {
-			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, operation
-			return res, nil
-		}
-		res.ChecksPassed = append(res.ChecksPassed, "no_operation_in_progress")
-
-		// Right after the markers, the index: a `git stash pop` that conflicted
-		// stops with unmerged entries and no marker at all. The dirty proof
-		// below would keep it too, but without saying it is an operation
-		// stopped part-way, which is what decides how its owner gets it back.
-		worktreeRemoveBeforeCheck("no_unmerged_paths")
-		unmerged, merr := wtUnmergedPaths(ctx, wt.Abs)
-		if merr != nil {
-			detail := "could not check for unmerged paths: " + merr.Error()
-			if wtGitTimedOut(merr) {
-				res.setBusy(worktreeBusyStatusTimeout, 0, detail)
+			if operation != "" {
+				res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, operation
 				return res, nil
 			}
-			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, detail
-			return res, nil
-		}
-		if unmerged {
-			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, "unmerged paths"
-			return res, nil
-		}
-		res.ChecksPassed = append(res.ChecksPassed, "no_unmerged_paths")
+			res.ChecksPassed = append(res.ChecksPassed, "no_operation_in_progress")
 
-		if state.Dirty && !req.SnapshotUncommitted {
-			// Uncommitted work is NEVER deleted unsaved — and "dirty" includes
-			// untracked files, which are precisely what git cannot recover.
-			res.Kept, res.KeptReason = true, keptReasonUncommittedWork
-			res.DirtyPaths = state.DirtyPaths
-			res.Detail = fmt.Sprintf("%d uncommitted or untracked path(s)", len(state.DirtyPaths))
-			return res, nil
-		}
-		if state.Dirty && state.Head == "" {
-			// Before the unpushed proof, which cannot read such a HEAD either
-			// and would answer for commits, not for the files.
-			serr := res.setSnapshotNotTaken(state, headUnreadableError(wt))
-			return res, serr
-		}
-		if !state.Dirty {
-			res.ChecksPassed = append(res.ChecksPassed, "nothing_uncommitted")
+			// Right after the markers, the index: a `git stash pop` that conflicted
+			// stops with unmerged entries and no marker at all. The dirty proof
+			// below would keep it too, but without saying it is an operation
+			// stopped part-way, which is what decides how its owner gets it back.
+			worktreeRemoveBeforeCheck("no_unmerged_paths")
+			unmerged, merr := wtUnmergedPaths(ctx, wt.Abs)
+			if merr != nil {
+				detail := "could not check for unmerged paths: " + merr.Error()
+				if wtGitTimedOut(merr) {
+					res.setBusy(worktreeBusyStatusTimeout, 0, detail)
+					return res, nil
+				}
+				res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, detail
+				return res, nil
+			}
+			if unmerged {
+				res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeOperationInProgress, "unmerged paths"
+				return res, nil
+			}
+			res.ChecksPassed = append(res.ChecksPassed, "no_unmerged_paths")
+
+			if state.Dirty && !req.SnapshotUncommitted {
+				// Uncommitted work is NEVER deleted unsaved — and "dirty" includes
+				// untracked files, which are precisely what git cannot recover.
+				res.Kept, res.KeptReason = true, keptReasonUncommittedWork
+				res.DirtyPaths = state.DirtyPaths
+				res.Detail = fmt.Sprintf("%d uncommitted or untracked path(s)", len(state.DirtyPaths))
+				return res, nil
+			}
+			if state.Dirty && state.Head == "" {
+				// Before the unpushed proof, which cannot read such a HEAD either
+				// and would answer for commits, not for the files.
+				serr := res.setSnapshotNotTaken(state, headUnreadableError(wt))
+				return res, serr
+			}
+			if !state.Dirty {
+				res.ChecksPassed = append(res.ChecksPassed, "nothing_uncommitted")
+			}
 		}
 
 		// The submodules' own repositories, which the superproject's status
@@ -486,9 +547,14 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 				res.setBusy(worktreeBusyStatusTimeout, 0, uerr.Error())
 				return res, nil
 			}
-			// Could not PROVE it is pushed. Keep it.
-			res.Kept, res.KeptReason, res.Detail = true, keptReasonUnpushedWork, uerr.Error()
-			return res, nil
+			if reviewed == nil {
+				// Could not PROVE it is pushed. Keep it.
+				res.Kept, res.KeptReason, res.Detail = true, keptReasonUnpushedWork, uerr.Error()
+				return res, nil
+			}
+			// The owner has given up the files, never a commit: HEAD is saved
+			// as if it were unpushed.
+			unpushed = true
 		}
 		if unpushed {
 			// Nothing of ours reaches their remote without consent
@@ -496,6 +562,9 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			// a LOCAL name that outlives the worktree; a push happens only when the
 			// caller explicitly asked for one.
 			res.RescueCommits = len(sample)
+			if reviewed != nil {
+				req.AllowRescuePush = nil
+			}
 			if rerr := rescueUnpushedCommits(ctx, mainRepo, wt, state, req, rescueRef, &res); rerr != nil {
 				var pushErr *rescuePushError
 				isPush := errors.As(rerr, &pushErr)
@@ -529,7 +598,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			res.ChecksPassed = append(res.ChecksPassed, "nothing_unpushed")
 		}
 
-		if state.Dirty {
+		if state.Dirty && reviewed == nil {
 			// Built and proved here; named only once the folder is about to move.
 			taken, serr := snapshotUncommittedWork(ctx, mainRepo, wt, adminDir, state)
 			if serr != nil {
@@ -584,7 +653,25 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "snapshot_ref_created")
 	}
-	return removeThroughTrash(ctx, wt, adminDir, !discard, snap, res)
+	if reviewed != nil {
+		worktreeRemoveBeforeCheck(checkUncommittedDiscarded)
+		why, rerr := reviewed.holdsNow(ctx, wt, adminDir)
+		if rerr != nil {
+			res.setBusy(worktreeBusyStatusTimeout, 0, rerr.Error())
+			return res, nil
+		}
+		if why != "" {
+			return reviewed.keepChanged(ctx, wt, adminDir, why, res), nil
+		}
+		res.DirtyPaths = state.DirtyPaths
+		out, err := removeThroughTrash(ctx, wt, adminDir, false, nil, reviewed, res)
+		if err == nil && out.Removed {
+			out.ChangesDiscarded = true
+			out.ChecksPassed = append(out.ChecksPassed, checkUncommittedDiscarded)
+		}
+		return out, err
+	}
+	return removeThroughTrash(ctx, wt, adminDir, !discard, snap, nil, res)
 }
 
 // setSnapshotNotTaken turns res into the answer for a snapshot that was not

@@ -102,34 +102,44 @@ var worktreeOperationMarkers = []struct {
 // keeps the worktree, or answers busy `status_timeout` when git ran out of
 // time (wtGitTimedOut): an unanswered question is not a "no".
 func wtOperationInProgress(ctx context.Context, path string) (string, error) {
+	marker, operation, err := wtOperationMarker(ctx, path)
+	if err != nil || marker == "" {
+		return "", err
+	}
+	return fmt.Sprintf("a %s is in progress (%s)", operation, marker), nil
+}
+
+// wtOperationMarker is wtOperationInProgress with the marker it found and its
+// operation apart.
+func wtOperationMarker(ctx context.Context, path string) (name, operation string, err error) {
 	args := []string{"rev-parse"}
 	for _, m := range worktreeOperationMarkers {
 		args = append(args, "--git-path", m.name)
 	}
 	out, err := wtGit(ctx, path, args...)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
 	if len(lines) != len(worktreeOperationMarkers) {
-		return "", fmt.Errorf("git rev-parse --git-path answered %d paths for %d markers", len(lines), len(worktreeOperationMarkers))
+		return "", "", fmt.Errorf("git rev-parse --git-path answered %d paths for %d markers", len(lines), len(worktreeOperationMarkers))
 	}
 	for i, line := range lines {
 		marker := strings.TrimSpace(line)
 		if marker == "" {
-			return "", fmt.Errorf("git rev-parse --git-path answered nothing for %s", worktreeOperationMarkers[i].name)
+			return "", "", fmt.Errorf("git rev-parse --git-path answered nothing for %s", worktreeOperationMarkers[i].name)
 		}
 		if !filepath.IsAbs(marker) {
 			marker = filepath.Join(path, marker)
 		}
 		if _, serr := os.Lstat(marker); serr == nil {
 			m := worktreeOperationMarkers[i]
-			return fmt.Sprintf("a %s is in progress (%s)", m.operation, m.name), nil
+			return m.name, m.operation, nil
 		} else if !os.IsNotExist(serr) {
-			return "", fmt.Errorf("reading %s: %w", marker, serr)
+			return "", "", fmt.Errorf("reading %s: %w", marker, serr)
 		}
 	}
-	return "", nil
+	return "", "", nil
 }
 
 // wtUnmergedPaths reports whether the index of the worktree at path holds

@@ -528,8 +528,12 @@ func keepTrashEntryInPlace(entry string) error {
 //
 // snap is nil for a removal that took no snapshot. Its ref was made just before
 // this call, and goes again on every path that leaves the folder in place.
+//
+// reviewed is the review an owner's Discard is bound to (worktree_discard.go),
+// nil for any other removal. The check after the rename then compares the tree
+// with that review instead of with a clean one.
 func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir string, checkClean bool,
-	snap *worktreeSnapshot, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	snap *worktreeSnapshot, reviewed *reviewedDiscard, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	entry, busyErr, err := renameWorktreeIntoTrash(wt)
 	if err != nil {
 		snap.undoRef(ctx)
@@ -537,9 +541,7 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	}
 	if busyErr != nil {
 		snap.undoRef(ctx)
-		res.setBusy(worktreeBusyRenameDenied, 0, fmt.Sprintf(
-			"%s could not be moved into the trash after %d tries, so something on this computer has a file or folder in it open: %v",
-			wt.Abs, trashRenameTries, busyErr))
+		res.setBusy(worktreeBusyRenameDenied, 0, renameDeniedDetail(wt, busyErr))
 		return res, nil
 	}
 	name := filepath.Base(entry)
@@ -589,6 +591,18 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 		moved = found
 		res.ChecksPassed = append(res.ChecksPassed, "unchanged_after_rename")
 	}
+	if reviewed != nil {
+		why, changed, found := reviewed.unchangedInTrash(ctx, wt, adminDir, entry)
+		if why != "" {
+			out, err := putBack(why)
+			if err != nil || !changed {
+				return out, err
+			}
+			return reviewed.keepChanged(ctx, wt, adminDir, why, out), nil
+		}
+		moved = found
+		res.ChecksPassed = append(res.ChecksPassed, "unchanged_after_rename")
+	}
 	// From here on the entry needs no check: it passed, or a discard has none.
 	// Recorded before the pointers are unlinked, so a sweep that finds a
 	// pointer this removal left does not check it again, which for a discard
@@ -610,7 +624,7 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	// The check found the submodules, so their pointers go from its list; a
 	// discard ran no check, and reads their settings on a context of its own.
 	var perr error
-	if checkClean {
+	if checkClean || reviewed != nil {
 		perr = unlinkMovedSubmodulePointers(entry, moved)
 	} else {
 		perr = unlinkEntrySubmodulePointers(ctx, adminDir, wt.Abs, entry)
@@ -632,6 +646,21 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "trash_pointer_unlinked")
 
+	// A command error carries no snapshot, and the server answers one with a new
+	// claim, for which this snapshot is too old to be reported
+	// (findSavedSnapshot); and an owner's Discard has been done. So neither
+	// answers one from here on.
+	return freeRecordOfTrashed(wt, adminDir, entry, snap != nil || reviewed != nil, res)
+}
+
+// freeRecordOfTrashed is step 12 of a removal, and its answer: adminDir, the one
+// admin record of the worktree that stood at wt's path and is now entry, whose
+// pointer is unlinked, goes, then the dependency markers and the emptied feature
+// folder. A record that cannot be removed is a command error, which the server
+// asks about again; with answerRemoved the answer is removed, and the reaper
+// removes the record.
+func freeRecordOfTrashed(wt resolvedWorktreePath, adminDir, entry string, answerRemoved bool, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	name := filepath.Base(entry)
 	// The record must still be this worktree's, read at the moment of its
 	// removal: git gives a freed admin name to the next `git worktree add` of
 	// the same repository folder name, so a record that names another folder,
@@ -653,13 +682,9 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	if _, aerr := linkSafeRemoveAll(adminDir); aerr != nil {
 		releaseTrashEntryActive(entry)
 		kickTrashReaper(wt.Root)
-		if snap == nil {
+		if !answerRemoved {
 			return res, fmt.Errorf("removing the admin record %s: %w", adminDir, aerr)
 		}
-		// A command error carries no snapshot, and the server answers one with
-		// a new claim, for which this snapshot is too old to be reported
-		// (findSavedSnapshot). So the answer is removed, and the reaper
-		// removes the record.
 		noteTrashOrphanRecord(adminDir, wt.Abs, entry)
 		res.Removed = true
 		res.Reclaim, res.TrashEntry = trashReclaimDeferred, name
@@ -688,6 +713,12 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	releaseTrashEntryActive(entry)
 	kickTrashReaper(wt.Root)
 	return res, nil
+}
+
+// renameDeniedDetail is the sentence of a busy answer whose rename was refused.
+func renameDeniedDetail(wt resolvedWorktreePath, err error) string {
+	return fmt.Sprintf("%s could not be moved into the trash after %d tries, so something on this computer has a file or folder in it open: %v",
+		wt.Abs, trashRenameTries, err)
 }
 
 // renameWorktreeIntoTrash renames wt into a fresh entry of its root's trash.

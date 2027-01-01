@@ -118,6 +118,12 @@ const (
 	// and its runtime-readiness code, in a vocabulary of its own: none of the
 	// three is derived from another.
 	ruleDiskLow = "disk_low"
+	// The two refusals of an owner's Discard by its binding to a review
+	// (worktree_discard.go). terminal-service reads the word from the error text
+	// and has the owner review again: a request without the review's digest or
+	// head, and a HEAD that can be read where the review could not read it.
+	ruleDiscardReviewMissing = "discard_review_missing"
+	ruleDiscardReviewStale   = "discard_review_stale"
 )
 
 // worktreePolicyError is a refusal naming the rule that failed. Every

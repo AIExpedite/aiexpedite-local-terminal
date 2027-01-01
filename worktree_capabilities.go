@@ -37,6 +37,9 @@ func newWorktreeCapabilities() *worktreeCapabilities {
 		DiskFloor:      true,
 		BranchReset:    true,
 		SnapshotRescue: true,
+
+		DiscardUnregistered: true,
+		DiscardReview:       true,
 	}
 }
 
@@ -94,6 +97,21 @@ type worktreeCapabilities struct {
 	// snapshot only on a computer that reports it, because an older build
 	// ignores the field and keeps the folder.
 	SnapshotRescue bool `json:"snapshotRescue"`
+
+	// DiscardUnregistered (DEVICE_WORKTREE_FEATURES.DISCARD_UNREGISTERED):
+	// `__worktree_remove__` names the registration check a `not_registered`
+	// folder failed in `keptCode`, and with `discardUnregistered` removes a
+	// folder that failed one of the three that leave nothing of another
+	// repository's in it (worktree_discard.go). terminal-service offers Delete
+	// folder only on a computer that reports it.
+	DiscardUnregistered bool `json:"discardUnregistered"`
+
+	// DiscardReview (DEVICE_WORKTREE_FEATURES.DISCARD_REVIEW):
+	// `__worktree_remove__` answers `reportOnly` with what is in the folder now,
+	// and `discardUncommitted` removes the folder only while that is still what
+	// is in it (worktree_discard.go). terminal-service offers Discard only on a
+	// computer that reports it.
+	DiscardReview bool `json:"discardReview"`
 
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they
