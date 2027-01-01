@@ -1988,7 +1988,7 @@ func TestReaperComesBackForWhatAPassLeft(t *testing.T) {
 // is missing. The source says so, per call.
 func TestTrashAndRemovalNeverCallRemoveAllOrGitWorktreeRemoval(t *testing.T) {
 	fset := token.NewFileSet()
-	for _, file := range []string{"worktree_trash.go", "worktree_remove.go", "worktree_linksafe_delete.go"} {
+	for _, file := range []string{"worktree_trash.go", "worktree_remove.go", "worktree_snapshot.go", "worktree_linksafe_delete.go"} {
 		f, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatalf("parse %s: %v", file, err)
