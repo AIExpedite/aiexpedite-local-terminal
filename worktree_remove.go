@@ -689,6 +689,22 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			return reviewed.keepChanged(ctx, wt, adminDir, why, res), nil
 		}
 		res.DirtyPaths = state.DirtyPaths
+		// Right before the rename, because the review does not cover every such
+		// repository: one over files that did not change is in no status.
+		nested, nerr := wtNestedWork(ctx, wt.Abs, adminDir)
+		if wtGitTimedOut(nerr) {
+			res.setBusy(worktreeBusyStatusTimeout, 0, nerr.Error())
+			return res, nil
+		}
+		if nerr != nil {
+			res.Kept, res.KeptReason, res.Detail = true, keptReasonStateUnreadable, nerr.Error()
+			return res, nil
+		}
+		if nested != "" {
+			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonUncommittedWork, keptCodeNestedRepository, nested
+			return res, nil
+		}
+		res.ChecksPassed = append(res.ChecksPassed, "nested_repositories_pushed")
 		out, err := removeThroughTrash(ctx, wt, adminDir, false, nil, reviewed, res)
 		if err == nil && out.Removed {
 			out.ChangesDiscarded = true

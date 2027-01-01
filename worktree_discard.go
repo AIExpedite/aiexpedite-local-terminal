@@ -14,7 +14,8 @@
 // compared once more where the rename put it (reviewedDiscard). Any difference
 // keeps it and answers a fresh review. The discard gives up uncommitted files and
 // a stopped operation, and nothing else: commits are kept on their branch or
-// saved on a local one, and work in a submodule keeps the folder.
+// saved on a local one. Work in a submodule keeps the folder, and so does a commit
+// that only a repository of its own in the folder holds.
 //
 // `discardUnregistered` removes a folder git does not know as a worktree, whose
 // contents no check has read. It acts on three of the six codes a failed
@@ -151,9 +152,10 @@ type worktreeRemoveReport struct {
 	// uncommitted edits aside, which no status shows.
 	OperationMarker string `json:"operationMarker,omitempty"`
 	Autostash       bool   `json:"autostash,omitempty"`
-	// KeptReason and KeptCode are what a plain removal would keep the folder
-	// for now. Only these, and a null head, for a folder that is no registered
-	// worktree: nothing in it was read.
+	// KeptReason and KeptCode are what a removal would keep the folder for now. What a
+	// discard keeps it for too, `nested_repository` and `submodule_work`, goes first.
+	// Only these, and a null head, for a folder that is no registered worktree:
+	// nothing in it was read.
 	KeptReason string `json:"keptReason,omitempty"`
 	KeptCode   string `json:"keptCode,omitempty"`
 }
@@ -387,11 +389,29 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 			report.UnpushedCount = &n
 		}
 	}
-	// keep records the first reason found, in the order a removal looks.
+	// keep records the first reason found: those that a discard does not get past
+	// either, then the others in the order a removal looks.
 	keep := func(reason, code string) {
 		if report.KeptReason == "" {
 			report.KeptReason, report.KeptCode = reason, code
 		}
+	}
+	nested, err := wtNestedWork(ctx, wt.Abs, adminDir)
+	if wtGitTimedOut(err) {
+		return nil, err
+	}
+	if err != nil {
+		keep(keptReasonStateUnreadable, "")
+	}
+	if nested != "" {
+		keep(keptReasonUncommittedWork, keptCodeNestedRepository)
+	}
+	pins.Head = review.head
+	if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, pins, true); work != nil {
+		if work.TimedOut {
+			return nil, fmt.Errorf("%s: %w", work.Detail, context.DeadlineExceeded)
+		}
+		keep(work.KeptReason, keptCodeSubmoduleWork)
 	}
 	if review.statusErr != nil {
 		report.StatusError = boundedUTF16(review.statusErr.Error(), maxReportSampleLength)
@@ -421,13 +441,6 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	}
 	if report.DirtyCount != nil && *report.DirtyCount > 0 {
 		keep(keptReasonUncommittedWork, "")
-	}
-	pins.Head = review.head
-	if work := wtSubmoduleWork(ctx, wt.Abs, adminDir, pins, true); work != nil {
-		if work.TimedOut {
-			return nil, fmt.Errorf("%s: %w", work.Detail, context.DeadlineExceeded)
-		}
-		keep(work.KeptReason, keptCodeSubmoduleWork)
 	}
 	return report, nil
 }

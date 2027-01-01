@@ -659,10 +659,13 @@ func TestReportOnlyBoundsItsSample(t *testing.T) {
 func TestReportOnlyNamesASubmodulesWork(t *testing.T) {
 	sw := newSubmoduleWorktree(t, "feature/review-sub")
 	sw.commitInSubmodule(t, "sub-work.txt")
-	wtMustGit(t, sw.path, "config", "submodule.sub.ignore", "all")
-	report := reviewOf(t, sw.fx, sw.fx.wtPath("demo"))
-	if report.KeptReason != keptReasonUnpushedWork || report.KeptCode != keptCodeSubmoduleWork {
-		t.Fatalf("report = %+v, want unpushed_work / submodule_work", report)
+	// Before the changed files, which a discard would give up, and without any.
+	for dirty, ignore := range []string{"all", "none"} {
+		wtMustGit(t, sw.path, "config", "submodule.sub.ignore", ignore)
+		report := reviewOf(t, sw.fx, sw.fx.wtPath("demo"))
+		if *report.DirtyCount != dirty || report.KeptReason != keptReasonUnpushedWork || report.KeptCode != keptCodeSubmoduleWork {
+			t.Fatalf("report = %+v, want %d changed files and unpushed_work / submodule_work", report, dirty)
+		}
 	}
 }
 
@@ -796,10 +799,7 @@ func TestDiscardUncommittedSeesEditsGitsStatusDoesNot(t *testing.T) {
 		"in a nested repository": func(t *testing.T, path string) (string, string) {
 			nested := filepath.Join(path, "nested")
 			wtWrite(t, filepath.Join(nested, "deep", "mine.txt"), "mine\n")
-			wtMustGit(t, nested, "init", "-q")
-			wtConfigRepo(t, nested)
-			wtMustGit(t, nested, "add", "-A")
-			wtMustGit(t, nested, "commit", "-q", "-m", "nested")
+			ownRepository(t, nested, true)
 			return filepath.Join(nested, "deep", "mine.txt"), keptReasonUncommittedWork
 		},
 		"with an index that cannot be read": func(t *testing.T, path string) (string, string) {
@@ -997,6 +997,219 @@ func TestDiscardUncommittedNeverDiscardsASubmodulesWork(t *testing.T) {
 	})
 }
 
+// ownRepository makes dir a repository of its own, with its files committed. With
+// pushed a remote-tracking branch holds that commit too.
+func ownRepository(t *testing.T, dir string, pushed bool) {
+	t.Helper()
+	wtWrite(t, filepath.Join(dir, "own.txt"), "own\n")
+	wtMustGit(t, dir, "init", "-q")
+	wtConfigRepo(t, dir)
+	wtMustGit(t, dir, "add", "-A")
+	wtMustGit(t, dir, "commit", "-q", "-m", "nested")
+	if pushed {
+		wtMustGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	}
+}
+
+// repositoryOverFiles makes a folder of the worktree's own, pushed files a
+// repository too. git's status is clean, and never names it.
+func repositoryOverFiles(t *testing.T, path string, pushed bool) string {
+	t.Helper()
+	dir := filepath.Join(path, "lib")
+	wtWrite(t, filepath.Join(dir, "own.txt"), "own\n")
+	commitIn(t, path, "beside.txt")
+	wtMustGit(t, path, "push", "-q", "origin", "HEAD")
+	ownRepository(t, dir, pushed)
+	return dir
+}
+
+// emptyOfRepositories takes every repository of its own out of the worktree at path,
+// and brings the worktree and its remote branch back to the commit start.
+func emptyOfRepositories(t *testing.T, path, start string) {
+	t.Helper()
+	mustDo(t, filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.Name() == ".git" && filepath.Dir(p) != path {
+			if err = os.RemoveAll(p); d.IsDir() && err == nil {
+				err = filepath.SkipDir
+			}
+		}
+		return err
+	}))
+	wtMustGit(t, path, "reset", "-q", "--hard", start)
+	wtMustGit(t, path, "clean", "-ffdxq")
+	wtMustGit(t, path, "push", "-q", "--force", "origin", "HEAD")
+}
+
+func TestDiscardUncommittedKeepsARepositoryWithACommitOfItsOwn(t *testing.T) {
+	fx, created := busyFixture(t, "feature/nested-commit")
+	start := wtMustGit(t, created.Path, "rev-parse", "HEAD")
+	commit := func(t *testing.T, dir string) {
+		t.Helper()
+		wtMustGit(t, dir, "commit", "-q", "--allow-empty", "-m", "only here")
+	}
+	record := func(t *testing.T, path string) {
+		t.Helper()
+		ownRepository(t, filepath.Join(path, "nested"), false)
+		wtMustGit(t, path, "add", "nested")
+		wtMustGit(t, path, "commit", "-q", "-m", "record nested")
+		wtMustGit(t, path, "push", "-q", "origin", "HEAD")
+	}
+	for name, setup := range map[string]func(t *testing.T, fx wtFixture, path string){
+		"that git's status names": func(t *testing.T, _ wtFixture, path string) {
+			ownRepository(t, filepath.Join(path, "tools", "nested"), false)
+		},
+		"over files of the worktree": func(t *testing.T, _ wtFixture, path string) {
+			repositoryOverFiles(t, path, false)
+		},
+		"that the index records": func(t *testing.T, _ wtFixture, path string) {
+			record(t, path)
+		},
+		// git's status of the whole worktree fails on this one.
+		"that the index records, whose HEAD cannot be read": func(t *testing.T, _ wtFixture, path string) {
+			record(t, path)
+			wtWrite(t, filepath.Join(path, "nested", ".git", "HEAD"), "")
+		},
+		"on a branch that is not checked out": func(t *testing.T, _ wtFixture, path string) {
+			dir := filepath.Join(path, "nested")
+			ownRepository(t, dir, true)
+			wtMustGit(t, dir, "checkout", "-q", "-b", "side")
+			commit(t, dir)
+			wtMustGit(t, dir, "checkout", "-q", "-")
+		},
+		"in a stash": func(t *testing.T, _ wtFixture, path string) {
+			dir := filepath.Join(path, "nested")
+			ownRepository(t, dir, true)
+			wtWrite(t, filepath.Join(dir, "own.txt"), "an edit\n")
+			wtMustGit(t, dir, "stash", "push", "-q")
+		},
+		"inside another one": func(t *testing.T, _ wtFixture, path string) {
+			ownRepository(t, filepath.Join(path, "nested"), true)
+			ownRepository(t, filepath.Join(path, "nested", "deep", "inner"), false)
+		},
+		"in its submodule": func(t *testing.T, _ wtFixture, path string) {
+			dir := filepath.Join(path, "nested")
+			ownRepository(t, dir, true)
+			sub := filepath.Join(dir, "sub")
+			mustDo(t, os.MkdirAll(sub, 0o755))
+			mustDo(t, os.MkdirAll(filepath.Join(dir, ".git", "modules"), 0o755))
+			wtMustGit(t, sub, "init", "-q", "--separate-git-dir="+filepath.Join(dir, ".git", "modules", "sub"))
+			ownRepository(t, sub, false)
+		},
+		"whose HEAD cannot be read": func(t *testing.T, _ wtFixture, path string) {
+			dir := filepath.Join(path, "nested")
+			ownRepository(t, dir, true)
+			wtWrite(t, filepath.Join(dir, ".git", "HEAD"), "")
+		},
+		"a worktree with a detached HEAD": func(t *testing.T, fx wtFixture, path string) {
+			dir := filepath.Join(path, "side")
+			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "--detach", dir)
+			commit(t, dir)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { emptyOfRepositories(t, created.Path, start) })
+			setup(t, fx, created.Path)
+			wtWrite(t, filepath.Join(created.Path, "dirty.txt"), "dirty\n")
+			report := reviewOf(t, fx, fx.wtPath("demo"))
+			if report.KeptReason != keptReasonUncommittedWork || report.KeptCode != keptCodeNestedRepository {
+				t.Fatalf("report = %+v, want %s", report, keptCodeNestedRepository)
+			}
+			before := treeOf(t, created.Path)
+			res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+			assertKept(t, res, keptReasonUncommittedWork, keptCodeNestedRepository, created.Path)
+			assertSameTree(t, created.Path, before, treeOf(t, created.Path))
+			if names := trashEntryNames(t, fx.Root); len(names) != 0 || res.ChangesDiscarded || res.Detail == "" {
+				t.Fatalf("res = %+v, trash = %v, want a reason and nothing discarded", res, names)
+			}
+		})
+	}
+}
+
+// No status shows a commit in a repository over files that did not change, so no
+// digest does either.
+func TestDiscardUncommittedSeesACommitMadeRightBeforeTheRename(t *testing.T) {
+	fx, created := busyFixture(t, "feature/nested-late")
+	dir := repositoryOverFiles(t, created.Path, true)
+	wtWrite(t, filepath.Join(created.Path, "dirty.txt"), "dirty\n")
+	report := reviewOf(t, fx, fx.wtPath("demo"))
+	if report.KeptCode != "" {
+		t.Fatalf("report = %+v, want no code: everything is pushed", report)
+	}
+	onRemoveCheck(t, checkUncommittedDiscarded, func() {
+		wtMustGit(t, dir, "commit", "-q", "--allow-empty", "-m", "late")
+	})
+	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+	assertKept(t, res, keptReasonUncommittedWork, keptCodeNestedRepository, created.Path)
+}
+
+func TestDiscardUncommittedOfARepositoryWhoseCommitsAreKept(t *testing.T) {
+	for name, setup := range map[string]func(t *testing.T, fx wtFixture, path string) (branch string){
+		"pushed": func(t *testing.T, _ wtFixture, path string) string {
+			ownRepository(t, filepath.Join(path, "nested"), true)
+			ownRepository(t, filepath.Join(path, "nested", "inner"), true)
+			return ""
+		},
+		"pushed, over files of the worktree": func(t *testing.T, _ wtFixture, path string) string {
+			repositoryOverFiles(t, path, true)
+			return ""
+		},
+		"with no commit": func(t *testing.T, _ wtFixture, path string) string {
+			wtWrite(t, filepath.Join(path, "nested", "own.txt"), "own\n")
+			wtMustGit(t, filepath.Join(path, "nested"), "init", "-q")
+			return ""
+		},
+		"a pointer to nothing": func(t *testing.T, fx wtFixture, path string) string {
+			wtWrite(t, filepath.Join(path, "nested", "own.txt"), "own\n")
+			pointGitAt(t, filepath.Join(path, "nested"), filepath.Join(fx.Base, "gone"))
+			return ""
+		},
+		// What a coding agent makes for its own helpers.
+		"a worktree on its branch": func(t *testing.T, fx wtFixture, path string) string {
+			dir := filepath.Join(path, ".claude", "worktrees", "helper")
+			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "-b", "helper", dir)
+			wtMustGit(t, dir, "commit", "-q", "--allow-empty", "-m", "only on this branch")
+			return "helper"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, created := busyFixture(t, "feature/nested-kept")
+			branch := setup(t, fx, created.Path)
+			wtWrite(t, filepath.Join(created.Path, "dirty.txt"), "dirty\n")
+			was := ""
+			if branch != "" {
+				was = localBranchSha(t, fx, branch)
+			}
+			res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo"))))
+			assertDiscarded(t, fx, res, created.Path, checkUncommittedDiscarded)
+			if branch != "" && localBranchSha(t, fx, branch) != was {
+				t.Fatalf("the branch %s moved from %s", branch, was)
+			}
+		})
+	}
+}
+
+func TestNestedWorkIsNoProofPastItsBoundOrItsTime(t *testing.T) {
+	fx, created := busyFixture(t, "feature/nested-bound")
+	for _, name := range []string{"one", "two"} {
+		ownRepository(t, filepath.Join(created.Path, name), true)
+	}
+	adminDir := adminDirOf(t, fx, created.Path)
+	bound := maxNestedRepositories
+	t.Cleanup(func() { maxNestedRepositories = bound })
+	for limit, want := range map[int]bool{2: false, 1: true} {
+		maxNestedRepositories = limit
+		if kept, err := wtNestedWork(context.Background(), created.Path, adminDir); err != nil || (kept != "") != want {
+			t.Errorf("with at most %d repositories: %q, %v, want kept %v", limit, kept, err, want)
+		}
+	}
+	maxNestedRepositories = bound
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := wtNestedWork(ctx, created.Path, adminDir); !wtGitTimedOut(err) {
+		t.Fatalf("err = %v, want a read that ran out of time", err)
+	}
+}
+
 // ─── a state that cannot be read ────────────────────────────────────────────
 
 func corruptIndex(t *testing.T, path string) (repair func()) {
@@ -1039,6 +1252,23 @@ func TestDiscardOfAWorktreeWhoseStateCannotBeRead(t *testing.T) {
 		assertRemoved(t, res, path)
 		if !res.ChangesDiscarded {
 			t.Fatalf("res = %+v, want changesDiscarded", res)
+		}
+	})
+	t.Run("nor searched for other repositories", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("git for Windows goes on without a patterns file that is a folder")
+		}
+		fx, path, repair := setup(t)
+		repair()
+		wtMustGit(t, fx.MainRepo, "config", "core.excludesFile", filepath.ToSlash(t.TempDir()))
+		report := reviewOf(t, fx, fx.wtPath("demo"))
+		if report.StatusError == "" || report.KeptReason != keptReasonStateUnreadable || report.KeptCode != "" {
+			t.Fatalf("report = %+v, want a status error and %s", report, keptReasonStateUnreadable)
+		}
+		res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+		assertKept(t, res, keptReasonStateUnreadable, "", path)
+		if !strings.Contains(res.Detail, "could not look for git repositories") {
+			t.Fatalf("detail = %q", res.Detail)
 		}
 	})
 	t.Run("repaired after its review", func(t *testing.T) {
@@ -1522,10 +1752,7 @@ func TestDiscardUncommittedSeesASecondEditInARecordedRepository(t *testing.T) {
 	nested := filepath.Join(created.Path, "nested")
 	mine := filepath.Join(nested, "mine.txt")
 	wtWrite(t, mine, "mine\n")
-	wtMustGit(t, nested, "init", "-q")
-	wtConfigRepo(t, nested)
-	wtMustGit(t, nested, "add", "-A")
-	wtMustGit(t, nested, "commit", "-q", "-m", "nested")
+	ownRepository(t, nested, true)
 	wtMustGit(t, created.Path, "add", "nested")
 	wtMustGit(t, created.Path, "commit", "-q", "-m", "record nested")
 	wtMustGit(t, created.Path, "push", "-q", "origin", "HEAD")
