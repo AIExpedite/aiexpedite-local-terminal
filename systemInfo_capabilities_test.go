@@ -141,15 +141,17 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// rename to trash and its reaper (worktree_trash.go), `diskFloor`
 			// with the disk floor of a creation (worktree_disk_floor.go),
 			// `branchReset` with the ensure's reset of a regenerated branch
-			// (worktree_branch_reset.go), and `snapshotRescue` with saving
-			// uncommitted work before a removal (worktree_snapshot.go);
+			// (worktree_branch_reset.go), `snapshotRescue` with saving
+			// uncommitted work before a removal (worktree_snapshot.go), and
+			// `snapshotExpiry` with deleting one named snapshot
+			// (worktree_snapshot_delete.go);
 			// `claudeTurnInterrupt` with in-place Claude turn interrupts
 			// (claude_native_interrupt.go);
 			// `permissionModes` with the signed coding-agent permission level
 			// (permission_modes.go): off and the built-in levels here, as no
 			// config is loaded and no driver CLI qualifies.
 			scopedBusy := scopedBusyOnThisBuild()
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"loadReportExt":true,"orphanMarkerSweep":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"loadReportExt":true,"orphanMarkerSweep":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"snapshotExpiry":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})
@@ -184,7 +186,7 @@ func TestCapabilities_ReportSubmoduleProofInTheWorktreeBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(off) != `{"submoduleProof":false,"scopedBusy":false,"trash":false,"diskFloor":false,"branchReset":false,"snapshotRescue":false}` {
+	if string(off) != `{"submoduleProof":false,"scopedBusy":false,"trash":false,"diskFloor":false,"branchReset":false,"snapshotRescue":false,"snapshotExpiry":false}` {
 		t.Fatalf("worktreeCapabilities{} = %s, want the false flags sent", off)
 	}
 }
@@ -266,6 +268,17 @@ func TestCapabilities_ReportSnapshotRescueInTheWorktreeBlock(t *testing.T) {
 	block := worktreeBlockOf(t, newMachineCapabilities())
 	if flag, present := block["snapshotRescue"]; !present || flag != true {
 		t.Fatalf("worktree block = %v, want snapshotRescue: true", block)
+	}
+}
+
+// Contract pin: `snapshotExpiry` is shared-constants
+// DEVICE_WORKTREE_FEATURES.SNAPSHOT_EXPIRY, inside the `worktree` block.
+// terminal-service sends `__worktree_snapshot_delete__` only to a computer that
+// sends it. The literal IS the assertion.
+func TestCapabilities_ReportSnapshotExpiryInTheWorktreeBlock(t *testing.T) {
+	block := worktreeBlockOf(t, newMachineCapabilities())
+	if flag, present := block["snapshotExpiry"]; !present || flag != true {
+		t.Fatalf("worktree block = %v, want snapshotExpiry: true", block)
 	}
 }
 
@@ -395,7 +408,7 @@ func TestCapabilities_OmitTheGitVerdictWhenTheVersionDoesNotParse(t *testing.T) 
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"snapshotExpiry":true}` {
 		t.Fatalf("worktree block = %s, want no git field at all", raw)
 	}
 }
@@ -412,7 +425,7 @@ func TestCapabilities_GitVerdictWireShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"snapshotExpiry":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
 		t.Fatalf("worktree block = %s", raw)
 	}
 }

@@ -37,6 +37,7 @@ func newWorktreeCapabilities() *worktreeCapabilities {
 		DiskFloor:      true,
 		BranchReset:    true,
 		SnapshotRescue: true,
+		SnapshotExpiry: true,
 	}
 }
 
@@ -94,6 +95,12 @@ type worktreeCapabilities struct {
 	// snapshot only on a computer that reports it, because an older build
 	// ignores the field and keeps the folder.
 	SnapshotRescue bool `json:"snapshotRescue"`
+
+	// SnapshotExpiry (DEVICE_WORKTREE_FEATURES.SNAPSHOT_EXPIRY): this build has
+	// `__worktree_snapshot_delete__` (worktree_snapshot_delete.go).
+	// terminal-service sends it only to a computer that reports this, because an
+	// older build would look the name up on PATH.
+	SnapshotExpiry bool `json:"snapshotExpiry"`
 
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they

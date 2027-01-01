@@ -190,7 +190,7 @@ func TestWorktreeWritersRefuseWhileTheRootUseFenceIsHeld(t *testing.T) {
 	defer release()
 
 	cfg := &Config{CommandSecret: "s3cret"}
-	for _, name := range []string{worktreeEnsureCommand, worktreeRemoveCommand} {
+	for _, name := range []string{worktreeEnsureCommand, worktreeRemoveCommand, worktreeSnapshotDeleteCommand} {
 		if !worktreeCommandWritesRootBookkeeping(name) {
 			t.Fatalf("%s is not classed as a root-bookkeeping writer", name)
 		}
