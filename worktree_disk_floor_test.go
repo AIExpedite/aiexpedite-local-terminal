@@ -219,6 +219,56 @@ func TestEnsureCompanionBelowTheDiskFloorReportsTheRuleAsItsReason(t *testing.T)
 	assertNothingCreatedAt(t, fx, companionPath, "")
 }
 
+// The fetch of a creation writes objects and FETCH_HEAD into the main checkout,
+// often on the same disk, so a refusal comes before it. A reuse still fetches.
+func TestTheDiskFloorRefusesACreationBeforeItsFetch(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	fetched := func(repo string) bool {
+		_, err := os.Lstat(filepath.Join(repo, ".git", "FETCH_HEAD"))
+		return err == nil
+	}
+	req := fx.fetchingReq("feature/fetching")
+
+	pinWorktreeRootFreeMB(t, 1000, true)
+	if _, err := ensureWorktree(ctx, req); worktreePolicyRuleOf(err) != ruleDiskLow {
+		t.Fatalf("err = %v, want disk_low", err)
+	}
+	if fetched(fx.MainRepo) {
+		t.Fatal("the main checkout was fetched below the disk floor")
+	}
+
+	pinWorktreeRootFreeMB(t, 6000, true)
+	if _, err := ensureWorktree(ctx, req); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+
+	// A companion is fetched in its own main checkout.
+	lib := filepath.Join(fx.Root, "lib")
+	wtMustGit(t, fx.Root, "clone", fx.Remote, lib)
+	req.Companions = []worktreeCompanionSpec{{
+		MainRepo: lib, Path: filepath.Join(filepath.Dir(req.Path), "lib"+wtTestRepoDiscriminator),
+		DefaultBranch: fx.Default, Remote: "origin",
+	}}
+	for _, step := range []struct {
+		free        int64
+		wantFetched bool
+	}{{1000, false}, {6000, true}, {1000, true}} {
+		_ = os.Remove(filepath.Join(lib, ".git", "FETCH_HEAD"))
+		pinWorktreeRootFreeMB(t, step.free, true)
+		res, err := ensureWorktree(ctx, req)
+		if err != nil || len(res.Companions) != 1 {
+			t.Fatalf("%d MB: res = %+v, err = %v", step.free, res, err)
+		}
+		if !res.Fetched {
+			t.Fatalf("%d MB: the reused worktree's repository was not fetched", step.free)
+		}
+		if got := fetched(lib); got != step.wantFetched {
+			t.Fatalf("%d MB: companion fetched = %v, want %v (%+v)", step.free, got, step.wantFetched, res.Companions[0])
+		}
+	}
+}
+
 // ─── the reading ─────────────────────────────────────────────────────────────
 
 func TestReadFreeMB(t *testing.T) {

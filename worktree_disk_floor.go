@@ -8,9 +8,10 @@
 // unknown, which never refuses. This floor is the app's own reading of the
 // root, taken at the moment of creation, so it still holds then.
 //
-// The two creation points call it, the ensure's `!wt.Exists` branch and a new
-// companion, and nothing else does. Reuse, listing, removal, eviction and the
-// root restore run on a full disk as before: removing is how space comes back.
+// The two creations call it, a new worktree's and a new companion's, and nothing
+// else does. Each calls it ahead of its fetch, which fills a disk as well. Reuse,
+// listing, removal, eviction and the root restore run on a full disk as before:
+// removing is how space comes back.
 // -----------------------------------------------------------------------------
 
 package main

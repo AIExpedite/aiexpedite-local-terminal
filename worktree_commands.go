@@ -472,6 +472,10 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if rerr := assertWorktreeRemote(ctx, mainRepo, remote); rerr != nil {
 			return res, rerr
 		}
+		// The disk floor, ahead of the fetch: that fills a disk as well.
+		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
+			return res, derr
+		}
 	}
 
 	// Step 1: one fetch in the main checkout serves every worktree. A failed one
@@ -523,11 +527,6 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	case !wt.Exists:
 		if parentErr != nil {
 			return res, parentErr
-		}
-		// The disk floor, ahead of every step below that writes: the base ref's
-		// fetch, the stale admin record and the creation itself.
-		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
-			return res, derr
 		}
 		// The git floor (D34), for a NEW worktree only, and BEFORE the stale
 		// admin record is cleared: a refusal changes nothing on disk or in
@@ -802,6 +801,14 @@ func ensureCompanion(
 		out.Reason = "no_default_branch"
 		return out
 	}
+	// The disk floor of a missing companion, ahead of its fetch, as above.
+	if !wt.Exists {
+		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
+			out.Error = derr.Error()
+			out.Reason = worktreePolicyRuleOf(derr)
+			return out
+		}
+	}
 	// FETCH THIS COMPANION'S OWN REPOSITORY FIRST. Step 1 of the ensure
 	// sequence fetches the top-level repository, and a companion is usually a
 	// different checkout with its own object store — so without this the target
@@ -847,11 +854,6 @@ func ensureCompanion(
 
 	if !wt.Exists {
 		// Before the feature folder is made, so a refusal creates nothing.
-		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
-			out.Error = derr.Error()
-			out.Reason = worktreePolicyRuleOf(derr)
-			return out
-		}
 		gitNote, gerr := worktreeGitFloorGate(enforceGitFloor)
 		if gerr != nil {
 			out.Error = gerr.Error()
