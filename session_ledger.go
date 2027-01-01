@@ -1240,6 +1240,9 @@ type sessionTree struct {
 	// of a process that is listed alone, a tree that could not be proved to be the
 	// session's, or a process that the ledger could not record.
 	Known bool
+	// Proven are those of the PIDs that such a job or group vouches for, whatever
+	// Known says of the rest.
+	Proven []int
 }
 
 // processTree is what is left of one recorded process and what it started.
@@ -1295,6 +1298,7 @@ func (l *spawnLedger) sessionTrees() []sessionTree {
 	for i, n := range counts {
 		trees[i].PIDs, trees[i].Known = joinTrees(parts[:n])
 		trees[i].Known = trees[i].Known && !unrecorded[i]
+		trees[i].Proven, _ = joinTrees(slices.DeleteFunc(slices.Clone(parts[:n]), func(part processTree) bool { return !part.Known }))
 		parts = parts[n:]
 	}
 	return trees

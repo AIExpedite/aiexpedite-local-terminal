@@ -13,7 +13,7 @@ import (
 )
 
 // What a released session left in its Job Object is counted and logged, and
-// runs on. A session whose process is in no job stays out of reach.
+// runs on. A process that is in no job stays out of reach, and hides nothing.
 func TestLeftoverSweep_CountsWhatIsLeftInAReleasedJob(t *testing.T) {
 	sweep := withLeftoverSweep(t)
 	sweep.find = newLeftoverSweeper().find
@@ -26,6 +26,11 @@ func TestLeftoverSweep_CountsWhatIsLeftInAReleasedJob(t *testing.T) {
 	l.BeginSpawn("t52-job")
 	l.TrackProcess("t52-job", cmd.Process, startedSuspended(cmd))
 	root := recordedProcess(t, cmd.Process)
+	jobless, _ := startOwnedChild(t, "grok-smoke-hang")
+	l.TrackProcess("t52-job", jobless.Process, startedSuspended(jobless))
+	l.mu.Lock()
+	l.releaseJobLocked(jobless.Process.Pid)
+	l.mu.Unlock()
 	if _, err := stdin.Write([]byte("go\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +63,10 @@ func TestLeftoverSweep_CountsWhatIsLeftInAReleasedJob(t *testing.T) {
 		return strings.HasPrefix(line, `would end: kind=job name="`) && !strings.Contains(line, `name=""`) && strings.HasSuffix(line, suffix)
 	}) {
 		t.Fatalf("log = %q, want a line that ends with %q", sweep.lines, suffix)
+	}
+	outOfReach := fmt.Sprintf(" pid=%d ", jobless.Process.Pid)
+	if slices.ContainsFunc(sweep.lines, func(line string) bool { return strings.Contains(line, outOfReach) }) {
+		t.Fatalf("log = %q, want nothing of the process without a job", sweep.lines)
 	}
 
 	sweep.adoptMode(leftoverModeEnforce)

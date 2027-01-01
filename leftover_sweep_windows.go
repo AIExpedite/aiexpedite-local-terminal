@@ -21,11 +21,10 @@ import (
 func findLeftovers(l *spawnLedger, _ time.Time) (leftoverScan, bool) {
 	var scan leftoverScan
 	for _, tree := range l.sessionTrees() {
-		// A tree that is not Known holds a process that no job vouches for.
-		if !tree.Released || !tree.Known {
+		if !tree.Released {
 			continue
 		}
-		for _, pid := range tree.PIDs {
+		for _, pid := range tree.Proven {
 			if len(scan.Found) >= leftoverSweepMaxProcesses {
 				scan.Truncated = true
 				return scan, true
