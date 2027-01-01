@@ -66,12 +66,14 @@ const (
 const (
 	maxReportSample       = 200
 	maxReportSampleLength = 512
-	// maxReviewedFiles is how many of the listed files a review's content mark
-	// covers, those inside a folder git lists whole included.
-	maxReviewedFiles = 20000
 	// maxRememberedReviews is how many folders' last reviews are remembered.
 	maxRememberedReviews = 256
 )
+
+// maxReviewedFiles is how many of the listed files a review's content mark
+// covers, those inside a folder git lists whole included. A variable so that
+// tests can lower it.
+var maxReviewedFiles = 20000
 
 // registrationCodeDiscardable reports whether a folder that failed this check
 // may be discarded unread: shared-constants
@@ -256,8 +258,13 @@ func reviewedContentMark(root string, paths []string) string {
 			add(path, info)
 			continue
 		}
-		if !strings.HasSuffix(p, "/") {
-			continue // a submodule, which has proofs of its own
+		if git, gerr := os.Lstat(filepath.Join(path, ".git")); gerr == nil && git.Mode().IsRegular() && !strings.HasSuffix(p, "/") {
+			// A submodule. Its files and commits have proofs of their own, but a
+			// commit made after them leaves the status that lists it the same.
+			gitDir, commonDir, _ := resolveGitDirs(path)
+			sha, _ := readGitHead(gitDir, commonDir)
+			fmt.Fprintf(h, "%s\x00%s\x00", p, sha)
+			continue
 		}
 		_ = filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
 			if files >= maxReviewedFiles {
@@ -271,6 +278,9 @@ func reviewedContentMark(root string, paths []string) string {
 			switch {
 			case err != nil:
 				add(path, nil)
+			case d.IsDir() && d.Name() == "node_modules":
+				// It alone can use up the bound, before the files a person edits.
+				return filepath.SkipDir
 			case isWorktreeLink(info, path):
 				add(path, info)
 				if d.IsDir() {
@@ -292,16 +302,32 @@ var worktreeReviews = struct {
 	marks map[string]rememberedReview
 }{marks: map[string]rememberedReview{}}
 
-type rememberedReview struct{ digest, mark string }
+type rememberedReview struct {
+	digest, mark, autostash string
+	// refused is the newest claimedAt of a discard that was answered
+	// changed_since_review. The same command can arrive again, and must not pass
+	// by the fresh review its own answer made.
+	refused int64
+}
 
-func rememberReview(path string, r worktreeReview) {
+func rememberReview(path string, r worktreeReview, autostash string) {
 	mark := reviewedContentMark(path, r.contentPaths())
 	worktreeReviews.mu.Lock()
 	defer worktreeReviews.mu.Unlock()
 	if len(worktreeReviews.marks) >= maxRememberedReviews {
 		clear(worktreeReviews.marks)
 	}
-	worktreeReviews.marks[pathIdentityKey(path)] = rememberedReview{digest: r.digest(), mark: mark}
+	key := pathIdentityKey(path)
+	worktreeReviews.marks[key] = rememberedReview{digest: r.digest(), mark: mark, autostash: autostash, refused: worktreeReviews.marks[key].refused}
+}
+
+func rememberRefusedDiscard(path string, claimedAt int64) {
+	worktreeReviews.mu.Lock()
+	defer worktreeReviews.mu.Unlock()
+	key := pathIdentityKey(path)
+	seen := worktreeReviews.marks[key]
+	seen.refused = max(seen.refused, claimedAt)
+	worktreeReviews.marks[key] = seen
 }
 
 func rememberedReviewOf(path string) rememberedReview {
@@ -379,9 +405,11 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		keep(keptReasonUncommittedWork, keptCodeOperationInProgress)
 	}
 	report.OperationMarker = marker
-	if report.Autostash, err = wtHasAutostash(ctx, wt.Abs); err != nil {
+	autostash, err := wtAutostash(ctx, wt.Abs)
+	if err != nil {
 		return nil, err
 	}
+	report.Autostash = autostash != ""
 	unmerged, err := wtUnmergedPaths(ctx, wt.Abs)
 	if wtGitTimedOut(err) {
 		return nil, err
@@ -399,28 +427,31 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		}
 		keep(work.KeptReason, keptCodeSubmoduleWork)
 	}
-	rememberReview(wt.Abs, review)
+	rememberReview(wt.Abs, review, autostash)
 	return report, nil
 }
 
-// wtHasAutostash reports whether a stopped rebase or merge of the worktree at
-// path set uncommitted edits aside. An error is a read that ran out of time.
-func wtHasAutostash(ctx context.Context, path string) (bool, error) {
+// wtAutostash names the commit in which a stopped rebase or merge of the
+// worktree at path set uncommitted edits aside, "" when there is none. An error
+// is a read that ran out of time.
+func wtAutostash(ctx context.Context, path string) (string, error) {
 	out, err := wtGitRead(ctx, path, "rev-parse", "--git-path", "rebase-merge/autostash",
 		"--git-path", "rebase-apply/autostash", "--git-path", "MERGE_AUTOSTASH")
 	if err != nil {
-		return false, wtTimeoutOnly(err)
+		return "", wtTimeoutOnly(err)
 	}
 	for _, file := range nonEmptyLines(out) {
 		file = strings.TrimSpace(file)
 		if !filepath.IsAbs(file) {
 			file = filepath.Join(path, file)
 		}
-		if _, serr := os.Lstat(file); serr == nil {
-			return true, nil
+		if raw, rerr := os.ReadFile(file); rerr == nil {
+			return "commit " + strings.TrimSpace(string(raw)), nil
+		} else if !errors.Is(rerr, fs.ErrNotExist) {
+			return "unreadable", nil
 		}
 	}
-	return false, nil
+	return "", nil
 }
 
 // boundedUTF16 is the start of s, at most n UTF-16 units.
@@ -439,6 +470,7 @@ func boundedUTF16(s string, n int) string {
 // reviewedDiscard binds an owner's Discard to the review it confirms.
 type reviewedDiscard struct {
 	digest, head string
+	claimedAt    int64 // 0 when the request names none
 	pins         submodulePinSource
 	// paths and mark are the files the review listed and their content mark,
 	// taken when the review was found to hold.
@@ -463,8 +495,21 @@ func (d *reviewedDiscard) bind(ctx context.Context, path string) (why string, no
 	}
 	d.paths = now.contentPaths()
 	d.mark = reviewedContentMark(path, d.paths)
-	if seen := rememberedReviewOf(path); seen.digest == d.digest && seen.mark != d.mark && now.digest() == d.digest {
-		return "a file the review listed has been changed again", now, nil
+	seen := rememberedReviewOf(path)
+	if d.claimedAt != 0 && d.claimedAt <= seen.refused {
+		return "this discard was already refused for a change, and the change has not been confirmed since", now, nil
+	}
+	if seen.digest == d.digest && now.digest() == d.digest {
+		if seen.mark != d.mark {
+			return "a file the review listed has been changed again", now, nil
+		}
+		autostash, err := wtAutostash(ctx, path)
+		if err != nil {
+			return "", now, err
+		}
+		if seen.autostash != autostash {
+			return "the edits a stopped git operation set aside are not the ones the review saw", now, nil
+		}
 	}
 	return d.differenceIn(now), now, nil
 }
@@ -548,6 +593,7 @@ func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePa
 		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 		return res
 	}
+	rememberRefusedDiscard(wt.Abs, d.claimedAt)
 	res.Busy, res.BusyReason, res.BusyObservedAgeMs = false, "", 0
 	res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeChangedSinceReview
 	if report.StatusError != "" {

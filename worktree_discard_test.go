@@ -1101,18 +1101,26 @@ rm "$1.new"
 	}
 }
 
-func TestReportOnlyNamesTheEditsAStoppedMergeSetAside(t *testing.T) {
-	fx, path := snapshotFixture(t, "feature/stopped-merge", map[string]string{"other.txt": "one\n"}, nil)
+// stoppedMergeWithAutostash is a worktree whose merge stopped in a conflict with
+// the person's edit of other.txt set aside.
+func stoppedMergeWithAutostash(t *testing.T, branch string) (wtFixture, string) {
+	t.Helper()
+	fx, path := snapshotFixture(t, branch, map[string]string{"other.txt": "one\n"}, nil)
 	wtMustGit(t, path, "switch", "-q", "-c", "side")
 	wtWrite(t, filepath.Join(path, "README.md"), "demo\nside\n")
 	wtMustGit(t, path, "commit", "-q", "-am", "side")
-	wtMustGit(t, path, "switch", "-q", "feature/stopped-merge")
+	wtMustGit(t, path, "switch", "-q", branch)
 	wtWrite(t, filepath.Join(path, "README.md"), "demo\nmine\n")
 	wtMustGit(t, path, "commit", "-q", "-am", "mine")
 	wtWrite(t, filepath.Join(path, "other.txt"), "the person's edit\n")
 	if _, err := wtGit(context.Background(), path, "merge", "--autostash", "side"); err == nil {
 		t.Fatal("fixture: the merge should stop in a conflict")
 	}
+	return fx, path
+}
+
+func TestReportOnlyNamesTheEditsAStoppedMergeSetAside(t *testing.T) {
+	fx, _ := stoppedMergeWithAutostash(t, "feature/stopped-merge")
 	if report := reviewOf(t, fx, fx.wtPath("demo")); report.OperationMarker != "MERGE_HEAD" || !report.Autostash {
 		t.Fatalf("report = %+v, want a stopped merge with an autostash", report)
 	}
@@ -1261,4 +1269,112 @@ func TestReviewIdsAreNotRedacted(t *testing.T) {
 			t.Fatalf("redactSensitiveData(%s) = %s", id[:40], got)
 		}
 	}
+}
+
+// ─── changes the digest and the proofs do not tell ──────────────────────────
+
+// A repository of its own that the worktree's index records, with no submodule
+// behind it: git's status names it without a slash, and the submodule proofs
+// look only at repositories kept in the worktree's admin record.
+func TestDiscardUncommittedSeesASecondEditInARecordedRepository(t *testing.T) {
+	fx, created := busyFixture(t, "feature/recorded-repository")
+	nested := filepath.Join(created.Path, "nested")
+	mine := filepath.Join(nested, "mine.txt")
+	wtWrite(t, mine, "mine\n")
+	wtMustGit(t, nested, "init", "-q")
+	wtConfigRepo(t, nested)
+	wtMustGit(t, nested, "add", "-A")
+	wtMustGit(t, nested, "commit", "-q", "-m", "nested")
+	wtMustGit(t, created.Path, "add", "nested")
+	wtMustGit(t, created.Path, "commit", "-q", "-m", "record nested")
+	wtMustGit(t, created.Path, "push", "-q", "origin", "HEAD")
+	wtWrite(t, mine, "an edit\n")
+	report := reviewOf(t, fx, fx.wtPath("demo"))
+	if !slices.Equal(report.DirtySample, []string{" M nested"}) {
+		t.Fatalf("fixture: the review lists %q, want the repository without a slash", report.DirtySample)
+	}
+	wtWrite(t, mine, "an edit, and another\n")
+	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+	assertChangedSinceReview(t, fx, res, created.Path, keptReasonUncommittedWork)
+	assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), res.Report)), created.Path, checkUncommittedDiscarded)
+}
+
+// A submodule at another pushed commit is listed by the review, so a commit made
+// in it after the submodule proof changes no status line and no digest.
+func TestDiscardUncommittedSeesACommitInAListedSubmodule(t *testing.T) {
+	for _, when := range []string{"before the rename", "after the rename"} {
+		t.Run(when, func(t *testing.T) {
+			sw := newSubmoduleWorktree(t, "feature/listed-submodule")
+			wtMustGit(t, sw.sub, "checkout", "-q", "--detach", sw.pushSubmoduleCommit(t, "moved.txt"))
+			adminDir := adminDirOf(t, sw.fx, sw.path)
+			report := reviewOf(t, sw.fx, sw.fx.wtPath("demo"))
+			if !slices.Equal(report.DirtySample, []string{" M sub"}) || report.KeptCode == keptCodeSubmoduleWork {
+				t.Fatalf("fixture: report = %+v, want the submodule listed and its commits pushed", report)
+			}
+			if when == "before the rename" {
+				onRemoveCheck(t, "folder_not_in_use_before_delete", func() { sw.commitInSubmodule(t, "work.txt") })
+			} else {
+				onTrashRename(t, func(entry string) {
+					gitDir := "--git-dir=" + filepath.Join(adminDir, "modules", "sub")
+					tree := "--work-tree=" + filepath.Join(entry, "sub")
+					wtMustGit(t, entry, gitDir, tree, "commit", "-q", "--allow-empty", "-m", "work")
+				})
+			}
+			res := mustRemove(t, sw.fx.discardReq(sw.fx.wtPath("demo"), report))
+			assertChangedSinceReview(t, sw.fx, res, sw.path, keptReasonUncommittedWork)
+			assertStillRegistered(t, sw.fx, sw.path)
+			worktreeRemoveAfterTrashRename = func(string) {}
+			assertKept(t, mustRemove(t, sw.fx.discardReq(sw.fx.wtPath("demo"), res.Report)), keptReasonUnpushedWork, keptCodeSubmoduleWork, sw.path)
+		})
+	}
+}
+
+// One command can arrive twice: the queue delivers it again, or the server sends
+// a claim again whose answer was lost. Its first answer showed the change; nobody
+// has confirmed it yet.
+func TestDiscardUncommittedSentTwiceIsRefusedTwice(t *testing.T) {
+	fx, created := busyFixture(t, "feature/sent-twice")
+	mine := filepath.Join(created.Path, "mine.txt")
+	wtWrite(t, mine, "mine\n")
+	report := reviewOf(t, fx, fx.wtPath("demo"))
+	wtWrite(t, mine, "mine, and more\n")
+	req := fx.discardReq(fx.wtPath("demo"), report)
+	req.ClaimedAt = time.Now().UnixMilli()
+	assertChangedSinceReview(t, fx, mustRemove(t, req), created.Path, keptReasonUncommittedWork)
+	assertChangedSinceReview(t, fx, mustRemove(t, req), created.Path, keptReasonUncommittedWork)
+	shown := reviewOf(t, fx, fx.wtPath("demo"))
+	assertChangedSinceReview(t, fx, mustRemove(t, req), created.Path, keptReasonUncommittedWork)
+
+	again := fx.discardReq(fx.wtPath("demo"), shown)
+	again.ClaimedAt = req.ClaimedAt + 1
+	assertDiscarded(t, fx, mustRemove(t, again), created.Path, checkUncommittedDiscarded)
+}
+
+// The edits a stopped operation set aside are in no status.
+func TestDiscardUncommittedSeesOtherEditsSetAside(t *testing.T) {
+	fx, path := stoppedMergeWithAutostash(t, "feature/set-aside")
+	report := reviewOf(t, fx, fx.wtPath("demo"))
+	// What aborting, editing and merging again leaves, as far as a review tells.
+	wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "MERGE_AUTOSTASH"), wtMustGit(t, path, "rev-parse", "HEAD")+"\n")
+	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+	assertChangedSinceReview(t, fx, res, path, keptReasonUncommittedWork)
+	assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), res.Report)), path, checkUncommittedDiscarded)
+}
+
+// Installed dependencies can hold more files than a content mark covers, and
+// come before the person's own files.
+func TestDiscardUncommittedLooksPastInstalledDependencies(t *testing.T) {
+	prev := maxReviewedFiles
+	maxReviewedFiles = 10
+	t.Cleanup(func() { maxReviewedFiles = prev })
+	fx, created := busyFixture(t, "feature/dependencies")
+	for i := range maxReviewedFiles {
+		wtWrite(t, filepath.Join(created.Path, "node_modules", fmt.Sprintf("package-%d", i), "index.js"), "installed\n")
+	}
+	mine := filepath.Join(created.Path, "src", "mine.txt")
+	wtWrite(t, mine, "mine\n")
+	corruptIndex(t, created.Path)
+	report := reviewOf(t, fx, fx.wtPath("demo"))
+	wtWrite(t, mine, "mine, and more\n")
+	assertChangedSinceReview(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), report)), created.Path, keptReasonStateUnreadable)
 }

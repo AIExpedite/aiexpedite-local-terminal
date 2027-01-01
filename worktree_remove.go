@@ -137,8 +137,10 @@ type worktreeRemoveRequest struct {
 	// (discardUnregisteredFolder).
 	DiscardUnregistered bool `json:"discardUnregistered"`
 	// ClaimedAt is when the server claimed this removal, in epoch milliseconds
-	// of its own clock. Read only when the folder is already gone, to tell a
-	// snapshot this claim took from an earlier removal's (findSavedSnapshot).
+	// of its own clock. Read when the folder is already gone, to tell a snapshot
+	// this claim took from an earlier removal's (findSavedSnapshot), and by
+	// DiscardUncommitted, to refuse a claim again that was refused for a change
+	// (rememberedReview.refused).
 	ClaimedAt int64 `json:"claimedAt"`
 	// MinIdleMs is the idle time the pass's retention rule applied (plan
 	// §9.2.3), at least an hour. With it the busy check also answers busy for
@@ -376,7 +378,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 
 	var reviewed *reviewedDiscard
 	if discardReviewed {
-		reviewed = &reviewedDiscard{digest: req.ExpectDigest, head: req.ExpectHead.head, pins: pins}
+		reviewed = &reviewedDiscard{digest: req.ExpectDigest, head: req.ExpectHead.head, claimedAt: req.ClaimedAt, pins: pins}
 		why, now, rerr := reviewed.bind(ctx, wt.Abs)
 		if rerr != nil {
 			if wtGitTimedOut(rerr) {
