@@ -11,6 +11,10 @@ import (
 	"github.com/shirou/gopsutil/v4/process"
 )
 
+// linuxCreateTimeCutMs is the most by which gopsutil's creation time is early: it
+// counts from a boot time cut to whole seconds, in ticks of 10 ms.
+const linuxCreateTimeCutMs = 1010
+
 // listOwnProcesses lists this user's processes, without the app itself and its
 // parent, up to leftoverSweepMaxProcesses. Of another user's process only the
 // owner is read.
@@ -52,10 +56,11 @@ func listOwnProcesses() ([]sweptProcess, bool) {
 			continue
 		}
 		own = append(own, sweptProcess{
-			PID:         pid,
-			Name:        strings.TrimSuffix(string(name), "\n"),
-			StartToken:  token,
-			CreatedAtMs: createdAtMs,
+			PID:        pid,
+			Name:       strings.TrimSuffix(string(name), "\n"),
+			StartToken: token,
+			// Rounded up: a process of this boot must not look older than it.
+			CreatedAtMs: createdAtMs + linuxCreateTimeCutMs,
 		})
 	}
 	return own, true

@@ -121,6 +121,7 @@ func TestMarkedProcesses(t *testing.T) {
 }
 
 func TestListOwnProcesses(t *testing.T) {
+	before := time.Now().UnixMilli()
 	cmd, _ := startLedgerChild(t, "grok-smoke-hang")
 	want := recordedProcess(t, cmd.Process)
 	procs, ok := listOwnProcesses()
@@ -139,6 +140,10 @@ func TestListOwnProcesses(t *testing.T) {
 		age := time.Since(time.UnixMilli(p.CreatedAtMs))
 		if p.StartToken != want.StartTime || p.Name == "" || strings.ContainsAny(p.Name, "\n\x00") || age < -5*time.Second || age > 5*time.Minute {
 			t.Fatalf("listed as %+v (age %v), want start %s", p, age, want.StartTime)
+		}
+		// Otherwise a session started right after the app reads as older than it.
+		if p.CreatedAtMs < before {
+			t.Fatalf("created %d ms before it was started", before-p.CreatedAtMs)
 		}
 	}
 	if !found {
