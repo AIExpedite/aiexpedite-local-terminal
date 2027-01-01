@@ -7,8 +7,8 @@
 // ended (endLeftoverProcessTree).
 //
 // Also a process's parent (/proc/<pid>/stat) and the process at the other end
-// of a Unix socket: how the local messaging endpoint finds the session a
-// caller belongs to (findOwningSession, agent_messaging_endpoint_unix.go).
+// of a Unix socket: how the app's local endpoint finds the session a caller
+// belongs to (findOwningSession, session_endpoint_unix.go).
 // -----------------------------------------------------------------------------
 
 package main

@@ -149,17 +149,17 @@ type mcpResponse struct {
 
 // agentMessagingMCPToolResult is a tool call's result: the outcome's JSON as
 // the one text block, exactly what the command prints for the same input.
-func agentMessagingMCPToolResult(outcome agentMessagingOutcome) map[string]any {
+func agentMessagingMCPToolResult(outcome sessionCommandOutcome) map[string]any {
 	return map[string]any{
 		"content": []map[string]string{{"type": "text", "text": string(outcome.JSON)}},
-		"isError": outcome.Exit != agentMessagingExitOK,
+		"isError": outcome.Exit != sessionEndpointExitOK,
 	}
 }
 
 // agentMessagingMCPToolCall runs one tool call. An unknown tool, or arguments
 // that are no object of the tool's own fields, is a protocol error; everything
 // else, a refusal included, is a result.
-func agentMessagingMCPToolCall(rawParams json.RawMessage, deps agentMessagingDeps) (any, *mcpError) {
+func agentMessagingMCPToolCall(rawParams json.RawMessage, deps sessionEndpointClient) (any, *mcpError) {
 	var call struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -205,7 +205,7 @@ func agentMessagingMCPInitialize(rawParams json.RawMessage) any {
 
 // agentMessagingMCPHandle answers one message, or returns nil for one that
 // gets no answer (a notification).
-func agentMessagingMCPHandle(line []byte, deps agentMessagingDeps) *mcpResponse {
+func agentMessagingMCPHandle(line []byte, deps sessionEndpointClient) *mcpResponse {
 	var request mcpRequest
 	if err := json.Unmarshal(line, &request); err != nil {
 		return &mcpResponse{JSONRPC: "2.0", ID: json.RawMessage("null"),
@@ -238,7 +238,7 @@ func agentMessagingMCPHandle(line []byte, deps agentMessagingDeps) *mcpResponse 
 // runAgentMessagingMCPServer is `<binary> mcp`: it serves stdin until the
 // client closes it. Tool calls run side by side, as a client may send several;
 // answers are written one whole line at a time.
-func runAgentMessagingMCPServer(stdin io.Reader, stdout io.Writer, deps agentMessagingDeps) int {
+func runAgentMessagingMCPServer(stdin io.Reader, stdout io.Writer, deps sessionEndpointClient) int {
 	var writing sync.Mutex
 	var calls sync.WaitGroup
 	write := func(response *mcpResponse) {
@@ -247,7 +247,7 @@ func runAgentMessagingMCPServer(stdin io.Reader, stdout io.Writer, deps agentMes
 		}
 		writing.Lock()
 		defer writing.Unlock()
-		_, _ = stdout.Write(append(agentMessagingJSON(response), '\n'))
+		_, _ = stdout.Write(append(sessionEndpointJSON(response), '\n'))
 	}
 	slots := make(chan struct{}, agentMessagingMCPMaxCalls)
 	reader := bufio.NewReaderSize(stdin, 64*1024)
@@ -275,7 +275,7 @@ func runAgentMessagingMCPServer(stdin io.Reader, stdout io.Writer, deps agentMes
 		}
 	}
 	calls.Wait()
-	return agentMessagingExitOK
+	return sessionEndpointExitOK
 }
 
 // readAgentMessagingMCPLine reads one message: a line without its end. A line

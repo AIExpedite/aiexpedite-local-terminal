@@ -66,7 +66,7 @@ func newMessagingBroker(t *testing.T) *messagingBroker {
 		if err != nil {
 			t.Errorf("no timestamp header")
 		}
-		if r.Header.Get(whatsAppSyncHeaderSig) != agentMessagingSignature(testMessagingAgent, testMessagingSecret, ts, operation, raw) {
+		if r.Header.Get(whatsAppSyncHeaderSig) != agentMessagingDeviceRoute.signature(testMessagingAgent, testMessagingSecret, ts, operation, raw) {
 			answerJSON(w, http.StatusUnauthorized, `{"code":"AGENT_MESSAGING_SIGNATURE_INVALID","message":"Check the clock."}`)
 			return
 		}
@@ -183,12 +183,12 @@ func (c *tappedConn) Write(p []byte) (int, error) {
 }
 
 // knownMessagingCaller identifies the test's caller process and nobody else.
-func knownMessagingCaller(pid int, declaredOwner string) (agentMessagingCaller, string) {
-	return agentMessagingIdentifier{
+func knownMessagingCaller(pid int, declaredOwner string) (sessionCaller, sessionCallerRefusal) {
+	return sessionCallerIdentifier{
 		sessionOf: func(pid int) (string, bool) { return testMessagingSession, pid == testMessagingPID },
 		ownerOf:   func(sessionID string) string { return sessionOwnerValue("boot-am", sessionID) },
-		record: func(string) (agentMessagingSessionRecord, bool) {
-			return agentMessagingSessionRecord{WorkspaceID: testMessagingWorkspace}, true
+		record: func(string) (sessionCallerRecord, bool) {
+			return sessionCallerRecord{WorkspaceID: testMessagingWorkspace}, true
 		},
 	}.identify(pid, declaredOwner)
 }
@@ -197,9 +197,9 @@ func testMessagingOwner() string { return sessionOwnerValue("boot-am", testMessa
 
 // newTestMessagingEndpoint is the app's endpoint pointed at broker, with no
 // listener: callers reach it through messagingDeps.
-func newTestMessagingEndpoint(t *testing.T, broker *messagingBroker) *agentMessagingEndpoint {
+func newTestMessagingEndpoint(t *testing.T, broker *messagingBroker) *sessionEndpoint {
 	t.Helper()
-	e := newAgentMessagingEndpoint(nil, &Config{})
+	e := newSessionEndpoint(nil, &Config{})
 	e.identify = knownMessagingCaller
 	e.credentials = func() (string, string) { return testMessagingAgent, testMessagingSecret }
 	e.baseURL = func() string { return broker.server.URL }
@@ -212,11 +212,11 @@ func newTestMessagingEndpoint(t *testing.T, broker *messagingBroker) *agentMessa
 }
 
 // messagingDeps connects a caller with process id pid to endpoint in memory.
-func messagingDeps(endpoint *agentMessagingEndpoint, pid int, tap *wireTap) agentMessagingDeps {
+func messagingDeps(endpoint *sessionEndpoint, pid int, tap *wireTap) sessionEndpointClient {
 	if tap == nil {
 		tap = &wireTap{}
 	}
-	return agentMessagingDeps{
+	return sessionEndpointClient{
 		address: func() string { return "in-memory" },
 		dial: func(string, time.Duration) (io.ReadWriteCloser, error) {
 			client, server := net.Pipe()
@@ -228,7 +228,7 @@ func messagingDeps(endpoint *agentMessagingEndpoint, pid int, tap *wireTap) agen
 	}
 }
 
-func runSessions(t *testing.T, deps agentMessagingDeps, stdin string, args ...string) (int, string, string) {
+func runSessions(t *testing.T, deps sessionEndpointClient, stdin string, args ...string) (int, string, string) {
 	t.Helper()
 	var stdout, stderr strings.Builder
 	code := runAgentMessagingCommand(args, strings.NewReader(stdin), &stdout, &stderr, deps)
@@ -237,7 +237,7 @@ func runSessions(t *testing.T, deps agentMessagingDeps, stdin string, args ...st
 
 // mcpToolCall runs one tool call through a fresh `aiexpedite mcp` and returns
 // the result's text and its isError.
-func mcpToolCall(t *testing.T, deps agentMessagingDeps, tool string, arguments map[string]any) (string, bool) {
+func mcpToolCall(t *testing.T, deps sessionEndpointClient, tool string, arguments map[string]any) (string, bool) {
 	t.Helper()
 	call, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 7, "method": "tools/call",
@@ -275,7 +275,7 @@ type mcpTestResponse struct {
 	Error   *mcpError       `json:"error"`
 }
 
-func runMCP(t *testing.T, deps agentMessagingDeps, input string) []mcpTestResponse {
+func runMCP(t *testing.T, deps sessionEndpointClient, input string) []mcpTestResponse {
 	t.Helper()
 	var stdout bytes.Buffer
 	if code := runAgentMessagingMCPServer(strings.NewReader(input), &stdout, deps); code != 0 {
@@ -322,10 +322,10 @@ func TestAgentMessagingSignatureVectors(t *testing.T) {
 		if !json.Valid([]byte(v.RawBody)) {
 			t.Errorf("%s: rawBody is not JSON", v.Operation)
 		}
-		if got := string(buildAgentMessagingSignedBody(v.Operation, []byte(v.RawBody))); got != v.SignedBody {
+		if got := string(agentMessagingDeviceRoute.signedBody(v.Operation, []byte(v.RawBody))); got != v.SignedBody {
 			t.Errorf("%s: signedBody = %q, want %q", v.Operation, got, v.SignedBody)
 		}
-		if got := agentMessagingSignature(v.AgentID, v.AgentSecret, v.Timestamp, v.Operation, []byte(v.RawBody)); got != v.Signature {
+		if got := agentMessagingDeviceRoute.signature(v.AgentID, v.AgentSecret, v.Timestamp, v.Operation, []byte(v.RawBody)); got != v.Signature {
 			t.Errorf("%s: signature = %q, want %q", v.Operation, got, v.Signature)
 		}
 	}
@@ -342,11 +342,11 @@ func TestAgentMessagingSignatureVectors(t *testing.T) {
 // A signature made for one operation opens no other.
 func TestAgentMessagingSignatureNamesTheOperation(t *testing.T) {
 	body := []byte(`{"contractVersion":1}`)
-	list := agentMessagingSignature("a", "s", 1, agentMessagingOpList, body)
-	if list == agentMessagingSignature("a", "s", 1, agentMessagingOpSend, body) {
+	list := agentMessagingDeviceRoute.signature("a", "s", 1, agentMessagingOpList, body)
+	if list == agentMessagingDeviceRoute.signature("a", "s", 1, agentMessagingOpSend, body) {
 		t.Fatal("one signature fits two operations")
 	}
-	if got := string(buildAgentMessagingSignedBody(agentMessagingOpList, body)); !strings.HasPrefix(got, "coding-sessions:list:") {
+	if got := string(agentMessagingDeviceRoute.signedBody(agentMessagingOpList, body)); !strings.HasPrefix(got, "coding-sessions:list:") {
 		t.Fatalf("signed body %q lacks its domain tag", got)
 	}
 }
@@ -399,7 +399,7 @@ func TestSessionsCommandAnswersInJSON(t *testing.T) {
 	deps := messagingDeps(newTestMessagingEndpoint(t, broker), testMessagingPID, nil)
 
 	code, stdout, stderr := runSessions(t, deps, "", "list", "--provider", "Codex", "--include-ended")
-	if code != agentMessagingExitOK || stderr != "" {
+	if code != sessionEndpointExitOK || stderr != "" {
 		t.Fatalf("list: exit %d, stderr %q", code, stderr)
 	}
 	var list struct {
@@ -425,7 +425,7 @@ func TestSessionsCommandAnswersInJSON(t *testing.T) {
 	}
 
 	code, stdout, _ = runSessions(t, deps, "", "read", testMessagingPeerKey)
-	if code != agentMessagingExitOK || !strings.Contains(stdout, "Done — the tests are green ✓") {
+	if code != sessionEndpointExitOK || !strings.Contains(stdout, "Done — the tests are green ✓") {
 		t.Fatalf("read: exit %d, stdout %q", code, stdout)
 	}
 }
@@ -442,13 +442,13 @@ func TestSessionsSendRefusesInputCutInsideLineEndings(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &answer); err != nil {
 		t.Fatalf("stdout %q: %v", stdout, err)
 	}
-	if code != agentMessagingExitRefused || answer.Code != "AGENT_MESSAGE_TOO_LARGE" || answer.DeliveryStatus != "notSent" {
+	if code != sessionEndpointExitRefused || answer.Code != "AGENT_MESSAGE_TOO_LARGE" || answer.DeliveryStatus != "notSent" {
 		t.Fatalf("exit %d, answer %+v", code, answer)
 	}
 
 	// Input that was read whole still only loses its line endings. The broker
 	// having exactly one request also shows that the refused one never left.
-	if code, _, _ := runSessions(t, deps, padded, "send", testMessagingPeerKey, "--key", "k"); code != agentMessagingExitOK {
+	if code, _, _ := runSessions(t, deps, padded, "send", testMessagingPeerKey, "--key", "k"); code != sessionEndpointExitOK {
 		t.Fatalf("input of exactly %d bytes exited %d", len(padded), code)
 	}
 	if got := broker.only().Body["text"]; got != "hello" {
@@ -464,7 +464,7 @@ func TestSessionsSendReadsTheMessageFromStandardInput(t *testing.T) {
 	message := "Are the <tests> green?\n  second line — ünïcode ✓"
 
 	code, stdout, stderr := runSessions(t, deps, message+"\r\n", "send", testMessagingPeerKey, "--key", "review-42")
-	if code != agentMessagingExitOK || stderr != "" {
+	if code != sessionEndpointExitOK || stderr != "" {
 		t.Fatalf("send: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	var answer struct{ DeliveryStatus, MessageID string }
@@ -481,7 +481,7 @@ func TestSessionsSendReadsTheMessageFromStandardInput(t *testing.T) {
 // is sent, and nothing is ever cut.
 func TestSessionsSendChecksTheSizeBeforeAnythingIsSent(t *testing.T) {
 	dialed := 0
-	deps := agentMessagingDeps{
+	deps := sessionEndpointClient{
 		address: func() string { return "nowhere" },
 		dial: func(string, time.Duration) (io.ReadWriteCloser, error) {
 			dialed++
@@ -500,7 +500,7 @@ func TestSessionsSendChecksTheSizeBeforeAnythingIsSent(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &answer); err != nil {
 		t.Fatalf("stdout %q: %v", stdout, err)
 	}
-	if code != agentMessagingExitRefused || answer.Code != "AGENT_MESSAGE_TOO_LARGE" || answer.DeliveryStatus != "notSent" || answer.Reason == "" {
+	if code != sessionEndpointExitRefused || answer.Code != "AGENT_MESSAGE_TOO_LARGE" || answer.DeliveryStatus != "notSent" || answer.Reason == "" {
 		t.Fatalf("exit %d, answer %+v", code, answer)
 	}
 	if dialed != 0 {
@@ -512,7 +512,7 @@ func TestSessionsSendChecksTheSizeBeforeAnythingIsSent(t *testing.T) {
 	atLimit := strings.Repeat("é", agentMessagingMaxTextBytes/2)
 	code, _, _ = runSessions(t, messagingDeps(newTestMessagingEndpoint(t, broker), testMessagingPID, nil),
 		atLimit+"\n", "send", testMessagingPeerKey, "--key", "k")
-	if code != agentMessagingExitOK {
+	if code != sessionEndpointExitOK {
 		t.Fatalf("a message of exactly %d bytes exited %d", agentMessagingMaxTextBytes, code)
 	}
 	if got, _ := broker.only().Body["text"].(string); got != atLimit {
@@ -521,7 +521,7 @@ func TestSessionsSendChecksTheSizeBeforeAnythingIsSent(t *testing.T) {
 }
 
 func TestSessionsCommandRefusesWhatItCannotUnderstand(t *testing.T) {
-	deps := agentMessagingDeps{
+	deps := sessionEndpointClient{
 		address: func() string { return "nowhere" },
 		dial: func(string, time.Duration) (io.ReadWriteCloser, error) {
 			t.Error("a malformed request was dialed")
@@ -549,17 +549,17 @@ func TestSessionsCommandRefusesWhatItCannotUnderstand(t *testing.T) {
 		if err := json.Unmarshal([]byte(stdout), &answer); err != nil {
 			t.Errorf("%v: stdout %q is not JSON", c.args, stdout)
 		}
-		if code != agentMessagingExitUsage || answer.Code != "INVALID_REQUEST" || answer.Message == "" || !strings.Contains(stderr, "usage: aiexpedite sessions") {
+		if code != sessionEndpointExitUsage || answer.Code != "INVALID_REQUEST" || answer.Message == "" || !strings.Contains(stderr, "usage: aiexpedite sessions") {
 			t.Errorf("%v: exit %d, answer %+v, stderr %q", c.args, code, answer, stderr)
 		}
 	}
 }
 
 func TestSessionsCommandWithoutTheRunningApp(t *testing.T) {
-	deps := defaultAgentMessagingDeps()
+	deps := defaultAgentMessagingClient()
 	deps.dial = func(string, time.Duration) (io.ReadWriteCloser, error) { return nil, errors.New("no such socket") }
 	code, stdout, _ := runSessions(t, deps, "", "list")
-	if code != agentMessagingExitNoApp || !strings.Contains(stdout, `"code":"DEVICE_NOT_READY"`) {
+	if code != sessionEndpointExitNoApp || !strings.Contains(stdout, `"code":"DEVICE_NOT_READY"`) {
 		t.Fatalf("exit %d, stdout %q", code, stdout)
 	}
 }
@@ -577,25 +577,25 @@ func TestSessionsExitCodeFollowsTheAnswer(t *testing.T) {
 	}{
 		{"messaging off", []string{"list"}, 200,
 			`{"contractVersion":1,"messaging":{"enabled":false,"reason":"Cross-session messaging is disabled in this computer's settings"},"sessions":[],"truncated":false}`,
-			agentMessagingExitRefused},
+			sessionEndpointExitRefused},
 		{"read refused", []string{"read", testMessagingPeerKey}, 200,
 			`{"contractVersion":1,"sessionKey":"` + testMessagingPeerKey + `","lastReply":null,"code":"LEDGER_SESSION_NOT_FOUND","reason":"No such session"}`,
-			agentMessagingExitRefused},
+			sessionEndpointExitRefused},
 		{"not sent", []string{"send", testMessagingPeerKey, "--key", "k"}, 200,
 			`{"contractVersion":1,"deliveryStatus":"notSent","messageId":null,"code":"AGENT_MESSAGE_LOOP_LIMIT","reason":"Only your person can continue this chain","nextStep":"none","message":"Not sent."}`,
-			agentMessagingExitRefused},
+			sessionEndpointExitRefused},
 		{"queued", []string{"send", testMessagingPeerKey, "--key", "k"}, 200,
 			`{"contractVersion":1,"deliveryStatus":"queued","messageId":"` + testMessagingMessageID + `","code":null,"position":2,"message":"Queued."}`,
-			agentMessagingExitOK},
+			sessionEndpointExitOK},
 		{"uncertain", []string{"send", testMessagingPeerKey, "--key", "k"}, 200,
 			`{"contractVersion":1,"deliveryStatus":"uncertain","messageId":"` + testMessagingMessageID + `","code":"RELAY_RECONCILING","nextStep":"checkBeforeResend","message":"Not confirmed yet."}`,
-			agentMessagingExitOK},
+			sessionEndpointExitOK},
 		{"a status this build does not know", []string{"send", testMessagingPeerKey, "--key", "k"}, 200,
-			`{"contractVersion":1,"deliveryStatus":"somethingNew","message":"?"}`, agentMessagingExitOK},
-		{"bad signature", []string{"list"}, 401, `{"code":"AGENT_MESSAGING_SIGNATURE_INVALID","message":"Check the clock."}`, agentMessagingExitSignature},
-		{"rate limit", []string{"list"}, 429, `{"code":"RATE_LIMITED","message":"Too many requests."}`, agentMessagingExitUnavailable},
-		{"no such route", []string{"list"}, 404, `<html>not found</html>`, agentMessagingExitUnavailable},
-		{"not an object", []string{"list"}, 200, `[]`, agentMessagingExitUnavailable},
+			`{"contractVersion":1,"deliveryStatus":"somethingNew","message":"?"}`, sessionEndpointExitOK},
+		{"bad signature", []string{"list"}, 401, `{"code":"AGENT_MESSAGING_SIGNATURE_INVALID","message":"Check the clock."}`, sessionEndpointExitSignature},
+		{"rate limit", []string{"list"}, 429, `{"code":"RATE_LIMITED","message":"Too many requests."}`, sessionEndpointExitUnavailable},
+		{"no such route", []string{"list"}, 404, `<html>not found</html>`, sessionEndpointExitUnavailable},
+		{"not an object", []string{"list"}, 200, `[]`, sessionEndpointExitUnavailable},
 	}
 	for _, c := range cases {
 		broker.setAnswer(func(string, map[string]any) (int, string) { return c.status, c.answer })
@@ -712,7 +712,7 @@ func TestMCPServerAnswersABoundedNumberAtOnce(t *testing.T) {
 }
 
 func TestMCPServerOffersExactlyTheThreeTools(t *testing.T) {
-	deps := agentMessagingDeps{address: func() string { return "" }, owner: func() string { return "" }, timeout: time.Second,
+	deps := sessionEndpointClient{address: func() string { return "" }, owner: func() string { return "" }, timeout: time.Second,
 		dial: func(string, time.Duration) (io.ReadWriteCloser, error) { return nil, errors.New("not dialed here") }}
 	responses := runMCP(t, deps,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}`+"\n"+
@@ -789,13 +789,13 @@ func TestCommandAndMCPServerGiveTheSameAnswer(t *testing.T) {
 	broker := newMessagingBroker(t)
 	deps := messagingDeps(newTestMessagingEndpoint(t, broker), testMessagingPID, nil)
 	stranger := messagingDeps(newTestMessagingEndpoint(t, broker), testMessagingPID+1, nil)
-	noApp := defaultAgentMessagingDeps()
+	noApp := defaultAgentMessagingClient()
 	noApp.dial = func(string, time.Duration) (io.ReadWriteCloser, error) { return nil, errors.New("no such socket") }
 	message := "Please review the <auth> change — thanks ✓"
 
 	cases := []struct {
 		name      string
-		deps      agentMessagingDeps
+		deps      sessionEndpointClient
 		answer    func(string, map[string]any) (int, string)
 		args      []string
 		stdin     string
@@ -811,22 +811,22 @@ func TestCommandAndMCPServerGiveTheSameAnswer(t *testing.T) {
 			tool: agentMessagingToolSend, arguments: map[string]any{"sessionKey": testMessagingPeerKey, "text": message, "idempotencyKey": "k-1"}},
 		{name: "send by title", deps: deps, args: []string{"send", "--title", "Fix login", "--provider", "Codex", "--computer", "Studio", "--key", "k-2"}, stdin: message,
 			tool: agentMessagingToolSend, arguments: map[string]any{"title": "Fix login", "provider": "Codex", "computer": "Studio", "text": message, "idempotencyKey": "k-2"}},
-		{name: "refused by the broker", deps: deps, exit: agentMessagingExitRefused,
+		{name: "refused by the broker", deps: deps, exit: sessionEndpointExitRefused,
 			answer: func(string, map[string]any) (int, string) {
 				return 200, `{"contractVersion":1,"deliveryStatus":"notSent","messageId":null,"code":"AGENT_MESSAGE_PERMISSION_MISMATCH","reason":"That session cannot be held to your limits","nextStep":"none","candidates":[],"message":"Not sent."}`
 			},
 			args: []string{"send", testMessagingPeerKey, "--key", "k-3"}, stdin: message,
 			tool: agentMessagingToolSend, arguments: map[string]any{"sessionKey": testMessagingPeerKey, "text": message, "idempotencyKey": "k-3"}},
-		{name: "too large", deps: deps, exit: agentMessagingExitRefused,
+		{name: "too large", deps: deps, exit: sessionEndpointExitRefused,
 			args: []string{"send", testMessagingPeerKey, "--key", "k-4"}, stdin: strings.Repeat("x", agentMessagingMaxTextBytes+1),
 			tool: agentMessagingToolSend, arguments: map[string]any{"sessionKey": testMessagingPeerKey, "text": strings.Repeat("x", agentMessagingMaxTextBytes+1), "idempotencyKey": "k-4"}},
-		{name: "malformed", deps: deps, exit: agentMessagingExitUsage, args: []string{"read", "nope"},
+		{name: "malformed", deps: deps, exit: sessionEndpointExitUsage, args: []string{"read", "nope"},
 			tool: agentMessagingToolRead, arguments: map[string]any{"sessionKey": "nope"}},
-		{name: "not a session of the app", deps: stranger, exit: agentMessagingExitRefused, args: []string{"list"},
+		{name: "not a session of the app", deps: stranger, exit: sessionEndpointExitRefused, args: []string{"list"},
 			tool: agentMessagingToolList, arguments: map[string]any{}},
-		{name: "the app is not running", deps: noApp, exit: agentMessagingExitNoApp, args: []string{"list"},
+		{name: "the app is not running", deps: noApp, exit: sessionEndpointExitNoApp, args: []string{"list"},
 			tool: agentMessagingToolList, arguments: map[string]any{}},
-		{name: "transport refusal", deps: deps, exit: agentMessagingExitSignature,
+		{name: "transport refusal", deps: deps, exit: sessionEndpointExitSignature,
 			answer: func(string, map[string]any) (int, string) {
 				return 401, `{"code":"AGENT_MESSAGING_SIGNATURE_INVALID","message":"Check the clock."}`
 			},
@@ -846,23 +846,23 @@ func TestCommandAndMCPServerGiveTheSameAnswer(t *testing.T) {
 		if strings.TrimSuffix(stdout, "\n") != text {
 			t.Errorf("%s: the command printed\n  %s\nand the tool answered\n  %s", c.name, stdout, text)
 		}
-		if isError != (code != agentMessagingExitOK) {
+		if isError != (code != sessionEndpointExitOK) {
 			t.Errorf("%s: isError = %v beside exit %d", c.name, isError, code)
 		}
 	}
 }
 
 func TestAgentMessagingCapabilityOnlyWhileTheEndpointListens(t *testing.T) {
-	shim, listening := webPullShimInstalled.Load(), agentMessagingEndpointListening.Load()
+	shim, listening := webPullShimInstalled.Load(), sessionEndpointListening.Load()
 	defer webPullShimInstalled.Store(shim)
-	defer agentMessagingEndpointListening.Store(listening)
+	defer sessionEndpointListening.Store(listening)
 
 	webPullShimInstalled.Store(true)
-	agentMessagingEndpointListening.Store(false)
+	sessionEndpointListening.Store(false)
 	if currentAgentMessagingCapability() != nil {
 		t.Fatal("messaging reported without a listening endpoint")
 	}
-	agentMessagingEndpointListening.Store(true)
+	sessionEndpointListening.Store(true)
 	// The wire shape deviceSupportsAgentMessaging reads, as the machine reports it.
 	encoded, _ := json.Marshal(capabilitiesInfo{AgentMessaging: newMachineCapabilities().AgentMessaging})
 	if !strings.Contains(string(encoded), `"agentMessaging":{"supported":true,"contractVersion":1}`) {

@@ -814,8 +814,8 @@ type ownedSessionProcess struct {
 // its owner marker agrees (macOS / Linux), or the session's Job Object holds
 // it (Windows) — findOwningSession, process_ownership_*.go. A session that
 // was released, an earlier boot's, and a process the agent did not start
-// answer false. Cross-session messaging decides the caller of its local
-// endpoint with it (agent_messaging_endpoint.go).
+// answer false. The app's local endpoint decides who is calling with it
+// (session_endpoint.go).
 func (l *spawnLedger) SessionOfProcess(pid int) (string, bool) {
 	if pid <= 0 {
 		return "", false

@@ -419,12 +419,12 @@ func StartAgent(cfg *Config) {
 	go globalMuseCodeNativeManager.CleanupStale(oneShotNativeMaxAge)
 	fmt.Println("[aiexpedite] Muse Code native manager ready")
 
-	/* 3b5c. Open the local endpoint of cross-session messaging ------------- */
+	/* 3b5c. Open the local endpoint for the sessions' own commands -------- */
 	// `aiexpedite sessions` and Codex's `aiexpedite mcp` reach the broker
-	// through it (agent_messaging_endpoint.go). After the managers, whose
-	// sessions it looks callers up in, and before the first capability report
-	// below: capabilities.agentMessaging is reported only while it listens.
-	startAgentMessagingEndpoint(cfg, shutdownChan)
+	// through it (session_endpoint.go). After the managers, whose sessions it
+	// looks callers up in, and before the first capability report below:
+	// capabilities.agentMessaging is reported only while it listens.
+	startSessionEndpoint(cfg, shutdownChan)
 
 	/* 3b6. Register in-flight work sources for the update-drain accounting -- */
 	// ActiveWork() must see every accepted session before an automatic update

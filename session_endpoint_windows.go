@@ -2,11 +2,11 @@
 
 package main
 
-// The local endpoint of cross-session messaging on Windows
-// (agent_messaging_endpoint.go): a named pipe that only the current user may
-// open. Pipes live in one namespace for the whole computer, not in a folder,
-// so the name carries a hash of the app's config directory: one pipe per
-// person and release channel. The client's process id comes from the pipe
+// The app's local endpoint for its sessions on Windows (session_endpoint.go):
+// a named pipe that only the current user may open. Pipes live in one
+// namespace for the whole computer, not in a folder, so the name carries a
+// hash of the app's config directory: one pipe per person and release
+// channel. The client's process id comes from the pipe
 // (GetNamedPipeClientProcessId), never from what the caller writes.
 //
 // Built on golang.org/x/sys/windows alone. Each caller gets a pipe instance of
@@ -30,19 +30,19 @@ import (
 )
 
 const (
-	agentMessagingPipePrefix = `\\.\pipe\aiexpedite-sessions-`
-	agentMessagingPipeBuffer = 64 * 1024
+	sessionEndpointPipePrefix = `\\.\pipe\aiexpedite-sessions-`
+	sessionEndpointPipeBuffer = 64 * 1024
 
 	// CreateNamedPipe modes golang.org/x/sys/windows does not name.
 	pipeWaitMode            = 0x00000000 // PIPE_WAIT
 	pipeRejectRemoteClients = 0x00000008 // PIPE_REJECT_REMOTE_CLIENTS
 )
 
-// agentMessagingEndpointAddress is where the running app listens and where
-// `aiexpedite sessions` / `aiexpedite mcp` connect.
-func agentMessagingEndpointAddress() string {
+// sessionEndpointAddress is where the running app listens and where a
+// session's commands (`aiexpedite sessions`, `aiexpedite mcp`) connect.
+func sessionEndpointAddress() string {
 	sum := sha256.Sum256([]byte(strings.ToLower(GetConfigDir())))
-	return agentMessagingPipePrefix + hex.EncodeToString(sum[:12])
+	return sessionEndpointPipePrefix + hex.EncodeToString(sum[:12])
 }
 
 // currentUserSID is the user this process runs as.
@@ -54,7 +54,7 @@ func currentUserSID() (*windows.SID, error) {
 	return user.User.Sid, nil
 }
 
-type windowsAgentMessagingListener struct {
+type windowsSessionEndpointListener struct {
 	address  string
 	name     *uint16
 	security *windows.SecurityAttributes
@@ -68,11 +68,11 @@ type windowsAgentMessagingListener struct {
 	doneOnce sync.Once
 }
 
-// listenAgentMessaging creates the pipe at address, for the current user only:
+// listenSessionEndpoint creates the pipe at address, for the current user only:
 // a protected access list with one entry, and no remote clients. It must be the
 // FIRST instance of that name, so a pipe somebody else already made under it is
 // an error, never something to share.
-func listenAgentMessaging(address string) (agentMessagingListener, error) {
+func listenSessionEndpoint(address string) (sessionEndpointListener, error) {
 	name, err := windows.UTF16PtrFromString(address)
 	if err != nil {
 		return nil, err
@@ -87,7 +87,7 @@ func listenAgentMessaging(address string) (agentMessagingListener, error) {
 	}
 	security := &windows.SecurityAttributes{SecurityDescriptor: descriptor}
 	security.Length = uint32(unsafe.Sizeof(*security))
-	l := &windowsAgentMessagingListener{
+	l := &windowsSessionEndpointListener{
 		address:  address,
 		name:     name,
 		security: security,
@@ -101,19 +101,19 @@ func listenAgentMessaging(address string) (agentMessagingListener, error) {
 	return l, nil
 }
 
-func (l *windowsAgentMessagingListener) newInstance(first bool) (windows.Handle, error) {
+func (l *windowsSessionEndpointListener) newInstance(first bool) (windows.Handle, error) {
 	flags := uint32(windows.PIPE_ACCESS_DUPLEX)
 	if first {
 		flags |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
 	}
 	return windows.CreateNamedPipe(l.name, flags,
 		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|pipeWaitMode|pipeRejectRemoteClients,
-		windows.PIPE_UNLIMITED_INSTANCES, agentMessagingPipeBuffer, agentMessagingPipeBuffer, 0, l.security)
+		windows.PIPE_UNLIMITED_INSTANCES, sessionEndpointPipeBuffer, sessionEndpointPipeBuffer, 0, l.security)
 }
 
 // takePending hands the waiting instance to Accept, making one when the last
 // client took it.
-func (l *windowsAgentMessagingListener) takePending() (windows.Handle, error) {
+func (l *windowsSessionEndpointListener) takePending() (windows.Handle, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.pending != 0 {
@@ -125,7 +125,7 @@ func (l *windowsAgentMessagingListener) takePending() (windows.Handle, error) {
 }
 
 // finish gives up the instance nobody will accept and marks the listener done.
-func (l *windowsAgentMessagingListener) finish() {
+func (l *windowsSessionEndpointListener) finish() {
 	l.doneOnce.Do(func() {
 		l.mu.Lock()
 		if l.pending != 0 {
@@ -139,7 +139,7 @@ func (l *windowsAgentMessagingListener) finish() {
 
 // Accept waits for the next caller. The next instance exists before this one
 // is handed on, so the name never disappears between two callers.
-func (l *windowsAgentMessagingListener) Accept() (agentMessagingConn, error) {
+func (l *windowsSessionEndpointListener) Accept() (sessionEndpointConn, error) {
 	for {
 		if l.closed.Load() {
 			l.finish()
@@ -180,19 +180,19 @@ func (l *windowsAgentMessagingListener) Accept() (agentMessagingConn, error) {
 			l.pending = next
 			l.mu.Unlock()
 		}
-		return &windowsAgentMessagingConn{File: os.NewFile(uintptr(h), l.address), handle: h}, nil
+		return &windowsSessionEndpointConn{File: os.NewFile(uintptr(h), l.address), handle: h}, nil
 	}
 }
 
 // Close stops listening. Accept may be waiting in ConnectNamedPipe, which
 // nothing but a client ends on a synchronous handle: so Close connects as one,
 // until Accept has seen it.
-func (l *windowsAgentMessagingListener) Close() error {
+func (l *windowsSessionEndpointListener) Close() error {
 	if l.closed.Swap(true) {
 		return nil
 	}
 	for attempt := 0; attempt < 50; attempt++ {
-		if h, err := openAgentMessagingPipe(l.name); err == nil {
+		if h, err := openSessionEndpointPipe(l.name); err == nil {
 			_ = windows.CloseHandle(h)
 		}
 		select {
@@ -207,13 +207,13 @@ func (l *windowsAgentMessagingListener) Close() error {
 	return nil
 }
 
-type windowsAgentMessagingConn struct {
+type windowsSessionEndpointConn struct {
 	*os.File
 	handle windows.Handle
 }
 
 // PeerPID is the process at the other end of the pipe, from the kernel.
-func (c *windowsAgentMessagingConn) PeerPID() (int, error) {
+func (c *windowsSessionEndpointConn) PeerPID() (int, error) {
 	var pid uint32
 	if err := windows.GetNamedPipeClientProcessId(c.handle, &pid); err != nil {
 		return 0, err
@@ -224,19 +224,19 @@ func (c *windowsAgentMessagingConn) PeerPID() (int, error) {
 	return int(pid), nil
 }
 
-// openAgentMessagingPipe opens the pipe as a client. The server may identify
+// openSessionEndpointPipe opens the pipe as a client. The server may identify
 // the client and no more (SECURITY_IDENTIFICATION): it can never act as it.
-func openAgentMessagingPipe(name *uint16) (windows.Handle, error) {
+func openSessionEndpointPipe(name *uint16) (windows.Handle, error) {
 	return windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
 		windows.OPEN_EXISTING, windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 }
 
-// agentMessagingPipeIsOurs reports whether the pipe behind h was made by this
+// sessionEndpointPipeIsOurs reports whether the pipe behind h was made by this
 // person's own app: its owner is the current user (or, for an app started
 // elevated, the Administrators group or the system). A caller writes its
 // message into the pipe, so one made under the same name by somebody else's
 // program is never used.
-func agentMessagingPipeIsOurs(h windows.Handle) bool {
+func sessionEndpointPipeIsOurs(h windows.Handle) bool {
 	descriptor, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		return false
@@ -252,18 +252,18 @@ func agentMessagingPipeIsOurs(h windows.Handle) bool {
 	return err == nil && owner.Equals(user)
 }
 
-// dialAgentMessaging connects a caller to the running app. Every instance may
+// dialSessionEndpoint connects a caller to the running app. Every instance may
 // be taken for a moment (ERROR_PIPE_BUSY): the next one is there shortly.
-func dialAgentMessaging(address string, timeout time.Duration) (io.ReadWriteCloser, error) {
+func dialSessionEndpoint(address string, timeout time.Duration) (io.ReadWriteCloser, error) {
 	name, err := windows.UTF16PtrFromString(address)
 	if err != nil {
 		return nil, err
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		h, err := openAgentMessagingPipe(name)
+		h, err := openSessionEndpointPipe(name)
 		if err == nil {
-			if !agentMessagingPipeIsOurs(h) {
+			if !sessionEndpointPipeIsOurs(h) {
 				_ = windows.CloseHandle(h)
 				return nil, errors.New("the pipe belongs to another user")
 			}

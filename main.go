@@ -56,20 +56,21 @@ func main() {
 	}
 
 	// Cross-session messaging: `<binary> sessions list|read|send` asks the
-	// running app, over its local endpoint, for the person's other coding-agent
-	// sessions (agent_messaging.go). Unlike the pull and the memory it reads no
-	// device secret: the app signs. Before the log tee for the same reason:
-	// neither a message nor an answer belongs in agent.log.
+	// running app, over its local endpoint (session_endpoint.go), for the
+	// person's other coding-agent sessions (agent_messaging.go). Unlike the
+	// pull and the memory it reads no device secret: the app signs. Before the
+	// log tee for the same reason: neither a message nor an answer belongs in
+	// agent.log.
 	if len(os.Args) > 1 && os.Args[1] == agentMessagingArg {
 		stdout, stderr := promptOutput()
-		os.Exit(runAgentMessagingCommand(os.Args[2:], os.Stdin, stdout, stderr, defaultAgentMessagingDeps()))
+		os.Exit(runAgentMessagingCommand(os.Args[2:], os.Stdin, stdout, stderr, defaultAgentMessagingClient()))
 	}
 
 	// The same three operations as an MCP server on stdio, for Codex:
 	// `<binary> mcp` (agent_messaging_mcp.go). Stdout carries the protocol and
 	// nothing else.
 	if len(os.Args) > 1 && os.Args[1] == agentMessagingMCPArg {
-		os.Exit(runAgentMessagingMCPServer(os.Stdin, os.Stdout, defaultAgentMessagingDeps()))
+		os.Exit(runAgentMessagingMCPServer(os.Stdin, os.Stdout, defaultAgentMessagingClient()))
 	}
 
 	// Print version and exit. Used by CI smoke tests (and humans) to verify

@@ -96,8 +96,8 @@ type CLISession struct {
 
 	// readOnly: the session was started in its ENFORCED read-only mode
 	// (readonly_session.go). Set once at start. Such a session reviews
-	// untrusted content, so it is never a caller of cross-session messaging
-	// (agent_messaging_endpoint.go).
+	// untrusted content, so the app's local endpoint never serves it
+	// (session_endpoint.go).
 	readOnly bool
 
 	// promptFile is the path to a temp file holding grok's prompt, set when

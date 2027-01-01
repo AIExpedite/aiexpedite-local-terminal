@@ -7,8 +7,8 @@
 // group is a session's own before it is ended (endLeftoverProcessTree).
 //
 // Also a process's parent (sysctl kern.proc.pid) and the process at the other
-// end of a Unix socket: how the local messaging endpoint finds the session a
-// caller belongs to (findOwningSession, agent_messaging_endpoint_unix.go).
+// end of a Unix socket: how the app's local endpoint finds the session a
+// caller belongs to (findOwningSession, session_endpoint_unix.go).
 // -----------------------------------------------------------------------------
 
 package main

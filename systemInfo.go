@@ -347,7 +347,7 @@ type capabilitiesInfo struct {
 	// AgentMessaging (shared-constants AGENT_MESSAGING_CAPABILITY_KEY,
 	// deviceSupportsAgentMessaging): this build serves cross-session messaging
 	// at `contractVersion` — the `sessions` and `mcp` subcommands and the local
-	// endpoint they reach the broker through (agent_messaging_endpoint.go).
+	// endpoint they reach the broker through (session_endpoint.go).
 	// Reported only while that endpoint is listening. terminal-service signs
 	// `agentMessagingEnabled` on a Codex start only to a computer that reports
 	// it, and shows one without it as unavailable.

@@ -1527,7 +1527,7 @@ func codexTOMLString(s string) (string, bool) {
 // server besides its default few. Codex does not pass its whole environment
 // to a server, and `aiexpedite mcp` needs two things from it: the session's
 // owner marker, which the app's local endpoint compares with the session it
-// finds for the connecting process (agent_messaging_endpoint.go), and whatever
+// finds for the connecting process (session_endpoint.go), and whatever
 // names the app's config directory, where that endpoint is (paths.go).
 func codexAgentMessagingEnvVars(goos string, getenv func(string) string) []string {
 	vars := []string{sessionOwnerEnvVar}

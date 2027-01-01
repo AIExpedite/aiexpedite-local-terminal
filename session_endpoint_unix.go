@@ -2,10 +2,10 @@
 
 package main
 
-// The local endpoint of cross-session messaging on macOS and Linux
-// (agent_messaging_endpoint.go): a Unix socket in the app's config directory,
-// mode 0600, so only the person's own processes can connect. The peer's
-// process id and user come from the kernel's record of the connection
+// The app's local endpoint for its sessions on macOS and Linux
+// (session_endpoint.go): a Unix socket in the app's config directory, mode
+// 0600, so only the person's own processes can connect. The peer's process id
+// and user come from the kernel's record of the connection
 // (socketPeerProcess), never from what the caller writes.
 
 import (
@@ -18,37 +18,38 @@ import (
 	"time"
 )
 
-// agentMessagingSocketName is short on purpose: a socket path has to fit in
-// 104 bytes on macOS, config directory included.
-const agentMessagingSocketName = "sessions.sock"
+// sessionEndpointSocketName is short on purpose: a socket path has to fit in
+// 104 bytes on macOS, config directory included. The name is the one the
+// endpoint had when `sessions` was its only command.
+const sessionEndpointSocketName = "sessions.sock"
 
-// agentMessagingEndpointAddress is where the running app listens and where
-// `aiexpedite sessions` / `aiexpedite mcp` connect.
-func agentMessagingEndpointAddress() string {
-	return filepath.Join(GetConfigDir(), agentMessagingSocketName)
+// sessionEndpointAddress is where the running app listens and where a
+// session's commands (`aiexpedite sessions`, `aiexpedite mcp`) connect.
+func sessionEndpointAddress() string {
+	return filepath.Join(GetConfigDir(), sessionEndpointSocketName)
 }
 
-// errAgentMessagingEndpointInUse: another running app answers on the socket.
-var errAgentMessagingEndpointInUse = errors.New("another AI Expedite app is already listening")
+// errSessionEndpointInUse: another running app answers on the socket.
+var errSessionEndpointInUse = errors.New("another AI Expedite app is already listening")
 
-type unixAgentMessagingListener struct {
+type unixSessionEndpointListener struct {
 	listener *net.UnixListener
 }
 
-// listenAgentMessaging opens the socket at address. A socket file left by an
+// listenSessionEndpoint opens the socket at address. A socket file left by an
 // app that is gone is replaced; one that still answers belongs to another
 // running app (Linux has no single-instance guard) and is left alone.
-func listenAgentMessaging(address string) (agentMessagingListener, error) {
+func listenSessionEndpoint(address string) (sessionEndpointListener, error) {
 	if err := os.MkdirAll(filepath.Dir(address), 0o700); err != nil {
 		return nil, err
 	}
 	if info, err := os.Lstat(address); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("%s exists and is not a socket", agentMessagingSocketName)
+			return nil, fmt.Errorf("%s exists and is not a socket", sessionEndpointSocketName)
 		}
 		if conn, err := net.DialTimeout("unix", address, time.Second); err == nil {
 			_ = conn.Close()
-			return nil, errAgentMessagingEndpointInUse
+			return nil, errSessionEndpointInUse
 		}
 		if err := os.Remove(address); err != nil {
 			return nil, err
@@ -64,29 +65,29 @@ func listenAgentMessaging(address string) (agentMessagingListener, error) {
 		_ = listener.Close()
 		return nil, err
 	}
-	return &unixAgentMessagingListener{listener: listener}, nil
+	return &unixSessionEndpointListener{listener: listener}, nil
 }
 
-func (l *unixAgentMessagingListener) Accept() (agentMessagingConn, error) {
+func (l *unixSessionEndpointListener) Accept() (sessionEndpointConn, error) {
 	conn, err := l.listener.AcceptUnix()
 	if err != nil {
 		return nil, err
 	}
-	return &unixAgentMessagingConn{UnixConn: conn}, nil
+	return &unixSessionEndpointConn{UnixConn: conn}, nil
 }
 
 // Close stops listening and removes the socket file.
-func (l *unixAgentMessagingListener) Close() error {
+func (l *unixSessionEndpointListener) Close() error {
 	return l.listener.Close()
 }
 
-type unixAgentMessagingConn struct {
+type unixSessionEndpointConn struct {
 	*net.UnixConn
 }
 
 // PeerPID is the connecting process, from the kernel. A connection of another
 // user is refused here, whatever the socket's mode let through.
-func (c *unixAgentMessagingConn) PeerPID() (int, error) {
+func (c *unixSessionEndpointConn) PeerPID() (int, error) {
 	raw, err := c.UnixConn.SyscallConn()
 	if err != nil {
 		return 0, err
@@ -110,7 +111,7 @@ func (c *unixAgentMessagingConn) PeerPID() (int, error) {
 	return pid, nil
 }
 
-// dialAgentMessaging connects a caller to the running app.
-func dialAgentMessaging(address string, timeout time.Duration) (io.ReadWriteCloser, error) {
+// dialSessionEndpoint connects a caller to the running app.
+func dialSessionEndpoint(address string, timeout time.Duration) (io.ReadWriteCloser, error) {
 	return net.DialTimeout("unix", address, timeout)
 }

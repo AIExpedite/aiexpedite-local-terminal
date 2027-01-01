@@ -4,7 +4,7 @@ package main
 // signed, and what never crosses the socket. The tests with a real listener
 // and real processes run on macOS, Linux and Windows alike: the socket or the
 // pipe, the peer's process id, and the process's session are each platform's
-// own (agent_messaging_endpoint_unix.go / _windows.go, process_ownership_*.go).
+// own (session_endpoint_unix.go / _windows.go, process_ownership_*.go).
 
 import (
 	"encoding/json"
@@ -35,7 +35,7 @@ const (
 
 func runMockAgentMessagingCaller() {
 	_, _ = io.ReadAll(io.LimitReader(os.Stdin, 3)) // "go\n"
-	deps := defaultAgentMessagingDeps()
+	deps := defaultAgentMessagingClient()
 	deps.address = func() string { return os.Getenv(mockAgentMessagingAddressEnv) }
 	deps.timeout = 20 * time.Second
 	var stdout, stderr strings.Builder
@@ -66,52 +66,52 @@ func testAgentMessagingAddress(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return filepath.Join(dir, agentMessagingSocketNameForTests)
+	return filepath.Join(dir, sessionEndpointSocketNameForTests)
 }
 
-const agentMessagingSocketNameForTests = "s.sock"
+const sessionEndpointSocketNameForTests = "s.sock"
 
 // tappingListener records every byte of every connection it accepts.
 type tappingListener struct {
-	agentMessagingListener
+	sessionEndpointListener
 	tap *wireTap
 }
 
 type tappingConn struct {
-	agentMessagingConn
+	sessionEndpointConn
 	tap *wireTap
 }
 
-func (l *tappingListener) Accept() (agentMessagingConn, error) {
-	conn, err := l.agentMessagingListener.Accept()
+func (l *tappingListener) Accept() (sessionEndpointConn, error) {
+	conn, err := l.sessionEndpointListener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	return &tappingConn{agentMessagingConn: conn, tap: l.tap}, nil
+	return &tappingConn{sessionEndpointConn: conn, tap: l.tap}, nil
 }
 
 func (c *tappingConn) Read(p []byte) (int, error) {
-	n, err := c.agentMessagingConn.Read(p)
+	n, err := c.sessionEndpointConn.Read(p)
 	c.tap.note(&c.tap.fromCallers, p[:n])
 	return n, err
 }
 
 func (c *tappingConn) Write(p []byte) (int, error) {
 	c.tap.note(&c.tap.toCallers, p)
-	return c.agentMessagingConn.Write(p)
+	return c.sessionEndpointConn.Write(p)
 }
 
 // serveTestMessagingEndpoint listens at a fresh address with the platform's
 // own listener and serves endpoint there until the test ends.
-func serveTestMessagingEndpoint(t *testing.T, endpoint *agentMessagingEndpoint) (address string, tap *wireTap) {
+func serveTestMessagingEndpoint(t *testing.T, endpoint *sessionEndpoint) (address string, tap *wireTap) {
 	t.Helper()
 	address = testAgentMessagingAddress(t)
-	listener, err := listenAgentMessaging(address)
+	listener, err := listenSessionEndpoint(address)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	tap = &wireTap{}
-	endpoint.listener = &tappingListener{agentMessagingListener: listener, tap: tap}
+	endpoint.listener = &tappingListener{sessionEndpointListener: listener, tap: tap}
 	served := make(chan struct{})
 	go func() {
 		endpoint.serve()
@@ -159,11 +159,11 @@ func TestAgentMessagingEndpoint_IdentifiesTheCallingSessionProcess(t *testing.T)
 	broker := newMessagingBroker(t)
 	ledger := newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), bootID)
 	endpoint := newTestMessagingEndpoint(t, broker)
-	endpoint.identify = agentMessagingIdentifier{
+	endpoint.identify = sessionCallerIdentifier{
 		sessionOf: ledger.SessionOfProcess,
 		ownerOf:   func(sessionID string) string { return sessionOwnerValue(bootID, sessionID) },
-		record: func(sessionID string) (agentMessagingSessionRecord, bool) {
-			return agentMessagingSessionRecord{WorkspaceID: testMessagingWorkspace}, sessionID == testMessagingSession
+		record: func(sessionID string) (sessionCallerRecord, bool) {
+			return sessionCallerRecord{WorkspaceID: testMessagingWorkspace}, sessionID == testMessagingSession
 		},
 	}.identify
 	address, tap := serveTestMessagingEndpoint(t, endpoint)
@@ -191,7 +191,7 @@ func TestAgentMessagingEndpoint_IdentifiesTheCallingSessionProcess(t *testing.T)
 	sessionResult, release := startCaller("session.txt")
 	release()
 	exit, stdout := readMessagingCallerResult(t, sessionResult)
-	if exit != agentMessagingExitOK || !strings.Contains(stdout, testMessagingPeerKey) {
+	if exit != sessionEndpointExitOK || !strings.Contains(stdout, testMessagingPeerKey) {
 		t.Fatalf("the session's process got exit %d, stdout %q", exit, stdout)
 	}
 	request := broker.only()
@@ -216,7 +216,7 @@ func TestAgentMessagingEndpoint_IdentifiesTheCallingSessionProcess(t *testing.T)
 	if err := json.Unmarshal([]byte(stdout), &refusal); err != nil {
 		t.Fatalf("stdout %q: %v", stdout, err)
 	}
-	if exit != agentMessagingExitRefused || refusal.Code != "AGENT_MESSAGING_DISABLED" || refusal.Messaging.Enabled ||
+	if exit != sessionEndpointExitRefused || refusal.Code != "AGENT_MESSAGING_DISABLED" || refusal.Messaging.Enabled ||
 		refusal.Messaging.Reason != agentMessagingNotASessionReason || len(refusal.Sessions) != 0 {
 		t.Fatalf("a process of no session got exit %d, stdout %q", exit, stdout)
 	}
@@ -272,21 +272,22 @@ func TestSessionOfProcess_OnlyOpenSessionsOfThisBoot(t *testing.T) {
    -------------------------------------------------------------------------- */
 
 func TestAgentMessagingIdentifier(t *testing.T) {
-	record := agentMessagingSessionRecord{WorkspaceID: "ws-1"}
+	record := sessionCallerRecord{WorkspaceID: "ws-1"}
 	found := true
-	identifier := agentMessagingIdentifier{
+	identifier := sessionCallerIdentifier{
 		sessionOf: func(pid int) (string, bool) { return "s-1", pid == 7 },
 		ownerOf:   func(sessionID string) string { return sessionOwnerValue("boot", sessionID) },
-		record:    func(string) (agentMessagingSessionRecord, bool) { return record, found },
+		record:    func(string) (sessionCallerRecord, bool) { return record, found },
 	}
 	good := sessionOwnerValue("boot", "s-1")
 
-	if caller, reason := identifier.identify(7, good); reason != "" || caller != (agentMessagingCaller{SessionID: "s-1", WorkspaceID: "ws-1"}) {
-		t.Fatalf("identify = %+v, %q", caller, reason)
+	if caller, refusal := identifier.identify(7, good); agentMessagingCallerReason(refusal) != "" || caller != (sessionCaller{SessionID: "s-1", WorkspaceID: "ws-1"}) {
+		t.Fatalf("identify = %+v, %v", caller, refusal)
 	}
 	refused := func(name string, pid int, owner, want string) {
 		t.Helper()
-		if caller, reason := identifier.identify(pid, owner); reason != want || caller != (agentMessagingCaller{}) {
+		caller, refusal := identifier.identify(pid, owner)
+		if reason := agentMessagingCallerReason(refusal); reason != want || caller != (sessionCaller{}) {
 			t.Errorf("%s: identify = %+v, %q; want refusal %q", name, caller, reason, want)
 		}
 	}
@@ -298,13 +299,13 @@ func TestAgentMessagingIdentifier(t *testing.T) {
 	refused("another boot's marker", 7, sessionOwnerValue("boot-0", "s-1"), agentMessagingNotASessionReason)
 	refused("no marker", 7, "", agentMessagingNotASessionReason)
 
-	record = agentMessagingSessionRecord{WorkspaceID: "ws-1", ReadOnly: true}
+	record = sessionCallerRecord{WorkspaceID: "ws-1", ReadOnly: true}
 	refused("read-only", 7, good, agentMessagingReadOnlyReason)
-	record = agentMessagingSessionRecord{WorkspaceID: "ws-1", Ending: true}
+	record = sessionCallerRecord{WorkspaceID: "ws-1", Ending: true}
 	refused("ending", 7, good, agentMessagingEndingReason)
-	record = agentMessagingSessionRecord{}
+	record = sessionCallerRecord{}
 	refused("no workspace on record", 7, good, agentMessagingNotASessionReason)
-	record, found = agentMessagingSessionRecord{WorkspaceID: "ws-1"}, false
+	record, found = sessionCallerRecord{WorkspaceID: "ws-1"}, false
 	refused("no record", 7, good, agentMessagingNotASessionReason)
 }
 
@@ -327,7 +328,7 @@ func TestLookupAgentMessagingSession(t *testing.T) {
 	codexStopping.requestStop()
 	globalCodexAppServerManager.sessions["s-codex-stopping"] = codexStopping
 
-	for id, want := range map[string]agentMessagingSessionRecord{
+	for id, want := range map[string]sessionCallerRecord{
 		"s-live":           {WorkspaceID: "ws-1"},
 		"s-review":         {WorkspaceID: "ws-1", ReadOnly: true},
 		"s-ended":          {WorkspaceID: "ws-1", Ending: true},
@@ -335,12 +336,12 @@ func TestLookupAgentMessagingSession(t *testing.T) {
 		"s-codex":          {WorkspaceID: "ws-2"},
 		"s-codex-stopping": {WorkspaceID: "ws-2", Ending: true},
 	} {
-		if got, ok := lookupAgentMessagingSession(id); !ok || got != want {
+		if got, ok := lookupSessionCallerRecord(id); !ok || got != want {
 			t.Errorf("%s: record = %+v, %v; want %+v", id, got, ok, want)
 		}
 	}
 	for _, id := range []string{"", "s-unknown"} {
-		if got, ok := lookupAgentMessagingSession(id); ok {
+		if got, ok := lookupSessionCallerRecord(id); ok {
 			t.Errorf("%q has a record: %+v", id, got)
 		}
 	}
@@ -352,7 +353,7 @@ func TestLookupAgentMessagingSession(t *testing.T) {
 
 // askEndpoint writes one raw request line as the test's caller and returns the
 // app's answer line.
-func askEndpoint(t *testing.T, endpoint *agentMessagingEndpoint, pid int, tap *wireTap, line string) agentMessagingLocalResponse {
+func askEndpoint(t *testing.T, endpoint *sessionEndpoint, pid int, tap *wireTap, line string) sessionEndpointResponse {
 	t.Helper()
 	conn, err := messagingDeps(endpoint, pid, tap).dial("", time.Second)
 	if err != nil {
@@ -362,11 +363,11 @@ func askEndpoint(t *testing.T, endpoint *agentMessagingEndpoint, pid int, tap *w
 	if _, err := conn.Write([]byte(line + "\n")); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := readAgentMessagingLine(conn, agentMessagingLocalMaxResponseBytes)
+	raw, err := readSessionEndpointLine(conn, sessionEndpointMaxResponseBytes)
 	if err != nil {
 		t.Fatalf("no answer line: %v", err)
 	}
-	var response agentMessagingLocalResponse
+	var response sessionEndpointResponse
 	if err := json.Unmarshal(raw, &response); err != nil {
 		t.Fatalf("answer %q: %v", raw, err)
 	}
@@ -386,7 +387,7 @@ func TestAgentMessagingEndpoint_SignsItsOwnRecordOfTheCaller(t *testing.T) {
 		`"params":{"sessionKey":"` + testMessagingPeerKey + `","text":"hello","idempotencyKey":"k-1",` +
 		`"callerSessionId":"session-of-somebody-else","workspaceID":"ws-other","contractVersion":99,"nonce":"chosen","messageId":"` + testMessagingMessageID + `"}}`
 	response := askEndpoint(t, endpoint, testMessagingPID, tap, forged)
-	if response.Outcome != agentMessagingLocalAnswer {
+	if response.Outcome != sessionEndpointAnswer {
 		t.Fatalf("answer = %+v", response)
 	}
 	request := broker.only()
@@ -459,8 +460,8 @@ func TestAgentMessagingEndpoint_RefusesLocallyBeforeAnythingIsSent(t *testing.T)
 	endpoint := newTestMessagingEndpoint(t, broker)
 	owner := testMessagingOwner()
 	send := func(text string) string {
-		line, _ := json.Marshal(agentMessagingLocalRequest{Version: 1, Operation: "send", Owner: owner,
-			Params: agentMessagingParams{SessionKey: testMessagingPeerKey, Text: text, IdempotencyKey: "k"}})
+		line, _ := json.Marshal(sessionEndpointRequest{Version: 1, Operation: "send", Owner: owner,
+			Params: sessionEndpointJSON(agentMessagingParams{SessionKey: testMessagingPeerKey, Text: text, IdempotencyKey: "k"})})
 		return string(line)
 	}
 	list := `{"v":1,"operation":"list","owner":"` + owner + `","params":{}}`
@@ -476,28 +477,28 @@ func TestAgentMessagingEndpoint_RefusesLocallyBeforeAnythingIsSent(t *testing.T)
 		// `continue` is the app's own operation: no caller can ask for it.
 		{name: "continue", pid: testMessagingPID,
 			line:    `{"v":1,"operation":"continue","owner":"` + owner + `","params":{"messageId":"` + testMessagingMessageID + `"}}`,
-			outcome: agentMessagingLocalFailed, code: "INVALID_REQUEST"},
+			outcome: sessionEndpointFailed, code: "INVALID_REQUEST"},
 		{name: "unknown operation", pid: testMessagingPID, line: `{"v":1,"operation":"delete","owner":"` + owner + `","params":{}}`,
-			outcome: agentMessagingLocalFailed, code: "INVALID_REQUEST"},
+			outcome: sessionEndpointFailed, code: "INVALID_REQUEST"},
 		{name: "another protocol version", pid: testMessagingPID, line: `{"v":2,"operation":"list","owner":"` + owner + `","params":{}}`,
-			outcome: agentMessagingLocalFailed, code: "INVALID_REQUEST"},
-		{name: "not JSON", pid: testMessagingPID, line: `list please`, outcome: agentMessagingLocalFailed, code: "INVALID_REQUEST"},
+			outcome: sessionEndpointFailed, code: "INVALID_REQUEST"},
+		{name: "not JSON", pid: testMessagingPID, line: `list please`, outcome: sessionEndpointFailed, code: "INVALID_REQUEST"},
 		{name: "malformed read", pid: testMessagingPID, line: `{"v":1,"operation":"read","owner":"` + owner + `","params":{"sessionKey":"../../etc"}}`,
-			outcome: agentMessagingLocalFailed, code: "INVALID_REQUEST"},
+			outcome: sessionEndpointFailed, code: "INVALID_REQUEST"},
 		// The app checks the size too: a caller that skipped the command's check.
 		{name: "too large", pid: testMessagingPID, line: send(strings.Repeat("x", agentMessagingMaxTextBytes+1)),
-			outcome: agentMessagingLocalRefused, code: "AGENT_MESSAGE_TOO_LARGE"},
-		{name: "no session", pid: testMessagingPID + 1, line: list, outcome: agentMessagingLocalRefused, code: "AGENT_MESSAGING_DISABLED"},
-		{name: "unknown peer", pid: 0, line: list, outcome: agentMessagingLocalRefused, code: "AGENT_MESSAGING_DISABLED"},
+			outcome: sessionEndpointRefused, code: "AGENT_MESSAGE_TOO_LARGE"},
+		{name: "no session", pid: testMessagingPID + 1, line: list, outcome: sessionEndpointRefused, code: "AGENT_MESSAGING_DISABLED"},
+		{name: "unknown peer", pid: 0, line: list, outcome: sessionEndpointRefused, code: "AGENT_MESSAGING_DISABLED"},
 		{name: "wrong marker", pid: testMessagingPID,
 			line:    `{"v":1,"operation":"list","owner":"` + sessionOwnerValue("boot-am", "another-session") + `","params":{}}`,
-			outcome: agentMessagingLocalRefused, code: "AGENT_MESSAGING_DISABLED"},
+			outcome: sessionEndpointRefused, code: "AGENT_MESSAGING_DISABLED"},
 		{name: "disconnected from the cloud", pid: testMessagingPID, line: list, arrange: func() { endpoint.offline = func() bool { return true } },
-			outcome: agentMessagingLocalFailed, code: "DEVICE_NOT_READY"},
+			outcome: sessionEndpointFailed, code: "DEVICE_NOT_READY"},
 		{name: "not registered", pid: testMessagingPID, line: list, arrange: func() {
 			endpoint.offline = func() bool { return false }
 			endpoint.credentials = func() (string, string) { return "", "" }
-		}, outcome: agentMessagingLocalFailed, code: "DEVICE_NOT_READY"},
+		}, outcome: sessionEndpointFailed, code: "DEVICE_NOT_READY"},
 	}
 	for _, c := range cases {
 		if c.arrange != nil {
@@ -533,7 +534,7 @@ func TestAgentMessagingEndpoint_ContinuesAReconnectInTheBackground(t *testing.T)
 	deps := messagingDeps(endpoint, testMessagingPID, nil)
 
 	code, stdout, _ := runSessions(t, deps, "wake up", "send", testMessagingPeerKey, "--key", "k-wake")
-	if code != agentMessagingExitOK || !strings.Contains(stdout, `"reconnecting":true`) || !strings.Contains(stdout, `"deliveryStatus":"queued"`) {
+	if code != sessionEndpointExitOK || !strings.Contains(stdout, `"reconnecting":true`) || !strings.Contains(stdout, `"deliveryStatus":"queued"`) {
 		t.Fatalf("send: exit %d, stdout %q", code, stdout)
 	}
 	select {
@@ -542,7 +543,7 @@ func TestAgentMessagingEndpoint_ContinuesAReconnectInTheBackground(t *testing.T)
 		t.Fatal("the app never posted continue")
 	}
 	// The same send again while the first continue is open: one continue only.
-	if code, _, _ := runSessions(t, deps, "wake up", "send", testMessagingPeerKey, "--key", "k-wake"); code != agentMessagingExitOK {
+	if code, _, _ := runSessions(t, deps, "wake up", "send", testMessagingPeerKey, "--key", "k-wake"); code != sessionEndpointExitOK {
 		t.Fatalf("the repeated send exited %d", code)
 	}
 	close(releaseContinue)
@@ -577,7 +578,7 @@ func TestAgentMessagingEndpoint_ContinueRetriesOnlyWhatDidNotArrive(t *testing.T
 	previous := agentMessagingContinueRetryDelay
 	agentMessagingContinueRetryDelay = time.Millisecond
 	defer func() { agentMessagingContinueRetryDelay = previous }()
-	caller := agentMessagingCaller{SessionID: testMessagingSession, WorkspaceID: testMessagingWorkspace}
+	caller := sessionCaller{SessionID: testMessagingSession, WorkspaceID: testMessagingWorkspace}
 
 	broker := newMessagingBroker(t)
 	endpoint := newTestMessagingEndpoint(t, broker)
@@ -610,7 +611,7 @@ func TestAgentMessagingEndpoint_ContinueRetriesOnlyWhatDidNotArrive(t *testing.T
 		attempts.Add(1)
 		return http.StatusBadGateway, ``
 	})
-	if got := endpoint.continueMessage(caller, testMessagingMessageID); got != agentMessagingCodeUnavailable || attempts.Load() != agentMessagingContinueAttempts {
+	if got := endpoint.continueMessage(caller, testMessagingMessageID); got != sessionEndpointCodeUnavailable || attempts.Load() != agentMessagingContinueAttempts {
 		t.Fatalf("an unreachable continue ended with %q after %d attempts", got, attempts.Load())
 	}
 }
@@ -626,7 +627,7 @@ func TestAgentMessagingEndpoint_ContinueComesBackWhileTheReconnectIsUnderWay(t *
 	defer func() {
 		agentMessagingContinueRetryDelay, agentMessagingReconnectDeadline = previousDelay, previousDeadline
 	}()
-	caller := agentMessagingCaller{SessionID: testMessagingSession, WorkspaceID: testMessagingWorkspace}
+	caller := sessionCaller{SessionID: testMessagingSession, WorkspaceID: testMessagingWorkspace}
 	const underWay = `{"contractVersion":1,"deliveryStatus":"queued","reconnecting":true,"code":null}`
 
 	broker := newMessagingBroker(t)
@@ -680,8 +681,8 @@ func TestAgentMessagingEndpoint_ASendAnsweredWithAServerErrorMayHaveBeenAccepted
 	broker := newMessagingBroker(t)
 	endpoint := newTestMessagingEndpoint(t, broker)
 	owner := testMessagingOwner()
-	send, _ := json.Marshal(agentMessagingLocalRequest{Version: 1, Operation: "send", Owner: owner,
-		Params: agentMessagingParams{SessionKey: testMessagingPeerKey, Text: "hello", IdempotencyKey: "k"}})
+	send, _ := json.Marshal(sessionEndpointRequest{Version: 1, Operation: "send", Owner: owner,
+		Params: sessionEndpointJSON(agentMessagingParams{SessionKey: testMessagingPeerKey, Text: "hello", IdempotencyKey: "k"})})
 	list := `{"v":1,"operation":"list","owner":"` + owner + `","params":{}}`
 
 	for _, c := range []struct {
@@ -694,11 +695,11 @@ func TestAgentMessagingEndpoint_ASendAnsweredWithAServerErrorMayHaveBeenAccepted
 	} {
 		broker.setAnswer(func(string, map[string]any) (int, string) { return c.status, c.body })
 		response := askEndpoint(t, endpoint, testMessagingPID, nil, string(send))
-		if response.Outcome != agentMessagingLocalFailed || response.Code != agentMessagingCodeUnavailable ||
+		if response.Outcome != sessionEndpointFailed || response.Code != sessionEndpointCodeUnavailable ||
 			response.Message != agentMessagingNoAnswerSentence(agentMessagingOpSend) || len(response.Answer) != 0 {
 			t.Errorf("send answered %d: %+v", c.status, response)
 		}
-		if response := askEndpoint(t, endpoint, testMessagingPID, nil, list); response.Outcome != agentMessagingLocalFailed ||
+		if response := askEndpoint(t, endpoint, testMessagingPID, nil, list); response.Outcome != sessionEndpointFailed ||
 			response.Message == agentMessagingNoAnswerSentence(agentMessagingOpSend) || response.Status != c.status {
 			t.Errorf("list answered %d: %+v", c.status, response)
 		}
@@ -716,11 +717,11 @@ func TestAgentMessagingEndpoint_ASendAnsweredWithAServerErrorMayHaveBeenAccepted
 // failingListener answers Accept from a script: an error, or a caller.
 type failingListener struct {
 	script chan error
-	conns  chan agentMessagingConn
+	conns  chan sessionEndpointConn
 	closed atomic.Bool
 }
 
-func (l *failingListener) Accept() (agentMessagingConn, error) {
+func (l *failingListener) Accept() (sessionEndpointConn, error) {
 	if l.closed.Load() {
 		return nil, net.ErrClosed
 	}
@@ -749,7 +750,7 @@ func TestAgentMessagingEndpoint_IdleCallersTakeNoOnesTurn(t *testing.T) {
 	deps := messagingDeps(endpoint, testMessagingPID, nil)
 	list := `{"v":1,"operation":"list","owner":"` + testMessagingOwner() + `","params":{}}`
 
-	for i := 0; i < agentMessagingMaxCallers+4; i++ {
+	for i := 0; i < sessionEndpointMaxCallers+4; i++ {
 		silent, err := deps.dial("", time.Second)
 		if err != nil {
 			t.Fatal(err)
@@ -764,13 +765,13 @@ func TestAgentMessagingEndpoint_IdleCallersTakeNoOnesTurn(t *testing.T) {
 		if _, err := lingering.Write([]byte(list + "\n")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readAgentMessagingLine(lingering, agentMessagingLocalMaxResponseBytes); err != nil {
+		if _, err := readSessionEndpointLine(lingering, sessionEndpointMaxResponseBytes); err != nil {
 			t.Fatalf("no answer line: %v", err)
 		}
 	}
 
 	response := askEndpoint(t, endpoint, testMessagingPID, nil, list)
-	if response.Outcome == agentMessagingLocalFailed || response.Code == agentMessagingCodeUnavailable {
+	if response.Outcome == sessionEndpointFailed || response.Code == sessionEndpointCodeUnavailable {
 		t.Fatalf("a request behind idle callers was turned away: %+v", response)
 	}
 	if got := endpoint.callers.Load(); got != 0 {
@@ -779,13 +780,13 @@ func TestAgentMessagingEndpoint_IdleCallersTakeNoOnesTurn(t *testing.T) {
 }
 
 func TestAgentMessagingEndpoint_ServeOutlastsAPassingAcceptFailure(t *testing.T) {
-	previous := agentMessagingAcceptBackoff
-	agentMessagingAcceptBackoff = time.Millisecond
-	defer func() { agentMessagingAcceptBackoff = previous }()
+	previous := sessionEndpointAcceptBackoff
+	sessionEndpointAcceptBackoff = time.Millisecond
+	defer func() { sessionEndpointAcceptBackoff = previous }()
 
 	broker := newMessagingBroker(t)
 	endpoint := newTestMessagingEndpoint(t, broker)
-	listener := &failingListener{script: make(chan error, 64), conns: make(chan agentMessagingConn, 1)}
+	listener := &failingListener{script: make(chan error, 64), conns: make(chan sessionEndpointConn, 1)}
 	endpoint.listener = listener
 	served := make(chan struct{})
 	go func() {
@@ -793,7 +794,7 @@ func TestAgentMessagingEndpoint_ServeOutlastsAPassingAcceptFailure(t *testing.T)
 		close(served)
 	}()
 
-	for i := 0; i < agentMessagingAcceptFailures-1; i++ {
+	for i := 0; i < sessionEndpointAcceptFailures-1; i++ {
 		listener.script <- syscall.EMFILE
 	}
 	client, server := net.Pipe()
@@ -802,7 +803,7 @@ func TestAgentMessagingEndpoint_ServeOutlastsAPassingAcceptFailure(t *testing.T)
 	if _, err := client.Write([]byte(`{"v":1,"operation":"list","owner":"` + testMessagingOwner() + `","params":{}}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readAgentMessagingLine(client, agentMessagingLocalMaxResponseBytes); err != nil {
+	if _, err := readSessionEndpointLine(client, sessionEndpointMaxResponseBytes); err != nil {
 		t.Fatalf("the caller after the failures got no answer: %v", err)
 	}
 	client.Close()
@@ -810,7 +811,7 @@ func TestAgentMessagingEndpoint_ServeOutlastsAPassingAcceptFailure(t *testing.T)
 		t.Fatal("passing failures closed the endpoint")
 	}
 
-	for i := 0; i < agentMessagingAcceptFailures; i++ {
+	for i := 0; i < sessionEndpointAcceptFailures; i++ {
 		listener.script <- syscall.EMFILE
 	}
 	select {
@@ -828,10 +829,10 @@ func TestAgentMessagingEndpoint_ServeOutlastsAPassingAcceptFailure(t *testing.T)
 // never removes a file that is no socket.
 func TestAgentMessagingListener_IsForThisUserOnly(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("a pipe has no mode: its access list names the user (listenAgentMessaging), and a caller checks its owner on every dial")
+		t.Skip("a pipe has no mode: its access list names the user (listenSessionEndpoint), and a caller checks its owner on every dial")
 	}
 	address := testAgentMessagingAddress(t)
-	first, err := listenAgentMessaging(address)
+	first, err := listenSessionEndpoint(address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -840,7 +841,7 @@ func TestAgentMessagingListener_IsForThisUserOnly(t *testing.T) {
 		t.Fatalf("socket mode = %v (%v), want a socket of mode 0600", info.Mode(), err)
 	}
 	// A second app on the same config directory must not take the first's callers.
-	if second, err := listenAgentMessaging(address); err == nil {
+	if second, err := listenSessionEndpoint(address); err == nil {
 		_ = second.Close()
 		t.Fatal("a second listener took a live socket")
 	}
@@ -859,7 +860,7 @@ func TestAgentMessagingListener_IsForThisUserOnly(t *testing.T) {
 	if _, err := os.Lstat(address); err != nil {
 		t.Fatalf("the fixture left no stale socket: %v", err)
 	}
-	replaced, err := listenAgentMessaging(address)
+	replaced, err := listenSessionEndpoint(address)
 	if err != nil {
 		t.Fatalf("a stale socket was not replaced: %v", err)
 	}
@@ -868,7 +869,7 @@ func TestAgentMessagingListener_IsForThisUserOnly(t *testing.T) {
 	if err := os.WriteFile(address, []byte("not a socket"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if listener, err := listenAgentMessaging(address); err == nil {
+	if listener, err := listenSessionEndpoint(address); err == nil {
 		_ = listener.Close()
 		t.Fatal("a file that is no socket was replaced")
 	}
@@ -880,12 +881,12 @@ func TestAgentMessagingListener_IsForThisUserOnly(t *testing.T) {
 
 func TestAgentMessagingLogsHoldCodesOnly(t *testing.T) {
 	for _, code := range []string{"ok", "delivered", "notSent", agentMessagingCodeDisabled, "SESSION_NOT_FOUND"} {
-		if !agentMessagingLogCodePattern.MatchString(code) {
+		if !sessionEndpointLogCodePattern.MatchString(code) {
 			t.Errorf("code %q would be logged as other", code)
 		}
 	}
 	for _, text := range []string{"", "two words", "/Users/someone/project", `C:\work`, "Ship the fix, then tell me", strings.Repeat("A", 65)} {
-		if agentMessagingLogCodePattern.MatchString(text) {
+		if sessionEndpointLogCodePattern.MatchString(text) {
 			t.Errorf("%q would reach the log", text)
 		}
 	}
@@ -900,11 +901,11 @@ func TestAgentMessagingLogsHoldCodesOnly(t *testing.T) {
 	if !strings.Contains(wrapped.Error(), "/Users/someone") {
 		t.Fatalf("the fixture names no path: %v", wrapped)
 	}
-	cause := agentMessagingRootCause(wrapped)
+	cause := sessionEndpointRootCause(wrapped)
 	if cause != syscall.EADDRINUSE || strings.Contains(cause.Error(), "/") {
 		t.Fatalf("root cause = %v", cause)
 	}
-	if plain := errors.New("plain"); agentMessagingRootCause(plain) != plain {
+	if plain := errors.New("plain"); sessionEndpointRootCause(plain) != plain {
 		t.Fatal("an unwrapped error changed")
 	}
 }

@@ -16,8 +16,8 @@ package main
 // never calls the cloud. It talks to the RUNNING desktop app over a local
 // socket (a named pipe on Windows), and the app decides which session is
 // calling from the operating system's record of the connecting process
-// (agent_messaging_endpoint.go). So nothing an agent can type here says who it
-// is, for whom, or in which workspace.
+// (session_endpoint.go). So nothing an agent can type here says who it is, for
+// whom, or in which workspace.
 //
 // The message is read from standard input, so it never shows in a process
 // list. Its size is checked here BEFORE anything is sent, and again by the app
@@ -30,13 +30,11 @@ package main
 // Nothing is written to disk, and neither a message nor an answer is logged.
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -71,35 +69,19 @@ const (
 	// large: the limit and room for the line ending a shell adds.
 	agentMessagingStdinReadBytes = agentMessagingMaxTextBytes + 4096
 
-	// The local exchange: one request line, one answer line.
-	agentMessagingLocalVersion          = 1
-	agentMessagingLocalMaxRequestBytes  = 128 * 1024
-	agentMessagingLocalMaxResponseBytes = 4 * 1024 * 1024
-	agentMessagingDialTimeout           = 3 * time.Second
-	// The app gives terminal-service 30 s (agentMessagingHTTPTimeout).
+	// How long the command waits for the app's answer line. The app gives
+	// terminal-service 30 s (agentMessagingHTTPTimeout).
 	agentMessagingLocalTimeout = 45 * time.Second
 )
 
-// The codes this computer answers with itself. Each exists in shared-constants
-// with the same meaning; the app compares none of them.
+// The codes of messaging's own that this computer answers with itself
+// (shared-constants AGENT_MESSAGING_ERROR_CODES). The others are the
+// endpoint's (session_endpoint.go). The exit codes are the endpoint's too: a
+// refusal (sessionEndpointExitRefused) is messaging off, a session that cannot
+// be read, or a message that was not sent.
 const (
-	agentMessagingCodeDisabled    = "AGENT_MESSAGING_DISABLED" // AGENT_MESSAGING_ERROR_CODES
-	agentMessagingCodeTooLarge    = "AGENT_MESSAGE_TOO_LARGE"  // AGENT_MESSAGING_ERROR_CODES
-	agentMessagingCodeInvalid     = "INVALID_REQUEST"
-	agentMessagingCodeNotReady    = "DEVICE_NOT_READY"
-	agentMessagingCodeUnavailable = "SERVICE_UNAVAILABLE"
-)
-
-// Exit codes of `sessions`: those of `pull`, and one for an answer that says no.
-const (
-	agentMessagingExitOK = webPullExitOK // the answer is on stdout
-	// The answer is on stdout and it is a refusal: messaging is off, the
-	// session cannot be read, or the message was not sent.
-	agentMessagingExitRefused     = 1
-	agentMessagingExitUsage       = webPullExitUsage
-	agentMessagingExitNoApp       = webPullExitUnregistered // the desktop app is not running or not connected
-	agentMessagingExitSignature   = webPullExitSignature
-	agentMessagingExitUnavailable = webPullExitUnavailable
+	agentMessagingCodeDisabled = "AGENT_MESSAGING_DISABLED"
+	agentMessagingCodeTooLarge = "AGENT_MESSAGE_TOO_LARGE"
 )
 
 const agentMessagingUsage = `usage: aiexpedite sessions list [--provider <name>] [--computer <name>] [--query <text>] [--include-ended]
@@ -191,74 +173,14 @@ func agentMessagingTooLargeReason() string {
 		agentMessagingMaxTextBytes)
 }
 
-// agentMessagingLocalRequest is the one line a caller writes to the desktop
-// app. Owner is the caller's own AIEXPEDITE_SESSION_OWNER: the app compares it
-// with the session it found for the connecting process, and alone it proves
-// nothing (agent_messaging_endpoint.go).
-type agentMessagingLocalRequest struct {
-	Version   int                  `json:"v"`
-	Operation string               `json:"operation"`
-	Owner     string               `json:"owner,omitempty"`
-	Params    agentMessagingParams `json:"params"`
-}
-
-// The three things the desktop app can say back.
-const (
-	// The broker answered: Answer is its JSON, for the agent as it is.
-	agentMessagingLocalAnswer = "answer"
-	// The app itself refused (no session, read-only, ending, too large).
-	agentMessagingLocalRefused = "refused"
-	// No answer of the broker arrived. Status is its HTTP status, or 0.
-	agentMessagingLocalFailed = "failed"
-)
-
-// agentMessagingLocalResponse is the one line the desktop app writes back.
-type agentMessagingLocalResponse struct {
-	Outcome string          `json:"outcome"`
-	Answer  json.RawMessage `json:"answer,omitempty"`
-	Code    string          `json:"code,omitempty"`
-	Message string          `json:"message,omitempty"`
-	Status  int             `json:"status,omitempty"`
-}
-
-// agentMessagingOutcome is what an operation gives its caller, whichever way
-// it was asked: one JSON object and the exit code that goes with it.
-type agentMessagingOutcome struct {
-	JSON []byte
-	Exit int
-}
-
-// agentMessagingDeps are the client's seams, replaced in tests.
-type agentMessagingDeps struct {
-	address func() string
-	dial    func(address string, timeout time.Duration) (io.ReadWriteCloser, error)
-	owner   func() string
-	timeout time.Duration
-}
-
-func defaultAgentMessagingDeps() agentMessagingDeps {
-	return agentMessagingDeps{
-		address: agentMessagingEndpointAddress,
-		dial:    dialAgentMessaging,
-		owner:   func() string { return os.Getenv(sessionOwnerEnvVar) },
-		timeout: agentMessagingLocalTimeout,
-	}
-}
-
-// agentMessagingJSON encodes v the way every signed device body is encoded
-// (encodeBrowserJSON: no HTML escaping, no trailing newline). The values it is
-// given are this file's own structs, which always encode.
-func agentMessagingJSON(v any) []byte {
-	raw, err := encodeBrowserJSON(v)
-	if err != nil {
-		return []byte(`{}`)
-	}
-	return raw
+// defaultAgentMessagingClient is how `sessions` and its tools reach the app.
+func defaultAgentMessagingClient() sessionEndpointClient {
+	return defaultSessionEndpointClient(agentMessagingLocalTimeout)
 }
 
 // agentMessagingRefusal is a refusal this computer makes, in the shape the
 // broker gives the same operation, so an agent reads one shape either way.
-func agentMessagingRefusal(operation string, params agentMessagingParams, code, reason string) agentMessagingOutcome {
+func agentMessagingRefusal(operation string, params agentMessagingParams, code, reason string) sessionCommandOutcome {
 	var answer map[string]any
 	switch operation {
 	case agentMessagingOpList:
@@ -280,16 +202,7 @@ func agentMessagingRefusal(operation string, params agentMessagingParams, code, 
 	}
 	answer["contractVersion"] = agentMessagingContractVersion
 	answer["code"] = code
-	return agentMessagingOutcome{JSON: agentMessagingJSON(answer), Exit: agentMessagingExitRefused}
-}
-
-// agentMessagingFailure is the outcome when there is no answer to give: a code
-// and one sentence, the shape terminal-service uses for a transport failure.
-func agentMessagingFailure(code, message string, exit int) agentMessagingOutcome {
-	return agentMessagingOutcome{
-		JSON: agentMessagingJSON(map[string]string{"code": code, "message": message}),
-		Exit: exit,
-	}
+	return sessionCommandOutcome{JSON: sessionEndpointJSON(answer), Exit: sessionEndpointExitRefused}
 }
 
 // agentMessagingAnswerExit is the exit code of a broker's answer: refused when
@@ -303,7 +216,7 @@ func agentMessagingAnswerExit(operation string, answer []byte) int {
 		DeliveryStatus string `json:"deliveryStatus"`
 	}
 	if err := json.Unmarshal(answer, &read); err != nil {
-		return agentMessagingExitUnavailable
+		return sessionEndpointExitUnavailable
 	}
 	refused := false
 	switch operation {
@@ -315,74 +228,63 @@ func agentMessagingAnswerExit(operation string, answer []byte) int {
 		refused = read.DeliveryStatus == "notSent"
 	}
 	if refused {
-		return agentMessagingExitRefused
+		return sessionEndpointExitRefused
 	}
-	return agentMessagingExitOK
+	return sessionEndpointExitOK
 }
 
 // runAgentMessagingOperation performs one operation through the running
 // desktop app and returns its outcome. It is the ONE path of the command and
 // of the MCP server.
-func runAgentMessagingOperation(operation string, params agentMessagingParams, deps agentMessagingDeps) agentMessagingOutcome {
+func runAgentMessagingOperation(operation string, params agentMessagingParams, client sessionEndpointClient) sessionCommandOutcome {
 	if !isAgentMessagingAgentOperation(operation) {
-		return agentMessagingFailure(agentMessagingCodeInvalid, "unknown operation", agentMessagingExitUsage)
+		return sessionCommandFailure(sessionEndpointCodeInvalid, "unknown operation", sessionEndpointExitUsage)
 	}
 	if problem := params.invalid(operation); problem != "" {
-		return agentMessagingFailure(agentMessagingCodeInvalid, problem, agentMessagingExitUsage)
+		return sessionCommandFailure(sessionEndpointCodeInvalid, problem, sessionEndpointExitUsage)
 	}
 	// Before anything leaves this process.
 	if operation == agentMessagingOpSend && params.textTooLarge() {
 		return agentMessagingRefusal(operation, params, agentMessagingCodeTooLarge, agentMessagingTooLargeReason())
 	}
 
-	conn, err := deps.dial(deps.address(), agentMessagingDialTimeout)
-	if err != nil {
-		return agentMessagingFailure(agentMessagingCodeNotReady,
-			"The AI Expedite desktop app is not running on this computer, or it is too old for cross-session messaging. Nothing was sent.",
-			agentMessagingExitNoApp)
-	}
-	// Closing is what ends a read that waits too long, on a socket and on a
-	// pipe alike.
-	watchdog := time.AfterFunc(deps.timeout, func() { _ = conn.Close() })
-	defer watchdog.Stop()
-	defer conn.Close()
-
-	request := agentMessagingJSON(agentMessagingLocalRequest{
-		Version:   agentMessagingLocalVersion,
+	response, asked := client.ask(sessionEndpointRequest{
+		Version:   sessionEndpointVersion,
 		Operation: operation,
-		Owner:     deps.owner(),
-		Params:    params,
+		Params:    sessionEndpointJSON(params),
 	})
-	if _, err := conn.Write(append(request, '\n')); err != nil {
-		return agentMessagingFailure(agentMessagingCodeUnavailable,
+	switch asked {
+	case sessionEndpointNoApp:
+		return sessionCommandFailure(sessionEndpointCodeNotReady,
+			"The AI Expedite desktop app is not running on this computer, or it is too old for cross-session messaging. Nothing was sent.",
+			sessionEndpointExitNoApp)
+	case sessionEndpointNotTaken:
+		return sessionCommandFailure(sessionEndpointCodeUnavailable,
 			"The AI Expedite desktop app did not take the request. Nothing was sent; try again.",
-			agentMessagingExitUnavailable)
-	}
-	line, err := readAgentMessagingLine(conn, agentMessagingLocalMaxResponseBytes)
-	var response agentMessagingLocalResponse
-	if err != nil || json.Unmarshal(line, &response) != nil {
-		return agentMessagingFailure(agentMessagingCodeUnavailable,
-			agentMessagingNoAnswerSentence(operation), agentMessagingExitUnavailable)
+			sessionEndpointExitUnavailable)
+	case sessionEndpointNoAnswer:
+		return sessionCommandFailure(sessionEndpointCodeUnavailable,
+			agentMessagingNoAnswerSentence(operation), sessionEndpointExitUnavailable)
 	}
 
 	switch response.Outcome {
-	case agentMessagingLocalAnswer:
+	case sessionEndpointAnswer:
 		if !isJSONObject(response.Answer) {
 			break
 		}
-		return agentMessagingOutcome{
+		return sessionCommandOutcome{
 			JSON: bytes.TrimSpace(response.Answer),
 			Exit: agentMessagingAnswerExit(operation, response.Answer),
 		}
-	case agentMessagingLocalRefused:
+	case sessionEndpointRefused:
 		return agentMessagingRefusal(operation, params, response.Code, response.Message)
-	case agentMessagingLocalFailed:
+	case sessionEndpointFailed:
 		if response.Code != "" && response.Message != "" {
-			return agentMessagingFailure(response.Code, response.Message, agentMessagingFailureExit(response))
+			return sessionCommandFailure(response.Code, response.Message, sessionEndpointFailureExit(response))
 		}
 	}
-	return agentMessagingFailure(agentMessagingCodeUnavailable,
-		agentMessagingNoAnswerSentence(operation), agentMessagingExitUnavailable)
+	return sessionCommandFailure(sessionEndpointCodeUnavailable,
+		agentMessagingNoAnswerSentence(operation), sessionEndpointExitUnavailable)
 }
 
 // agentMessagingNoAnswerSentence is what to say when no answer arrived. A send
@@ -392,45 +294,6 @@ func agentMessagingNoAnswerSentence(operation string) string {
 		return "No answer arrived, so the message may or may not have been accepted. Send it again with the same key to learn what happened to it."
 	}
 	return "No answer arrived; try again."
-}
-
-// agentMessagingFailureExit is the exit code of a failure the app reports.
-func agentMessagingFailureExit(response agentMessagingLocalResponse) int {
-	switch {
-	case response.Code == agentMessagingCodeInvalid:
-		return agentMessagingExitUsage
-	case response.Code == agentMessagingCodeNotReady:
-		return agentMessagingExitNoApp
-	case response.Status == 401:
-		return agentMessagingExitSignature
-	}
-	return agentMessagingExitUnavailable
-}
-
-// isJSONObject reports raw is one JSON object.
-func isJSONObject(raw []byte) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 1 && trimmed[0] == '{' && json.Valid(trimmed)
-}
-
-// errAgentMessagingLineTooLong is a line over its limit: nothing of it is used.
-var errAgentMessagingLineTooLong = errors.New("line too long")
-
-// readAgentMessagingLine reads one newline-ended line of at most limit bytes.
-// A line without its newline is not a line: the writer did not finish.
-func readAgentMessagingLine(r io.Reader, limit int) ([]byte, error) {
-	reader := bufio.NewReaderSize(io.LimitReader(r, int64(limit)+1), 64*1024)
-	line, err := reader.ReadBytes('\n')
-	if len(line) > limit {
-		return nil, errAgentMessagingLineTooLong
-	}
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, io.ErrUnexpectedEOF
-		}
-		return nil, err
-	}
-	return bytes.TrimRight(line, "\r\n"), nil
 }
 
 // parseAgentMessagingArgs reads `sessions <operation> …` into an operation
@@ -509,7 +372,7 @@ func readAgentMessageText(stdin io.Reader) (string, error) {
 // runAgentMessagingCommand is `<binary> sessions <operation> …`: one JSON
 // object on stdout whatever happened, and an exit code that says which. A
 // request that cannot be understood also gets the usage on stderr.
-func runAgentMessagingCommand(args []string, stdin io.Reader, stdout, stderr io.Writer, deps agentMessagingDeps) int {
+func runAgentMessagingCommand(args []string, stdin io.Reader, stdout, stderr io.Writer, client sessionEndpointClient) int {
 	operation, params, err := parseAgentMessagingArgs(args)
 	if err == nil && operation == agentMessagingOpSend {
 		params.Text, err = readAgentMessageText(stdin)
@@ -517,17 +380,17 @@ func runAgentMessagingCommand(args []string, stdin io.Reader, stdout, stderr io.
 			err = errors.New("the message could not be read from standard input")
 		}
 	}
-	var outcome agentMessagingOutcome
+	var outcome sessionCommandOutcome
 	if err != nil {
-		outcome = agentMessagingFailure(agentMessagingCodeInvalid, err.Error(), agentMessagingExitUsage)
+		outcome = sessionCommandFailure(sessionEndpointCodeInvalid, err.Error(), sessionEndpointExitUsage)
 	} else {
-		outcome = runAgentMessagingOperation(operation, params, deps)
+		outcome = runAgentMessagingOperation(operation, params, client)
 	}
-	if outcome.Exit == agentMessagingExitUsage {
+	if outcome.Exit == sessionEndpointExitUsage {
 		fmt.Fprintln(stderr, agentMessagingUsage)
 	}
 	if _, err := stdout.Write(append(outcome.JSON, '\n')); err != nil {
-		return agentMessagingExitUnavailable
+		return sessionEndpointExitUnavailable
 	}
 	return outcome.Exit
 }
@@ -545,7 +408,7 @@ type agentMessagingCapability struct {
 // to a computer that reports this. The `aiexpedite` command has to be in place
 // too, for the reason currentWebPullCapability gives.
 func currentAgentMessagingCapability() *agentMessagingCapability {
-	if !agentMessagingEndpointListening.Load() || !webPullShimReady() {
+	if !sessionEndpointListening.Load() || !webPullShimReady() {
 		return nil
 	}
 	return &agentMessagingCapability{Supported: true, ContractVersion: agentMessagingContractVersion}

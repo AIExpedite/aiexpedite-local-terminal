@@ -297,8 +297,8 @@ func processHandleInJob(h, job windows.Handle) (bool, error) {
 // ledger's lock, so no job handle is closed while it is asked.
 //
 // The owner marker is not read here: Windows offers no supported way to read
-// another process's environment. The messaging endpoint compares the marker
-// the caller declares with this answer (agentMessagingIdentifier.identify).
+// another process's environment. The local endpoint compares the marker the
+// caller declares with this answer (sessionCallerIdentifier.identify).
 func findOwningSession(pid int, owned []ownedSessionProcess, bootID string) (string, bool) {
 	if pid <= 0 || len(owned) == 0 {
 		return "", false
