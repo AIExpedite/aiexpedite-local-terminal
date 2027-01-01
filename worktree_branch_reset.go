@@ -151,6 +151,10 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 			return state, err
 		}
 	}
+	if err := submodules.haveAdded(ctx); err != nil {
+		return state, err
+	}
+	// Past the network, so that little can appear on disk after this look.
 	// --keep protects changes to tracked files only: git overwrites an ignored
 	// file without a word, and that may be a `.env` nobody has a copy of.
 	inTheWay, err := pathsAResetWouldOverwrite(ctx, wt.Abs, state.Head, target.Sha, submodules.goesAway)
@@ -160,9 +164,6 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	if len(inTheWay) > 0 {
 		return state, policyRefusal(ruleResetBlockedIgnoredOverwrite, fmt.Sprintf(
 			"%s adds files at paths already on disk: %s", target.Ref, strings.Join(inTheWay, ", ")))
-	}
-	if err := submodules.haveAdded(ctx); err != nil {
-		return state, err
 	}
 	// The pattern stands for refs/remotes/<Remote>/* and nothing else: git fetches
 	// no remote whose name holds a glob character, and the fetch pruned what a
@@ -199,7 +200,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	if err := submodules.prepare(moving); err != nil {
 		return state, err
 	}
-	_, resetErr := wtRunGitEnv(moving, wt.Abs, wtGitNetworkTimeout, []string{"GIT_REFLOG_ACTION=" + resetReflogAction},
+	_, resetErr := wtGitNetwork(moving, wt.Abs,
 		slices.Concat(wtReadOnlyGitConfig, []string{"reset", "--keep", "--no-recurse-submodules", target.Sha})...)
 	var left []string
 	if head, err := wtRevParse(moving, wt.Abs, "HEAD"); err == nil && head == target.Sha {

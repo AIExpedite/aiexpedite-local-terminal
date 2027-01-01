@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -72,6 +74,9 @@ func assertResetTo(t *testing.T, fx wtFixture, res worktreeEnsureResult, err err
 		t.Fatalf("status = %q, want nothing left over", status)
 	}
 	assertNoResetScratch(t, res.Path)
+	if _, err := os.Lstat(resetPendingPath(t, res.Path)); !os.IsNotExist(err) {
+		t.Fatalf("a finished reset still reads as pending (%v)", err)
+	}
 	again, err := ensureWorktree(context.Background(), fx.resetReq())
 	if err != nil || !again.BranchSynced || again.BranchReset || slices.ContainsFunc(again.Notes, func(n string) bool {
 		return strings.HasPrefix(n, "finished the submodules")
@@ -87,6 +92,11 @@ func assertRemovable(t *testing.T, fx wtFixture) {
 	if removed, err := removeWorktree(context.Background(), req); err != nil || !removed.Removed {
 		t.Fatalf("remove = %+v, %v; want the worktree removable after the reset", removed, err)
 	}
+}
+
+func resetPendingPath(t *testing.T, worktree string) string {
+	t.Helper()
+	return filepath.Join(wtMustGit(t, worktree, "rev-parse", "--absolute-git-dir"), resetPendingFile)
 }
 
 func assertNoResetScratch(t *testing.T, worktree string) {
@@ -230,6 +240,16 @@ func TestEnsureResetRefusesToLoseWorkInASubmodule(t *testing.T) {
 			sw.commitInSubmodule(t, "work.txt")
 			wtMustGit(t, sw.sub, "checkout", "--detach", at)
 		}, ruleResetBlockedDirty, "submodule sub has commits on no remote"},
+		// Pushed once, and the branch was reset on the submodule's remote too. Only the
+		// old tracking ref still holds the commit, until this reset fetches.
+		"a commit the fetch shows to be on no remote": {func(t *testing.T, sw submoduleWorktree) {
+			move(t, sw)
+			wtMustGit(t, sw.subSeed, "push", "--force", "origin", "main:refs/heads/regenerated")
+		}, func(t *testing.T, sw submoduleWorktree) {
+			sw.commitInSubmodule(t, "work.txt")
+			recordPin(t, sw)
+			wtMustGit(t, sw.sub, "push", "origin", "HEAD:refs/heads/regenerated")
+		}, ruleResetBlockedDirty, "submodule sub has commits on no remote"},
 		"a stash": {move, func(t *testing.T, sw submoduleWorktree) {
 			wtWrite(t, filepath.Join(sw.sub, "sub.txt"), "stashed\n")
 			wtMustGit(t, sw.sub, "stash")
@@ -257,6 +277,107 @@ func TestEnsureResetRefusesToLoseWorkInASubmodule(t *testing.T) {
 				t.Fatalf("the submodule's files read %q, want %q", now, files)
 			}
 		})
+	}
+}
+
+// The clone of an added submodule can take a minute, and a person may write in
+// one that goes away meanwhile.
+func TestEnsureResetKeepsAFileWrittenWhileItFetched(t *testing.T) {
+	for name, tc := range map[string]struct{ file, rule string }{
+		"a new one":       {"mine.txt", ruleResetBlockedDirty},
+		"one git ignores": {".env", ruleResetBlockedIgnoredOverwrite},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sw := newSubmoduleWorktree(t, resetTestBranch)
+			wtWrite(t, wtMustGit(t, sw.sub, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"), ".env\n")
+			mine := filepath.Join(sw.sub, tc.file)
+			remote, _, added := newSubmoduleRemote(t, sw.fx, "added")
+			// An ssh that writes the file, and then answers as the host would.
+			t.Setenv("GIT_SSH_VARIANT", "simple")
+			t.Setenv("GIT_SSH_COMMAND", fmt.Sprintf(`serve() { echo mine > '%s'; git upload-pack '%s'; }; serve`,
+				filepath.ToSlash(mine), filepath.ToSlash(remote)))
+			sw.fx.publish(t, func(seed string) {
+				wtMustGit(t, seed, "rm", "-q", "-f", "--cached", "sub")
+				declareSubmodule(t, seed, "added", "added", "ssh://host/added.git", added)
+			})
+			old := headOf(t, sw.sub)
+			_, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+			assertEnsureRule(t, err, tc.rule)
+			if body, rerr := os.ReadFile(mine); rerr != nil || strings.TrimSpace(string(body)) != "mine" {
+				t.Fatalf("the file reads %q, %v; want it kept", body, rerr)
+			}
+			if headOf(t, sw.sub) != old || headOf(t, sw.path) == wtMustGit(t, sw.fx.Remote, "rev-parse", "main") {
+				t.Fatal("a refused reset moved something")
+			}
+			assertNoResetScratch(t, sw.path)
+		})
+	}
+}
+
+// Windows does not move a folder in which a file is open.
+func TestEnsureResetLeavesASubmoduleWhoseFilesAreHeldOpen(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows keeps an open file's folder in place")
+	}
+	sw := newSubmoduleWorktree(t, resetTestBranch)
+	sw.fx.publish(t, func(seed string) { wtMustGit(t, seed, "rm", "-q", "-f", "--cached", "sub") })
+	old := headOf(t, sw.sub)
+	held, err := os.Open(filepath.Join(sw.sub, "sub.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+	assertSubmoduleRefusal(t, sw, res, err, ruleResetBlockedDirty, old, "submodule sub")
+	if strings.Contains(err.Error(), filepath.Base(sw.fx.Base)) {
+		t.Fatalf("the refusal names a path of this computer: %v", err)
+	}
+	if status := statusOf(t, sw.path); status != "" {
+		t.Fatalf("status = %q, want everything in place", status)
+	}
+}
+
+// git refuses a path past Windows' limit unless a configuration allows it, and a
+// submodule does not read the one createWorktree sets for the worktree.
+func TestEnsureResetChecksOutLongPathsInASubmodule(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only git for Windows has the limit")
+	}
+	long := filepath.Join(strings.Repeat("d", 100), strings.Repeat("e", 100), "long.txt")
+	for name, added := range map[string]bool{"that moves": false, "that is added": true} {
+		t.Run(name, func(t *testing.T) {
+			sw := newSubmoduleWorktree(t, resetTestBranch)
+			commit := pushedCommit(t, sw.subSeed, long)
+			target := sw.fx.publish(t, func(seed string) {
+				if added {
+					declareSubmodule(t, seed, "added", "added", filepath.ToSlash(sw.subRemote), commit)
+				} else {
+					recordGitlink(t, seed, "sub", commit)
+				}
+			})
+			wtMustGit(t, sw.fx.Base, "config", "--global", "--unset", "core.longpaths")
+			t.Cleanup(func() { _, _ = wtGit(context.Background(), sw.fx.Base, "config", "--global", "core.longpaths", "true") })
+			res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+			assertResetTo(t, sw.fx, res, err, target)
+		})
+	}
+}
+
+// What a stopped clone leaves holds nothing, and git's status does not show it.
+func TestEnsureResetPassesASubmoduleThatWasNeverCloned(t *testing.T) {
+	sw := newSubmoduleWorktree(t, resetTestBranch)
+	old := headOf(t, sw.sub)
+	gitDir := filepath.Join(wtMustGit(t, sw.path, "rev-parse", "--absolute-git-dir"), "modules", "slow")
+	wtMustGit(t, sw.path, "init", "-q", "--separate-git-dir", gitDir, filepath.Join(sw.path, "slow"))
+	recordGitlink(t, sw.path, "slow", old)
+	wtMustGit(t, sw.path, "commit", "-m", "record a submodule")
+	pinned := pushedCommit(t, sw.subSeed, "newer.txt")
+	target := sw.fx.publish(t, func(seed string) {
+		declareSubmodule(t, seed, "slow", "slow", filepath.ToSlash(sw.subRemote), pinned)
+	})
+	res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+	if err != nil || !res.BranchReset || res.Head != target || res.Dirty {
+		t.Fatalf("res = %+v, %v; want the branch moved", res, err)
 	}
 }
 
@@ -422,19 +543,27 @@ func TestEnsureResetUsesTheRepositoryOfASubmoduleItHadBefore(t *testing.T) {
 			t.Fatalf("the submodule is at %s, want %s", got, old)
 		}
 	})
-	t.Run("which holds an unpushed commit", func(t *testing.T) {
-		sw := newSubmoduleWorktree(t, resetTestBranch)
-		commit := sw.commitInSubmodule(t, "work.txt")
-		gitDir := wtMustGit(t, sw.sub, "rev-parse", "--absolute-git-dir")
-		wtMustGit(t, sw.path, "rm", "-q", "-f", "sub")
-		wtMustGit(t, sw.path, "commit", "-m", "remove the submodule")
-		sw.fx.publish(t, func(string) {})
-		_, err := ensureWorktree(context.Background(), sw.fx.resetReq())
-		assertEnsureRule(t, err, ruleResetBlockedDirty)
-		if got := wtMustGit(t, sw.path, "--git-dir="+gitDir, "rev-parse", "HEAD"); got != commit {
-			t.Fatalf("the repository is at %s, want the unpushed %s", got, commit)
-		}
-	})
+	for name, pushed := range map[string]bool{"which holds an unpushed commit": false,
+		"which holds a commit the fetch shows to be on no remote": true} {
+		t.Run(name, func(t *testing.T) {
+			sw := newSubmoduleWorktree(t, resetTestBranch)
+			commit := sw.commitInSubmodule(t, "work.txt")
+			gitDir := wtMustGit(t, sw.sub, "rev-parse", "--absolute-git-dir")
+			if pushed {
+				wtMustGit(t, sw.sub, "push", "origin", "HEAD:refs/heads/regenerated")
+			}
+			wtMustGit(t, sw.path, "rm", "-q", "-f", "sub")
+			wtMustGit(t, sw.path, "commit", "-m", "remove the submodule")
+			pinned := pushedCommit(t, sw.subSeed, "newer.txt")
+			wtMustGit(t, sw.subSeed, "push", "--force", "origin", "main:refs/heads/regenerated")
+			sw.fx.publish(t, func(seed string) { recordGitlink(t, seed, "sub", pinned) })
+			_, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+			assertEnsureRule(t, err, ruleResetBlockedDirty)
+			if got := wtMustGit(t, sw.path, "--git-dir="+gitDir, "rev-parse", "HEAD"); got != commit {
+				t.Fatalf("the repository is at %s, want the unpushed %s", got, commit)
+			}
+		})
+	}
 }
 
 func TestEnsureResetMovesNestedSubmodules(t *testing.T) {
@@ -601,25 +730,33 @@ func TestEnsureFinishesTheSubmodulesOfAStoppedReset(t *testing.T) {
 			t.Fatalf("res = %+v, %v; want the submodule finished and the branch at %s", res, err, newer)
 		}
 	})
-	t.Run("one the target adds", func(t *testing.T) {
-		sw := newSubmoduleWorktree(t, resetTestBranch)
-		old := headOf(t, sw.sub)
-		wtMustGit(t, sw.path, "rm", "-q", "-f", "sub")
-		wtMustGit(t, sw.path, "commit", "-m", "remove the submodule")
-		target := sw.fx.publish(t, func(string) {})
-		if _, err := ensureWorktree(context.Background(), sw.fx.resetReq()); err != nil {
-			t.Fatal(err)
-		}
-		// Stopped before the checkout: the folder is there, and empty.
-		if err := os.RemoveAll(sw.sub); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(sw.sub, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
-		assertFinished(t, sw, res, err, target, old)
-	})
+	for name, pointer := range map[string]bool{"one the target adds, before its checkout": false,
+		"one the target adds, in its checkout": true} {
+		t.Run(name, func(t *testing.T) {
+			sw := newSubmoduleWorktree(t, resetTestBranch)
+			old := headOf(t, sw.sub)
+			lock := gitIndexOf(t, sw.sub) + ".lock"
+			wtMustGit(t, sw.path, "rm", "-q", "-f", "sub")
+			wtMustGit(t, sw.path, "commit", "-m", "remove the submodule")
+			target := sw.fx.publish(t, func(string) {})
+			wtWrite(t, lock, "")
+			_, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+			assertEnsureRule(t, err, ruleResetIncomplete)
+			if !onlyGitFile(sw.sub) {
+				t.Fatal("premise: git should have left the .git file alone in the folder")
+			}
+			if err := os.Remove(lock); err != nil {
+				t.Fatal(err)
+			}
+			if !pointer {
+				if err := os.Remove(filepath.Join(sw.sub, ".git")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+			assertFinished(t, sw, res, err, target, old)
+		})
+	}
 	t.Run("not while they may not be touched", func(t *testing.T) {
 		sw, old, _, _ := stoppedReset(t)
 		req := sw.fx.resetReq()
@@ -642,23 +779,32 @@ func TestEnsureNeverFinishesASubmoduleSomebodyMoved(t *testing.T) {
 			wtMustGit(t, sw.sub, "push", "-q", "origin", other+":refs/heads/on-purpose")
 			wtMustGit(t, sw.sub, "checkout", "-q", "--detach", other)
 		},
-		"an edit in it":      func(t *testing.T, sw submoduleWorktree) { wtWrite(t, filepath.Join(sw.sub, "sub.txt"), "edited\n") },
-		"a new file in it":   func(t *testing.T, sw submoduleWorktree) { wtWrite(t, filepath.Join(sw.sub, "new.txt"), "new\n") },
-		"the superproject's": func(t *testing.T, sw submoduleWorktree) { wtMustGit(t, sw.path, "reset", "--keep", "HEAD~1") },
+		"back, once the reset had finished": func(t *testing.T, sw submoduleWorktree) {
+			old := headOf(t, sw.sub)
+			if res, err := ensureWorktree(context.Background(), sw.fx.resetReq()); err != nil || res.Dirty {
+				t.Fatalf("premise: res = %+v, %v; want the reset finished", res, err)
+			}
+			wtMustGit(t, sw.sub, "checkout", "-q", "--detach", old)
+		},
+		"an edit in it":    func(t *testing.T, sw submoduleWorktree) { wtWrite(t, filepath.Join(sw.sub, "sub.txt"), "edited\n") },
+		"a new file in it": func(t *testing.T, sw submoduleWorktree) { wtWrite(t, filepath.Join(sw.sub, "new.txt"), "new\n") },
 	} {
 		t.Run(name, func(t *testing.T) {
-			sw, _, _, target := stoppedReset(t)
+			sw, _, _, _ := stoppedReset(t)
 			somebody(t, sw)
-			if headOf(t, sw.path) != target {
-				wtMustGit(t, sw.path, "reset", "--keep", target)
-			}
 			at, files := headOf(t, sw.sub), wtMustGitRaw(t, sw.sub, "status", "--porcelain")
-			res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
-			if err != nil || !res.BranchSynced || res.BranchReset || !res.Dirty {
-				t.Fatalf("res = %+v, %v; want the answer of a branch at its target", res, err)
-			}
-			if headOf(t, sw.sub) != at || wtMustGitRaw(t, sw.sub, "status", "--porcelain") != files {
-				t.Fatal("the submodule was touched")
+			// The answer does not change where submodules may not be touched either.
+			off := false
+			for _, submodules := range []*bool{&off, nil} {
+				req := sw.fx.resetReq()
+				req.Submodules = submodules
+				res, err := ensureWorktree(context.Background(), req)
+				if err != nil || !res.BranchSynced || res.BranchReset || !res.Dirty {
+					t.Fatalf("res = %+v, %v; want the answer of a branch at its target", res, err)
+				}
+				if headOf(t, sw.sub) != at || wtMustGitRaw(t, sw.sub, "status", "--porcelain") != files {
+					t.Fatal("the submodule was touched")
+				}
 			}
 		})
 	}

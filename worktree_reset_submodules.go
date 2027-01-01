@@ -28,15 +28,19 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// resetReflogAction opens the message of the HEAD reflog entry our reset makes:
-// it tells our move from a person's or an agent's own `git reset`.
-const resetReflogAction = "aix branch reset"
+// resetPendingFile is the file in the worktree's admin record that names the two
+// commits of a reset (`<from> <to>`) from before it moves the branch until every
+// submodule is at its commit. So while it is there, a submodule still at the old
+// commit is there because that reset was stopped, and not because somebody put it
+// back.
+const resetPendingFile = "aix-branch-reset-pending"
 
 // resetScratchDir is the folder in the worktree's admin record that holds what a
 // reset clones and moves aside. One that was stopped leaves it, and the next one
@@ -70,7 +74,7 @@ type submoduleLevel struct {
 }
 
 // submoduleMove is a checked-out submodule that changes commit.
-type submoduleMove struct{ Label, Checkout, Commit string }
+type submoduleMove struct{ Label, Checkout, Commit, Repo string }
 
 // submoduleAdd is a submodule the target has and the old HEAD does not.
 type submoduleAdd struct {
@@ -94,6 +98,7 @@ type submoduleAway struct {
 // submoduleReset is what one reset does to the submodules.
 type submoduleReset struct {
 	mainRepo, wtAbs string
+	from, to        string
 	adminDir        string
 	pins            submodulePinSource
 	dirs            []submoduleGitDir
@@ -114,7 +119,7 @@ type submoduleReset struct {
 // proves those checked out can go there. Nothing is changed in the worktree.
 func planSubmoduleReset(ctx context.Context, mainRepo string, wt resolvedWorktreePath, req worktreeEnsureRequest,
 	from, to string, finishing bool) (*submoduleReset, error) {
-	p := &submoduleReset{mainRepo: mainRepo, wtAbs: wt.Abs, finishing: finishing, pins: submodulePinSource{
+	p := &submoduleReset{mainRepo: mainRepo, wtAbs: wt.Abs, from: from, to: to, finishing: finishing, pins: submodulePinSource{
 		MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch, Head: from}}
 	top := submoduleLevel{Commit: to, Dir: wt.Abs, Checkout: wt.Abs, Remote: remoteOrDefault(req.Remote)}
 	changes, err := gitlinkChanges(ctx, top, from)
@@ -268,7 +273,7 @@ func (p *submoduleReset) walk(ctx context.Context, level submoduleLevel, changes
 // planPresent plans a submodule the old commit has.
 func (p *submoduleReset) planPresent(ctx context.Context, level submoduleLevel, c gitlinkChange) error {
 	label, checkout := level.Label+c.Path, filepath.Join(level.Checkout, filepath.FromSlash(c.Path))
-	if !isCheckedOut(checkout) {
+	if !isCheckedOut(checkout) || (c.To != "" && neverCloned(ctx, checkout)) {
 		// Files in the folder of one that is not checked out are in nobody's
 		// status, and would be left there untracked.
 		if entries, _ := os.ReadDir(checkout); c.To == "" && len(entries) > 0 {
@@ -297,21 +302,29 @@ func (p *submoduleReset) planPresent(ctx context.Context, level submoduleLevel, 
 		return p.blocked(ruleResetBlockedDirty, "submodule %s is at %s, and the branch records %s for it",
 			label, shortCommit(head), shortCommit(c.From))
 	}
+	if err := p.provenKept(ctx, sub, label, checkout); err != nil {
+		return err
+	}
 	if p.gate != "" {
 		return policyRefusal(ruleResetBlockedDirty,
 			fmt.Sprintf("submodule %s would be left at another commit than the target's, because %s", label, p.gate))
-	}
-	if err := p.provenKept(ctx, sub, label, checkout); err != nil {
-		return err
 	}
 
 	if c.To == "" {
 		return p.planAway(ctx, sub, label, checkout)
 	}
-	if err := p.fetchCommit(ctx, sub.Dir, c.To, label); err != nil {
+	fetched, err := p.fetchCommit(ctx, sub.Dir, c.To, label)
+	if err != nil {
 		return err
 	}
-	p.moves = append(p.moves, submoduleMove{Label: label, Checkout: checkout, Commit: c.To})
+	if fetched {
+		// The fetch moved the tracking refs the proof read: a branch that was reset
+		// on the submodule's remote too no longer holds the old commit.
+		if err := p.workRefusal(submoduleWorkOf(ctx, sub, p.wtAbs, p.pins, false)); err != nil {
+			return err
+		}
+	}
+	p.moves = append(p.moves, submoduleMove{Label: label, Checkout: checkout, Commit: c.To, Repo: sub.Dir})
 	changes, err := gitlinkChanges(ctx, next, c.From)
 	if err != nil {
 		return p.unproved("the submodules of "+label+" could not be compared", err)
@@ -359,15 +372,25 @@ func (p *submoduleReset) workRefusal(work *submoduleWork) error {
 func (p *submoduleReset) planAway(ctx context.Context, sub submoduleGitDir, label, checkout string) error {
 	away := submoduleAway{Label: label, Checkout: checkout}
 	for _, d := range p.dirs {
-		if !isPathWithin(sub.Dir, d.Dir) {
-			continue
+		if isPathWithin(sub.Dir, d.Dir) {
+			away.Repos = append(away.Repos, d) // sub comes first (findSubmoduleGitDirs)
 		}
-		away.Repos = append(away.Repos, d)
+	}
+	if err := p.awayKept(ctx, away); err != nil {
+		return err
+	}
+	p.aways = append(p.aways, away)
+	return nil
+}
+
+// awayKept is what planAway proves beyond the submodule's own work.
+func (p *submoduleReset) awayKept(ctx context.Context, away submoduleAway) error {
+	for i, d := range away.Repos {
 		files, ok, err := submoduleWorkTree(ctx, d, p.wtAbs)
 		if err != nil {
 			return p.unproved("the files of submodule "+d.Name+" could not be found", err)
 		}
-		if d.Dir != sub.Dir {
+		if i > 0 {
 			if !ok || !isCheckedOut(files) {
 				if err := p.workRefusal(submoduleWorkOf(ctx, d, p.wtAbs, p.pins, false)); err != nil {
 					return err
@@ -385,10 +408,9 @@ func (p *submoduleReset) planAway(ctx context.Context, sub submoduleGitDir, labe
 		}
 		if lines := nonEmptyLines(ignored); len(lines) > 0 {
 			return p.blocked(ruleResetBlockedIgnoredOverwrite, "submodule %s goes away, and it holds ignored files: %s",
-				label, strings.Join(lines[:min(len(lines), wtMaxDirtySample)], ", "))
+				away.Label, strings.Join(lines[:min(len(lines), wtMaxDirtySample)], ", "))
 		}
 	}
-	p.aways = append(p.aways, away)
 	return nil
 }
 
@@ -404,6 +426,11 @@ func (p *submoduleReset) planAdded(ctx context.Context, level submoduleLevel, c 
 	add := submoduleAdd{Level: level, Name: name, Path: c.Path, Commit: c.To}
 	label, checkout := add.label(), add.checkout()
 	if p.finishing {
+		if p.gate == "" && p.neverFilled(ctx, checkout, label) {
+			if err := os.Remove(filepath.Join(checkout, ".git")); err != nil {
+				return err
+			}
+		}
 		if isCheckedOut(checkout) {
 			sub, err := p.repositoryOf(ctx, checkout, label)
 			if err != nil {
@@ -462,6 +489,39 @@ func isCheckedOut(checkout string) bool {
 	return err == nil
 }
 
+// onlyGitFile reports whether a submodule's `.git` file is all there is at
+// checkout: git writes it before anything else.
+func onlyGitFile(checkout string) bool {
+	entries, err := os.ReadDir(checkout)
+	return err == nil && len(entries) == 1 && entries[0].Name() == ".git" && entries[0].Type().IsRegular()
+}
+
+// neverCloned reports whether checkout is what a stopped clone leaves, such as a
+// new worktree's whose time was up (initSubmodules): a repository with no commit
+// in it. Its status shows nothing, as if it were not checked out.
+func neverCloned(ctx context.Context, checkout string) bool {
+	gitDir, _, ok := resolveGitDirs(checkout)
+	if !ok || !onlyGitFile(checkout) {
+		return false
+	}
+	commit, err := wtGitRead(ctx, gitDir, "--git-dir="+gitDir, "rev-list", "-n", "1", "--all")
+	return err == nil && commit == ""
+}
+
+// neverFilled reports whether git was stopped after it named the repository of an
+// added submodule at checkout and before it made the index and the files.
+func (p *submoduleReset) neverFilled(ctx context.Context, checkout, label string) bool {
+	if !onlyGitFile(checkout) {
+		return false
+	}
+	sub, err := p.repositoryOf(ctx, checkout, label)
+	if err != nil {
+		return false
+	}
+	_, err = os.Lstat(filepath.Join(sub.Dir, "index"))
+	return errors.Is(err, fs.ErrNotExist)
+}
+
 // repositoryOf is the repository of the submodule checked out at checkout: one in
 // the worktree's own admin record, with its files nowhere else.
 func (p *submoduleReset) repositoryOf(ctx context.Context, checkout, label string) (submoduleGitDir, error) {
@@ -509,17 +569,18 @@ func submoduleRemote(ctx context.Context, gitDir string) (string, error) {
 // fetchCommit brings commit into the submodule repository at gitDir, unless it is
 // there: by a plain fetch, or else by its id, as `git submodule update` does, and
 // with that command's rule for the transports (a url comes from the repository).
-func (p *submoduleReset) fetchCommit(ctx context.Context, gitDir, commit, label string) error {
+// fetched is true when it had to be fetched.
+func (p *submoduleReset) fetchCommit(ctx context.Context, gitDir, commit, label string) (fetched bool, err error) {
 	held := func() (bool, error) {
 		got, err := wtGitRead(ctx, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "-q", commit+"^{commit}")
 		return err == nil && got == commit, wtTimeoutOnly(err)
 	}
 	if ok, err := held(); ok || err != nil {
-		return err
+		return false, err
 	}
 	remote, err := submoduleRemote(ctx, gitDir)
 	if err != nil {
-		return p.unproved("the remote of submodule "+label+" could not be read", err)
+		return false, p.unproved("the remote of submodule "+label+" could not be read", err)
 	}
 	why := "its remote does not have it"
 	for _, what := range [][]string{{remote}, {remote, commit}} {
@@ -531,7 +592,7 @@ func (p *submoduleReset) fetchCommit(ctx context.Context, gitDir, commit, label 
 		_, ferr := wtRunGitEnv(ctx, gitDir, timeout, []string{"GIT_PROTOCOL_FROM_USER=0"}, slices.Concat(
 			[]string{"--git-dir=" + gitDir}, wtSubmoduleSafeTransport(), wtFetchArgs("--no-recurse-submodules"), what)...)
 		if ok, err := held(); ok || err != nil {
-			return err
+			return true, err
 		}
 		if ferr != nil {
 			why = worktreeGitDetail(p.mainRepo, ferr)
@@ -540,7 +601,7 @@ func (p *submoduleReset) fetchCommit(ctx context.Context, gitDir, commit, label 
 			break
 		}
 	}
-	return policyRefusal(ruleResetBlockedFetchFailed,
+	return false, policyRefusal(ruleResetBlockedFetchFailed,
 		fmt.Sprintf("submodule %s needs commit %s, which could not be fetched: %s", label, shortCommit(commit), why))
 }
 
@@ -612,12 +673,20 @@ func (p *submoduleReset) reuseRepository(ctx context.Context, sub submoduleGitDi
 			return nil, p.blocked(ruleResetBlockedDirty, "submodule %s is to be added at %s, and it is checked out at another path",
 				d.Name, add.label())
 		}
-		if err := p.workRefusal(submoduleWorkOf(ctx, d, p.wtAbs, p.pins, false)); err != nil {
+		if err := allowLongPaths(ctx, p.wtAbs, d.Dir); err != nil {
 			return nil, err
 		}
 	}
-	if err := p.fetchCommit(ctx, sub.Dir, add.Commit, add.label()); err != nil {
+	if _, err := p.fetchCommit(ctx, sub.Dir, add.Commit, add.label()); err != nil {
 		return nil, err
+	}
+	// After the fetch, which moves the tracking refs this proof reads.
+	for _, d := range p.dirs {
+		if isPathWithin(sub.Dir, d.Dir) {
+			if err := p.workRefusal(submoduleWorkOf(ctx, d, p.wtAbs, p.pins, false)); err != nil {
+				return nil, err
+			}
+		}
 	}
 	level := submoduleLevelOf(ctx, sub, add.checkout(), add.label(), add.Commit)
 	level.Covered = true
@@ -713,6 +782,9 @@ func (p *submoduleReset) cloneAdded(ctx context.Context, level submoduleLevel, a
 		if err := setSubmoduleCoreWorkTree(ctx, p.wtAbs, d.Dir, ""); err != nil {
 			return failed(err)
 		}
+		if err := allowLongPaths(ctx, p.wtAbs, d.Dir); err != nil {
+			return failed(err)
+		}
 	}
 	var cloned []submoduleAdd
 	for _, add := range adds {
@@ -775,14 +847,30 @@ func setSubmoduleCoreWorkTree(ctx context.Context, runIn, gitDir, workTree strin
 	return err
 }
 
+// allowLongPaths lets git handle the files of the submodule repository at gitDir
+// past Windows' path limit, as createWorktree does for the worktree's own.
+func allowLongPaths(ctx context.Context, runIn, gitDir string) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	_, err := wtGit(ctx, runIn, "config", "--file", filepath.Join(gitDir, "config"), "core.longpaths", "true")
+	return err
+}
+
 // ─── the move ───────────────────────────────────────────────────────────────
 
 // prepare puts the cloned repositories in place and takes the files of the
 // submodules that go away out of the worktree, leaving an empty folder: git
 // removes that or puts the target's files there, and would leave the files
 // themselves behind as untracked ones. Moved aside, not deleted, so that a file
-// another process holds open stops it with everything still in place.
+// another process holds open stops it with everything still in place. Last it
+// records the reset as pending.
 func (p *submoduleReset) prepare(ctx context.Context) error {
+	for _, m := range p.moves {
+		if err := allowLongPaths(ctx, p.wtAbs, m.Repo); err != nil {
+			return err
+		}
+	}
 	for _, c := range p.clones {
 		err := os.MkdirAll(filepath.Dir(c[1]), 0o755)
 		if err == nil {
@@ -793,16 +881,59 @@ func (p *submoduleReset) prepare(ctx context.Context) error {
 		}
 	}
 	for i := range p.aways {
-		if err := p.takeAway(ctx, &p.aways[i], filepath.Join(p.scratch(), "away-"+strconv.Itoa(i))); err != nil {
-			refusal := policyRefusal(ruleResetBlockedDirty, fmt.Sprintf("submodule %s goes away, and its files could not be taken out: %v",
-				p.aways[i].Label, err))
-			if berr := p.putBack(ctx); berr != nil {
-				refusal.Detail += "; " + berr.Error()
+		a := &p.aways[i]
+		// Proved once more: a clone or a fetch since then can have taken a minute.
+		err := p.provenKept(ctx, a.Repos[0], a.Label, a.Checkout)
+		if err == nil {
+			err = p.awayKept(ctx, *a)
+		}
+		if err == nil {
+			if terr := p.takeAway(ctx, a, filepath.Join(p.scratch(), "away-"+strconv.Itoa(i))); terr != nil {
+				err = policyRefusal(ruleResetBlockedDirty, fmt.Sprintf("submodule %s goes away, and its files could not be taken out: %s",
+					a.Label, withoutPaths(terr)))
 			}
-			return refusal
+		}
+		if err != nil {
+			if berr := p.putBack(ctx); berr != nil {
+				return fmt.Errorf("%w; %s", err, berr)
+			}
+			return err
 		}
 	}
+	if len(p.moves)+len(p.adds) == 0 {
+		return nil
+	}
+	if err := os.WriteFile(p.pendingFile(), []byte(p.from+" "+p.to+"\n"), 0o644); err != nil {
+		err = fmt.Errorf("the branch was not reset, because that could not be recorded: %w", err)
+		return errors.Join(err, p.putBack(ctx))
+	}
 	return nil
+}
+
+func (p *submoduleReset) pendingFile() string { return filepath.Join(p.adminDir, resetPendingFile) }
+
+// settled ends what resetPendingFile stands for.
+func (p *submoduleReset) settled() {
+	if p.adminDir == "" {
+		return
+	}
+	if err := os.Remove(p.pendingFile()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		logLocalOnly("[worktree-reset] %s was not deleted: %v", p.pendingFile(), err)
+	}
+}
+
+// withoutPaths is the reason of a failed file operation: its paths are this
+// computer's, and the answer already names the submodule.
+func withoutPaths(err error) string {
+	var link *os.LinkError
+	var path *fs.PathError
+	switch {
+	case errors.As(err, &link):
+		return link.Op + ": " + link.Err.Error()
+	case errors.As(err, &path):
+		return path.Op + ": " + path.Err.Error()
+	}
+	return err.Error()
 }
 
 func (p *submoduleReset) takeAway(ctx context.Context, a *submoduleAway, aside string) error {
@@ -831,8 +962,9 @@ func (p *submoduleReset) takeAway(ctx context.Context, a *submoduleAway, aside s
 	return nil
 }
 
-// putBack undoes takeAway when the branch did not move.
+// putBack undoes prepare when the branch did not move.
 func (p *submoduleReset) putBack(ctx context.Context) error {
+	p.settled()
 	var errs []error
 	for _, a := range p.aways {
 		if a.aside == "" {
@@ -857,31 +989,17 @@ func (p *submoduleReset) putBack(ctx context.Context) error {
 }
 
 // finish brings every planned submodule to the commit the target records, and
-// returns what did not get there. All of them are here already, so nothing is
-// fetched.
+// returns what did not get there clean. All of them are here already, so nothing
+// is fetched.
 func (p *submoduleReset) finish(ctx context.Context) []string {
-	var found []string
+	var checks []func() string
 	check := func(label, checkout, commit string, err error) {
-		head := ""
-		if isCheckedOut(checkout) {
-			head, _ = wtGitRead(ctx, checkout, "rev-parse", "--verify", "-q", "HEAD")
-		}
-		if head == commit {
-			return
-		}
-		at := "is not checked out"
-		if head != "" {
-			at = "is at " + shortCommit(head)
-		}
-		text := fmt.Sprintf("submodule %s %s, not at %s", label, at, shortCommit(commit))
-		if err != nil {
-			text += ": " + worktreeGitDetail(p.mainRepo, err)
-		}
-		found = append(found, text)
+		checks = append(checks, func() string { return p.notAt(ctx, label, checkout, commit, err) })
 	}
 	for _, m := range p.moves {
+		// planPresent found no ignored file in the way: one that is there now is new.
 		_, err := wtGitNetwork(ctx, m.Checkout, slices.Concat(wtReadOnlyGitConfig,
-			[]string{"checkout", "--quiet", "--no-recurse-submodules", "--detach", m.Commit})...)
+			[]string{"checkout", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--detach", m.Commit})...)
 		check(m.Label, m.Checkout, m.Commit, err)
 	}
 	for _, add := range p.adds {
@@ -892,20 +1010,54 @@ func (p *submoduleReset) finish(ctx context.Context) []string {
 		}
 		check(add.label(), add.checkout(), add.Commit, err)
 	}
+	// Once all have moved: one is clean only when those nested in it are.
+	var found []string
+	for _, notAt := range checks {
+		if text := notAt(); text != "" {
+			found = append(found, text)
+		}
+	}
+	if len(found) == 0 {
+		p.settled()
+	}
 	return found
+}
+
+// notAt says how the submodule at checkout is not clean at commit, or "". err is
+// what git said when it was brought there.
+func (p *submoduleReset) notAt(ctx context.Context, label, checkout, commit string, err error) string {
+	at := "is not checked out, not at"
+	if isCheckedOut(checkout) {
+		head, herr := wtGitRead(ctx, checkout, "rev-parse", "--verify", "-q", "HEAD")
+		if herr == nil && head == commit {
+			files, serr := wtGitRead(ctx, checkout, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+			if serr == nil && files == "" {
+				return ""
+			}
+			at = "did not end clean at"
+		} else if head != "" {
+			at = "is at " + shortCommit(head) + ", not at"
+		}
+	}
+	text := fmt.Sprintf("submodule %s %s %s", label, at, shortCommit(commit))
+	if err != nil {
+		text += ": " + worktreeGitDetail(p.mainRepo, err)
+	}
+	return text
 }
 
 // ─── an earlier reset that was stopped ──────────────────────────────────────
 
 // finishEarlierReset completes the submodules of a reset of ours that moved HEAD
 // and was stopped before it brought them along. The proof that they are ours to
-// move: HEAD's newest reflog entry is that reset, and the submodule is clean and
-// exactly at the commit the HEAD before it recorded. Any other is left alone.
+// move: resetPendingFile names that reset, and the submodule is clean and exactly
+// at the commit the HEAD before it recorded. Any other is left alone, now and from
+// then on.
 func finishEarlierReset(ctx context.Context, mainRepo string, wt resolvedWorktreePath, req worktreeEnsureRequest,
 	state wtWorktreeState, res *worktreeEnsureResult) (wtWorktreeState, error) {
-	from, err := headBeforeOurReset(ctx, wt.Abs, state.Head)
-	if err != nil || from == "" {
-		return state, err
+	from := headBeforePendingReset(wt.Abs, state.Head)
+	if from == "" {
+		return state, nil
 	}
 	incomplete := func(err error) error {
 		var refused *worktreePolicyError
@@ -927,10 +1079,13 @@ func finishEarlierReset(ctx context.Context, mainRepo string, wt resolvedWorktre
 		return state, incomplete(err)
 	}
 	if len(plan.moves)+len(plan.adds) == 0 {
+		plan.settled()
 		return state, nil
 	}
 	moving := context.WithoutCancel(ctx)
-	if err := plan.prepare(moving); err != nil {
+	if err := plan.prepare(moving); errors.Is(err, errSubmoduleLeftAlone) {
+		return state, nil
+	} else if err != nil {
 		return state, err
 	}
 	if found := plan.finish(moving); len(found) > 0 {
@@ -960,18 +1115,18 @@ func (p *submoduleReset) noteGit(res *worktreeEnsureResult) {
 	}
 }
 
-// headBeforeOurReset is the commit HEAD was at before the reset of ours that is
-// its newest move, or "" when its newest move is anything else.
-func headBeforeOurReset(ctx context.Context, worktree, head string) (string, error) {
-	out, err := wtGitRead(ctx, worktree, "log", "--walk-reflogs", "--max-count=2", "--no-patch", "--no-show-signature",
-		"--format=%H %gs", "HEAD")
-	if err != nil {
-		return "", wtTimeoutOnly(err) // no reflog: no proof
+// headBeforePendingReset is the commit HEAD was at before the reset to head that
+// resetPendingFile names, or "".
+func headBeforePendingReset(worktree, head string) string {
+	gitDir, _, ok := resolveGitDirs(worktree)
+	if !ok {
+		return ""
 	}
-	lines := nonEmptyLines(out)
-	if len(lines) != 2 || !strings.HasPrefix(lines[0], head+" "+resetReflogAction+":") {
-		return "", nil
+	// Of a missing one there is nothing to finish, as of one that cannot be read.
+	pending, _ := os.ReadFile(filepath.Join(gitDir, resetPendingFile))
+	from, to, _ := strings.Cut(strings.TrimSpace(string(pending)), " ")
+	if to != head || !gitShaPattern.MatchString(from) {
+		return ""
 	}
-	before, _, _ := strings.Cut(lines[1], " ")
-	return before, nil
+	return from
 }
