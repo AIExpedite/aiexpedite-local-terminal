@@ -23,7 +23,10 @@
 //  2. `git status` of the entry against the admin record must find nothing: a
 //     clean tree was proved, so anything there was written after the proofs.
 //     Anything, or a check that cannot run, puts the folder back and answers
-//     busy `changing`;
+//     busy `changing`. When the uncommitted work was saved in a snapshot, the
+//     check compares with the snapshot's index instead, and HEAD and what is
+//     staged with what the snapshot was made from; putting the folder back takes
+//     the snapshot's ref back too (worktree_snapshot.go);
 //  3. the entry's `.git` pointer, and each checked-out submodule's, is
 //     unlinked BEFORE the admin record goes: git gives a freed admin directory
 //     name to the next worktree of the same repository folder name, in any
@@ -519,16 +522,21 @@ func keepTrashEntryInPlace(entry string) error {
 // removeThroughTrash is steps 10 to 12 of a removal, from the rename on (plan
 // §9.2.5), for a worktree every proof and the second busy check passed, with
 // the feature-folder fence held by the caller. checkClean is true when the
-// removal proved the tree clean (every removal without discardChanges): the
-// check after the rename then runs. Every refusal before the rename changed
-// nothing; after it, the folder is put back, or is removed.
+// removal proved the tree clean, or saved it in snap (every removal that
+// discards nothing): the check after the rename then runs. Every refusal before
+// the rename changed nothing; after it, the folder is put back, or is removed.
+//
+// snap is nil for a removal that took no snapshot. Its ref was made just before
+// this call, and goes again on every path that leaves the folder in place.
 func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir string, checkClean bool,
-	res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	snap *worktreeSnapshot, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	entry, busyErr, err := renameWorktreeIntoTrash(wt)
 	if err != nil {
+		snap.undoRef(ctx)
 		return res, err
 	}
 	if busyErr != nil {
+		snap.undoRef(ctx)
 		res.setBusy(worktreeBusyRenameDenied, 0, fmt.Sprintf(
 			"%s could not be moved into the trash after %d tries, so something on this computer has a file or folder in it open: %v",
 			wt.Abs, trashRenameTries, busyErr))
@@ -537,25 +545,46 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	name := filepath.Base(entry)
 	res.ChecksPassed = append(res.ChecksPassed, "renamed_to_trash")
 	worktreeRemoveAfterTrashRename(entry)
+	putBack := func(why string) (worktreeRemoveResult, error) {
+		out, err := putTrashEntryBack(wt, entry, why, res)
+		if err == nil {
+			// Only once the folder is back: one that stays in the trash as
+			// `.held` keeps its snapshot too.
+			snap.undoRef(ctx)
+		}
+		return out, err
+	}
 
 	// What the rename moved must be the real directory every proof read, on
 	// every removal, a discard included: a worktree path swapped for a link
 	// moves the LINK, and a pointer unlink through it would unlink whatever
 	// `.git` the link reaches. Anything else goes back where it came from.
 	if derr := realDirectoryError(entry); derr != nil {
-		return putTrashEntryBack(wt, entry, fmt.Sprintf(
-			"%s was not removed: what was moved into the trash is not the folder its checks read (%v)", wt.Abs, derr), res)
+		return putBack(fmt.Sprintf(
+			"%s was not removed: what was moved into the trash is not the folder its checks read (%v)", wt.Abs, derr))
 	}
 
-	// The check after the rename. A clean tree was proved, so anything git
-	// shows now was written after the proofs, and a check that cannot run (the
+	// The check after the rename. A clean tree was proved, or saved whole in the
+	// snapshot, so anything git shows now that the snapshot does not hold was
+	// written after the proofs, and a check that cannot run (the
 	// command's context ended, git failed) proves nothing either way: both put
 	// the folder back.
 	var moved []trashMovedSubmodule
 	if checkClean {
-		why, changed, found := trashEntryChanged(ctx, wt.Abs, adminDir, entry)
+		run := trashEntryStatus
+		if snap != nil {
+			serr := snap.checkUnseen(wt.Abs, entry)
+			if serr == nil {
+				serr = snap.checkRecord(ctx)
+			}
+			if serr != nil {
+				return putBack(serr.Error())
+			}
+			run = snapshotStatusRunner(snap.index)
+		}
+		why, changed, found := trashEntryChanged(ctx, run, wt.Abs, adminDir, entry)
 		if changed {
-			return putTrashEntryBack(wt, entry, why, res)
+			return putBack(why)
 		}
 		moved = found
 		res.ChecksPassed = append(res.ChecksPassed, "unchanged_after_rename")
@@ -566,6 +595,7 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	// would read the uncommitted changes the person chose to discard as a late
 	// write and keep the whole tree as `.held` for ever.
 	markTrashEntrySettled(entry, adminDir)
+	res.reportSnapshot(snap)
 
 	// The pointers, BEFORE the record (see the file comment): each checked-out
 	// submodule's first, because its git directory lives under the admin
@@ -623,7 +653,19 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	if _, aerr := linkSafeRemoveAll(adminDir); aerr != nil {
 		releaseTrashEntryActive(entry)
 		kickTrashReaper(wt.Root)
-		return res, fmt.Errorf("removing the admin record %s: %w", adminDir, aerr)
+		if snap == nil {
+			return res, fmt.Errorf("removing the admin record %s: %w", adminDir, aerr)
+		}
+		// A command error carries no snapshot, and the server answers one with
+		// a new claim, for which this snapshot is too old to be reported
+		// (findSavedSnapshot). So the answer is removed, and the reaper
+		// removes the record.
+		noteTrashOrphanRecord(adminDir, wt.Abs, entry)
+		res.Removed = true
+		res.Reclaim, res.TrashEntry = trashReclaimDeferred, name
+		res.Detail = fmt.Sprintf("moved into the trash; its admin record %s could not be removed yet (%v), and the trash reaper tries again", adminDir, aerr)
+		res.FeatureDirRemoved = pruneEmptyFeatureDir(wt)
+		return res, nil
 	}
 	res.AdminDirRemoved = true
 	res.ChecksPassed = append(res.ChecksPassed, "one_admin_record_removed")
@@ -778,7 +820,13 @@ type trashMovedSubmodule struct {
 // unlink that follows runs no git on a context that may be about to end
 // (unlinkMovedSubmodulePointers). The pointer sweep runs it too, on an entry a
 // stopped removal left with its pointer (settleTrashEntryPointer).
-func trashEntryChanged(ctx context.Context, oldAbs, adminDir, entry string) (string, bool, []trashMovedSubmodule) {
+//
+// run is how the worktree's own statuses run: trashEntryStatus, or for a
+// removal that took a snapshot snapshotStatusRunner, which reads the
+// snapshot's index and shows only what the snapshot does not hold. A
+// submodule is always read with its own index: a snapshot saves nothing in
+// one, and the removal's proofs kept every submodule that was not clean.
+func trashEntryChanged(ctx context.Context, run wtGitRunner, oldAbs, adminDir, entry string) (string, bool, []trashMovedSubmodule) {
 	changedWhy := func(format string, args ...any) (string, bool, []trashMovedSubmodule) {
 		return fmt.Sprintf("%s was not removed: "+format, append([]any{oldAbs}, args...)...), true, nil
 	}
@@ -796,7 +844,7 @@ func trashEntryChanged(ctx context.Context, oldAbs, adminDir, entry string) (str
 			moved = append(moved, trashMovedSubmodule{sub: sub, files: files})
 		}
 	}
-	written, err := trashStatusShowsAWrite(ctx, adminDir, entry, trashChildGitlinks("", entry, moved))
+	written, err := trashStatusShowsAWrite(ctx, run, adminDir, entry, trashChildGitlinks("", entry, moved))
 	if err != nil {
 		return changedWhy("its check after the move into the trash could not run: %v", err)
 	}
@@ -804,7 +852,7 @@ func trashEntryChanged(ctx context.Context, oldAbs, adminDir, entry string) (str
 		return changedWhy("something was written into it between its checks and its move into the trash")
 	}
 	for _, m := range moved {
-		written, err := trashStatusShowsAWrite(ctx, m.sub.Dir, m.files, trashChildGitlinks(m.sub.Dir, m.files, moved))
+		written, err := trashStatusShowsAWrite(ctx, trashEntryStatus, m.sub.Dir, m.files, trashChildGitlinks(m.sub.Dir, m.files, moved))
 		if err != nil {
 			return changedWhy("the check of its submodule %s after the move into the trash could not run: %v", m.sub.Name, err)
 		}
@@ -840,13 +888,13 @@ func trashChildGitlinks(parentDir, workTree string, moved []trashMovedSubmodule)
 }
 
 // trashStatusShowsAWrite runs the check's status of one repository (its git
-// directory gitDir, its files at workTree) and reports whether it shows a
-// write. An empty status shows none. So does one whose every line is a
+// directory gitDir, its files at workTree) through run, and reports whether it
+// shows a write. An empty status shows none. So does one whose every line is a
 // gitlink of gitlinks changed in the work tree only (` M <path>`) that the
 // repository's own configuration hides (configHiddenGitlinks): the removal's
 // proof read that submodule the same way. Anything else is a write.
-func trashStatusShowsAWrite(ctx context.Context, gitDir, workTree string, gitlinks []string) (bool, error) {
-	out, err := trashEntryStatus(ctx, workTree, trashEntryStatusArgs(gitDir, workTree)...)
+func trashStatusShowsAWrite(ctx context.Context, run wtGitRunner, gitDir, workTree string, gitlinks []string) (bool, error) {
+	out, err := run(ctx, workTree, trashEntryStatusArgs(gitDir, workTree)...)
 	if err != nil {
 		return false, err
 	}
@@ -857,7 +905,7 @@ func trashStatusShowsAWrite(ctx context.Context, gitDir, workTree string, gitlin
 	if !ok {
 		return true, nil
 	}
-	hidden, err := configHiddenGitlinks(ctx, gitDir, workTree, paths)
+	hidden, err := configHiddenGitlinks(ctx, run, gitDir, workTree, paths)
 	if err != nil {
 		return false, err
 	}
@@ -896,10 +944,10 @@ func unstagedGitlinkLines(out string, gitlinks []string) ([]string, bool) {
 // still names the old path), which counts as a write as every check that
 // cannot run does: the proof showed such a submodule the same way and read
 // clean, so its commit moved after the proof.
-func configHiddenGitlinks(ctx context.Context, gitDir, workTree string, paths []string) (bool, error) {
+func configHiddenGitlinks(ctx context.Context, run wtGitRunner, gitDir, workTree string, paths []string) (bool, error) {
 	args := []string{"--git-dir=" + gitDir, "--work-tree=" + workTree, "--literal-pathspecs",
 		"status", "--porcelain=v1", "-z", "--untracked-files=no", "--"}
-	out, err := trashEntryStatus(ctx, workTree, append(args, paths...)...)
+	out, err := run(ctx, workTree, append(args, paths...)...)
 	if err != nil {
 		return false, err
 	}
@@ -1360,7 +1408,7 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 		if backErr != nil {
 			why, changed = fmt.Sprintf("%s was not deleted: the admin record %s its pointer names cannot be read (%v)", entry, adminDir, backErr), true
 		} else {
-			why, changed, moved = trashEntryChanged(ctx, oldAbs, adminDir, entry)
+			why, changed, moved = trashEntryChanged(ctx, trashEntryStatus, oldAbs, adminDir, entry)
 		}
 		if changed {
 			if cerr := ctx.Err(); cerr != nil {

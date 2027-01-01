@@ -34,8 +34,10 @@
 // what the server expects, that nothing is uncommitted, and that nothing is
 // unpushed. What is in use, or a proof that ran out of time, answers BUSY:
 // nothing removed, nothing spent, asked again later. Uncommitted work is never
-// deleted: the worktree is KEPT and reported. Commits that exist only here are
-// given a name that outlives the
+// deleted unsaved: the worktree is KEPT and reported, or, only when the request
+// asks for it (`snapshotUncommitted`), every uncommitted file is first saved in
+// a snapshot commit in the main repository (worktree_snapshot.go). Commits that
+// exist only here are given a name that outlives the
 // directory — usually the worktree's own branch, which already holds them;
 // otherwise a LOCAL aix/rescue/… ref in the main repository
 // (worktree_rescue.go). Nothing is pushed to anybody's remote unless the
@@ -52,7 +54,8 @@
 // check, the branch / head checks, the submodules' commit proof, the rename to
 // trash and the reaper's link-safe walk all still run, so it can never remove
 // a path outside the registered worktree, nor a submodule commit that no
-// remote ref and no default-branch pin reach.
+// remote ref and no default-branch pin reach. A request that also sets
+// `snapshotUncommitted` saves, and its `discardChanges` is ignored.
 // -----------------------------------------------------------------------------
 
 package main
@@ -109,6 +112,16 @@ type worktreeRemoveRequest struct {
 	// DiscardChanges skips the uncommitted / unpushed proofs (a confirmed
 	// feature delete). Absent = false, so an older server never sends it.
 	DiscardChanges bool `json:"discardChanges"`
+	// SnapshotUncommitted asks for a dirty worktree's uncommitted and untracked
+	// files to be saved in a local snapshot, and the folder removed
+	// (worktree_snapshot.go). Without it a dirty worktree is kept. It wins over
+	// DiscardChanges: saving is the safe reading of a request that asks for
+	// both.
+	SnapshotUncommitted bool `json:"snapshotUncommitted"`
+	// ClaimedAt is when the server claimed this removal, in epoch milliseconds
+	// of its own clock. Read only when the folder is already gone, to tell a
+	// snapshot this claim took from an earlier removal's (findSavedSnapshot).
+	ClaimedAt int64 `json:"claimedAt"`
 	// MinIdleMs is the idle time the pass's retention rule applied (plan
 	// §9.2.3), at least an hour. With it the busy check also answers busy for
 	// a git command (`recent_git_activity`) or an edit to a dirty file
@@ -142,8 +155,9 @@ type worktreeRemoveResult struct {
 	// now.
 	BusyObservedAgeMs int64  `json:"busyObservedAgeMs,omitempty"`
 	KeptReason        string `json:"keptReason,omitempty"`
-	// KeptCode is the finer cause beside a kept reason
-	// (worktree_remove_proofs.go): `operation_in_progress` or `submodule_work`.
+	// KeptCode is the finer cause beside a kept reason: `operation_in_progress`
+	// or `submodule_work` (worktree_remove_proofs.go), or why a snapshot could
+	// not be taken (worktree_snapshot.go).
 	// Additive: an older server stores the reason and the detail and ignores it.
 	KeptCode        string `json:"keptCode,omitempty"`
 	Detail          string `json:"detail,omitempty"`
@@ -162,6 +176,26 @@ type worktreeRemoveResult struct {
 	// floor). Reported so a retirement says how much work it preserved rather
 	// than only that it preserved some.
 	RescueCommits int `json:"rescueCommits,omitempty"`
+	// The snapshot this removal saved the uncommitted work in
+	// (worktree_snapshot.go), on a `removed` answer only: its ref and commit in
+	// the main repository, a bounded sample of its paths, their number, the size
+	// of the untracked and modified files, whether it has a second parent
+	// holding what was staged, and how many ignored files and folders (a folder
+	// counts once) went with the worktree unsaved. The three numbers are absent
+	// when they are not known (Recovered).
+	SnapshotRef       string   `json:"snapshotRef,omitempty"`
+	SnapshotCommit    string   `json:"snapshotCommit,omitempty"`
+	SnapshotPaths     []string `json:"snapshotPaths,omitempty"`
+	SnapshotPathCount *int     `json:"snapshotPathCount,omitempty"`
+	SnapshotBytes     *int64   `json:"snapshotBytes,omitempty"`
+	Staged            bool     `json:"staged,omitempty"`
+	IgnoredDropped    *int     `json:"ignoredDropped,omitempty"`
+	// Recovered is true when the folder was already gone and the snapshot above
+	// is one an earlier attempt of the same claim took, whose answer was lost.
+	// NoSnapshotFound is true when a snapshot was asked for, the folder was
+	// already gone, and there is none of this claim.
+	Recovered       bool `json:"recovered,omitempty"`
+	NoSnapshotFound bool `json:"noSnapshotFound,omitempty"`
 	// Deleted stays on the answer with zero counts: a removal renames the
 	// folder into the trash, and the reaper deletes it after the answer
 	// (worktree_trash.go).
@@ -228,11 +262,16 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			return res, aerr
 		}
 		if adminDir == "" {
+			saved, serr := lostSnapshotOf(ctx, mainRepo, wt, req, "")
+			if serr != nil {
+				return res, serr
+			}
 			res.Removed = true
 			res.Detail = "no directory and no admin record for this path"
+			res.reportLostSnapshot(req, saved)
 			return res, nil
 		}
-		return removeRecordOfGoneFolder(ctx, wt, mainRepo, res)
+		return removeRecordOfGoneFolder(ctx, wt, mainRepo, req, res)
 	}
 
 	// The fence, then the busy check (plan §9.2.5 step 3; worktree_busy.go).
@@ -257,7 +296,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	// is gone. It takes the folder-already-gone branch instead, under the
 	// fence already held.
 	if _, lerr := os.Lstat(wt.Abs); errors.Is(lerr, fs.ErrNotExist) {
-		return removeRecordOfGoneFolderFenced(ctx, wt, mainRepo, res)
+		return removeRecordOfGoneFolderFenced(ctx, wt, mainRepo, req, res)
 	}
 	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
 		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
@@ -320,7 +359,9 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	// base with this worktree's HEAD.
 	pins := submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch, Head: state.Head}
 
-	if req.DiscardChanges {
+	discard := req.DiscardChanges && !req.SnapshotUncommitted
+	var snap *worktreeSnapshot
+	if discard {
 		// A confirmed feature delete: the person was told the worktree goes
 		// with its uncommitted changes, so those proofs are skipped and nothing
 		// is pushed. A SUBMODULE'S COMMITS are not uncommitted changes, and
@@ -399,15 +440,23 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "no_unmerged_paths")
 
-		if state.Dirty {
-			// Uncommitted work is NEVER deleted — and "dirty" includes untracked
-			// files, which are precisely what git cannot recover.
+		if state.Dirty && !req.SnapshotUncommitted {
+			// Uncommitted work is NEVER deleted unsaved — and "dirty" includes
+			// untracked files, which are precisely what git cannot recover.
 			res.Kept, res.KeptReason = true, keptReasonUncommittedWork
 			res.DirtyPaths = state.DirtyPaths
 			res.Detail = fmt.Sprintf("%d uncommitted or untracked path(s)", len(state.DirtyPaths))
 			return res, nil
 		}
-		res.ChecksPassed = append(res.ChecksPassed, "nothing_uncommitted")
+		if state.Dirty && state.Head == "" {
+			// Before the unpushed proof, which cannot read such a HEAD either
+			// and would answer for commits, not for the files.
+			serr := res.setSnapshotNotTaken(state, headUnreadableError(wt))
+			return res, serr
+		}
+		if !state.Dirty {
+			res.ChecksPassed = append(res.ChecksPassed, "nothing_uncommitted")
+		}
 
 		// The submodules' own repositories, which the superproject's status
 		// cannot fully see (worktree_remove_proofs.go).
@@ -479,6 +528,18 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			// happened (invariant 8: report, do not claim).
 			res.ChecksPassed = append(res.ChecksPassed, "nothing_unpushed")
 		}
+
+		if state.Dirty {
+			// Built and proved here; named only once the folder is about to move.
+			taken, serr := snapshotUncommittedWork(ctx, mainRepo, wt, adminDir, state)
+			if serr != nil {
+				serr = res.setSnapshotNotTaken(state, serr)
+				return res, serr
+			}
+			snap = taken
+			defer snap.cleanup()
+			res.ChecksPassed = append(res.ChecksPassed, "uncommitted_work_snapshotted")
+		}
 	}
 
 	// The busy check again, immediately before the rename to trash and with
@@ -511,9 +572,78 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	// then the answer; the reaper frees the bytes after it (worktree_trash.go).
 	// NOT `git worktree remove`, NOT `git worktree prune`, and no in-place
 	// delete as a fallback: a rename that something refuses answers busy. The
-	// check after the rename runs for every removal that proved the tree clean,
-	// which is every one without discardChanges.
-	return removeThroughTrash(ctx, wt, adminDir, !req.DiscardChanges, res)
+	// check after the rename runs for every removal that proved the tree clean
+	// or saved it in a snapshot, which is every one that discards nothing.
+	//
+	// The snapshot's ref comes first, and goes again when the folder stays
+	// (removeThroughTrash).
+	if snap != nil {
+		if rerr := snap.createRef(ctx); rerr != nil {
+			rerr = res.setSnapshotNotTaken(state, rerr)
+			return res, rerr
+		}
+		res.ChecksPassed = append(res.ChecksPassed, "snapshot_ref_created")
+	}
+	return removeThroughTrash(ctx, wt, adminDir, !discard, snap, res)
+}
+
+// setSnapshotNotTaken turns res into the answer for a snapshot that was not
+// taken (snapshotRefusedError): kept `uncommitted_work` with its code, or busy
+// `changing`. Any other err is returned, for the command to answer with.
+func (res *worktreeRemoveResult) setSnapshotNotTaken(state wtWorktreeState, err error) error {
+	var refused *snapshotRefusedError
+	if !errors.As(err, &refused) {
+		return err
+	}
+	if refused.code == "" {
+		res.setBusy(worktreeBusyChanging, 0, refused.detail)
+		return nil
+	}
+	res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, refused.code
+	res.DirtyPaths, res.Detail = state.DirtyPaths, refused.detail
+	return nil
+}
+
+// reportSnapshot puts the snapshot this removal took on its answer.
+func (res *worktreeRemoveResult) reportSnapshot(s *worktreeSnapshot) {
+	if s == nil {
+		return
+	}
+	res.SnapshotRef, res.SnapshotCommit, res.Staged = s.ref, s.commit, s.staged
+	res.SnapshotPaths, res.SnapshotPathCount = s.paths, &s.pathCount
+	res.SnapshotBytes, res.IgnoredDropped = &s.bytes, &s.ignoredDropped
+}
+
+// reportLostSnapshot puts what lostSnapshotOf found on the answer.
+func (res *worktreeRemoveResult) reportLostSnapshot(req worktreeRemoveRequest, saved *savedSnapshot) {
+	if !req.SnapshotUncommitted {
+		return
+	}
+	if saved == nil {
+		res.NoSnapshotFound = true
+		return
+	}
+	res.SnapshotRef, res.SnapshotCommit, res.Staged, res.Recovered = saved.ref, saved.commit, saved.staged, true
+}
+
+// lostSnapshotOf finds the snapshot an earlier attempt of this claim took of a
+// folder that is now gone, when one was asked for (findSavedSnapshot).
+// recordHead is the HEAD of the folder's admin record, "" when not known.
+func lostSnapshotOf(ctx context.Context, mainRepo string, wt resolvedWorktreePath, req worktreeRemoveRequest, recordHead string) (*savedSnapshot, error) {
+	if !req.SnapshotUncommitted {
+		return nil, nil
+	}
+	var heads []string
+	for _, h := range []string{recordHead, strings.TrimSpace(req.Head)} {
+		if h != "" {
+			heads = append(heads, h)
+		}
+	}
+	saved, err := findSavedSnapshot(ctx, mainRepo, wt, req.ClaimedAt, heads)
+	if err != nil {
+		return nil, fmt.Errorf("%s is gone, and whether its uncommitted work was saved could not be read: %w", wt.Abs, err)
+	}
+	return saved, nil
 }
 
 // removeRecordOfGoneFolder is the folder-already-gone branch of a removal: the
@@ -527,7 +657,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 // the folder back. A second removal finding the fence held answers busy, as
 // it does for a folder that exists, and one finding the folder back once the
 // fence is free answers busy `command` (asked again, it takes the full path).
-func removeRecordOfGoneFolder(ctx context.Context, wt resolvedWorktreePath, mainRepo string, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+func removeRecordOfGoneFolder(ctx context.Context, wt resolvedWorktreePath, mainRepo string, req worktreeRemoveRequest, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	featureDir := filepath.Dir(wt.Abs)
 	release, hit, fenced := fenceFeatureFolder(featureDir)
 	if !fenced {
@@ -535,7 +665,7 @@ func removeRecordOfGoneFolder(ctx context.Context, wt resolvedWorktreePath, main
 		return res, nil
 	}
 	defer release()
-	return removeRecordOfGoneFolderFenced(ctx, wt, mainRepo, res)
+	return removeRecordOfGoneFolderFenced(ctx, wt, mainRepo, req, res)
 }
 
 // removeRecordOfGoneFolderFenced is the folder-already-gone branch with the
@@ -573,7 +703,13 @@ func removeRecordOfGoneFolder(ctx context.Context, wt resolvedWorktreePath, main
 // because a write landed in it (`.held`), is named in every answer, and in
 // agent.log: the record that goes here is the last thing that said where that
 // write is.
-func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath, mainRepo string, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+//
+// The record can also be the last thing that names a commit: a detached HEAD
+// that is on no remote is given a rescue branch first (rescueGoneDetachedHead),
+// and a rescue that fails keeps the record, as a command error. And when a
+// snapshot was asked for, the one an earlier attempt took is reported, because
+// that attempt's answer may be what was lost (lostSnapshotOf).
+func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath, mainRepo string, req worktreeRemoveRequest, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	if _, err := os.Lstat(wt.Abs); !errors.Is(err, fs.ErrNotExist) {
 		res.setBusy(worktreeBusyCommand, 0, fmt.Sprintf(
 			"%s is back on disk: another removal of it moved it back while this one looked, so it is asked about again later", wt.Abs))
@@ -599,7 +735,12 @@ func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath
 		return res, aerr
 	}
 	if adminDir == "" {
+		saved, serr := lostSnapshotOf(ctx, mainRepo, wt, req, "")
+		if serr != nil {
+			return res, serr
+		}
 		res.Removed = true
+		res.reportLostSnapshot(req, saved)
 		res.Detail = "no directory at this path, and no admin record names it any more" + heldNote
 		if _, err := os.Lstat(trashDirOf(wt.Root)); err == nil {
 			kickTrashReaper(wt.Root)
@@ -624,12 +765,31 @@ func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath
 		return res, fmt.Errorf("%s was not removed: a git pointer in the trash that names its admin record %s could not be unlinked yet (%s); nothing was removed, and the trash reaper unlinks it%s",
 			wt.Abs, adminDir, strings.Join(naming, ", "), heldNote)
 	}
+	head, detached, err := recordHead(ctx, mainRepo, adminDir, req.SnapshotUncommitted)
+	if err != nil {
+		return res, fmt.Errorf("%s was not removed: the HEAD of its admin record %s cannot be read: %w", wt.Abs, adminDir, err)
+	}
+	rescued := ""
+	if detached {
+		if rescued, err = rescueGoneDetachedHead(ctx, mainRepo, head, res.RescueBranch); err != nil {
+			return res, fmt.Errorf("%s was not removed: its detached HEAD could not be saved, so its admin record %s is kept: %w", wt.Abs, adminDir, err)
+		}
+	}
+	saved, err := lostSnapshotOf(ctx, mainRepo, wt, req, head)
+	if err != nil {
+		return res, err
+	}
 	if why := adminRecordNotOursError(adminDir, wt.Abs); why != nil {
 		res.setBusy(worktreeBusyCommand, 0, fmt.Sprintf(
 			"%s: its admin record %s was not removed: %v; it is asked about again later", wt.Abs, adminDir, why))
 		return res, nil
 	}
 	res.Removed = true
+	if rescued != "" {
+		res.RescueBranch, res.RescueOutcome = rescued, rescueOutcomeBranchCreated
+		res.ChecksPassed = append(res.ChecksPassed, "rescue_branch_created")
+	}
+	res.reportLostSnapshot(req, saved)
 	worktreeRemoveBeforeRecordRemoval(adminDir)
 	if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
 		return res, fmt.Errorf("removing the admin record %s: %w", adminDir, derr)
