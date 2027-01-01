@@ -74,6 +74,41 @@ func finishedLeftover(pid int, session string) leftover {
 	}
 }
 
+// What the sweep writes names processes and sessions, so it goes to agent.log
+// and never to stdout, which a terminal-managed run publishes to the server.
+func TestLeftoverSweepLogsToTheLocalFileOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "logs", logFileName)
+	rw, err := newRotatingWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := teeFile.Load()
+	teeFile.Store(rw)
+	t.Cleanup(func() {
+		teeFile.Store(prev)
+		_ = rw.f.Close()
+	})
+
+	f := withLeftoverSweep(t)
+	f.leftoverSweeper.log = newLeftoverSweeper().log
+	f.found = []leftover{finishedLeftover(4321, "session-1")}
+	out := captureStdoutStderr(t, func() {
+		f.at(0)
+		f.at(leftoverStrikeSpacing)
+	})
+	if out != "" {
+		t.Errorf("the sweep wrote %q outside agent.log", out)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(b); strings.Count(got, "\n") != 1 || !strings.Contains(got, "[leftover-sweep] would end:") ||
+		!strings.Contains(got, "pid=4321") || !strings.Contains(got, "session=session-1") {
+		t.Errorf("agent.log = %q, want one line that names the process", got)
+	}
+}
+
 func TestClassifyLeftover(t *testing.T) {
 	ctx := leftoverContext{
 		CurrentBoot:   "boot-now",

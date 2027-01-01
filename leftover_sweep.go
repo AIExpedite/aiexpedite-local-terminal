@@ -187,9 +187,8 @@ func newLeftoverSweeper() *leftoverSweeper {
 	return &leftoverSweeper{
 		now:  time.Now,
 		find: func(now time.Time) (leftoverScan, bool) { return findLeftovers(globalSpawnLedger, now) },
-		log: func(line string) {
-			fmt.Printf("%s[leftover-sweep] %s%s\n", colorYellow, line, colorReset)
-		},
+		// Not stdout: a terminal-managed run publishes that to the server.
+		log:     func(line string) { logLocalOnly("[leftover-sweep] %s", line) },
 		kicked:  make(chan struct{}, 1),
 		strikes: map[leftoverKey]*leftoverStrikes{},
 	}
