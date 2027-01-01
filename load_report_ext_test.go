@@ -131,6 +131,7 @@ func TestMeasureSessionsKeepsThePeakOfWholeSamples(t *testing.T) {
 		}
 	}
 
+	expect("its process exited before it was read", measure(sessionTree{SessionID: "s", Known: true}), loadSession{ID: "s", PeakMB: -1})
 	rss[1] = 500 * bytesPerMB
 	expect("one process unread", measure(tree), loadSession{ID: "s", RssMB: 500, PeakMB: -1, Procs: 2, Read: 1})
 	unknown := tree

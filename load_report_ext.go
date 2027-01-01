@@ -80,7 +80,8 @@ func (r *loadReporter) measureSessions() []loadSession {
 		if peak, ok := r.peaks[tree.SessionID]; ok {
 			session.PeakMB = peak
 		}
-		if tree.Known && session.Read == session.Procs {
+		// An empty tree (its process just exited) is not a measurement of zero.
+		if tree.Known && session.Procs > 0 && session.Read == session.Procs {
 			session.PeakMB = max(session.PeakMB, session.RssMB)
 		}
 		if session.PeakMB != loadMetricUnreadable {
