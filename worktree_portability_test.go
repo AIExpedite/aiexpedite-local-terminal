@@ -543,8 +543,8 @@ func TestEnsureSkipsSubmodulesWhenTheRequestSaysSo(t *testing.T) {
 	}
 }
 
-// A repository WITHOUT submodules says nothing at all, rather than reporting a
-// row of zeroes the server would then have to interpret.
+// The checkout of submodules a branch controls is the vulnerable step, so it is
+// left out only when the server asks, and always named.
 func TestEnsureOnAnUnpatchedGitLeavesSubmodulesOutWhenAsked(t *testing.T) {
 	const unpatched = "2.40.0" // above the worktree floor, below every newer fix
 	for name, tc := range map[string]struct {
@@ -591,6 +591,8 @@ func TestEnsureOnAnUnpatchedGitLeavesSubmodulesOutWhenAsked(t *testing.T) {
 	}
 }
 
+// A repository WITHOUT submodules says nothing at all, rather than reporting a
+// row of zeroes the server would then have to interpret.
 func TestEnsureReportsNoSubmodulesWhenTheRepositoryDeclaresNone(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	res, err := ensureWorktree(context.Background(), fx.ensureReq("feature/plain"))
