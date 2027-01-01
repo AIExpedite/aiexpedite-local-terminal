@@ -16,7 +16,8 @@ import (
 	"github.com/shirou/gopsutil/v4/process"
 )
 
-// findLeftovers reads the released sessions' jobs once.
+// findLeftovers reads the released sessions' jobs once, up to
+// leftoverSweepMaxProcesses.
 func findLeftovers(l *spawnLedger, _ time.Time) (leftoverScan, bool) {
 	var scan leftoverScan
 	for _, tree := range l.sessionTrees() {
@@ -25,6 +26,10 @@ func findLeftovers(l *spawnLedger, _ time.Time) (leftoverScan, bool) {
 			continue
 		}
 		for _, pid := range tree.PIDs {
+			if len(scan.Found) >= leftoverSweepMaxProcesses {
+				scan.Truncated = true
+				return scan, true
+			}
 			token, err := processStartToken(pid)
 			if err != nil {
 				continue // exited meanwhile

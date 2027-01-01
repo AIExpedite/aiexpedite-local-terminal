@@ -185,23 +185,22 @@ func TestLeftoverStrikes(t *testing.T) {
 	}
 }
 
-func TestLeftoverStrikesAreBounded(t *testing.T) {
+// A runaway tree is what the count has to show, so every process of a full sweep
+// keeps its strikes. What a sweep no longer finds is forgotten.
+func TestLeftoverStrikesOfAFullSweep(t *testing.T) {
 	sweep := withLeftoverSweep(t)
-	for pid := 1; pid <= leftoverMaxStrikeKeys+1; pid++ {
+	for pid := 1; pid <= leftoverSweepMaxProcesses; pid++ {
 		sweep.found = append(sweep.found, finishedLeftover(pid, "ended"))
 	}
 	sweep.at(0)
-	if got := len(sweep.strikes); got != 1 {
-		t.Fatalf("%d keys after an overflow, want the map cleared and the last one in it", got)
+	sweep.at(leftoverSweepInterval)
+	if got := sweep.lastCounts().WouldEnd; got != leftoverSweepMaxProcesses {
+		t.Fatalf("wouldEnd = %d, want %d", got, leftoverSweepMaxProcesses)
 	}
-	all := sweep.found
-	sweep.found = nil
-	sweep.at(time.Minute)
-	sweep.found = all[:leftoverMaxStrikeKeys]
-	sweep.at(3 * time.Minute)
-	sweep.at(6 * time.Minute)
-	if got := sweep.lastCounts().WouldEnd; got != leftoverMaxStrikeKeys {
-		t.Fatalf("wouldEnd = %d, want %d", got, leftoverMaxStrikeKeys)
+	sweep.found = sweep.found[:1]
+	sweep.at(2 * leftoverSweepInterval)
+	if got := len(sweep.strikes); got != 1 {
+		t.Fatalf("%d processes remembered, want only the one still found", got)
 	}
 }
 

@@ -58,10 +58,9 @@ const (
 	// at least leftoverStrikeSpacing apart.
 	leftoverStrikesRequired = 2
 	leftoverStrikeSpacing   = 2 * time.Minute
-	// leftoverSweepMaxProcesses and leftoverMaxStrikeKeys bound one sweep and
-	// what is remembered between sweeps.
+	// leftoverSweepMaxProcesses bounds one sweep, and so what is remembered
+	// between sweeps: only the processes that the last one found.
 	leftoverSweepMaxProcesses = 4096
-	leftoverMaxStrikeKeys     = 1000
 )
 
 // Where a leftover was found, for the log line.
@@ -320,9 +319,6 @@ func (s *leftoverSweeper) sweep() {
 func (s *leftoverSweeper) strike(key leftoverKey, now time.Time) *leftoverStrikes {
 	strikes, ok := s.strikes[key]
 	if !ok {
-		if len(s.strikes) >= leftoverMaxStrikeKeys {
-			clear(s.strikes)
-		}
 		strikes = &leftoverStrikes{}
 		s.strikes[key] = strikes
 	}
