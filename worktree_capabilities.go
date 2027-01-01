@@ -40,6 +40,7 @@ func newWorktreeCapabilities() *worktreeCapabilities {
 
 		DiscardUnregistered: true,
 		DiscardReview:       true,
+		SnapshotExpiry:      true,
 	}
 }
 
@@ -112,6 +113,12 @@ type worktreeCapabilities struct {
 	// is in it (worktree_discard.go). terminal-service offers Discard only on a
 	// computer that reports it.
 	DiscardReview bool `json:"discardReview"`
+
+	// SnapshotExpiry (DEVICE_WORKTREE_FEATURES.SNAPSHOT_EXPIRY): this build has
+	// `__worktree_snapshot_delete__` (worktree_snapshot_delete.go).
+	// terminal-service sends it only to a computer that reports this, because an
+	// older build would look the name up on PATH.
+	SnapshotExpiry bool `json:"snapshotExpiry"`
 
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they

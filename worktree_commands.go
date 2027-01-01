@@ -8,6 +8,7 @@
 //	__worktree_remove__       remove ONE worktree, link-safe
 //	__worktree_evict_deps__   reclaim rebuildable directories, stay resumable
 //	__root_restore__          return a root checkout to its default branch
+//	__worktree_snapshot_delete__  delete one snapshot ref at its named commit
 //
 // They are modelled on __env_find_repos__: the app intercepts the command name
 // BEFORE exec, so nothing is looked up on PATH, nothing is handed to a shell,
@@ -48,11 +49,12 @@ import (
 )
 
 const (
-	worktreeEnsureCommand    = "__worktree_ensure__"
-	worktreeListCommand      = "__worktree_list__"
-	worktreeRemoveCommand    = "__worktree_remove__"
-	worktreeEvictDepsCommand = "__worktree_evict_deps__"
-	rootRestoreCommand       = "__root_restore__"
+	worktreeEnsureCommand         = "__worktree_ensure__"
+	worktreeListCommand           = "__worktree_list__"
+	worktreeRemoveCommand         = "__worktree_remove__"
+	worktreeEvictDepsCommand      = "__worktree_evict_deps__"
+	rootRestoreCommand            = "__root_restore__"
+	worktreeSnapshotDeleteCommand = "__worktree_snapshot_delete__"
 )
 
 // Bounds. Every one is FIXED, never derived from an installed enum's length: a
@@ -83,7 +85,7 @@ const (
 func isWorktreeDeviceCommand(command string) bool {
 	switch command {
 	case worktreeEnsureCommand, worktreeListCommand, worktreeRemoveCommand,
-		worktreeEvictDepsCommand, rootRestoreCommand:
+		worktreeEvictDepsCommand, rootRestoreCommand, worktreeSnapshotDeleteCommand:
 		return true
 	}
 	return false
@@ -92,14 +94,14 @@ func isWorktreeDeviceCommand(command string) bool {
 // runWorktreeDeviceCommand runs one worktree built-in and returns its one-line
 // JSON result, redacted value by value like every other device command.
 // worktreeCommandWritesRootBookkeeping reports whether a command mutates the
-// MAIN repository's git bookkeeping — the `.git/worktrees` admin records a
-// root restore's branch switch runs alongside. `__worktree_list__` only reads,
-// and `__worktree_evict_deps__` deletes inside the worktree and never touches
-// the root's `.git`, so neither is fenced: refusing a read would leave the
-// sweep with no inventory for that tick and buy nothing.
+// MAIN repository's git bookkeeping — the `.git/worktrees` admin records and
+// the refs a root restore's branch switch runs alongside. `__worktree_list__`
+// only reads, and `__worktree_evict_deps__` deletes inside the worktree and
+// never touches the root's `.git`, so neither is fenced: refusing a read would
+// leave the sweep with no inventory for that tick and buy nothing.
 func worktreeCommandWritesRootBookkeeping(command string) bool {
 	switch command {
-	case worktreeEnsureCommand, worktreeRemoveCommand:
+	case worktreeEnsureCommand, worktreeRemoveCommand, worktreeSnapshotDeleteCommand:
 		return true
 	default:
 		return false
@@ -112,7 +114,7 @@ func runWorktreeDeviceCommand(ctx context.Context, cmd commandMsg) (string, erro
 	// repository's bookkeeping in that window is refused.
 	//
 	// The main repository is peeked out of the raw args rather than read off
-	// each request type: one decode cannot drift from the five structs, and a
+	// each request type: one decode cannot drift from the structs, and a
 	// request whose own validation will reject it is refused on its own terms
 	// below. A restore is exempt because it is the fence's HOLDER.
 	if worktreeCommandWritesRootBookkeeping(cmd.Command) {
@@ -153,6 +155,11 @@ func runWorktreeDeviceCommand(ctx context.Context, cmd commandMsg) (string, erro
 		var req rootRestoreRequest
 		if err = decodeEnvSetupArgs(cmd.Args, &req); err == nil {
 			result, err = restoreRootCheckout(ctx, req)
+		}
+	case worktreeSnapshotDeleteCommand:
+		var req worktreeSnapshotDeleteRequest
+		if err = decodeEnvSetupArgs(cmd.Args, &req); err == nil {
+			result, err = deleteWorktreeSnapshot(ctx, req)
 		}
 	default:
 		err = fmt.Errorf("unknown worktree command %q", cmd.Command)
