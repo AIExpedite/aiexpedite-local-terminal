@@ -1350,15 +1350,55 @@ func TestDiscardUncommittedSentTwiceIsRefusedTwice(t *testing.T) {
 	assertDiscarded(t, fx, mustRemove(t, again), created.Path, checkUncommittedDiscarded)
 }
 
-// The edits a stopped operation set aside are in no status.
-func TestDiscardUncommittedSeesOtherEditsSetAside(t *testing.T) {
-	fx, path := stoppedMergeWithAutostash(t, "feature/set-aside")
-	report := reviewOf(t, fx, fx.wtPath("demo"))
-	// What aborting, editing and merging again leaves, as far as a review tells.
-	wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "MERGE_AUTOSTASH"), wtMustGit(t, path, "rev-parse", "HEAD")+"\n")
-	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
-	assertChangedSinceReview(t, fx, res, path, keptReasonUncommittedWork)
-	assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), res.Report)), path, checkUncommittedDiscarded)
+// Work that only the admin record holds is in no status and in no file of the
+// folder: the edits a stopped operation set aside, and a staged version that the
+// file differs from.
+func TestDiscardUncommittedSeesWorkOnlyTheAdminRecordHolds(t *testing.T) {
+	setups := map[string]func(t *testing.T) (fx wtFixture, path string, change func()){
+		"other edits set aside": func(t *testing.T) (wtFixture, string, func()) {
+			fx, path := stoppedMergeWithAutostash(t, "feature/set-aside")
+			file, other := filepath.Join(adminDirOf(t, fx, path), "MERGE_AUTOSTASH"), wtMustGit(t, path, "rev-parse", "HEAD")
+			// What aborting, editing and merging again leaves, as far as a review tells.
+			return fx, path, func() { wtWrite(t, file, other+"\n") }
+		},
+		"another version staged": func(t *testing.T) (wtFixture, string, func()) {
+			fx, created := busyFixture(t, "feature/staged-version")
+			readme := filepath.Join(created.Path, "README.md")
+			wtWrite(t, readme, "demo\nstaged\n")
+			wtMustGit(t, created.Path, "add", "README.md")
+			wtWrite(t, readme, "demo\nan edit\n")
+			other := filepath.Join(fx.Base, "other.txt")
+			wtWrite(t, other, "demo\nstaged from a patch\n")
+			blob, adminDir := wtMustGit(t, fx.MainRepo, "hash-object", "-w", other), adminDirOf(t, fx, created.Path)
+			return fx, created.Path, func() {
+				wtMustGit(t, fx.MainRepo, "--git-dir="+adminDir, "update-index", "--cacheinfo", "100644,"+blob+",README.md")
+			}
+		},
+	}
+	for name, setup := range setups {
+		for _, when := range []string{"after the review", "before the rename", "after the rename"} {
+			t.Run(name+" "+when, func(t *testing.T) {
+				fx, path, change := setup(t)
+				report := reviewOf(t, fx, fx.wtPath("demo"))
+				switch when {
+				case "after the review":
+					change()
+				case "before the rename":
+					onRemoveCheck(t, checkUncommittedDiscarded, change)
+				default:
+					onTrashRename(t, func(string) { change() })
+				}
+				res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+				assertChangedSinceReview(t, fx, res, path, keptReasonUncommittedWork)
+				if res.Report.Digest != report.Digest {
+					t.Fatal("premise: git's status shows the change")
+				}
+				assertStillRegistered(t, fx, path)
+				worktreeRemoveAfterTrashRename = func(string) {}
+				assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), res.Report)), path, checkUncommittedDiscarded)
+			})
+		}
+	}
 }
 
 // Installed dependencies can hold more files than a content mark covers, and

@@ -10,8 +10,9 @@
 //
 // `discardUncommitted` is bound to that review. The digest and the head are read
 // again before anything happens, again right before the rename, and the tree is
-// compared once more where the rename put it (reviewedDiscard). Any difference
-// keeps the folder and answers a fresh review. It gives up uncommitted files and
+// compared once more where the rename put it (reviewedDiscard); so is the work
+// that only the admin record holds (recordHeldWork). Any difference keeps the
+// folder and answers a fresh review. It gives up uncommitted files and
 // a stopped operation, and nothing else: commits are kept on their branch or
 // saved on a local one, and work in a submodule keeps the folder.
 //
@@ -303,14 +304,15 @@ var worktreeReviews = struct {
 }{marks: map[string]rememberedReview{}}
 
 type rememberedReview struct {
-	digest, mark, autostash string
+	digest, mark string
+	held         recordHeldWork
 	// refused is the newest claimedAt of a discard that was answered
 	// changed_since_review. The same command can arrive again, and must not pass
 	// by the fresh review its own answer made.
 	refused int64
 }
 
-func rememberReview(path string, r worktreeReview, autostash string) {
+func rememberReview(path string, r worktreeReview, held recordHeldWork) {
 	mark := reviewedContentMark(path, r.contentPaths())
 	worktreeReviews.mu.Lock()
 	defer worktreeReviews.mu.Unlock()
@@ -318,7 +320,7 @@ func rememberReview(path string, r worktreeReview, autostash string) {
 		clear(worktreeReviews.marks)
 	}
 	key := pathIdentityKey(path)
-	worktreeReviews.marks[key] = rememberedReview{digest: r.digest(), mark: mark, autostash: autostash, refused: worktreeReviews.marks[key].refused}
+	worktreeReviews.marks[key] = rememberedReview{digest: r.digest(), mark: mark, held: held, refused: worktreeReviews.marks[key].refused}
 }
 
 func rememberRefusedDiscard(path string, claimedAt int64) {
@@ -405,11 +407,11 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		keep(keptReasonUncommittedWork, keptCodeOperationInProgress)
 	}
 	report.OperationMarker = marker
-	autostash, err := wtAutostash(ctx, wt.Abs)
+	held, err := readRecordHeldWork(ctx, wt.Abs)
 	if err != nil {
 		return nil, err
 	}
-	report.Autostash = autostash != ""
+	report.Autostash = held.autostash != ""
 	unmerged, err := wtUnmergedPaths(ctx, wt.Abs)
 	if wtGitTimedOut(err) {
 		return nil, err
@@ -427,16 +429,52 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		}
 		keep(work.KeptReason, keptCodeSubmoduleWork)
 	}
-	rememberReview(wt.Abs, review, autostash)
+	rememberReview(wt.Abs, review, held)
 	return report, nil
+}
+
+// recordHeldWork is the uncommitted work that stands in a worktree's admin
+// record and not in its folder. git's status is the same when it changes, and a
+// content mark reads the folder only.
+type recordHeldWork struct {
+	autostash string // wtAutostash
+	// index is a hash of the version of every file git has staged, "" when the
+	// index cannot be read.
+	index string
+}
+
+// readRecordHeldWork reads it for the worktree at path. After a move gitDir is
+// its `--git-dir`. An error is a read that ran out of time.
+func readRecordHeldWork(ctx context.Context, path string, gitDir ...string) (held recordHeldWork, err error) {
+	if held.autostash, err = wtAutostash(ctx, path, gitDir...); err != nil {
+		return held, err
+	}
+	out, err := wtGitReadRaw(ctx, path, append(gitDir, "ls-files", "--stage", "-z")...)
+	if err != nil {
+		return held, wtTimeoutOnly(err)
+	}
+	sum := sha256.Sum256([]byte(out))
+	held.index = hex.EncodeToString(sum[:])
+	return held, nil
+}
+
+// differenceFrom says what of it is not as it was before, "" when all is.
+func (h recordHeldWork) differenceFrom(before recordHeldWork) string {
+	if h.autostash != before.autostash {
+		return "the edits a stopped git operation set aside are not the ones the review saw"
+	}
+	if h.index != before.index {
+		return "what is staged in it is not what the review saw"
+	}
+	return ""
 }
 
 // wtAutostash names the commit in which a stopped rebase or merge of the
 // worktree at path set uncommitted edits aside, "" when there is none. An error
 // is a read that ran out of time.
-func wtAutostash(ctx context.Context, path string) (string, error) {
-	out, err := wtGitRead(ctx, path, "rev-parse", "--git-path", "rebase-merge/autostash",
-		"--git-path", "rebase-apply/autostash", "--git-path", "MERGE_AUTOSTASH")
+func wtAutostash(ctx context.Context, path string, gitDir ...string) (string, error) {
+	out, err := wtGitRead(ctx, path, append(gitDir, "rev-parse", "--git-path", "rebase-merge/autostash",
+		"--git-path", "rebase-apply/autostash", "--git-path", "MERGE_AUTOSTASH")...)
 	if err != nil {
 		return "", wtTimeoutOnly(err)
 	}
@@ -472,10 +510,11 @@ type reviewedDiscard struct {
 	digest, head string
 	claimedAt    int64 // 0 when the request names none
 	pins         submodulePinSource
-	// paths and mark are the files the review listed and their content mark,
-	// taken when the review was found to hold.
+	// paths and mark are the files the review listed and their content mark, and
+	// held what its admin record held, all taken when the review was found to hold.
 	paths []string
 	mark  string
+	held  recordHeldWork
 	// before is the status the check after the rename compares with: the same
 	// command, run at the worktree's own path.
 	before    string
@@ -495,6 +534,9 @@ func (d *reviewedDiscard) bind(ctx context.Context, path string) (why string, no
 	}
 	d.paths = now.contentPaths()
 	d.mark = reviewedContentMark(path, d.paths)
+	if d.held, err = readRecordHeldWork(ctx, path); err != nil {
+		return "", now, err
+	}
 	seen := rememberedReviewOf(path)
 	if d.claimedAt != 0 && d.claimedAt <= seen.refused {
 		return "this discard was already refused for a change, and the change has not been confirmed since", now, nil
@@ -503,12 +545,8 @@ func (d *reviewedDiscard) bind(ctx context.Context, path string) (why string, no
 		if seen.mark != d.mark {
 			return "a file the review listed has been changed again", now, nil
 		}
-		autostash, err := wtAutostash(ctx, path)
-		if err != nil {
-			return "", now, err
-		}
-		if seen.autostash != autostash {
-			return "the edits a stopped git operation set aside are not the ones the review saw", now, nil
+		if why = d.held.differenceFrom(seen.held); why != "" {
+			return why, now, nil
 		}
 	}
 	return d.differenceIn(now), now, nil
@@ -542,10 +580,17 @@ func (d *reviewedDiscard) holdsNow(ctx context.Context, wt resolvedWorktreePath,
 	if err != nil {
 		return "", err
 	}
-	if why = d.differenceIn(now); why == "" && reviewedContentMark(wt.Abs, d.paths) != d.mark {
-		why = "a file the review listed has been changed again"
+	if why = d.differenceIn(now); why != "" {
+		return why, nil
 	}
-	return why, nil
+	if reviewedContentMark(wt.Abs, d.paths) != d.mark {
+		return "a file the review listed has been changed again", nil
+	}
+	held, err := readRecordHeldWork(ctx, wt.Abs)
+	if err != nil {
+		return "", err
+	}
+	return held.differenceFrom(d.held), nil
 }
 
 // unchangedInTrash is the check after the rename: wt, now at entry, still has
@@ -579,10 +624,20 @@ func (d *reviewedDiscard) unchangedInTrash(ctx context.Context, wt resolvedWorkt
 		return "", nil
 	}
 	why, _, moved = trashEntryChanged(ctx, compare, wt.Abs, adminDir, entry)
-	if why == "" && reviewedContentMark(entry, d.paths) != d.mark {
+	if why != "" {
+		return why, changed, moved
+	}
+	if reviewedContentMark(entry, d.paths) != d.mark {
 		return fmt.Sprintf("%s was not removed: a file the review listed was changed during its move into the trash", wt.Abs), true, nil
 	}
-	return why, changed, moved
+	held, err := readRecordHeldWork(ctx, entry, "--git-dir="+adminDir)
+	if err != nil {
+		return fmt.Sprintf("%s was not removed: its admin record could not be read after the move into the trash: %v", wt.Abs, err), false, nil
+	}
+	if why = held.differenceFrom(d.held); why != "" {
+		return fmt.Sprintf("%s was not removed: %s", wt.Abs, why), true, nil
+	}
+	return "", false, moved
 }
 
 // keepChanged turns res into the answer for a folder that is not what the review
