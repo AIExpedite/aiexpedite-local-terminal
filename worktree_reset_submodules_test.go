@@ -314,6 +314,112 @@ func TestEnsureResetKeepsAFileWrittenWhileItFetched(t *testing.T) {
 	}
 }
 
+// A person may also switch the worktree to a branch of their own, or commit, while
+// a submodule is fetched. `git reset` moves whatever branch is checked out, and
+// only the commit that was read before is saved.
+func TestEnsureResetLooksAgainAfterItFetched(t *testing.T) {
+	const theirs = "someone/else"
+	// While the added submodule is cloned, an ssh runs `meanwhile` in the worktree
+	// once, and then answers as the host would.
+	slowReset := func(t *testing.T, meanwhile string) (sw submoduleWorktree, target string) {
+		t.Helper()
+		sw = newSubmoduleWorktree(t, resetTestBranch)
+		remote, _, added := newSubmoduleRemote(t, sw.fx, "added")
+		t.Setenv("GIT_SSH_VARIANT", "simple")
+		t.Setenv("GIT_SSH_COMMAND", fmt.Sprintf(`serve() { [ -e '%[1]s' ] || { : > '%[1]s'; cd '%[2]s' && %[3]s 1>&2; }; git upload-pack '%[4]s'; }; serve`,
+			filepath.ToSlash(filepath.Join(sw.fx.Base, "ran")), filepath.ToSlash(sw.path), meanwhile, filepath.ToSlash(remote)))
+		return sw, sw.fx.publish(t, func(seed string) { declareSubmodule(t, seed, "added", "added", "ssh://host/added.git", added) })
+	}
+	t.Run("on another branch", func(t *testing.T) {
+		sw, _ := slowReset(t, "git switch -q -c "+theirs)
+		old := headOf(t, sw.path)
+		res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+		assertEnsureRule(t, err, ruleWrongBranch)
+		assertNotReset(t, sw.fx, res, old)
+		if sha := localBranchSha(t, sw.fx, theirs); sha != old {
+			t.Fatalf("%s is at %s, want it left at %s", theirs, sha, old)
+		}
+		assertNoResetScratch(t, sw.path)
+	})
+	t.Run("on a detached HEAD", func(t *testing.T) {
+		sw, _ := slowReset(t, "git switch -q --detach")
+		old := headOf(t, sw.path)
+		res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+		assertEnsureRule(t, err, ruleWrongBranch)
+		assertNotReset(t, sw.fx, res, old)
+	})
+	t.Run("at a commit of theirs, which the next ensure saves", func(t *testing.T) {
+		sw, target := slowReset(t, "git commit -q --allow-empty -m mine")
+		old := headOf(t, sw.path)
+		res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+		mine := headOf(t, sw.path)
+		if err == nil || worktreePolicyRuleOf(err) != "" || !strings.Contains(err.Error(), mine) || mine == old {
+			t.Fatalf("err = %v, want an error without a rule that names %s", err, mine)
+		}
+		assertNotReset(t, sw.fx, res, mine)
+		res, err = ensureWorktree(context.Background(), sw.fx.resetReq())
+		assertResetTo(t, sw.fx, res, err, target)
+		if sha := localBranchSha(t, sw.fx, sw.fx.rescueRef()); sha != mine {
+			t.Fatalf("the rescue branch is at %q, want %s", sha, mine)
+		}
+	})
+}
+
+// switchBeforeHeadRead makes a new branch in the worktree, and checks it out,
+// right before the nth time that the state read asks for HEAD.
+func switchBeforeHeadRead(t *testing.T, worktree, branch string, nth int) {
+	t.Helper()
+	prev, reads := wtReadStateGit, 0
+	wtReadStateGit = func(ctx context.Context, dir string, args ...string) (string, error) {
+		if args[0] == "rev-parse" && filepath.Clean(dir) == filepath.Clean(worktree) {
+			if reads++; reads == nth {
+				wtMustGit(t, worktree, "switch", "-c", branch)
+			}
+		}
+		return prev(ctx, dir, args...)
+	}
+	t.Cleanup(func() { wtReadStateGit = prev })
+}
+
+// What can still change after the fetch is looked at once more, as late as it can
+// be; and a worktree that left the branch even after that is never called reset.
+func TestEnsureResetLooksAgainRightBeforeAndAfterTheMove(t *testing.T) {
+	const theirs = "someone/else"
+	for name, tc := range map[string]struct {
+		read int // 1 is the ensure's own, 2 the one after the fetch
+		rule string
+	}{
+		"before": {3, ruleWrongBranch},
+		"after":  {4, ruleResetIncomplete},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sw := newSubmoduleWorktree(t, resetTestBranch)
+			target := sw.fx.publish(t, func(seed string) { wtMustGit(t, seed, "rm", "-q", "-f", "--cached", "sub") })
+			old, oldSub := headOf(t, sw.path), headOf(t, sw.sub)
+			switchBeforeHeadRead(t, sw.path, theirs, tc.read)
+			res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+			assertEnsureRule(t, err, tc.rule)
+			if !strings.Contains(err.Error(), theirs) || res.BranchSynced || res.BranchReset {
+				t.Fatalf("res = %+v, %v; want %s named and no claim of a reset", res, err, theirs)
+			}
+			assertNoResetScratch(t, sw.path)
+			if tc.rule == ruleResetIncomplete {
+				if sha := localBranchSha(t, sw.fx, resetTestBranch); sha != target {
+					t.Fatalf("premise: the branch is at %s, want it moved to %s first", sha, target)
+				}
+				return
+			}
+			assertNotReset(t, sw.fx, res, old)
+			if sha := localBranchSha(t, sw.fx, theirs); sha != old {
+				t.Fatalf("%s is at %s, want it left at %s", theirs, sha, old)
+			}
+			if got := headOf(t, sw.sub); got != oldSub || !isCheckedOut(sw.sub) || statusOf(t, sw.path) != "" {
+				t.Fatalf("the submodule is at %s with status %q, want it put back at %s", got, statusOf(t, sw.path), oldSub)
+			}
+		})
+	}
+}
+
 // Windows does not move a folder in which a file is open.
 func TestEnsureResetLeavesASubmoduleWhoseFilesAreHeldOpen(t *testing.T) {
 	if runtime.GOOS != "windows" {
@@ -757,6 +863,15 @@ func TestEnsureFinishesTheSubmodulesOfAStoppedReset(t *testing.T) {
 			assertFinished(t, sw, res, err, target, old)
 		})
 	}
+	t.Run("not once the worktree is on another branch", func(t *testing.T) {
+		sw, old, _, _ := stoppedReset(t)
+		switchBeforeHeadRead(t, sw.path, "someone/else", 2) // 1 is the ensure's own read
+		res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+		assertEnsureRule(t, err, ruleWrongBranch)
+		if res.BranchSynced || headOf(t, sw.sub) != old {
+			t.Fatalf("res = %+v, want the submodule left and no claim of a sync", res)
+		}
+	})
 	t.Run("not while they may not be touched", func(t *testing.T) {
 		sw, old, _, _ := stoppedReset(t)
 		req := sw.fx.resetReq()

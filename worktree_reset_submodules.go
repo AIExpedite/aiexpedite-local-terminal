@@ -1082,6 +1082,11 @@ func finishEarlierReset(ctx context.Context, mainRepo string, wt resolvedWorktre
 		plan.settled()
 		return state, nil
 	}
+	// The fetches can have taken minutes: these submodules go with the commit the
+	// plan was made for.
+	if err := stillWhereRead(ctx, wt.Abs, state); err != nil {
+		return state, err
+	}
 	moving := context.WithoutCancel(ctx)
 	if err := plan.prepare(moving); errors.Is(err, errSubmoduleLeftAlone) {
 		return state, nil

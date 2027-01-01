@@ -748,11 +748,14 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 // wrongBranchError is the refusal of a worktree that is not on the branch the
 // request names.
 func wrongBranchError(state wtWorktreeState, want string) error {
+	return policyRefusal(ruleWrongBranch, wrongBranchDetail(state, want))
+}
+
+func wrongBranchDetail(state wtWorktreeState, want string) string {
 	if state.Branch != "" {
-		return policyRefusal(ruleWrongBranch, fmt.Sprintf("worktree is on %q, expected %q", state.Branch, want))
+		return fmt.Sprintf("worktree is on %q, expected %q", state.Branch, want)
 	}
-	return policyRefusal(ruleWrongBranch, fmt.Sprintf("worktree is on a detached HEAD at %s, expected %q",
-		state.Head[:min(7, len(state.Head))], want))
+	return fmt.Sprintf("worktree is on a detached HEAD at %s, expected %q", state.Head[:min(7, len(state.Head))], want)
 }
 
 // branchHeldByRootError is the refusal of a branch the root checkout has checked

@@ -21,6 +21,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -132,6 +133,9 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		if err != nil {
 			return state, err
 		}
+		if finished.Branch != state.Branch {
+			return finished, wrongBranchError(finished, state.Branch)
+		}
 		state = finished
 	}
 	if state.Head == target.Sha {
@@ -155,6 +159,18 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		return state, err
 	}
 	// From here on past the network, so that little can change after these looks.
+	// Fetching a submodule can have taken minutes, and a person may have worked in
+	// the worktree meanwhile.
+	now, err := wtReadStateStrict(ctx, wt.Abs)
+	if err == nil {
+		err = movedSince(state, now)
+	}
+	if err != nil {
+		return state, err
+	}
+	if now.Dirty {
+		return now, policyRefusal(ruleResetBlockedDirty, "uncommitted or untracked files: "+dirtySample(now))
+	}
 	// A stopped cherry-pick can leave the tree clean. The reset would drop its
 	// marker but not its list, and a later --continue would put the rest of the
 	// commits on the new history.
@@ -210,6 +226,14 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	if err := submodules.prepare(moving); err != nil {
 		return state, err
 	}
+	// The last look, as late as it can be: git moves whatever branch is checked out
+	// when it runs, and only the commit of state is saved.
+	if err := stillWhereRead(moving, wt.Abs, state); err != nil {
+		if berr := submodules.putBack(moving); berr != nil {
+			return state, fmt.Errorf("%w; %s", err, berr)
+		}
+		return state, err
+	}
 	_, resetErr := wtGitNetwork(moving, wt.Abs,
 		slices.Concat(wtReadOnlyGitConfig, []string{"reset", "--keep", "--no-recurse-submodules", target.Sha})...)
 	var left []string
@@ -223,7 +247,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	// What the worktree holds now decides, not git's exit code: on Windows a
 	// reset can stop part-way on a file another process holds open.
 	after, readErr := wtReadStateStrict(moving, wt.Abs)
-	if readErr != nil || after.Head != target.Sha || after.Dirty || len(left) > 0 {
+	if readErr != nil || after.Head != target.Sha || after.Branch != state.Branch || after.Dirty || len(left) > 0 {
 		found := left
 		if resetErr != nil {
 			found = append(found, "git reset failed: "+worktreeGitDetail(wt.Abs, resetErr))
@@ -231,6 +255,8 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		switch {
 		case readErr != nil:
 			found = append(found, "the worktree could not be read afterwards: "+worktreeGitDetail(wt.Abs, readErr))
+		case after.Branch != state.Branch:
+			found = append(found, wrongBranchDetail(after, state.Branch))
 		case after.Head != target.Sha:
 			found = append(found, "HEAD is at "+after.Head)
 		}
@@ -245,6 +271,30 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	res.BranchSynced, res.BranchReset = true, true
 	res.BranchResetFrom, res.BranchResetTo, res.BranchResetTarget = state.Head, target.Sha, target.Ref
 	return after, nil
+}
+
+// stillWhereRead errors when a worktree is no longer on the branch and the commit
+// of state, an earlier read of it.
+func stillWhereRead(ctx context.Context, path string, state wtWorktreeState) error {
+	now, err := readWorktreeHead(ctx, path, true)
+	if err != nil {
+		return err
+	}
+	return movedSince(state, now)
+}
+
+// movedSince is the error of a worktree whose branch or commit changed between
+// two reads, or nil. A branch with a new commit is no named refusal: the next
+// ensure starts over, and saves that commit too.
+func movedSince(state, now wtWorktreeState) error {
+	if now.Branch != state.Branch {
+		return wrongBranchError(now, state.Branch)
+	}
+	if now.Head != state.Head {
+		return fmt.Errorf("the branch was not reset, because its commit changed from %s to %s meanwhile",
+			state.Head, cmp.Or(now.Head, "one that cannot be read"))
+	}
+	return nil
 }
 
 // dirtySample names up to wtMaxDirtySample of a worktree's dirty paths, each

@@ -513,8 +513,9 @@ func wtReadStateStrict(ctx context.Context, path string) (wtWorktreeState, error
 // time while the others answer.
 var wtReadStateGit wtGitRunner = wtGitRead
 
-// readWorktreeState is wtReadState, and with failOnTimeout wtReadStateStrict.
-func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wtWorktreeState, error) {
+// readWorktreeHead is the part of the state read that says where a worktree is:
+// Head, Branch and Detached.
+func readWorktreeHead(ctx context.Context, path string, failOnTimeout bool) (wtWorktreeState, error) {
 	var st wtWorktreeState
 	head, err := wtReadStateGit(ctx, path, "rev-parse", "--verify", "-q", "HEAD")
 	if err == nil {
@@ -530,6 +531,15 @@ func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wt
 		return st, berr
 	} else {
 		st.Detached = true
+	}
+	return st, nil
+}
+
+// readWorktreeState is wtReadState, and with failOnTimeout wtReadStateStrict.
+func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wtWorktreeState, error) {
+	st, err := readWorktreeHead(ctx, path, failOnTimeout)
+	if err != nil {
+		return st, err
 	}
 	status, err := wtGitReadRaw(ctx, path, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
