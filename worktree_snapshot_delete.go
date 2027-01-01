@@ -21,7 +21,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -107,12 +111,10 @@ func checkSnapshotRefOf(wt resolvedWorktreePath, ref string) error {
 // readSnapshotRef is the commit ref points at, or "" when there is no such ref.
 //
 // for-each-ref exits 0 either way, where a `rev-parse` of a missing ref and one
-// killed at its deadline fail alike (wtRevParse). It also exits 0 for a ref it
-// found and could not read, with only a warning that names it, which is a
-// failure here.
+// killed at its deadline fail alike (wtRevParse). It also exits 0 without the
+// ref when it could not read it, so its silence alone is not absence.
 func readSnapshotRef(ctx context.Context, mainRepo, ref string) (string, error) {
-	args := wtReadOnlyGitArgs([]string{"for-each-ref", "--format=%(refname) %(objectname)", ref})
-	out, errOut, err := snapshotRunGit(ctx, mainRepo, wtGitTimeout, wtReadOnlyGitEnv, "", args...)
+	out, err := snapshotGitCall{dir: mainRepo}.run(ctx, "for-each-ref", "--format=%(refname) %(objectname)", ref)
 	if err != nil {
 		return "", err
 	}
@@ -126,8 +128,24 @@ func readSnapshotRef(ctx context.Context, mainRepo, ref string) (string, error) 
 		}
 		return commit, nil
 	}
-	if strings.Contains(errOut, ref) {
-		return "", fmt.Errorf("git for-each-ref: %s", strings.TrimSpace(errOut))
+	return "", checkNoRefFile(mainRepo, ref)
+}
+
+// checkNoRefFile fails unless mainRepo has no file for ref, which git did not
+// list. git only warns about a damaged ref file, says nothing about a folder it
+// may not open, and reads the enclosing repository when this one's HEAD is
+// damaged.
+func checkNoRefFile(mainRepo, ref string) error {
+	_, commonDir, ok := resolveGitDirs(mainRepo)
+	if !ok {
+		return fmt.Errorf("the git folder of %s could not be read", mainRepo)
 	}
-	return "", nil
+	_, err := os.Lstat(filepath.Join(commonDir, filepath.FromSlash(ref)))
+	if err == nil {
+		return fmt.Errorf("git does not list %s, and its file is there", ref)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -257,19 +258,53 @@ func TestSnapshotDeleteFailedGitCallIsACommandError(t *testing.T) {
 	})
 }
 
-// git lists a ref it cannot read as if it were not there, with a warning and
-// exit code 0.
-func TestSnapshotDeleteOfABrokenRefIsACommandError(t *testing.T) {
-	fx, req := savedSnapshotFixture(t, "feature/snapshot-delete-broken", false)
-	file := filepath.Join(fx.MainRepo, ".git", filepath.FromSlash(req.Ref))
-	if err := os.WriteFile(file, nil, 0o644); err != nil {
-		t.Fatal(err)
+// git answers for a ref it cannot read as if it were not there, with exit code 0:
+// with a warning for a damaged ref file, without a word for a folder it may not
+// open, and from the enclosing repository when this one's HEAD is damaged.
+func TestSnapshotDeleteOfARefGitCannotReadIsACommandError(t *testing.T) {
+	fx, req := savedSnapshotFixture(t, "feature/snapshot-delete-unreadable", false)
+	gitDir := filepath.Join(fx.MainRepo, ".git")
+	file := filepath.Join(gitDir, filepath.FromSlash(req.Ref))
+	refuse := func(t *testing.T) {
+		t.Helper()
+		if out, err := sendSnapshotDelete(t, req); err == nil || strings.Contains(err.Error(), "path policy refused") {
+			t.Fatalf("answered %q, %v, want a command error", out, err)
+		}
 	}
-	if out, err := sendSnapshotDelete(t, req); err == nil || strings.Contains(err.Error(), "path policy refused") {
-		t.Fatalf("answered %q, %v, want a command error", out, err)
+	emptied := func(t *testing.T, path string) {
+		t.Helper()
+		was, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wtWrite(t, path, "")
+		t.Cleanup(func() { wtWrite(t, path, string(was)) })
 	}
-	if _, err := os.Stat(file); err != nil {
-		t.Fatal(err)
+	t.Run("a damaged ref file", func(t *testing.T) {
+		emptied(t, file)
+		refuse(t)
+	})
+	t.Run("a folder git may not open", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("no folder is closed to this user by its mode")
+		}
+		if err := os.Chmod(filepath.Dir(file), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Dir(file), 0o755) })
+		refuse(t)
+	})
+	t.Run("a repository git walks past", func(t *testing.T) {
+		wtMustGit(t, fx.Root, "init", "-q")
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(fx.Root, ".git")) })
+		emptied(t, filepath.Join(gitDir, "HEAD"))
+		if top := wtMustGit(t, fx.MainRepo, "rev-parse", "--show-toplevel"); filepath.Base(top) == filepath.Base(fx.MainRepo) {
+			t.Fatalf("git still reads %s", top)
+		}
+		refuse(t)
+	})
+	if res := mustSendSnapshotDelete(t, req); !res.Deleted {
+		t.Fatalf("res = %+v, want the snapshot still there to delete", res)
 	}
 }
 
