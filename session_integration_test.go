@@ -80,6 +80,11 @@ const mockSessionKillChildPidEnv = "TEST_MOCK_SESSION_KILL_CHILD_PID_FILE"
 // `ledger-tree-on-stdin` mode gives its descendant in place of the one it
 // would inherit: a process that changed its own marker.
 const mockLedgerTreeChildOwnerEnv = "TEST_MOCK_LEDGER_TREE_CHILD_OWNER"
+
+// mockLedgerTreeDetachChildEnv, when set, makes the `ledger-tree-on-stdin`
+// mode's descendant call setsid, so it leaves its session's process group
+// (macOS / Linux).
+const mockLedgerTreeDetachChildEnv = "TEST_MOCK_LEDGER_TREE_DETACH_CHILD"
 const mockGrokVendorHomeEnv = "TEST_MOCK_GROK_VENDOR_HOME"
 const mockGrokProjectRootEnv = "TEST_MOCK_GROK_PROJECT_ROOT"
 
@@ -941,6 +946,9 @@ func runMockCLI(mode string) {
 		child.Env = setEnvVar(env, mockGrokSmokeHangPidEnv, os.Getenv(mockSessionKillChildPidEnv))
 		if owner, changed := os.LookupEnv(mockLedgerTreeChildOwnerEnv); changed {
 			child.Env = setEnvVar(child.Env, sessionOwnerEnvVar, owner)
+		}
+		if os.Getenv(mockLedgerTreeDetachChildEnv) != "" {
+			detachControllingTTY(child)
 		}
 		if err := child.Start(); err != nil {
 			os.Exit(1)

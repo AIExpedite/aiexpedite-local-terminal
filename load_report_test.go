@@ -769,6 +769,45 @@ func TestTickKeepsAPeakReachedBeforeV3(t *testing.T) {
 	}
 }
 
+// The server's mode reaches the sweep, and what the sweep counted in it goes out
+// with the next report that is due, which the counts alone never make due.
+func TestTickCarriesTheLeftoverCountsInTheEffectiveMode(t *testing.T) {
+	withQuietMachine(t)
+	advance := withFrozenClock(t, time.Unix(1790000000, 0))
+	sweep := withLeftoverSweep(t)
+	sweep.found = []leftover{finishedLeftover(41, "ended")}
+	three, mode := int64(3), leftoverModeEnforce
+	sent := withStubbedSend(t, 202, deviceLoadReportResponse{SignedVersionMax: &three, OrphanCleanupMode: &mode})
+	reporter := newTestReporter(t)
+
+	reporter.tick(context.Background()) // v2, and the answer that asks for v3
+	advance(loadReportMaxInterval)
+	reporter.tick(context.Background())
+	if ext := (*sent)[1].report.Ext; ext == "" || strings.Contains(ext, "orphans") {
+		t.Fatalf("ext before the first sweep = %q, want one without counts", ext)
+	}
+
+	sweep.at(0)
+	sweep.at(3 * time.Minute)
+	reporter.tick(context.Background())
+	if len(*sent) != 2 {
+		t.Fatalf("sent %d reports: new counts alone made one due", len(*sent))
+	}
+	advance(loadReportMaxInterval)
+	reporter.tick(context.Background())
+	want := `"orphans":{"mode":"enforce","seen":1,"wouldEnd":0,"ended":0,"inUse":1}`
+	if len(*sent) != 3 || !strings.Contains((*sent)[2].report.Ext, want) {
+		t.Fatalf("sent = %+v, want %s in the last one", *sent, want)
+	}
+
+	// An answer of an older server says nothing about the mode.
+	reporter.applyAnswer(deviceLoadReportResponse{})
+	sweep.at(6 * time.Minute)
+	if got := sweep.lastCounts().Mode; got != leftoverModeEnforce {
+		t.Fatalf("mode after an answer without one = %q, want it kept", got)
+	}
+}
+
 func TestTickHoldsAnUnchangedSampleUntilTheFloor(t *testing.T) {
 	withQuietMachine(t)
 	advance := withFrozenClock(t, time.Unix(1790000000, 0))

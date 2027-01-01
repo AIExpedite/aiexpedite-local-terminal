@@ -1258,8 +1258,8 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 	session.noteActivity()
 	sm.sessions[id] = session
 
-	// Register the PID so the orphan scanner knows this process is backed by
-	// an active session. removeSession() deregisters it on exit.
+	// Register the PID, which says this process is backed by an active
+	// session. removeSession() deregisters it on exit.
 	if proc.Process != nil {
 		globalProcessRegistry.Register(proc.Process.Pid, "session:"+id)
 	}
@@ -2120,7 +2120,7 @@ func (sm *SessionManager) ActiveSessionCount() int {
    -------------------------------------------------------------------------- */
 
 // removeSession removes a session from the map and deregisters its PID from
-// the orphan-scanner registry.
+// the process registry.
 func (sm *SessionManager) removeSession(id string) {
 	sm.mu.Lock()
 	if s, ok := sm.sessions[id]; ok && s.Process != nil && s.Process.Process != nil {

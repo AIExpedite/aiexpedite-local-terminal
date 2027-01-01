@@ -560,9 +560,9 @@ func StartAgent(cfg *Config) {
 		}
 	}
 
-	/* 4b. Start orphan-process scanner (kills detached CLI agents) -------- */
+	/* 4b. Count what finished sessions left running (ends nothing) -------- */
 
-	StartOrphanScanner(cfg)
+	startLeftoverSweep(cfg)
 
 	/* 4c. Keep the Grok login alive (grok_login_keeper.go) ---------------- */
 	// Every Grok run here uses a copy of the login whose refresh token rotates;

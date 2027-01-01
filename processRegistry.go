@@ -2,10 +2,9 @@
 // -----------------------------------------------------------------------------
 // Central thread-safe registry of OS process IDs spawned by this Go agent.
 // Both interactive sessions (session.go) and one-shot commands (pubsub.go)
-// register their PIDs here on spawn and deregister on completion. The orphan
-// scanner (orphanScanner.go) consults this registry to determine which CLI
-// processes (claude/codex/agy) are legitimately backed by an active call
-// vs. orphans that should be killed.
+// register their PIDs here on spawn and deregister on completion. The
+// Antigravity utilization index asks it whether an agy run is this agent's or
+// the person's own.
 // -----------------------------------------------------------------------------
 
 package main
@@ -16,9 +15,9 @@ import (
 	"time"
 )
 
-// AppStartTime records when this process started. Used by the orphan scanner
-// to skip processes that predate this agent (we have no record of them and
-// shouldn't assume ownership). Assigned exactly once at package init and read
+// AppStartTime records when this process started. Used by the leftover sweep
+// (leftover_sweep_unix.go) as the oldest boot it knows when the ledger
+// remembers none. Assigned exactly once at package init and read
 // (never written) by all goroutines afterwards — safe without a mutex.
 var AppStartTime = time.Now()
 
@@ -39,8 +38,8 @@ type processRegistryEntry struct {
 	Source string // e.g. "session:abc123" or "pubsub:powershell"
 	Added  time.Time
 	// LastConfirmed is when the owner last vouched for the process. Only the
-	// age cutoff reads it; Added stays the registration time, which the orphan
-	// scanner compares with the process start time to detect a reused PID.
+	// age cutoff reads it; Added stays the registration time, which tells a
+	// reused PID when compared with the process start time.
 	LastConfirmed time.Time
 }
 
@@ -132,7 +131,7 @@ func (r *processRegistry) GetAll() []int {
 }
 
 // GetSnapshot returns a snapshot of registered PIDs mapped to their registration
-// time. Used by the orphan scanner to detect PID reuse: if the OS-reported
+// time, to detect PID reuse: if the OS-reported
 // process start time is substantially later than our registration time, the
 // registered entry is stale (original process died without Deregister) and
 // this PID belongs to an unrelated later process. Same fast RLock + slow
@@ -182,8 +181,7 @@ func (r *processRegistry) SourceOf(pid int) string {
 	return ""
 }
 
-// SelfPID returns the PID of the running agent process. Used by the orphan
-// scanner for self-protection (never kill our own PID or descendants).
+// SelfPID returns the PID of the running agent process.
 func SelfPID() int {
 	return os.Getpid()
 }
