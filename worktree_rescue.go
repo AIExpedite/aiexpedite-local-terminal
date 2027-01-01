@@ -19,7 +19,9 @@
 // `reflog expire --expire-unreachable=now --all && gc --prune=now`. The commits
 // are already named. The only real loss case is a DETACHED worktree — a
 // companion — whose HEAD and reflog live in the admin directory that step 2
-// deletes; its object was measurably pruned.
+// deletes; its object was measurably pruned. (The state of a git operation
+// stopped part-way lives there too, and can name commits nothing else does: see
+// rescueSetAside.)
 //
 // So there are three outcomes, and each is reported:
 //
@@ -47,7 +49,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -197,6 +201,91 @@ func rescueGoneDetachedHead(ctx context.Context, mainRepo, head, rescueRef strin
 		return "", nil
 	}
 	return createLocalRescueBranch(ctx, mainRepo, rescueRef, head)
+}
+
+// rescueSetAside gives the commits that only a worktree's own git directory names
+// (setAside.commits) a rescue branch, except those that something else holds
+// (unheldCommits) or head reaches, whose own commits are saved apart. One that
+// another of them reaches needs no branch of its own. It returns one of the
+// branches, "" when none was needed, and how many commits that one saves. A branch
+// that an earlier attempt made is found again, so its answer can name it.
+func rescueSetAside(ctx context.Context, mainRepo, head string, commits []string, rescueRef string) (ref string, saved int, err error) {
+	if len(commits) == 0 {
+		return "", 0, nil
+	}
+	if slices.Contains(commits, unreadableCommit) {
+		return "", 0, errors.New("a commit that only the worktree's own git directory names cannot be read, so it cannot be preserved")
+	}
+	names := strings.Join(commits, "\n")
+	if head != "" {
+		names += "\n^" + head
+	}
+	unheld, err := unheldCommits(ctx, mainRepo, names)
+	if err != nil {
+		return "", 0, err
+	}
+	reached := map[string]bool{}
+	for _, line := range unheld {
+		for _, parent := range strings.Fields(line)[1:] {
+			reached[parent] = true
+		}
+	}
+	for _, line := range unheld {
+		commit := strings.Fields(line)[0]
+		if reached[commit] {
+			continue
+		}
+		branch, err := createLocalRescueBranch(ctx, mainRepo, rescueRef, commit)
+		if err != nil {
+			return "", 0, err
+		}
+		logLocalOnly("[worktree-rescue] %s: %s, which only a worktree's own git directory named, is saved on %s", mainRepo, commit, branch)
+		if ref != "" {
+			continue
+		}
+		own, err := unheldCommits(ctx, mainRepo, commit)
+		if err != nil {
+			return "", 0, err
+		}
+		ref, saved = branch, len(own)
+	}
+	return ref, saved, nil
+}
+
+// unheldCommits is the commits reached from names, one to a line and `^` before one
+// to leave out, that no branch of the person's, no remote-tracking branch and no tag
+// reaches. Each comes with its parents after it. A name of no commit is passed over.
+func unheldCommits(ctx context.Context, mainRepo, names string) ([]string, error) {
+	out, _, err := wtRunGitFull(ctx, mainRepo, wtGitTimeout, wtReadOnlyGitEnv, names, wtReadOnlyGitArgs([]string{
+		"rev-list", "--ignore-missing", "--parents", "--stdin",
+		"--not", "--exclude=aix/rescue/*", "--branches", "--remotes", "--tags"})...)
+	if err != nil {
+		return nil, fmt.Errorf("reading which commits nothing else holds: %w", err)
+	}
+	return nonEmptyLines(out), nil
+}
+
+// rescueRecordCommits saves the commits that only the admin record adminDir, which
+// is about to go without its folder, may name: its detached HEAD
+// (rescueGoneDetachedHead) and what it set aside (rescueSetAside). It returns the
+// branch to report, "" when nothing needed one.
+func rescueRecordCommits(ctx context.Context, mainRepo, adminDir, head string, detached bool, rescueRef string) (string, error) {
+	rescued := ""
+	if detached {
+		var err error
+		if rescued, err = rescueGoneDetachedHead(ctx, mainRepo, head, rescueRef); err != nil {
+			return "", err
+		}
+	}
+	aside, err := readSetAside(ctx, adminDir)
+	if err != nil {
+		return rescued, err
+	}
+	ref, _, err := rescueSetAside(ctx, mainRepo, head, aside.commits, rescueRef)
+	if err != nil || ref == "" {
+		return rescued, err
+	}
+	return ref, nil
 }
 
 // rescueRefSha answers the THREE states a ref read actually has, because

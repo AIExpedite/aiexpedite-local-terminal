@@ -142,16 +142,17 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// with the disk floor of a creation (worktree_disk_floor.go),
 			// `branchReset` with the ensure's reset of a regenerated branch
 			// (worktree_branch_reset.go), `snapshotRescue` with saving
-			// uncommitted work before a removal (worktree_snapshot.go), and
-			// `snapshotExpiry` with deleting one named snapshot
-			// (worktree_snapshot_delete.go);
+			// uncommitted work before a removal (worktree_snapshot.go),
+			// `discardUnregistered` and `discardReview` with the owner's two
+			// discards (worktree_discard.go), and `snapshotExpiry` with
+			// deleting one named snapshot (worktree_snapshot_delete.go);
 			// `claudeTurnInterrupt` with in-place Claude turn interrupts
 			// (claude_native_interrupt.go);
 			// `permissionModes` with the signed coding-agent permission level
 			// (permission_modes.go): off and the built-in levels here, as no
 			// config is loaded and no driver CLI qualifies.
 			scopedBusy := scopedBusyOnThisBuild()
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"loadReportExt":true,"orphanMarkerSweep":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"snapshotExpiry":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"loadReportExt":true,"orphanMarkerSweep":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"discardUnregistered":true,"discardReview":true,"snapshotExpiry":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})
@@ -186,7 +187,7 @@ func TestCapabilities_ReportSubmoduleProofInTheWorktreeBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(off) != `{"submoduleProof":false,"scopedBusy":false,"trash":false,"diskFloor":false,"branchReset":false,"snapshotRescue":false,"snapshotExpiry":false}` {
+	if string(off) != `{"submoduleProof":false,"scopedBusy":false,"trash":false,"diskFloor":false,"branchReset":false,"snapshotRescue":false,"discardUnregistered":false,"discardReview":false,"snapshotExpiry":false}` {
 		t.Fatalf("worktreeCapabilities{} = %s, want the false flags sent", off)
 	}
 }
@@ -268,6 +269,19 @@ func TestCapabilities_ReportSnapshotRescueInTheWorktreeBlock(t *testing.T) {
 	block := worktreeBlockOf(t, newMachineCapabilities())
 	if flag, present := block["snapshotRescue"]; !present || flag != true {
 		t.Fatalf("worktree block = %v, want snapshotRescue: true", block)
+	}
+}
+
+// Contract pin: `discardUnregistered` and `discardReview` are shared-constants
+// DEVICE_WORKTREE_FEATURES.DISCARD_UNREGISTERED and DISCARD_REVIEW, inside the
+// `worktree` block (worktree_discard.go). An owner is offered each Discard only
+// for a computer that sends its flag. The literals ARE the assertion.
+func TestCapabilities_ReportTheDiscardsInTheWorktreeBlock(t *testing.T) {
+	block := worktreeBlockOf(t, newMachineCapabilities())
+	for _, name := range []string{"discardUnregistered", "discardReview"} {
+		if flag, present := block[name]; !present || flag != true {
+			t.Errorf("worktree block = %v, want %s: true", block, name)
+		}
 	}
 }
 
@@ -408,7 +422,7 @@ func TestCapabilities_OmitTheGitVerdictWhenTheVersionDoesNotParse(t *testing.T) 
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"snapshotExpiry":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"discardUnregistered":true,"discardReview":true,"snapshotExpiry":true}` {
 		t.Fatalf("worktree block = %s, want no git field at all", raw)
 	}
 }
@@ -425,7 +439,7 @@ func TestCapabilities_GitVerdictWireShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"snapshotExpiry":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"branchReset":true,"snapshotRescue":true,"discardUnregistered":true,"discardReview":true,"snapshotExpiry":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
 		t.Fatalf("worktree block = %s", raw)
 	}
 }

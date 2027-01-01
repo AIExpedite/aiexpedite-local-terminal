@@ -31,6 +31,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -392,65 +393,127 @@ func wtFindWorktree(entries []gitWorktreeEntry, want string) (gitWorktreeEntry, 
 // list` both read from the same files, so none of those three is an
 // independent authority. What bounds the damage is the one input that did not
 // come from the worktree: mainRepo, validated by resolveMainRepoPath from the
-// dispatch. Four things are verified:
+// dispatch. Every check that fails is a *wtRegistrationError with the code of
+// the first one, in this order:
 //
-//  1. the pointer resolves under the MAIN repository's own
-//     `<commonDir>/worktrees/`, resolved from mainRepo rather than from the
-//     worktree — so a forged `.git` can only ever name a directory inside the
-//     real main repository's bookkeeping, never an arbitrary path;
-//  2. it resolves under the worktree's own commonDir too, and the two agree —
-//     a disagreement means the worktree belongs to a different repository
-//     than the one the dispatch named;
-//  3. the admin directory's own `gitdir` file points back at this worktree;
-//  4. git itself still lists the worktree at this path.
+//  1. there is a pointer, a regular `.git` file whose `gitdir:` names a
+//     directory (no_git_pointer); a directory there is a repository of its own
+//     (git_is_directory), and so are a link that leads to no registration and a
+//     folder that is a git directory itself, such as a bare repository;
+//  2. the named directory's common directory is the MAIN repository's, resolved
+//     from mainRepo rather than from the worktree, so a forged `.git` can only
+//     ever name a directory inside the real main repository's bookkeeping
+//     (other_repository);
+//  3. it is one admin directory directly under `<commonDir>/worktrees/`
+//     (pointer_outside_main_repository);
+//  4. the admin directory's own `gitdir` file points back at this worktree
+//     (back_pointer_mismatch);
+//  5. git itself still lists the worktree at this path (not_listed).
 //
-// (3) and (4) then pick the RIGHT record inside that bookkeeping; (1) is what
-// makes a wrong answer survivable.
+// (4) and (5) then pick the RIGHT record inside that bookkeeping; (2) and (3)
+// are what make a wrong answer survivable.
 //
-// The list in (4) is the one git call here, and it is a read
+// A code is a statement about the FOLDER, and three of them let an owner have it
+// deleted unread (worktree_discard.go). So whatever says nothing about it has an
+// error without one: a main repository that cannot be read, which is looked at
+// first, and a path the file system would not tell about.
+//
+// The list in (5) is the one git call here, and it is a read
 // (wtGitReadRaw). Its error is returned as it is, so a list that ran out of
 // time is still a timeout to the caller (wtGitTimedOut): a removal answers
 // that busy `status_timeout`, never `not_registered`, because git did not say
 // the worktree is missing, it said nothing.
 func wtAdminDir(ctx context.Context, mainRepo, path string) (string, error) {
-	gitDir, commonDir, ok := resolveGitDirs(path)
-	if !ok {
-		return "", fmt.Errorf("%s is not a git worktree (no readable .git)", path)
+	refuse := func(code, format string, args ...any) (string, error) {
+		if registrationCodeDiscardable(code) && isGitDirectory(path) {
+			code, format = keptCodeGitIsDirectory, format+", and the folder is a git repository of its own"
+		}
+		return "", &wtRegistrationError{Code: code, Detail: fmt.Sprintf(format, args...)}
 	}
 	// Resolved from the VALIDATED main repository, independently of anything the
 	// worktree says about itself.
 	_, mainCommonDir, mainOK := resolveGitDirs(mainRepo)
-	if !mainOK {
+	if !mainOK || !isDirPath(mainCommonDir) {
 		return "", fmt.Errorf("%s is not a readable git checkout", mainRepo)
 	}
-	mainWorktreesDir := filepath.Join(mainCommonDir, "worktrees")
-	if !isPathWithin(mainWorktreesDir, gitDir) || pathIdentityKey(gitDir) == pathIdentityKey(mainWorktreesDir) {
-		return "", fmt.Errorf("%s points its git dir at %s, which is not one worktree's admin directory under %s",
-			path, gitDir, mainWorktreesDir)
+	dotGit := filepath.Join(path, ".git")
+	info, err := os.Lstat(dotGit)
+	if errors.Is(err, fs.ErrNotExist) {
+		return refuse(keptCodeNoGitPointer, "%s is not a git worktree (it has no .git)", path)
 	}
-	// And the worktree's own view must agree, or it belongs to another
-	// repository than the one the dispatch named.
-	worktreesDir := filepath.Join(commonDir, "worktrees")
-	if pathIdentityKey(worktreesDir) != pathIdentityKey(mainWorktreesDir) {
-		return "", fmt.Errorf("%s belongs to %s, not to %s", path, worktreesDir, mainWorktreesDir)
-	}
-	// The back-pointer: the admin directory records the worktree's own `.git`.
-	raw, err := os.ReadFile(filepath.Join(gitDir, "gitdir"))
 	if err != nil {
-		return "", fmt.Errorf("reading the admin back-pointer %s: %w", filepath.Join(gitDir, "gitdir"), err)
+		return "", fmt.Errorf("reading %s: %w", dotGit, err)
 	}
-	back := filepath.Clean(strings.TrimSpace(string(raw)))
-	if pathIdentityKey(back) != pathIdentityKey(filepath.Join(path, ".git")) {
-		return "", fmt.Errorf("admin directory %s points back at %s, not at %s", gitDir, back, filepath.Join(path, ".git"))
+	isLink := isWorktreeLink(info, dotGit)
+	if info.IsDir() && !isLink {
+		return refuse(keptCodeGitIsDirectory, "%s is a git repository of its own: its .git is a directory", path)
 	}
-	entries, err := wtListWorktreesWith(ctx, wtGitReadRaw, mainRepo)
+	if isLink || !info.Mode().IsRegular() {
+		// git follows a link to a pointer file, so a worktree behind one is
+		// still a worktree. What is behind any other link is not ours to judge.
+		refuseAs := refuse
+		refuse = func(_, format string, args ...any) (string, error) {
+			return refuseAs(keptCodeGitIsDirectory, "its .git is a link: "+format, args...)
+		}
+	}
+	gitDir, commonDir, ok := resolveGitDirs(path)
+	if !ok || pathIdentityKey(gitDir) == pathIdentityKey(dotGit) {
+		return refuse(keptCodeNoGitPointer, "%s is not a git worktree (no readable .git)", path)
+	}
+	dirInfo, err := os.Stat(gitDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("reading the git dir %s points at: %w", path, err)
+	}
+	if err != nil || !dirInfo.IsDir() {
+		return refuse(keptCodeNoGitPointer, "%s points its git dir at %s, which does not exist", path, gitDir)
+	}
+	if pathIdentityKey(commonDir) != pathIdentityKey(mainCommonDir) {
+		return refuse(keptCodeOtherRepository, "%s belongs to %s, not to %s", path, commonDir, mainCommonDir)
+	}
+	mainWorktreesDir := filepath.Join(mainCommonDir, "worktrees")
+	if pathIdentityKey(filepath.Dir(gitDir)) != pathIdentityKey(mainWorktreesDir) {
+		return refuse(keptCodePointerOutsideMainRepository,
+			"%s points its git dir at %s, which is not one worktree's admin directory under %s", path, gitDir, mainWorktreesDir)
+	}
+	back, err := adminRecordBackPointer(gitDir)
+	if err != nil {
+		return refuse(keptCodeBackPointerMismatch, "reading the back-pointer of the admin directory %s: %v", gitDir, err)
+	}
+	if pathIdentityKey(back) != pathIdentityKey(dotGit) {
+		return refuse(keptCodeBackPointerMismatch, "admin directory %s points back at %s, not at %s", gitDir, back, dotGit)
+	}
+	entries, err := wtRegisteredWorktrees(ctx, mainRepo)
 	if err != nil {
 		return "", err
 	}
 	if _, found := wtFindWorktree(entries, path); !found {
-		return "", fmt.Errorf("git does not list a worktree at %s for %s", path, mainRepo)
+		return refuse(keptCodeNotListed, "git does not list a worktree at %s for %s", path, mainRepo)
 	}
 	return gitDir, nil
+}
+
+// wtRegistrationError is a registration check of wtAdminDir that failed, by its
+// code (worktree_discard.go).
+type wtRegistrationError struct {
+	Code   string
+	Detail string
+}
+
+func (e *wtRegistrationError) Error() string { return e.Detail }
+
+// wtRegistrationCodeOf is the code of err, or "" when it has none.
+func wtRegistrationCodeOf(err error) string {
+	var re *wtRegistrationError
+	if errors.As(err, &re) {
+		return re.Code
+	}
+	return ""
+}
+
+// wtRegisteredWorktrees is the list wtAdminDir reads. A test seam: git lists
+// every record the checks before it accept.
+var wtRegisteredWorktrees = func(ctx context.Context, mainRepo string) ([]gitWorktreeEntry, error) {
+	return wtListWorktreesWith(ctx, wtGitReadRaw, mainRepo)
 }
 
 // wtWorktreeState is what a worktree reports about itself.
