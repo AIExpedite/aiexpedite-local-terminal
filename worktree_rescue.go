@@ -183,6 +183,22 @@ func createLocalRescueBranch(ctx context.Context, mainRepo, ref, head string) (s
 	return ref, nil
 }
 
+// rescueGoneDetachedHead saves the detached HEAD of a worktree whose folder is
+// gone and whose admin record, the only thing that names it, is about to go
+// too. It returns the rescue branch that holds head (made now, or by an earlier
+// attempt whose answer was lost), or "" when a remote-tracking branch reaches
+// head, or its object no longer exists.
+func rescueGoneDetachedHead(ctx context.Context, mainRepo, head, rescueRef string) (string, error) {
+	out, err := wtGitRead(ctx, mainRepo, "rev-list", "--ignore-missing", "-n", "1", head, "--not", "--remotes")
+	if err != nil {
+		return "", fmt.Errorf("reading whether its commit %s is on a remote: %w", head, err)
+	}
+	if out == "" {
+		return "", nil
+	}
+	return createLocalRescueBranch(ctx, mainRepo, rescueRef, head)
+}
+
 // rescueRefSha answers the THREE states a ref read actually has, because
 // wtRevParse collapses two of them: it returns ("", nil) for a ref that does
 // not exist, which reads identically to a successful empty answer.

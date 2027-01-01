@@ -109,21 +109,31 @@ func wtRunGitEnv(ctx context.Context, dir string, timeout time.Duration, env []s
 	return strings.TrimSpace(out), err
 }
 
-// wtRunGitRaw is the one git runner of the worktree built-ins. It runs one git
-// command in dir with a timeout and returns stdout EXACTLY as git wrote it.
+// wtRunGitRaw runs one git command in dir with a timeout (wtRunGitFull) and
+// returns stdout EXACTLY as git wrote it.
 //
 // Untrimmed, because porcelain is positional: `git status --porcelain` starts
 // an unstaged change with a space (` M a.txt`), and trimming the output takes
 // that space off its first entry only, so the entry reads `M a.txt`, a STAGED
 // change, and its path one character early. Every output that is parsed as
 // porcelain or digested is read through here (wtReadState's status).
+func wtRunGitRaw(ctx context.Context, dir string, timeout time.Duration, env []string, args ...string) (string, error) {
+	out, _, err := wtRunGitFull(ctx, dir, timeout, env, "", args...)
+	return out, err
+}
+
+// wtRunGitFull is the one git runner of the worktree built-ins: every other
+// one goes through it. It returns stdout and stderr exactly as git wrote them.
+// stderr comes back on success too, because git only WARNS about a folder it
+// could not read, and exits 0. stdin is what git reads from its standard input
+// (`update-ref --stdin`); "" gives it none.
 //
 // env entries are added AFTER the process environment and BEFORE the headless
 // overlay, so they override what the agent inherited while the overlay still
 // wins: git must never reach for a terminal prompt or an editor on this path.
-func wtRunGitRaw(ctx context.Context, dir string, timeout time.Duration, env []string, args ...string) (string, error) {
+func wtRunGitFull(ctx context.Context, dir string, timeout time.Duration, env []string, stdin string, args ...string) (out, errOut string, err error) {
 	if _, err := exec.LookPath("git"); err != nil {
-		return "", fmt.Errorf("git is not on PATH: %w", err)
+		return "", "", fmt.Errorf("git is not on PATH: %w", err)
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -157,6 +167,9 @@ func wtRunGitRaw(ctx context.Context, dir string, timeout time.Duration, env []s
 	environ := append([]string(nil), cmd.Environ()...)
 	environ = append(environ, env...)
 	cmd.Env = append(environ, headlessEnvOverlay()...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -164,9 +177,9 @@ func wtRunGitRaw(ctx context.Context, dir string, timeout time.Duration, env []s
 		// Read before the deferred cancel runs, so it says only whether the
 		// deadline passed or the caller's context ended.
 		timedOut := cctx.Err() != nil
-		return stdout.String(), &wtGitError{Args: full, Stderr: stderr.String(), Err: err, TimedOut: timedOut}
+		return stdout.String(), stderr.String(), &wtGitError{Args: full, Stderr: stderr.String(), Err: err, TimedOut: timedOut}
 	}
-	return stdout.String(), nil
+	return stdout.String(), stderr.String(), nil
 }
 
 // wtReadOnlyGitEnv is the environment of the read-only git calls a removal
