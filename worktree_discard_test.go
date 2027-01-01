@@ -74,8 +74,8 @@ func (fx wtFixture) deleteFolderReq(rel string) worktreeRemoveRequest {
 }
 
 // reviewDigestOf is a review's digest as the test works it out: HEAD, git's
-// status, and a hash of the staged versions and of each listed file's size and
-// time.
+// status, and a hash of the staged versions and of each listed file's mode, size
+// and contents.
 func reviewDigestOf(t *testing.T, dir, head string, listed ...string) string {
 	t.Helper()
 	status := wtMustGitRaw(t, dir, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
@@ -84,7 +84,9 @@ func reviewDigestOf(t *testing.T, dir, head string, listed ...string) string {
 	for _, file := range listed {
 		info, err := os.Lstat(filepath.Join(dir, file))
 		mustDo(t, err)
-		work += fmt.Sprintf("%s\x00%v %d %d\x00", file, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		raw, err := os.ReadFile(filepath.Join(dir, file))
+		mustDo(t, err)
+		work += fmt.Sprintf("%s\x00%v %d %s\x00", file, info.Mode(), info.Size(), digestOf(string(raw)))
 	}
 	return digestOf(head + "\n" + status + "\n" + digestOf(work))
 }
@@ -1508,6 +1510,66 @@ func TestDiscardUncommittedSeesAnEditInInstalledDependencies(t *testing.T) {
 	report := reviewOf(t, fx, fx.wtPath("demo"))
 	wtWrite(t, patched, "installed, and patched\n")
 	assertChangedSinceReview(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), report)), created.Path, keptReasonStateUnreadable)
+}
+
+// A restore or a sync can put other contents in a file and its old modification
+// time back. Within a mark's bounds the contents tell, past them when it changed.
+func TestDiscardUncommittedSeesAnEditOfTheSameSizeAndTime(t *testing.T) {
+	for _, bound := range []int{maxMarkedFiles, 0} {
+		for _, when := range []string{"after the review", "before the rename", "after the rename"} {
+			t.Run(fmt.Sprintf("%d files read, %s", bound, when), func(t *testing.T) {
+				withMarkedFiles(t, bound)
+				fx, created := busyFixture(t, "feature/same-size")
+				wtWrite(t, filepath.Join(created.Path, "README.md"), "demo\nfirst edit\n")
+				report := reviewOf(t, fx, fx.wtPath("demo"))
+				edit := func(dir string) {
+					file := filepath.Join(dir, "README.md")
+					before, err := os.Lstat(file)
+					mustDo(t, err)
+					wtWrite(t, file, "demo\nother edit\n")
+					mustDo(t, os.Chtimes(file, before.ModTime(), before.ModTime()))
+					after, err := os.Lstat(file)
+					mustDo(t, err)
+					if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+						t.Fatalf("premise: the size or the time changed, %v to %v", before, after)
+					}
+				}
+				switch when {
+				case "after the review":
+					edit(created.Path)
+				case "before the rename":
+					onRemoveCheck(t, checkUncommittedDiscarded, func() { edit(created.Path) })
+				default:
+					onTrashRename(t, edit)
+				}
+				res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+				assertChangedSinceReview(t, fx, res, created.Path, keptReasonUncommittedWork)
+				if raw, err := os.ReadFile(filepath.Join(created.Path, "README.md")); err != nil || string(raw) != "demo\nother edit\n" {
+					t.Fatalf("the edit is gone: %q, %v", raw, err)
+				}
+				worktreeRemoveAfterTrashRename = func(string) {}
+				assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), res.Report)), created.Path, checkUncommittedDiscarded)
+			})
+		}
+	}
+}
+
+// A file whose time alone changed is the one the person saw.
+func TestDiscardUncommittedHoldsForATouchedFile(t *testing.T) {
+	fx, created := busyFixture(t, "feature/touched")
+	file := filepath.Join(created.Path, "README.md")
+	wtWrite(t, file, "demo\nan edit\n")
+	report := reviewOf(t, fx, fx.wtPath("demo"))
+	later := time.Now().Add(time.Hour)
+	mustDo(t, os.Chtimes(file, later, later))
+	assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), report)), created.Path, checkUncommittedDiscarded)
+}
+
+func withMarkedFiles(t *testing.T, n int) {
+	t.Helper()
+	prev := maxMarkedFiles
+	maxMarkedFiles = n
+	t.Cleanup(func() { maxMarkedFiles = prev })
 }
 
 type writerFunc func(p []byte) (int, error)

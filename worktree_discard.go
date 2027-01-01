@@ -230,9 +230,9 @@ func (r worktreeReview) contentPaths() []string {
 
 // workMark is a hash of the work in the worktree at root that git's status reads
 // the same when it changes: what a stopped operation set aside, the staged version
-// of every file, and the size and the time of each listed file. Every listed file
-// counts, however many there are. It also returns what was set aside. After a move
-// gitDir is the worktree's `--git-dir`. An error is a read that ran out of time.
+// of every file, and each listed file, however many there are (markFiles). It also
+// returns what was set aside. After a move gitDir is the worktree's `--git-dir`.
+// An error is a read that ran out of time.
 func workMark(ctx context.Context, root string, listed []string, gitDir ...string) (mark string, aside setAside, err error) {
 	if aside, err = wtSetAside(ctx, root, gitDir...); err != nil {
 		return "", aside, err
@@ -252,16 +252,33 @@ func workMark(ctx context.Context, root string, listed []string, gitDir ...strin
 	return hex.EncodeToString(h.Sum(nil)), aside, nil
 }
 
-// markFiles writes the size and the time of each file at listed, under root, to
-// h. An error is ctx's: it ended before every file was read.
+// maxMarkedFiles and maxMarkedBytes bound how many of the listed files a mark
+// reads. Without a status the list is the whole worktree, with every dependency
+// installed in it, and a discard reads it three times.
+var maxMarkedFiles, maxMarkedBytes = 5000, int64(256 << 20)
+
+// markFiles writes the mode, the size and the contents of each file at listed,
+// under root, to h. A file past the bounds, or one that cannot be read, is told by
+// its times instead: a tool that replaces a file and puts its modification time
+// back does not put back when it last changed (fileChangeStamp). An error is
+// ctx's: it ended before every file was read.
 func markFiles(ctx context.Context, h io.Writer, root string, listed []string) error {
+	files, bytes := maxMarkedFiles, maxMarkedBytes
 	add := func(path string, info fs.FileInfo) {
 		rel, _ := filepath.Rel(root, path)
 		if info == nil {
 			fmt.Fprintf(h, "%s\x00gone\x00", rel)
 			return
 		}
-		fmt.Fprintf(h, "%s\x00%v %d %d\x00", rel, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		is := ""
+		if info.Mode().IsRegular() && files > 0 && info.Size() <= bytes {
+			files, bytes = files-1, bytes-info.Size()
+			is = contentSum(path)
+		}
+		if is == "" {
+			is = fmt.Sprintf("%d %s", info.ModTime().UnixNano(), fileChangeStamp(path))
+		}
+		fmt.Fprintf(h, "%s\x00%v %d %s\x00", rel, info.Mode(), info.Size(), is)
 	}
 	for _, p := range listed {
 		if err := ctx.Err(); err != nil {
@@ -311,6 +328,20 @@ func markFiles(ctx context.Context, h io.Writer, root string, listed []string) e
 		}
 	}
 	return nil
+}
+
+// contentSum is the sha256 of the file at path, "" when it cannot be read.
+func contentSum(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // reportWorktreeOnly answers a review (`reportOnly`): it changes nothing, and
