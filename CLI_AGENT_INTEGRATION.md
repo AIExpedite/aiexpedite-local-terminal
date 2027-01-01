@@ -1786,7 +1786,7 @@ can.
   `/proc` on Linux and `sysctl kern.proc.all` on macOS
   (processes_ancestry_*.go) and lists the root itself first, since a POSIX
   shell given one simple command execs it in place. `ScanCLIProcesses` wraps
-  the checked scan, so the orphan scanner's allowlist is unchanged.
+  the checked scan.
 - **Capture handle.** `startAntigravityQuotaCapture` /
   `armAntigravityCaptureForCommand` return `*antigravityRunCapture` (nil for a
   command that is not agy; every method of a nil handle is a no-op). Native and

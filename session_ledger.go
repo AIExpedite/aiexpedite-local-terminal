@@ -48,7 +48,10 @@
 // it was accepted. The ledger never enumerates other processes (sessionTrees
 // lists the members of a session's own job or group), reads a process's
 // environment only for the session's owner marker (session_owner.go), and never
-// signals anything but a recorded PID whose start time still matches.
+// signals anything but a recorded PID whose start time still matches. What lists
+// the person's own processes, on macOS and Linux, is the leftover sweep
+// (leftover_sweep*.go). It compares that one variable of their environment, on
+// this computer only, and ends nothing.
 // -----------------------------------------------------------------------------
 
 package main
@@ -116,6 +119,8 @@ const (
 	// spawnLedgerMaxAge drops an earlier boot's unresolved entry. Far beyond
 	// the longest a run waits for a lost computer (72 h).
 	spawnLedgerMaxAge = 7 * 24 * time.Hour
+	// spawnLedgerMaxBootHistory bounds the boots the file remembers.
+	spawnLedgerMaxBootHistory = 32
 	// bootReapKillWait bounds the wait for one ended process to disappear.
 	bootReapKillWait = 3 * time.Second
 )
@@ -175,10 +180,21 @@ type ledgerEntry struct {
 	unrecorded []int
 }
 
+// bootHistoryEntry is one boot of the app. It tells the leftover sweep which
+// owner markers are this app's.
+type bootHistoryEntry struct {
+	BootID string `json:"bootId"`
+	// StartedAtMs is 0 for a boot that a build without the history recorded.
+	StartedAtMs int64 `json:"startedAtMs"`
+}
+
 type ledgerFileData struct {
 	Version int            `json:"version"`
 	BootID  string         `json:"bootId"`
 	Entries []*ledgerEntry `json:"entries"`
+	// BootHistory is oldest first and ends with BootID. An older build that
+	// rewrites the file drops it, which only makes fewer markers recognisable.
+	BootHistory []bootHistoryEntry `json:"bootHistory,omitempty"`
 }
 
 // spawnLedger is the in-memory ledger, mirrored to disk on every change.
@@ -189,8 +205,12 @@ type spawnLedger struct {
 
 	loaded     bool
 	prevBootID string
+	boots      []bootHistoryEntry
 	entries    []*ledgerEntry
-	jobs       map[int]uintptr // pid → Job Object handle (Windows)
+	// droppedThisBoot: a session of this boot is in no entry, because the ledger
+	// was full.
+	droppedThisBoot bool
+	jobs            map[int]uintptr // pid → Job Object handle (Windows)
 	// jobStarts is pid → the start time of the process its job was made for. A
 	// kept record can name the same PID, and the job is not that one's.
 	jobStarts map[int]string
@@ -316,6 +336,8 @@ func (l *spawnLedger) loadLocked() {
 			colorYellow, colorReset)
 		return
 	}
+	var data ledgerFileData
+	defer func() { l.rememberBootsLocked(data.BootHistory, data.BootID) }()
 	raw, err := os.ReadFile(l.path())
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -323,9 +345,9 @@ func (l *spawnLedger) loadLocked() {
 		}
 		return
 	}
-	var data ledgerFileData
 	if err := json.Unmarshal(raw, &data); err != nil {
 		fmt.Printf("%s[ledger] Spawn ledger unreadable, starting empty: %v%s\n", colorYellow, err, colorReset)
+		data = ledgerFileData{}
 		return
 	}
 	if data.BootID != l.bootID {
@@ -344,6 +366,49 @@ func (l *spawnLedger) loadLocked() {
 	}
 }
 
+// rememberBootsLocked sets the boot history: what the file held, the boot that
+// wrote the file when its history lacks it, and this boot.
+func (l *spawnLedger) rememberBootsLocked(saved []bootHistoryEntry, previous string) {
+	known := map[string]bool{"": true, l.bootID: true}
+	for _, b := range append(slices.Clone(saved), bootHistoryEntry{BootID: previous}) {
+		if !known[b.BootID] {
+			known[b.BootID] = true
+			l.boots = append(l.boots, b)
+		}
+	}
+	l.boots = append(l.boots, bootHistoryEntry{BootID: l.bootID, StartedAtMs: l.now().UnixMilli()})
+	l.boots = l.boots[max(0, len(l.boots)-spawnLedgerMaxBootHistory):]
+}
+
+// BootHistory answers the boots the ledger remembers, oldest first. It is empty
+// while another app process owns the ledger.
+func (l *spawnLedger) BootHistory() []bootHistoryEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.loadLocked()
+	return slices.Clone(l.boots)
+}
+
+// CurrentBootFullyRecorded reports whether every session of this boot has an
+// entry. Without that, a session with no live entry may still be running.
+func (l *spawnLedger) CurrentBootFullyRecorded() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.loadLocked()
+	return !l.disabled && !l.droppedThisBoot
+}
+
+// releasedGroup reports whether pgid is the recorded process group of a session
+// that was released with processes left in it.
+func (l *spawnLedger) releasedGroup(sessionID string, pgid int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return pgid > 0 && slices.ContainsFunc(l.entries, func(e *ledgerEntry) bool {
+		return e.Released && e.SessionID == sessionID &&
+			slices.ContainsFunc(e.PIDs, func(p ledgerProcess) bool { return p.PGID == pgid })
+	})
+}
+
 // persistLocked mirrors the ledger to disk. Failures are logged, never fatal:
 // the agent must keep running sessions, and a stale ledger file can only
 // under-certify (see the PendingSpawns / Incomplete guards).
@@ -351,7 +416,7 @@ func (l *spawnLedger) persistLocked() {
 	if l.disabled {
 		return
 	}
-	data := ledgerFileData{Version: spawnLedgerVersion, BootID: l.bootID, Entries: l.entries}
+	data := ledgerFileData{Version: spawnLedgerVersion, BootID: l.bootID, Entries: l.entries, BootHistory: l.boots}
 	if data.Entries == nil {
 		data.Entries = []*ledgerEntry{}
 	}
@@ -403,6 +468,7 @@ func (l *spawnLedger) currentLocked(sessionID string) *ledgerEntry {
 			// (it can then never be certified) and make every other
 			// generation of its id permanently uncertifiable too, so an
 			// unrecorded process can never be vouched for through them.
+			l.droppedThisBoot = true
 			for _, e := range l.entries {
 				if e.SessionID == sessionID {
 					e.Incomplete = true
@@ -1378,8 +1444,10 @@ func openLedgerLogicalSession(sessionID string) {
 // (relay_turn_inbox.go): a turn for a session that is gone cannot run again.
 // And it always releases the session's feature-folder registration
 // (worktree_busy.go): one left behind would make its folder busy for ever.
+// What the session may have left running is counted a little later.
 func releaseLedgerSession(sessionID string) {
 	globalSpawnLedger.ReleaseSession(sessionID)
+	kickLeftoverSweep()
 	releaseRelayTurnInboxSession(sessionID)
 	keepAwakeRelease(sessionID)
 	releaseLiveWorkDir(sessionID)
