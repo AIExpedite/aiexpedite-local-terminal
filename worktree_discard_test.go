@@ -80,8 +80,8 @@ func forgetReviews() {
 	clear(worktreeReviews.marks)
 }
 
-// statusOf is git's status as the card's digest covers it, read by the test.
-func statusOf(t *testing.T, dir string) string {
+// reviewStatusOf is git's status as the card's digest covers it, read by the test.
+func reviewStatusOf(t *testing.T, dir string) string {
 	t.Helper()
 	return wtMustGitRaw(t, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 }
@@ -639,7 +639,7 @@ func TestReportOnlyBoundsItsSample(t *testing.T) {
 	if got := len(report.DirtySample[1]); got > maxReportSampleLength || runtime.GOOS != "windows" && got != maxReportSampleLength {
 		t.Fatalf("dirtySample[1] is %d long, want it cut to %d", got, maxReportSampleLength)
 	}
-	if want := digestOf(*report.Head + "\n" + statusOf(t, created.Path)); report.Digest != want {
+	if want := digestOf(*report.Head + "\n" + reviewStatusOf(t, created.Path)); report.Digest != want {
 		t.Fatalf("digest = %s, want %s", report.Digest, want)
 	}
 	if got := boundedUTF16("a😀b", 2); got != "a" {
@@ -904,7 +904,7 @@ func TestDiscardUncommittedOfAWorktreeWithoutAHead(t *testing.T) {
 	}
 	report := answer["report"].(map[string]any)
 	head, present := report["head"]
-	if !present || head != nil || report["digest"] != digestOf("\n"+statusOf(t, created.Path)) {
+	if !present || head != nil || report["digest"] != digestOf("\n"+reviewStatusOf(t, created.Path)) {
 		t.Fatalf("report = %v, want head null and a digest", report)
 	}
 	if _, present := report["unpushedCount"]; present {
