@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -1761,5 +1764,180 @@ func TestAQueuedFollowUpTurnFencedAfterTheClaimIsRefusedAtAcceptance(t *testing.
 	}
 	if r, ok := inbox.snapshot()[relayTurnKey{"s1", "fu_a1"}]; !ok || r.State != relayTurnStateRefused {
 		t.Fatalf("the fenced turn was not refused: %+v", r)
+	}
+}
+
+// pinFollowUpCapabilityPublish caches caps and counts capability sends, over a
+// ledger and turn inbox this process owns.
+func pinFollowUpCapabilityPublish(t *testing.T, caps *capabilitiesInfo) *int {
+	t.Helper()
+	resetFencedSessions(t)
+	ledger, _ := newEstablishedTestFollowUpLedger(t)
+	inbox := newRelayTurnInbox(func() string { return filepath.Join(filepath.Dir(ledger.path()), relayTurnInboxFileName) })
+	t.Cleanup(inbox.release)
+	prevLedger, prevInbox := globalRelayFollowUpLedger, globalRelayTurnInbox
+	globalRelayFollowUpLedger, globalRelayTurnInbox = ledger, inbox
+	sent := 0
+	prevHook := onMachineCapabilityAdded
+	onMachineCapabilityAdded = func() { sent++ }
+	machineInfoMu.Lock()
+	prevCache := machineInfoCache
+	machineInfoCache = &MachineInfo{Capabilities: caps}
+	machineInfoMu.Unlock()
+	t.Cleanup(func() {
+		machineInfoMu.Lock()
+		machineInfoCache = prevCache
+		machineInfoMu.Unlock()
+		onMachineCapabilityAdded = prevHook
+		globalRelayFollowUpLedger, globalRelayTurnInbox = prevLedger, prevInbox
+	})
+	return &sent
+}
+
+// coldFakeGrok puts a fake `grok` alone on PATH, certifies only Grok, and times
+// out its first `--version`; later ones of the same, unchanged file answer warm.
+func coldFakeGrok(t *testing.T, warm string) string {
+	t.Helper()
+	pinLiveFollowUpKinds(t, map[string]string{grokCliAgentID: "1.0.77"})
+	path := helperFakeCLIBinary(t, "grok")
+	t.Setenv("PATH", filepath.Dir(path))
+	helperColdVersionProbeOnce(t, "grok", warm)
+	return path
+}
+
+func cachedLiveAgents(t *testing.T) []string {
+	t.Helper()
+	caps := GetMachineInfo().Capabilities.RelayFollowUps
+	if caps == nil {
+		t.Fatal("no follow-up capability is cached")
+	}
+	return caps.LiveAgents
+}
+
+// A version check that failed once must not leave a working Grok off the live
+// list after detection reads the same, unchanged file.
+func TestARecoveredVersionRefreshesTheLiveList(t *testing.T) {
+	coldFakeGrok(t, "grok 1.0.122")
+	sent := pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+	stale := newRelayFollowUpsCapability()
+	if stale == nil || len(stale.LiveAgents) != 0 {
+		t.Fatalf("the failed probe's capability = %+v, want an empty live list", stale)
+	}
+	machineInfoMu.Lock()
+	machineInfoCache = &MachineInfo{Capabilities: &capabilitiesInfo{RelayFollowUps: stale}}
+	machineInfoMu.Unlock()
+
+	if got := gatherCLIAgents()[grokCliAgentID].Version; got != "grok 1.0.122" {
+		t.Fatalf("detected version = %q", got)
+	}
+	if !republishRelayFollowUpCapability() || *sent != 1 {
+		t.Fatalf("the recovered list was not sent once (sent %d)", *sent)
+	}
+	if got := cachedLiveAgents(t); !reflect.DeepEqual(got, []string{"grok"}) {
+		t.Fatalf("liveAgents = %v", got)
+	}
+	if !republishRelayFollowUpCapability() || *sent != 1 {
+		t.Fatalf("an unchanged list was sent again (%d)", *sent)
+	}
+}
+
+func TestAVersionBelowTheMinimumLeavesTheLiveList(t *testing.T) {
+	pinLiveFollowUpKinds(t, map[string]string{grokCliAgentID: "1.0.77"})
+	prevVersion := liveFollowUpInstalledVersion
+	t.Cleanup(func() { liveFollowUpInstalledVersion = prevVersion })
+	liveFollowUpInstalledVersion = func(string) string { return "1.0.76" }
+	sent := pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+	listed := newRelayFollowUpsCapability()
+	listed.LiveAgents = []string{grokCliAgentID}
+	machineInfoMu.Lock()
+	machineInfoCache = &MachineInfo{Capabilities: &capabilitiesInfo{RelayFollowUps: listed}}
+	machineInfoMu.Unlock()
+
+	if !republishRelayFollowUpCapability() || *sent != 1 {
+		t.Fatalf("the downgrade was not sent once (sent %d)", *sent)
+	}
+	if got := cachedLiveAgents(t); len(got) != 0 {
+		t.Fatalf("liveAgents = %v", got)
+	}
+}
+
+func TestTheLiveListHasAStableOrder(t *testing.T) {
+	pinLiveFollowUpKinds(t, map[string]string{
+		claudeCodeCliAgentID: "1.0.0", codexCliAgentID: "1.0.0", grokCliAgentID: "1.0.0",
+		antigravityCliAgentID: "1.0.0", museCodeCliAgentID: "1.0.0",
+	})
+	prevVersion := liveFollowUpInstalledVersion
+	t.Cleanup(func() { liveFollowUpInstalledVersion = prevVersion })
+	liveFollowUpInstalledVersion = func(string) string { return "2.0.0" }
+	pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+
+	want := []string{antigravityCliAgentID, claudeCodeCliAgentID, codexCliAgentID, grokCliAgentID, museCodeCliAgentID}
+	sort.Strings(want)
+	for i := 0; i < 20; i++ {
+		if got := newRelayFollowUpsCapability().LiveAgents; !reflect.DeepEqual(got, want) {
+			t.Fatalf("build %d: liveAgents = %v, want %v", i, got, want)
+		}
+	}
+}
+
+// The launch read goes through the shared Grok probe and keeps its identity
+// check: a file replaced between the read and the spawn is not trusted.
+func TestGrokLaunchVersionKeepsTheBinaryIdentity(t *testing.T) {
+	pinLiveFollowUpKinds(t, map[string]string{grokCliAgentID: "1.0.77"})
+	path := helperFakeCLIBinary(t, "grok")
+	helperColdVersionProbeOnce(t, "grok", "grok 1.0.122")
+
+	if v, _ := cliLaunchVersion(grokCliAgentID, path); v != "" {
+		t.Fatalf("a timed-out probe read as %q", v)
+	}
+	version, key := cliLaunchVersion(grokCliAgentID, path)
+	if version != "1.0.122" || key.Path != path {
+		t.Fatalf("launch version = %q, key path = %q", version, key.Path)
+	}
+	if got := confirmCliLaunchVersion(path, version, key); got != version {
+		t.Fatalf("an unchanged file was refused (%q)", got)
+	}
+	if err := os.WriteFile(path, []byte("a different, replaced build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := confirmCliLaunchVersion(path, version, key); got != "" {
+		t.Fatalf("a replaced file kept version %q", got)
+	}
+}
+
+// Both follow-up reads use the maintenance-only environment of grokProbeVersion.
+func TestFollowUpReadsProbeGrokWithoutInheritedLogging(t *testing.T) {
+	pinLiveFollowUpKinds(t, map[string]string{grokCliAgentID: "1.0.77"})
+	path := helperFakeCLIBinary(t, "grok")
+	t.Setenv("PATH", filepath.Dir(path))
+	t.Setenv("RUST_LOG", "debug")
+	resetVersionProbeCache()
+	t.Cleanup(resetVersionProbeCache)
+	prev := versionProbeCombinedOutput
+	t.Cleanup(func() { versionProbeCombinedOutput = prev })
+	probes := 0
+	versionProbeCombinedOutput = func(c *exec.Cmd) ([]byte, error) {
+		probes++
+		env := c.Env
+		if env == nil {
+			env = os.Environ()
+		}
+		for _, entry := range env {
+			if strings.HasPrefix(strings.ToUpper(entry), "RUST_LOG=") {
+				t.Errorf("probe %d inherited RUST_LOG", probes)
+			}
+		}
+		return []byte("grok 1.0.122\n"), nil
+	}
+
+	if got := liveFollowUpInstalledVersion(grokCliAgentID); got != "1.0.122" {
+		t.Fatalf("installed version = %q", got)
+	}
+	resetVersionProbeCache()
+	if got, _ := cliLaunchVersion(grokCliAgentID, path); got != "1.0.122" {
+		t.Fatalf("launch version = %q", got)
+	}
+	if probes != 2 {
+		t.Fatalf("%d version processes, want one per read", probes)
 	}
 }

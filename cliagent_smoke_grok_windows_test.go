@@ -382,3 +382,38 @@ func grokTestProcessAlive(pid int) bool {
 	}
 	return strings.Contains(string(out), fmt.Sprintf("\"%d\"", pid))
 }
+
+// An npm install puts only `grok.cmd` on PATH. Whichever follow-up read meets a
+// cold cache first must go through the shim-aware probe, so it neither answers
+// "" nor caches "" under the key CLI detection shares.
+func TestGrokFollowUpReadsAnswerThroughTheCmdLauncher(t *testing.T) {
+	dir := t.TempDir()
+	shim := filepath.Join(dir, "grok.cmd")
+	if err := os.WriteFile(shim, []byte("@echo off\r\necho grok 1.0.13\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	pinLiveFollowUpKinds(t, map[string]string{grokCliAgentID: "1.0.13"})
+	t.Cleanup(resetVersionProbeCache)
+
+	for _, first := range []struct {
+		name string
+		read func() string
+	}{
+		{"installed version", func() string { return liveFollowUpInstalledVersion(grokCliAgentID) }},
+		{"launch version", func() string {
+			v, _ := cliLaunchVersion(grokCliAgentID, shim)
+			return v
+		}},
+	} {
+		t.Run(first.name, func(t *testing.T) {
+			resetVersionProbeCache()
+			if got := first.read(); got != "1.0.13" {
+				t.Fatalf("%s = %q, want 1.0.13", first.name, got)
+			}
+			if got := gatherCLIAgents()[grokCliAgentID].Version; got != "grok 1.0.13" {
+				t.Fatalf("detected version = %q, want the launcher's line", got)
+			}
+		})
+	}
+}

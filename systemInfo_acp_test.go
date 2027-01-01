@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -143,5 +144,89 @@ func TestAUsageRefreshRepublishesTheDrivers(t *testing.T) {
 	}
 	if *scheduled != 1 {
 		t.Fatal("a failed usage refresh re-read the drivers")
+	}
+}
+
+// The usage refresh re-reads the live follow-up list too, so a version check
+// that failed once recovers without waiting for the next full gather.
+func TestAUsageRefreshRecoversTheLiveFollowUpList(t *testing.T) {
+	coldFakeGrok(t, "grok 1.0.122")
+	pinACPDriverBinaries(t, nil)
+	sent := pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+	caps := newMachineCapabilities()
+	if caps.RelayFollowUps == nil || len(caps.RelayFollowUps.LiveAgents) != 0 {
+		t.Fatalf("the failed probe's capability = %+v", caps.RelayFollowUps)
+	}
+	machineInfoMu.Lock()
+	machineInfoCache = &MachineInfo{Capabilities: caps}
+	machineInfoMu.Unlock()
+
+	if !refreshACPDriversCapability() || *sent != 1 {
+		t.Fatalf("the recovered list was not sent once (sent %d)", *sent)
+	}
+	if got := cachedLiveAgents(t); !reflect.DeepEqual(got, []string{"grok"}) {
+		t.Fatalf("liveAgents = %v", got)
+	}
+	if refreshACPDriversCapability() || *sent != 1 {
+		t.Fatalf("an unchanged list was sent again (%d)", *sent)
+	}
+}
+
+func TestADriverAndLiveListChangeSendOnce(t *testing.T) {
+	coldFakeGrok(t, "grok 1.0.122")
+	pinACPDriverBinaries(t, nil)
+	sent := pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+	caps := newMachineCapabilities()
+	machineInfoMu.Lock()
+	machineInfoCache = &MachineInfo{Capabilities: caps}
+	machineInfoMu.Unlock()
+	pinACPDriverBinaries(t, map[string]acpDriverBinary{opencodeCliAgentID: installedACPBinary("/b/opencode", "2.2.7")})
+
+	if !refreshACPDriversCapability() || *sent != 1 {
+		t.Fatalf("two changes sent %d times, want 1", *sent)
+	}
+	got := GetMachineInfo().Capabilities
+	if !reflect.DeepEqual(got.ACPDrivers.Agents, []string{"opencode"}) || !reflect.DeepEqual(cachedLiveAgents(t), []string{"grok"}) {
+		t.Fatalf("drivers = %v, liveAgents = %v", got.ACPDrivers.Agents, cachedLiveAgents(t))
+	}
+}
+
+// Without ownership there is no follow-up capability to compare: the cached one
+// stays, and another change is still sent.
+func TestARefreshWithoutTheLedgerKeepsTheFollowUpCapability(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		cached *relayFollowUpsCapability
+	}{
+		{"cached", &relayFollowUpsCapability{LiveAgents: []string{"grok"}, AttemptExpiry: true, LedgerID: "ledger-1"}},
+		{"none cached", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pinLiveFollowUpKinds(t, map[string]string{})
+			pinACPDriverBinaries(t, nil)
+			sent := pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+			ledger := globalRelayFollowUpLedger
+			// A ledger already owned never asks again.
+			ledger.release()
+			owned := ledger.acquireOwnership
+			ledger.acquireOwnership = func() *os.File { return nil }
+			t.Cleanup(func() { ledger.acquireOwnership = owned })
+			caps := newMachineCapabilities()
+			caps.RelayFollowUps = c.cached
+			machineInfoMu.Lock()
+			machineInfoCache = &MachineInfo{Capabilities: caps}
+			machineInfoMu.Unlock()
+
+			if refreshACPDriversCapability() || *sent != 0 {
+				t.Fatalf("an unchanged refresh sent %d times", *sent)
+			}
+			pinACPDriverBinaries(t, map[string]acpDriverBinary{opencodeCliAgentID: installedACPBinary("/b/opencode", "2.2.7")})
+			if !refreshACPDriversCapability() || *sent != 1 {
+				t.Fatalf("a driver change was sent %d times, want 1", *sent)
+			}
+			if got := GetMachineInfo().Capabilities.RelayFollowUps; got != c.cached {
+				t.Fatalf("follow-up capability = %+v, want the cached %+v", got, c.cached)
+			}
+		})
 	}
 }

@@ -517,6 +517,42 @@ func TestGatherAppliesTheGitVerdictAfterTheProtocolFlags(t *testing.T) {
 	}
 }
 
+// Several capabilities are decided by an installed CLI's version, so the
+// gather detects the CLIs first: a first `--version` that timed out is then
+// answered before the capability reads it. Read from the source because a full
+// gather reads the network.
+func TestGatherDetectsTheCLIsBeforeTheCapabilities(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "systemInfo.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("parse systemInfo.go: %v", err)
+	}
+	at := map[string][]token.Pos{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Name.Name != "gatherMachineInfoBounded" {
+			continue
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok {
+					at[id.Name] = append(at[id.Name], call.Pos())
+				}
+			}
+			return true
+		})
+	}
+	detect, build := at["gatherCLIAgents"], at["newMachineCapabilities"]
+	if len(detect) != 1 || len(build) != 1 {
+		t.Fatalf("gatherMachineInfoBounded calls gatherCLIAgents %d time(s) and newMachineCapabilities %d time(s); want once each",
+			len(detect), len(build))
+	}
+	if build[0] < detect[0] {
+		t.Fatalf("the capabilities (%s) are built before the CLIs are detected (%s)",
+			fset.Position(build[0]), fset.Position(detect[0]))
+	}
+}
+
 func isIdent(expr ast.Expr, name string) bool {
 	id, ok := expr.(*ast.Ident)
 	return ok && id.Name == name
