@@ -41,6 +41,18 @@ func processGroupMembers(pgid int) ([]groupMember, error) {
 	return out, nil
 }
 
+// processGroupMembersMap answers the members of each group, one sysctl per
+// group. A group that could not be read is missing.
+func processGroupMembersMap(pgids []int) map[int][]groupMember {
+	groups := make(map[int][]groupMember, len(pgids))
+	for _, pgid := range pgids {
+		if members, err := processGroupMembers(pgid); err == nil {
+			groups[pgid] = members
+		}
+	}
+	return groups
+}
+
 // processEnviron returns a process's environment from kern.procargs2:
 // argc (int32), the exec path, NUL padding, argc arguments, then the
 // environment strings, each NUL-terminated, ended by an empty string.

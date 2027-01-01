@@ -142,6 +142,11 @@ type capabilitiesInfo struct {
 	// never reads an older app's silence as a computer with no load. Never
 	// omitempty: a future build reporting `false` must not read as absent.
 	LoadReport bool `json:"loadReport"`
+	// LoadReportExt (§9.5): the load report can carry the signed extension,
+	// each volume's free space and each session's memory (load_report_ext.go).
+	// It says which computers CAN send it; whether they do is negotiated by the
+	// load answer's signedVersionMax. Never omitempty, like LoadReport.
+	LoadReportExt bool `json:"loadReportExt"`
 	// RelayAckWatermark (DEVICE_RELAY_CAPABILITIES.ACK_WATERMARK): the agent
 	// verifies a SIGNED `ackedTurnIds` watermark on a session command and
 	// deletes exactly those inbox rows. terminal-service attaches the field
@@ -482,6 +487,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 	return &capabilitiesInfo{
 		RelayTurnInbox:           true,
 		LoadReport:               true,
+		LoadReportExt:            true,
 		RelayFollowUps:           newRelayFollowUpsCapability(),
 		RelayAckWatermark:        true,
 		RelayPermissionPrompts:   true,
