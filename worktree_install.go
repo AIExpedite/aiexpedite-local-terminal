@@ -945,12 +945,22 @@ func isVersionManagerShim(p string) bool {
 // npmCLIOf is the real path of the npm-cli.js that belongs to the folder a node
 // or npm program is in, or "".
 func npmCLIOf(bin string) string {
-	modules := filepath.Join(bin, "node_modules")
-	if runtime.GOOS != "windows" {
-		modules = filepath.Join(filepath.Dir(bin), "lib", "node_modules")
+	if runtime.GOOS == "windows" {
+		return npmCLIAt(filepath.Join(bin, "node_modules", "npm", "bin", "npm-cli.js"))
 	}
-	cli, err := filepath.EvalSymlinks(filepath.Join(modules, "npm", "bin", "npm-cli.js"))
-	if err != nil {
+	if cli := npmCLIAt(filepath.Join(filepath.Dir(bin), "lib", "node_modules", "npm", "bin", "npm-cli.js")); cli != "" {
+		return cli
+	}
+	// Debian's and Ubuntu's own package keeps npm under share/nodejs, and only
+	// the program, a link, says so.
+	return npmCLIAt(filepath.Join(bin, "npm"))
+}
+
+// npmCLIAt is the npm-cli.js that p is or links to, or "" when that is anything
+// else: a version manager's shim is a script, or a link to its own program.
+func npmCLIAt(p string) string {
+	cli, err := filepath.EvalSymlinks(p)
+	if err != nil || filepath.Base(cli) != "npm-cli.js" {
 		return ""
 	}
 	if info, err := os.Stat(cli); err != nil || !info.Mode().IsRegular() {

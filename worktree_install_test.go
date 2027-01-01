@@ -480,9 +480,9 @@ func TestInstallGuardRefusesToStartAProgram(t *testing.T) {
 	script := filepath.Join(dir, "start.mjs")
 	wtWrite(t, script, `
 import * as cp from 'node:child_process'
-import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 const node = process.execPath
-const child = join(import.meta.dirname, 'child.cjs')
+const child = fileURLToPath(new URL('child.cjs', import.meta.url))
 const line = '"' + node + '" "' + child + '"'
 const raw = () => {
   const p = new cp.ChildProcess()
@@ -985,6 +985,55 @@ func TestInstallFindsARealNpm(t *testing.T) {
 		requireInstalled(t, fx.install(t))
 		if calls := fake.calls(t); !slices.Contains(calls[len(calls)-1].Args, other.CLI) {
 			t.Fatalf("args = %q, want %s", calls[len(calls)-1].Args, other.CLI)
+		}
+	})
+}
+
+// Debian and Ubuntu package npm outside lib/node_modules: there only the npm
+// program itself, a link, leads to npm-cli.js.
+func TestInstallFindsALinuxDistributionsNpm(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npm is a script on Windows, never a link")
+	}
+	link := func(t *testing.T, target string, fake fakeNodeInstall) {
+		t.Helper()
+		if err := os.Symlink(target, filepath.Join(fake.Bin, "npm")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("npm under share/nodejs", func(t *testing.T) {
+		fx := newInstallFixture(t)
+		usr := filepath.Join(fx.Base, "usr")
+		fake := newFakeNode(t, usr, fakeNode{Version: "9.2.0", Mode: "install"})
+		if err := os.Mkdir(filepath.Join(usr, "share"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(usr, "lib", "node_modules"), filepath.Join(usr, "share", "nodejs")); err != nil {
+			t.Fatal(err)
+		}
+		if res := fx.install(t); res.Reason != installReasonNpmNotFound {
+			t.Fatalf("res = %+v, want npm_not_found without the link", res)
+		}
+		link(t, "../share/nodejs/npm/bin/npm-cli.js", fake)
+		requireInstalled(t, fx.install(t))
+		want := filepath.Join(usr, "share", "nodejs", "npm", "bin", "npm-cli.js")
+		if calls := fake.calls(t); !slices.Contains(calls[len(calls)-1].Args, want) {
+			t.Fatalf("args = %q, want %s", calls[len(calls)-1].Args, want)
+		}
+	})
+	t.Run("a link that is not npm", func(t *testing.T) {
+		for _, target := range []string{"mise", "other/bin/npm-cli.js"} {
+			fx := newInstallFixture(t)
+			fake := newFakeNode(t, filepath.Join(fx.Base, "usr"), fakeNode{Mode: "install"})
+			if err := os.RemoveAll(filepath.Dir(filepath.Dir(fake.CLI))); err != nil {
+				t.Fatal(err)
+			}
+			wtWrite(t, filepath.Join(fake.Bin, target), "")
+			wtWrite(t, filepath.Join(fake.Bin, "other", "package.json"), `{"name":"not-npm"}`)
+			link(t, target, fake)
+			if res := fx.install(t); res.Reason != installReasonNpmNotFound || len(fake.calls(t)) > 0 {
+				t.Fatalf("%s: res = %+v, want npm_not_found and node never run", target, res)
+			}
 		}
 	})
 }
