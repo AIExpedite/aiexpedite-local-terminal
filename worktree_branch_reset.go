@@ -154,7 +154,17 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	if err := submodules.haveAdded(ctx); err != nil {
 		return state, err
 	}
-	// Past the network, so that little can appear on disk after this look.
+	// From here on past the network, so that little can change after these looks.
+	// A stopped cherry-pick can leave the tree clean. The reset would drop its
+	// marker but not its list, and a later --continue would put the rest of the
+	// commits on the new history.
+	operation, err := wtOperationInProgress(ctx, wt.Abs)
+	if err != nil {
+		return state, err
+	}
+	if operation != "" {
+		return state, policyRefusal(ruleResetBlockedDirty, operation+", to be finished or aborted first")
+	}
 	// --keep protects changes to tracked files only: git overwrites an ignored
 	// file without a word, and that may be a `.env` nobody has a copy of.
 	inTheWay, err := pathsAResetWouldOverwrite(ctx, wt.Abs, state.Head, target.Sha, submodules.goesAway)

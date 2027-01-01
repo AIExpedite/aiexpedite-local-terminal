@@ -203,6 +203,37 @@ func TestEnsureResetRefusesADirtyTree(t *testing.T) {
 	}
 }
 
+// A cherry-pick that stopped on an empty commit leaves HEAD on its branch and the
+// tree clean, with the commits still to pick in the sequencer's list.
+func TestEnsureResetRefusesDuringAStoppedCherryPick(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	path, _, target := fx.regenerated(t)
+	first, second := commitIn(t, path, "first.txt"), commitIn(t, path, "second.txt")
+	wtMustGit(t, path, "reset", "--hard", first)
+	if out, err := wtGit(context.Background(), path, "cherry-pick", first, second); err == nil {
+		t.Fatalf("the cherry-pick did not stop: %s", out)
+	}
+	if status := wtMustGit(t, path, "status", "--porcelain"); status != "" {
+		t.Fatalf("status = %q, want the tree clean", status)
+	}
+
+	res, err := ensureWorktree(context.Background(), fx.resetReq())
+	assertEnsureRule(t, err, ruleResetBlockedDirty)
+	if !strings.Contains(err.Error(), "cherry-pick") {
+		t.Fatalf("the refusal does not name the operation: %v", err)
+	}
+	assertNotReset(t, fx, res, first)
+	if picking := wtMustGit(t, path, "rev-parse", "CHERRY_PICK_HEAD"); picking != first {
+		t.Fatalf("CHERRY_PICK_HEAD = %s, want the cherry-pick left at %s", picking, first)
+	}
+
+	wtMustGit(t, path, "cherry-pick", "--quit")
+	res, err = ensureWorktree(context.Background(), fx.resetReq())
+	if err != nil || !res.BranchReset || localBranchSha(t, fx, resetTestBranch) != target {
+		t.Fatalf("after the cherry-pick was given up: res = %+v, err = %v, want the branch at %s", res, err, target)
+	}
+}
+
 // git overwrites an ignored file without a word, `reset --keep` included, so
 // these would all be lost.
 func TestEnsureResetRefusesToOverwriteAnIgnoredFile(t *testing.T) {
