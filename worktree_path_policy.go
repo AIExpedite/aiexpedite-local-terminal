@@ -113,6 +113,11 @@ const (
 	ruleFetchFailed = "fetch_failed"
 	// The remote answered that it has no such base branch.
 	ruleBaseBranchMissing = "base_branch_missing"
+	// An ensure that would CREATE a worktree on a volume below the hard floor
+	// (worktree_disk_floor.go). The same wire word as the server's wait reason
+	// and its runtime-readiness code, in a vocabulary of its own: none of the
+	// three is derived from another.
+	ruleDiskLow = "disk_low"
 )
 
 // worktreePolicyError is a refusal naming the rule that failed. Every
