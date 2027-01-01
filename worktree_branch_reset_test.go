@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const resetTestBranch = "feature/regenerated"
@@ -263,6 +266,45 @@ func TestEnsureResetRefusesAnIgnoredLinkInTheWay(t *testing.T) {
 	}
 }
 
+// The old branch had a folder where the target has a file, or the other way
+// round: git has what stands there and the reset takes it away. An ignored file
+// in that same folder is still nobody's to delete.
+func TestEnsureResetSwapsATrackedFileAndFolder(t *testing.T) {
+	for name, tc := range map[string]struct {
+		old, added string
+		ignored    string
+	}{
+		"a folder becomes a file":                  {old: "tool/main.txt", added: "tool"},
+		"a file becomes a folder":                  {old: "tool", added: "tool/main.txt"},
+		"a folder that also holds an ignored file": {old: "tool/main.txt", added: "tool", ignored: "tool/.env"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			path, _, _ := fx.regenerated(t)
+			oldTip := commitIn(t, path, filepath.FromSlash(tc.old))
+			target := fx.seedCommit(t, filepath.FromSlash(tc.added))
+			wtMustGit(t, filepath.Join(fx.Base, "seed"), "push", "--force", "origin", "main:refs/heads/"+resetTestBranch)
+			if tc.ignored != "" {
+				wtWrite(t, filepath.Join(fx.MainRepo, ".git", "info", "exclude"), ".env\n")
+				wtWrite(t, filepath.Join(path, filepath.FromSlash(tc.ignored)), "SECRET=mine\n")
+			}
+
+			res, err := ensureWorktree(context.Background(), fx.resetReq())
+			if tc.ignored != "" {
+				assertEnsureRule(t, err, ruleResetBlockedIgnoredOverwrite)
+				assertNotReset(t, fx, res, oldTip)
+				return
+			}
+			if err != nil || !res.BranchReset || res.Head != target || res.Dirty {
+				t.Fatalf("res = %+v, %v; want the branch moved to %s", res, err, target)
+			}
+			if body, err := os.ReadFile(filepath.Join(path, filepath.FromSlash(tc.added))); err != nil || len(body) == 0 {
+				t.Fatalf("%s reads %q, %v; want the target's file", tc.added, body, err)
+			}
+		})
+	}
+}
+
 func TestPathsAResetWouldOverwriteIsBounded(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	path, _, _ := fx.regenerated(t)
@@ -434,6 +476,91 @@ func TestEnsureResetThatDidNotFinishIsReported(t *testing.T) {
 	}
 	if sha := localBranchSha(t, fx, fx.rescueRef()); sha != oldTip {
 		t.Fatalf("the rescue branch is at %q, want %s", sha, oldTip)
+	}
+}
+
+// The caller stops waiting while git is writing files. A git stopped there would
+// leave half the target's files and an index lock, and every later ensure would
+// refuse that tree as uncommitted work.
+func TestResetOutlivesACallerThatStoppedWaiting(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	path, _, _ := fx.regenerated(t)
+	// A filter that says it has started, then takes its time.
+	filter := filepath.Join(fx.Base, "filter")
+	wtWrite(t, filepath.Join(filter, "slow.sh"), "#!/bin/sh\n: > \"$(dirname \"$0\")/started\"\nsleep 3\ncat\n")
+	wtMustGit(t, fx.MainRepo, "config", "filter.slow.smudge", "sh \""+filepath.ToSlash(filepath.Join(filter, "slow.sh"))+"\"")
+	wtWrite(t, filepath.Join(fx.MainRepo, ".git", "info", "attributes"), "slow.txt filter=slow\n")
+	target := fx.seedCommit(t, "slow.txt")
+	wtMustGit(t, filepath.Join(fx.Base, "seed"), "push", "--force", "origin", "main:refs/heads/"+resetTestBranch)
+	wtMustGit(t, fx.MainRepo, "fetch", "origin")
+
+	wt, err := resolveWorktreePath(fx.Root, fx.wtPath("demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := wtReadStateStrict(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stopWaiting := context.WithCancel(context.Background())
+	defer stopWaiting()
+	stopped := make(chan bool, 1)
+	go func() {
+		for range 600 {
+			if _, err := os.Stat(filepath.Join(filter, "started")); err == nil {
+				stopWaiting()
+				stopped <- true
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		stopped <- false
+	}()
+	var res worktreeEnsureResult
+	after, err := resetWorktreeBranchToRemote(ctx, fx.MainRepo, wt,
+		worktreeResetTarget{Ref: "origin/" + resetTestBranch, Sha: target}, state, &res)
+	if !<-stopped {
+		t.Fatal("premise: the reset never ran the filter")
+	}
+	if err != nil || !res.BranchReset || after.Head != target || after.Dirty {
+		t.Fatalf("res = %+v, after = %+v, %v; want the reset finished", res, after, err)
+	}
+	if _, err := os.Stat(gitIndexOf(t, path) + ".lock"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the index lock: %v, want none left", err)
+	}
+	if again, err := ensureWorktree(context.Background(), fx.resetReq()); err != nil || !again.BranchSynced || again.Dirty {
+		t.Fatalf("the next ensure = %+v, %v; want a clean, synced branch", again, err)
+	}
+}
+
+// The move looks at the files itself and starts no file-system monitor in the
+// worktree: a configured one may miss an edit, and a daemon would hold the folder.
+func TestEnsureResetStartsNoFSMonitor(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	path, _, target := fx.regenerated(t)
+	monitor := filepath.Join(fx.Base, "monitor")
+	program, ranLog := filepath.Join(monitor, "fsmonitor.sh"), filepath.Join(monitor, "ran.log")
+	wtWrite(t, program, "#!/bin/sh\necho \"$PWD\" >> \"$(dirname \"$0\")/ran.log\"\nexit 1\n")
+	if err := os.Chmod(program, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wtMustGit(t, fx.MainRepo, "config", "core.fsmonitor", filepath.ToSlash(program))
+	wtMustGit(t, fx.MainRepo, "status", "--porcelain")
+	if err := os.Remove(ranLog); err != nil {
+		t.Skipf("this git does not run a core.fsmonitor program (%v), so there is nothing to prove here", err)
+	}
+
+	res, err := ensureWorktree(context.Background(), fx.resetReq())
+	if err != nil || !res.BranchReset || res.Head != target {
+		t.Fatalf("res = %+v, %v; want the branch moved to %s", res, err, target)
+	}
+	// The fetch in the root checkout may run it there.
+	ran, err := os.ReadFile(ranLog)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ran), filepath.Base(path)+"\n") {
+		t.Fatalf("the reset ran the configured fsmonitor program, in:\n%s", ran)
 	}
 }
 

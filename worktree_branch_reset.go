@@ -159,10 +159,18 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		oldTip = "that commit is saved on " + ref
 	}
 
-	_, resetErr := wtGit(ctx, wt.Abs, "reset", "--keep", target.Sha)
+	// Once started, the move runs to its end although the caller may have stopped
+	// waiting: a git stopped in the middle leaves a half-moved tree and its index
+	// lock, and every later ensure would refuse that tree as uncommitted work. The
+	// network time limit, because a filter such as Git LFS downloads here. And no
+	// file-system monitor: --keep must look at the files themselves, and a daemon
+	// must not be started in the worktree (wtReadOnlyGitConfig).
+	moving := context.WithoutCancel(ctx)
+	_, resetErr := wtGitNetwork(moving, wt.Abs,
+		slices.Concat(wtReadOnlyGitConfig, []string{"reset", "--keep", target.Sha})...)
 	// What the worktree holds now decides, not git's exit code: on Windows a
 	// reset can stop part-way on a file another process holds open.
-	after, readErr := wtReadStateStrict(ctx, wt.Abs)
+	after, readErr := wtReadStateStrict(moving, wt.Abs)
 	if readErr != nil || after.Head != target.Sha || after.Dirty {
 		var found []string
 		if resetErr != nil {
@@ -198,22 +206,28 @@ func dirtySample(state wtWorktreeState) string {
 
 // pathsAResetWouldOverwrite is up to wtMaxDirtySample paths on disk that stand
 // where target adds a file, or where it needs a folder for one. The tree is
-// clean, so git has no copy of what stands there: it is ignored. The exceptions
-// are a tracked file whose place target gives to a folder (or the other way
-// round) and, on a volume that folds case, a file target renames by case only.
-// They are refused too, which loses nothing.
+// clean, so git has no copy of what stands there: it is ignored. Files the
+// target removes do not count (resetRemovesAllOf). On a volume that folds case, a
+// file target renames by case only is reported too, which loses nothing.
 func pathsAResetWouldOverwrite(ctx context.Context, worktree, head, target string) ([]string, error) {
-	out, err := wtGitReadRaw(ctx, worktree, "diff", "-z", "--name-only", "--no-renames", "--diff-filter=A", head, target)
+	out, err := wtGitReadRaw(ctx, worktree, "diff", "-z", "--name-status", "--no-renames", "--diff-filter=AD", head, target)
 	if err != nil {
 		return nil, err
 	}
+	var added []string
+	removed := map[string]bool{}
+	fields := strings.Split(out, "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		if fields[i] == "D" {
+			removed[fields[i+1]] = true
+		} else {
+			added = append(added, fields[i+1])
+		}
+	}
 	var inTheWay []string
 	folders := map[string]bool{}
-	for _, added := range strings.Split(out, "\x00") {
-		if added == "" {
-			continue
-		}
-		p, err := pathInTheWayOf(worktree, added, folders)
+	for _, rel := range added {
+		p, err := pathInTheWayOf(worktree, rel, folders, removed)
 		if err != nil {
 			return nil, err
 		}
@@ -230,8 +244,9 @@ func pathsAResetWouldOverwrite(ctx context.Context, worktree, head, target strin
 // pathInTheWayOf is the first path on the way to rel (slash-separated, relative
 // to worktree) that keeps a file from being created there: rel itself, or a
 // parent that is not a real folder, a link to one included. "" when nothing
-// does. folders remembers the parents already seen to be folders.
-func pathInTheWayOf(worktree, rel string, folders map[string]bool) (string, error) {
+// does, or when the reset takes it away. folders remembers the parents already
+// seen to be folders.
+func pathInTheWayOf(worktree, rel string, folders, removed map[string]bool) (string, error) {
 	parts := strings.Split(rel, "/")
 	for i := range parts {
 		sub := strings.Join(parts[:i+1], "/")
@@ -247,9 +262,35 @@ func pathInTheWayOf(worktree, rel string, folders map[string]bool) (string, erro
 			return "", fmt.Errorf("checking whether the reset would overwrite %s: %w", sub, err)
 		}
 		if i == len(parts)-1 || !info.IsDir() || isWorktreeLink(info, full) {
+			if ours, err := resetRemovesAllOf(worktree, full, removed); err != nil || ours {
+				return "", err
+			}
 			return sub, nil
 		}
 		folders[sub] = true
 	}
 	return "", nil
+}
+
+// resetRemovesAllOf reports whether the file, or every file in the folder, at
+// full is a tracked one that the target removes: the old branch had a folder
+// where the target has a file, or the other way round. git has those, so they
+// are in nobody's way. No link is followed.
+func resetRemovesAllOf(worktree, full string, removed map[string]bool) (bool, error) {
+	all := true
+	err := filepath.WalkDir(full, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(worktree, path)
+		if err == nil && !removed[filepath.ToSlash(rel)] {
+			all = false
+			return fs.SkipAll
+		}
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("checking whether the reset would overwrite %s: %w", full, err)
+	}
+	return all, nil
 }

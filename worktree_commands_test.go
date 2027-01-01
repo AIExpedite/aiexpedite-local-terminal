@@ -571,6 +571,11 @@ func TestRemoveWorktreeReadsAPushedBranchThatTracksTheDefaultAsPushed(t *testing
 		t.Fatalf("unpushed = %v, %v; want the commit read as unpushed before its push", unpushed, err)
 	}
 	wtMustGit(t, created.Path, "push", "origin", "HEAD")
+	commitIn(t, created.Path, "later.txt")
+	if unpushed, _, err := wtUnpushedCommits(ctx, created.Path, "origin", "main"); err != nil || !unpushed {
+		t.Fatalf("unpushed = %v, %v; want a commit made after the push read as unpushed", unpushed, err)
+	}
+	wtMustGit(t, created.Path, "push", "origin", "HEAD")
 
 	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
 	if err != nil || !res.Removed {
