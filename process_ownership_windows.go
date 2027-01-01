@@ -75,6 +75,42 @@ func jobActiveProcesses(job uintptr) (uint32, error) {
 	return info.ActiveProcesses, err
 }
 
+// jobPIDListFirst is how many ids the first read has room for. A var so a test
+// can make it too small.
+var jobPIDListFirst = 64
+
+const (
+	// jobPIDListHeaderWords is the size of the two DWORD counts that precede the
+	// ids in a JOBOBJECT_BASIC_PROCESS_ID_LIST, in the ids' own unit.
+	jobPIDListHeaderWords = 8 / int(unsafe.Sizeof(uintptr(0)))
+	// jobPIDListMax bounds the list, so a job that grows while it is read
+	// cannot keep the loop going.
+	jobPIDListMax = 1 << 16
+)
+
+// jobProcessIDs lists the processes in our job, those of a nested job included.
+func jobProcessIDs(job uintptr) ([]int, error) {
+	for capacity := jobPIDListFirst; ; capacity *= 4 {
+		list := make([]uintptr, jobPIDListHeaderWords+capacity)
+		err := windows.QueryInformationJobObject(windows.Handle(job), windows.JobObjectBasicProcessIdList,
+			uintptr(unsafe.Pointer(&list[0])), uint32(len(list))*uint32(unsafe.Sizeof(list[0])), nil)
+		if errors.Is(err, windows.ERROR_MORE_DATA) && capacity < jobPIDListMax {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		// {NumberOfAssignedProcesses, NumberOfProcessIdsInList}
+		counts := *(*[2]uint32)(unsafe.Pointer(&list[0]))
+		ids := list[jobPIDListHeaderWords:][:min(int(counts[1]), capacity)]
+		pids := make([]int, len(ids))
+		for i, id := range ids {
+			pids[i] = int(id)
+		}
+		return pids, nil
+	}
+}
+
 // processTreeGone: an exited per-turn leader's job holds no process. Without
 // a job nothing can be proven, so the record is kept.
 func processTreeGone(p ledgerProcess, job uintptr) bool {

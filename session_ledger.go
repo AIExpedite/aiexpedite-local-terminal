@@ -45,9 +45,10 @@
 //
 // sessionsReaped is signed into the /online body (bootReportSignature,
 // deregister.go) and a reaped entry is dropped only after an /online carrying
-// it was accepted. The ledger never enumerates other processes, never reads
-// any process's environment, and never signals anything but a recorded PID
-// whose start time still matches.
+// it was accepted. The ledger never enumerates other processes (sessionTrees
+// lists the members of a session's own job or group), never reads any process's
+// environment, and never signals anything but a recorded PID whose start time
+// still matches.
 // -----------------------------------------------------------------------------
 
 package main
@@ -62,6 +63,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -1143,6 +1145,65 @@ func (l *spawnLedger) loadCounts() (sessions int, pids []int) {
 		}
 	}
 	return sessions, pids
+}
+
+// sessionTree is the processes one session of this boot holds.
+type sessionTree struct {
+	SessionID string
+	// Released: the session ended and left these processes behind.
+	Released bool
+	PIDs     []int
+	// Known: PIDs is the whole Job Object (Windows) or process group (Unix) of
+	// every process recorded. Otherwise it holds at least one recorded process
+	// alone, whose children are missing.
+	Known bool
+}
+
+// sessionTrees lists, for each session of this boot, the processes of its tree
+// and not only the recorded ones. Read-only, like loadCounts.
+//
+// The lock is held while Job Objects are read, because their handles are closed
+// under it, and never while process groups are.
+func (l *spawnLedger) sessionTrees() []sessionTree {
+	var trees []sessionTree
+	var recorded [][]ledgerProcess
+	l.mu.Lock()
+	for _, e := range l.entries {
+		if e.BootID == l.bootID {
+			trees = append(trees, sessionTree{SessionID: e.SessionID, Released: e.Released})
+			recorded = append(recorded, slices.Clone(e.PIDs))
+		}
+	}
+	all := slices.Concat(recorded...)
+	members := jobTreeMembers(all, l.jobs)
+	l.mu.Unlock()
+	if members == nil {
+		members = groupTreeMembers(all)
+	}
+	for i := range trees {
+		trees[i].PIDs, trees[i].Known = treeOf(recorded[i], members)
+	}
+	return trees
+}
+
+// treeOf joins the trees of a session's recorded processes. A session with no
+// process (between two turns) has nothing that could be known.
+func treeOf(recorded []ledgerProcess, members map[int][]int) (pids []int, known bool) {
+	seen := map[int]bool{}
+	known = len(recorded) > 0
+	for _, p := range recorded {
+		tree, ok := members[p.PID]
+		if !ok {
+			tree, known = []int{p.PID}, false
+		}
+		for _, pid := range tree {
+			if pid > 0 && !seen[pid] {
+				seen[pid] = true
+				pids = append(pids, pid)
+			}
+		}
+	}
+	return pids, known
 }
 
 // AckReaped drops the reaped entries an accepted /online carried.
