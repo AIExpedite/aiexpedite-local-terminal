@@ -18,15 +18,24 @@ package main
 // signature made for one object opens only that object. Both sides are pinned
 // to testdata/web_pull_signature_vectors.json (shared with terminal-service).
 //
-// Nothing is written to disk and nothing read is logged.
+// `pull` prints TEXT only. An object that is not text is refused, and there is
+// no option to write one to a file: a shell that redirects standard output can
+// change bytes (Windows PowerShell 5.1 turns 256 of them into 522), and this
+// command writes nothing onto the computer. A file a person sent to a session
+// is read by the running app instead (session_attachments.go), through the
+// same one fetch: fetchWebPullObject.
+//
+// Nothing is written to disk by `pull` and nothing read is logged.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,6 +43,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // webPullArg is the os.Args[1] subcommand that routes into the pull.
@@ -61,6 +71,8 @@ const (
 	webPullExitSignature    = 5
 	webPullExitUnavailable  = 6
 	webPullExitIntegrity    = 7
+	// The object arrived intact and is not text: nothing of it is printed.
+	webPullExitNotText = 8
 )
 
 var (
@@ -132,34 +144,108 @@ func defaultWebPullDeps() webPullDeps {
 	}
 }
 
-// runWebPullCommand is `<binary> pull <grantId> <name>`: the object on stdout,
-// one line on stderr when it fails, and an exit code that says why.
-func runWebPullCommand(args []string, stdout, stderr io.Writer, deps webPullDeps) int {
-	if len(args) != 2 {
-		fmt.Fprintln(stderr, "usage: aiexpedite pull <grantId> <name>")
-		return webPullExitUsage
-	}
-	grantID, name := args[0], args[1]
-	if !isWebPullGrantID(grantID) || !isWebPullObjectName(name) {
-		fmt.Fprintln(stderr, "pull: the grant id or the name is not valid")
-		return webPullExitUsage
-	}
+/* --------------------------------------------------------------------------
+   The one fetch
+   -------------------------------------------------------------------------- */
 
+// webPullExpectation is what the reader already knows of an object.
+type webPullExpectation struct {
+	// maxBytes is the most the object may hold: one byte more is a failure.
+	maxBytes int64
+	// bytes, unless negative, is the object's exact size.
+	bytes int64
+	// sha256, unless empty, is the object's hash as the reader was told it
+	// beforehand. The server's own header is checked in any case.
+	sha256 string
+}
+
+// webPullObject is what arrived, once every check passed.
+type webPullObject struct {
+	bytes  int64
+	sha256 string
+	// contentType is the media type alone, lower case, or "".
+	contentType string
+}
+
+// webPullFailure is why a fetch gave no object.
+type webPullFailure int
+
+const (
+	// This computer has no agent id, no device secret or no endpoint.
+	webPullFailureUnregistered webPullFailure = iota + 1
+	// The request could not be built.
+	webPullFailureRequest
+	// No answer came: the network, or the wait ran out.
+	webPullFailureUnreachable
+	// 404: the grant has ended, was read out, or is not for this computer.
+	webPullFailureNotFound
+	// 401: the signature was not accepted.
+	webPullFailureSignature
+	// Any other answer that is not 200.
+	webPullFailureStatus
+	// The object stopped arriving part-way.
+	webPullFailureInterrupted
+	// The object is larger than the reader allows.
+	webPullFailureTooLarge
+	// The bytes are not the ones the server, or the reader, named.
+	webPullFailureIntegrity
+	// The writer did not take the bytes.
+	webPullFailureWrite
+)
+
+// webPullError is a failed fetch. It carries nothing of the object, of the
+// address or of the signature.
+type webPullError struct {
+	kind webPullFailure
+	// status is the HTTP status of an answer that is not 200.
+	status int
+	// code is the `code` of that answer's JSON body, when it has one.
+	code string
+}
+
+// webPullRefusalMaxBytes is what is read of an answer that is not the object.
+const webPullRefusalMaxBytes = 4096
+
+// webPullSink hands the bytes on and remembers whether the writer took them,
+// so a writer's failure is told apart from a download that stopped.
+type webPullSink struct {
+	dst    io.Writer
+	failed bool
+}
+
+func (s *webPullSink) Write(p []byte) (int, error) {
+	n, err := s.dst.Write(p)
+	if err != nil {
+		s.failed = true
+	}
+	return n, err
+}
+
+// fetchWebPullObject reads one object of a grant and checks it: the ONE way
+// this computer reads from a grant, for `pull`, for a preview and for an
+// original alike.
+//
+// The bytes go to dst as they arrive, through a hasher. They are the object
+// only when this returns no failure: the size is within what the reader
+// allows, the hash is the one in the server's X-Web-Pull-Sha256 header, and
+// both are what the reader expected where it said so. Until then dst holds
+// bytes nobody may use, so a caller writes them where nothing reads them yet
+// (a buffer, a temporary file).
+//
+// The request is signed with the device secret for this one object and goes to
+// the address it was signed for: a redirect is never followed.
+func fetchWebPullObject(ctx context.Context, deps webPullDeps, grantID, name string, dst io.Writer, expect webPullExpectation) (webPullObject, *webPullError) {
 	agentID, secret, err := deps.credentials()
 	base := strings.TrimRight(deps.baseURL(), "/")
 	if err != nil || agentID == "" || secret == "" || base == "" {
-		fmt.Fprintln(stderr, "pull: this computer is not connected to AI Expedite")
-		return webPullExitUnregistered
+		return webPullObject{}, &webPullError{kind: webPullFailureUnregistered}
 	}
 
 	target := fmt.Sprintf("%s/device/%s/pull/%s/%s",
 		base, url.PathEscape(agentID), grantID, name)
-	ctx, cancel := context.WithTimeout(context.Background(), webPullHTTPTimeout)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		fmt.Fprintln(stderr, "pull: could not build the request")
-		return webPullExitUnavailable
+		return webPullObject{}, &webPullError{kind: webPullFailureRequest}
 	}
 	ts := deps.now().UnixMilli()
 	req.Header.Set(whatsAppSyncHeaderTS, strconv.FormatInt(ts, 10))
@@ -174,42 +260,142 @@ func runWebPullCommand(args []string, stdout, stderr io.Writer, deps webPullDeps
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Fprintln(stderr, "pull: could not reach AI Expedite; try again")
-		return webPullExitUnavailable
+		return webPullObject{}, &webPullError{kind: webPullFailureUnreachable}
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		failure := &webPullError{kind: webPullFailureStatus, status: resp.StatusCode, code: readWebPullRefusalCode(resp.Body)}
+		switch resp.StatusCode {
+		case http.StatusNotFound:
+			failure.kind = webPullFailureNotFound
+		case http.StatusUnauthorized:
+			failure.kind = webPullFailureSignature
+		}
+		return webPullObject{}, failure
+	}
+
+	// No more goes to dst than the object may hold. Where its size is known,
+	// a byte more is not the object at all.
+	limit, tooMany := expect.maxBytes, webPullFailureTooLarge
+	if expect.bytes >= 0 && expect.bytes <= limit {
+		limit, tooMany = expect.bytes, webPullFailureIntegrity
+	}
+	if resp.ContentLength > limit {
+		return webPullObject{}, &webPullError{kind: tooMany}
+	}
+	hasher := sha256.New()
+	sink := &webPullSink{dst: dst}
+	received, err := io.Copy(io.MultiWriter(hasher, sink), io.LimitReader(resp.Body, limit))
 	switch {
-	case resp.StatusCode == http.StatusOK:
-	case resp.StatusCode == http.StatusNotFound:
-		fmt.Fprintln(stderr, "pull: nothing to read (the grant has ended, was already read, or is not for this computer)")
-		return webPullExitNotFound
-	case resp.StatusCode == http.StatusUnauthorized:
-		fmt.Fprintln(stderr, "pull: the request was not accepted; check this computer's clock and that the app is signed in")
-		return webPullExitSignature
-	default:
-		fmt.Fprintf(stderr, "pull: the server answered %d; try again\n", resp.StatusCode)
-		return webPullExitUnavailable
+	case sink.failed:
+		return webPullObject{}, &webPullError{kind: webPullFailureWrite}
+	case err != nil:
+		return webPullObject{}, &webPullError{kind: webPullFailureInterrupted}
+	case expect.bytes >= 0 && received != expect.bytes:
+		return webPullObject{}, &webPullError{kind: webPullFailureIntegrity}
+	}
+	if received == limit {
+		// One byte more is what shows there was more. It goes nowhere.
+		var more [1]byte
+		if n, _ := io.ReadFull(resp.Body, more[:]); n > 0 {
+			return webPullObject{}, &webPullError{kind: tooMany}
+		}
+	}
+	sum := hex.EncodeToString(hasher.Sum(nil))
+	named := strings.ToLower(strings.TrimSpace(resp.Header.Get(webPullHashHeader)))
+	if named == "" || named != sum || (expect.sha256 != "" && expect.sha256 != sum) {
+		return webPullObject{}, &webPullError{kind: webPullFailureIntegrity}
+	}
+	contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		contentType = ""
+	}
+	return webPullObject{bytes: received, sha256: sum, contentType: strings.ToLower(contentType)}, nil
+}
+
+// readWebPullRefusalCode reads the `code` of an answer that is not the object,
+// or "". Nothing else of that answer is kept.
+func readWebPullRefusalCode(body io.Reader) string {
+	raw, err := io.ReadAll(io.LimitReader(body, webPullRefusalMaxBytes))
+	if err != nil {
+		return ""
+	}
+	var refusal struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(raw, &refusal) != nil {
+		return ""
+	}
+	return refusal.Code
+}
+
+/* --------------------------------------------------------------------------
+   The command
+   -------------------------------------------------------------------------- */
+
+// isWebPullText reports bytes a terminal can be handed as they are: UTF-8
+// text without a NUL. Everything a brief points `pull` at is that (a work
+// list, an index, a document); a picture or an archive is not.
+func isWebPullText(object []byte) bool {
+	return utf8.Valid(object) && !bytes.ContainsRune(object, 0)
+}
+
+// pullFailure is the line `pull` prints for a failed fetch and the exit code
+// that goes with it.
+func (e *webPullError) pullFailure() (string, int) {
+	switch e.kind {
+	case webPullFailureUnregistered:
+		return "pull: this computer is not connected to AI Expedite", webPullExitUnregistered
+	case webPullFailureRequest:
+		return "pull: could not build the request", webPullExitUnavailable
+	case webPullFailureUnreachable:
+		return "pull: could not reach AI Expedite; try again", webPullExitUnavailable
+	case webPullFailureNotFound:
+		return "pull: nothing to read (the grant has ended, was already read, or is not for this computer)", webPullExitNotFound
+	case webPullFailureSignature:
+		return "pull: the request was not accepted; check this computer's clock and that the app is signed in", webPullExitSignature
+	case webPullFailureStatus:
+		return fmt.Sprintf("pull: the server answered %d; try again", e.status), webPullExitUnavailable
+	case webPullFailureInterrupted:
+		return "pull: the download was interrupted; try again", webPullExitUnavailable
+	case webPullFailureTooLarge:
+		return "pull: the object is larger than a grant may hold", webPullExitIntegrity
+	case webPullFailureIntegrity:
+		return "pull: the object did not arrive intact; try again", webPullExitIntegrity
+	}
+	return "pull: the object could not be read; try again", webPullExitUnavailable
+}
+
+// runWebPullCommand is `<binary> pull <grantId> <name>`: the object on stdout,
+// one line on stderr when it fails, and an exit code that says why.
+func runWebPullCommand(args []string, stdout, stderr io.Writer, deps webPullDeps) int {
+	if len(args) != 2 {
+		fmt.Fprintln(stderr, "usage: aiexpedite pull <grantId> <name>")
+		return webPullExitUsage
+	}
+	grantID, name := args[0], args[1]
+	if !isWebPullGrantID(grantID) || !isWebPullObjectName(name) {
+		fmt.Fprintln(stderr, "pull: the grant id or the name is not valid")
+		return webPullExitUsage
 	}
 
 	// The whole object is read and checked before a byte is printed, so a
 	// reader never acts on a truncated or altered object.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, webPullMaxBytes+1))
-	if err != nil {
-		fmt.Fprintln(stderr, "pull: the download was interrupted; try again")
-		return webPullExitUnavailable
+	ctx, cancel := context.WithTimeout(context.Background(), webPullHTTPTimeout)
+	defer cancel()
+	var object bytes.Buffer
+	if _, failure := fetchWebPullObject(ctx, deps, grantID, name, &object,
+		webPullExpectation{maxBytes: webPullMaxBytes, bytes: -1}); failure != nil {
+		line, exit := failure.pullFailure()
+		fmt.Fprintln(stderr, line)
+		return exit
 	}
-	if len(body) > webPullMaxBytes {
-		fmt.Fprintln(stderr, "pull: the object is larger than a grant may hold")
-		return webPullExitIntegrity
+	if !isWebPullText(object.Bytes()) {
+		fmt.Fprintln(stderr, "pull: the object is not text, and pull prints text only")
+		return webPullExitNotText
 	}
-	want := strings.ToLower(strings.TrimSpace(resp.Header.Get(webPullHashHeader)))
-	sum := sha256.Sum256(body)
-	if want == "" || want != hex.EncodeToString(sum[:]) {
-		fmt.Fprintln(stderr, "pull: the object did not arrive intact; try again")
-		return webPullExitIntegrity
-	}
-	if _, err := stdout.Write(body); err != nil {
+	if _, err := stdout.Write(object.Bytes()); err != nil {
 		return webPullExitUnavailable
 	}
 	return webPullExitOK
