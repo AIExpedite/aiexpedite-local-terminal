@@ -73,8 +73,12 @@ type submoduleLevel struct {
 	Covered bool
 }
 
-// submoduleMove is a checked-out submodule that changes commit.
-type submoduleMove struct{ Label, Checkout, Commit, Repo string }
+// submoduleMove is a checked-out submodule that goes from one commit to another.
+type submoduleMove struct {
+	Label, Checkout string
+	From, Commit    string
+	Repo            submoduleGitDir
+}
 
 // submoduleAdd is a submodule the target has and the old HEAD does not.
 type submoduleAdd struct {
@@ -286,9 +290,9 @@ func (p *submoduleReset) planPresent(ctx context.Context, level submoduleLevel, 
 	if err != nil {
 		return err
 	}
-	head, err := wtGitRead(ctx, checkout, "rev-parse", "--verify", "-q", "HEAD")
+	head, err := p.commitAt(ctx, label, checkout)
 	if err != nil {
-		return p.unproved("the commit submodule "+label+" is at could not be read", err)
+		return err
 	}
 	next := submoduleLevelOf(ctx, sub, checkout, label, c.To)
 	if p.finishing && head == c.To {
@@ -299,8 +303,7 @@ func (p *submoduleReset) planPresent(ctx context.Context, level submoduleLevel, 
 		return p.walk(ctx, next, changes)
 	}
 	if head != c.From || (p.finishing && c.To == "") {
-		return p.blocked(ruleResetBlockedDirty, "submodule %s is at %s, and the branch records %s for it",
-			label, shortCommit(head), shortCommit(c.From))
+		return p.elsewhere(label, head, c.From)
 	}
 	if err := p.provenKept(ctx, sub, label, checkout); err != nil {
 		return err
@@ -324,7 +327,7 @@ func (p *submoduleReset) planPresent(ctx context.Context, level submoduleLevel, 
 			return err
 		}
 	}
-	p.moves = append(p.moves, submoduleMove{Label: label, Checkout: checkout, Commit: c.To, Repo: sub.Dir})
+	p.moves = append(p.moves, submoduleMove{Label: label, Checkout: checkout, From: c.From, Commit: c.To, Repo: sub})
 	changes, err := gitlinkChanges(ctx, next, c.From)
 	if err != nil {
 		return p.unproved("the submodules of "+label+" could not be compared", err)
@@ -341,6 +344,33 @@ func (p *submoduleReset) planPresent(ctx context.Context, level submoduleLevel, 
 			shortCommit(c.To), label, strings.Join(inTheWay, ", "))
 	}
 	return nil
+}
+
+// commitAt is the commit the submodule at checkout is at.
+func (p *submoduleReset) commitAt(ctx context.Context, label, checkout string) (string, error) {
+	head, err := wtGitRead(ctx, checkout, "rev-parse", "--verify", "-q", "HEAD")
+	if err != nil {
+		return "", p.unproved("the commit submodule "+label+" is at could not be read", err)
+	}
+	return head, nil
+}
+
+// elsewhere refuses a submodule that is not at the commit the branch records.
+func (p *submoduleReset) elsewhere(label, head, recorded string) error {
+	return p.blocked(ruleResetBlockedDirty, "submodule %s is at %s, and the branch records %s for it",
+		label, shortCommit(head), shortCommit(recorded))
+}
+
+// stillToMove repeats what planPresent proved of m before it was planned.
+func (p *submoduleReset) stillToMove(ctx context.Context, m submoduleMove) error {
+	head, err := p.commitAt(ctx, m.Label, m.Checkout)
+	if err != nil {
+		return err
+	}
+	if head != m.From {
+		return p.elsewhere(m.Label, head, m.From)
+	}
+	return p.provenKept(ctx, m.Repo, m.Label, m.Checkout)
 }
 
 // provenKept proves that nothing of the submodule is lost when its files and its
@@ -867,7 +897,12 @@ func allowLongPaths(ctx context.Context, runIn, gitDir string) error {
 // records the reset as pending.
 func (p *submoduleReset) prepare(ctx context.Context) error {
 	for _, m := range p.moves {
-		if err := allowLongPaths(ctx, p.wtAbs, m.Repo); err != nil {
+		// Once more, as below: a commit made in it since then may be on no branch, and
+		// the worktree's own status shows nothing of a submodule it is told to ignore.
+		if err := p.stillToMove(ctx, m); err != nil {
+			return err
+		}
+		if err := allowLongPaths(ctx, p.wtAbs, m.Repo.Dir); err != nil {
 			return err
 		}
 	}
@@ -997,9 +1032,13 @@ func (p *submoduleReset) finish(ctx context.Context) []string {
 		checks = append(checks, func() string { return p.notAt(ctx, label, checkout, commit, err) })
 	}
 	for _, m := range p.moves {
-		// planPresent found no ignored file in the way: one that is there now is new.
-		_, err := wtGitNetwork(ctx, m.Checkout, slices.Concat(wtReadOnlyGitConfig,
-			[]string{"checkout", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--detach", m.Commit})...)
+		// One that somebody moved even now stays where it is, and is reported.
+		head, err := p.commitAt(ctx, m.Label, m.Checkout)
+		if err == nil && head == m.From {
+			// planPresent found no ignored file in the way: one that is there now is new.
+			_, err = wtGitNetwork(ctx, m.Checkout, slices.Concat(wtReadOnlyGitConfig,
+				[]string{"checkout", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--detach", m.Commit})...)
+		}
 		check(m.Label, m.Checkout, m.Commit, err)
 	}
 	for _, add := range p.adds {
@@ -1089,7 +1128,9 @@ func finishEarlierReset(ctx context.Context, mainRepo string, wt resolvedWorktre
 	}
 	moving := context.WithoutCancel(ctx)
 	if err := plan.prepare(moving); errors.Is(err, errSubmoduleLeftAlone) {
-		return state, nil
+		// Somebody's since the plan was made. The next ensure leaves that one alone and
+		// finishes the others.
+		return state, errors.New("a submodule changed while those an earlier branch reset left behind were being finished")
 	} else if err != nil {
 		return state, err
 	}

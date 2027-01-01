@@ -324,11 +324,15 @@ func TestEnsureResetLooksAgainAfterItFetched(t *testing.T) {
 	slowReset := func(t *testing.T, meanwhile string) (sw submoduleWorktree, target string) {
 		t.Helper()
 		sw = newSubmoduleWorktree(t, resetTestBranch)
+		pinned := pushedCommit(t, sw.subSeed, "newer.txt")
 		remote, _, added := newSubmoduleRemote(t, sw.fx, "added")
 		t.Setenv("GIT_SSH_VARIANT", "simple")
 		t.Setenv("GIT_SSH_COMMAND", fmt.Sprintf(`serve() { [ -e '%[1]s' ] || { : > '%[1]s'; cd '%[2]s' && %[3]s 1>&2; }; git upload-pack '%[4]s'; }; serve`,
 			filepath.ToSlash(filepath.Join(sw.fx.Base, "ran")), filepath.ToSlash(sw.path), meanwhile, filepath.ToSlash(remote)))
-		return sw, sw.fx.publish(t, func(seed string) { declareSubmodule(t, seed, "added", "added", "ssh://host/added.git", added) })
+		return sw, sw.fx.publish(t, func(seed string) {
+			recordGitlink(t, seed, "sub", pinned)
+			declareSubmodule(t, seed, "added", "added", "ssh://host/added.git", added)
+		})
 	}
 	t.Run("on another branch", func(t *testing.T) {
 		sw, _ := slowReset(t, "git switch -q -c "+theirs)
@@ -363,17 +367,30 @@ func TestEnsureResetLooksAgainAfterItFetched(t *testing.T) {
 			t.Fatalf("the rescue branch is at %q, want %s", sha, mine)
 		}
 	})
+	// Nothing but this submodule's own HEAD points to it, and the worktree's status
+	// says nothing.
+	t.Run("with a commit of theirs in a submodule the repository ignores", func(t *testing.T) {
+		sw, _ := slowReset(t, "cd sub && git commit -q --allow-empty -m mine")
+		wtMustGit(t, sw.path, "config", "submodule.sub.ignore", "all")
+		old := headOf(t, sw.sub)
+		res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+		mine := wtMustGit(t, sw.sub, "log", "--all", "--reflog", "-n", "1", "--format=%H", "--grep=^mine$")
+		if mine == "" || mine == old {
+			t.Fatalf("premise: no commit was made in the submodule while it fetched (%q)", mine)
+		}
+		assertSubmoduleRefusal(t, sw, res, err, ruleResetBlockedDirty, mine, "submodule sub is at "+shortCommit(mine))
+	})
 }
 
-// switchBeforeHeadRead makes a new branch in the worktree, and checks it out,
-// right before the nth time that the state read asks for HEAD.
-func switchBeforeHeadRead(t *testing.T, worktree, branch string, nth int) {
+// beforeHeadRead runs do right before the nth time that the state read asks for the
+// worktree's HEAD.
+func beforeHeadRead(t *testing.T, worktree string, nth int, do func()) {
 	t.Helper()
 	prev, reads := wtReadStateGit, 0
 	wtReadStateGit = func(ctx context.Context, dir string, args ...string) (string, error) {
 		if args[0] == "rev-parse" && filepath.Clean(dir) == filepath.Clean(worktree) {
 			if reads++; reads == nth {
-				wtMustGit(t, worktree, "switch", "-c", branch)
+				do()
 			}
 		}
 		return prev(ctx, dir, args...)
@@ -396,7 +413,7 @@ func TestEnsureResetLooksAgainRightBeforeAndAfterTheMove(t *testing.T) {
 			sw := newSubmoduleWorktree(t, resetTestBranch)
 			target := sw.fx.publish(t, func(seed string) { wtMustGit(t, seed, "rm", "-q", "-f", "--cached", "sub") })
 			old, oldSub := headOf(t, sw.path), headOf(t, sw.sub)
-			switchBeforeHeadRead(t, sw.path, theirs, tc.read)
+			beforeHeadRead(t, sw.path, tc.read, func() { wtMustGit(t, sw.path, "switch", "-c", theirs) })
 			res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
 			assertEnsureRule(t, err, tc.rule)
 			if !strings.Contains(err.Error(), theirs) || res.BranchSynced || res.BranchReset {
@@ -417,6 +434,23 @@ func TestEnsureResetLooksAgainRightBeforeAndAfterTheMove(t *testing.T) {
 				t.Fatalf("the submodule is at %s with status %q, want it put back at %s", got, statusOf(t, sw.path), oldSub)
 			}
 		})
+	}
+}
+
+// A commit made in a submodule after the last proof, and before its own checkout.
+func TestEnsureResetNeverMovesASubmoduleOffANewCommit(t *testing.T) {
+	sw := newSubmoduleWorktree(t, resetTestBranch)
+	pinned := pushedCommit(t, sw.subSeed, "newer.txt")
+	target := sw.fx.publish(t, func(seed string) { recordGitlink(t, seed, "sub", pinned) })
+	var mine string
+	beforeHeadRead(t, sw.path, 3, func() { mine = sw.commitInSubmodule(t, "mine.txt") }) // right before the move
+	res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+	assertEnsureRule(t, err, ruleResetIncomplete)
+	if want := "submodule sub is at " + shortCommit(mine) + ", not at " + shortCommit(pinned); !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if res.BranchSynced || res.BranchReset || headOf(t, sw.path) != target || headOf(t, sw.sub) != mine {
+		t.Fatalf("res = %+v with the submodule at %s, want it left at %s and no claim of a reset", res, headOf(t, sw.sub), mine)
 	}
 }
 
@@ -865,11 +899,25 @@ func TestEnsureFinishesTheSubmodulesOfAStoppedReset(t *testing.T) {
 	}
 	t.Run("not once the worktree is on another branch", func(t *testing.T) {
 		sw, old, _, _ := stoppedReset(t)
-		switchBeforeHeadRead(t, sw.path, "someone/else", 2) // 1 is the ensure's own read
+		beforeHeadRead(t, sw.path, 2, func() { wtMustGit(t, sw.path, "switch", "-c", "someone/else") }) // 1 is the ensure's own read
 		res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
 		assertEnsureRule(t, err, ruleWrongBranch)
 		if res.BranchSynced || headOf(t, sw.sub) != old {
 			t.Fatalf("res = %+v, want the submodule left and no claim of a sync", res)
+		}
+	})
+	t.Run("not one somebody committed in meanwhile", func(t *testing.T) {
+		sw, _, _, target := stoppedReset(t)
+		var mine string
+		beforeHeadRead(t, sw.path, 2, func() { mine = sw.commitInSubmodule(t, "mine.txt") })
+		res, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+		if err == nil || worktreePolicyRuleOf(err) != "" || res.BranchSynced || headOf(t, sw.sub) != mine {
+			t.Fatalf("res = %+v, %v; want an error without a rule, and the submodule left at %s", res, err, mine)
+		}
+		// From then on it is somebody's.
+		res, err = ensureWorktree(context.Background(), sw.fx.resetReq())
+		if err != nil || !res.BranchSynced || res.Head != target || headOf(t, sw.sub) != mine {
+			t.Fatalf("again = %+v, %v; want the answer of a branch at its target", res, err)
 		}
 	})
 	t.Run("not while they may not be touched", func(t *testing.T) {
