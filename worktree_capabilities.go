@@ -34,6 +34,7 @@ func newWorktreeCapabilities() *worktreeCapabilities {
 		SubmoduleProof: true,
 		ScopedBusy:     processCwdScanSupported || trashRenameIsBusyProbe,
 		Trash:          true,
+		DepsInstall:    true,
 	}
 }
 
@@ -70,6 +71,11 @@ type worktreeCapabilities struct {
 	// the same on every computer. It shows which computers answer without the
 	// in-place delete.
 	Trash bool `json:"trash"`
+
+	// DepsInstall (DEVICE_WORKTREE_FEATURES.DEPS_INSTALL): this build answers
+	// `__worktree_install_deps__` (worktree_install.go). It says nothing about
+	// the computer's npm: one without it declines `npm_not_found`.
+	DepsInstall bool `json:"depsInstall"`
 
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they

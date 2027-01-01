@@ -203,9 +203,10 @@ func TestWorktreeWritersRefuseWhileTheRootUseFenceIsHeld(t *testing.T) {
 		}
 	}
 
-	// A read and a worktree-local delete are not fenced: refusing the list
-	// would leave the sweep with no inventory for that tick and buy nothing.
-	for _, name := range []string{worktreeListCommand, worktreeEvictDepsCommand} {
+	// A read, a worktree-local delete and an install are not fenced: refusing
+	// the list would leave the sweep with no inventory for that tick and buy
+	// nothing.
+	for _, name := range []string{worktreeListCommand, worktreeEvictDepsCommand, worktreeInstallDepsCommand} {
 		if worktreeCommandWritesRootBookkeeping(name) {
 			t.Fatalf("%s must not be fenced", name)
 		}

@@ -12,7 +12,7 @@ import (
 func worktreeBuiltIns() []string {
 	return []string{
 		worktreeEnsureCommand, worktreeListCommand, worktreeRemoveCommand,
-		worktreeEvictDepsCommand, rootRestoreCommand,
+		worktreeEvictDepsCommand, worktreeInstallDepsCommand, rootRestoreCommand,
 	}
 }
 

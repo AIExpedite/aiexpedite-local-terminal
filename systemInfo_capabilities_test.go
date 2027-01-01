@@ -132,14 +132,15 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// feature-folder fence and busy check (worktree_busy.go): true
 			// only on a build whose probe works, Linux and macOS (the process
 			// scan) and Windows (the rename to trash), and `trash` with the
-			// rename to trash and its reaper (worktree_trash.go);
+			// rename to trash and its reaper (worktree_trash.go), and
+			// `depsInstall` with the npm install (worktree_install.go);
 			// `claudeTurnInterrupt` with in-place Claude turn interrupts
 			// (claude_native_interrupt.go);
 			// `permissionModes` with the signed coding-agent permission level
 			// (permission_modes.go): off and the built-in levels here, as no
 			// config is loaded and no driver CLI qualifies.
 			scopedBusy := scopedBusyOnThisBuild()
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true,"depsInstall":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})
@@ -174,7 +175,7 @@ func TestCapabilities_ReportSubmoduleProofInTheWorktreeBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(off) != `{"submoduleProof":false,"scopedBusy":false,"trash":false}` {
+	if string(off) != `{"submoduleProof":false,"scopedBusy":false,"trash":false,"depsInstall":false}` {
 		t.Fatalf("worktreeCapabilities{} = %s, want the false flags sent", off)
 	}
 }
@@ -235,6 +236,16 @@ func TestCapabilities_ReportTrashInTheWorktreeBlock(t *testing.T) {
 	block := worktreeBlockOf(t, newMachineCapabilities())
 	if flag, present := block["trash"]; !present || flag != true {
 		t.Fatalf("worktree block = %v, want trash: true", block)
+	}
+}
+
+// Contract pin: `depsInstall` is shared-constants
+// DEVICE_WORKTREE_FEATURES.DEPS_INSTALL. terminal-service sends
+// __worktree_install_deps__ only to a computer that reports it.
+func TestCapabilities_ReportDepsInstallInTheWorktreeBlock(t *testing.T) {
+	block := worktreeBlockOf(t, newMachineCapabilities())
+	if flag, present := block["depsInstall"]; !present || flag != true {
+		t.Fatalf("worktree block = %v, want depsInstall: true", block)
 	}
 }
 
@@ -364,7 +375,7 @@ func TestCapabilities_OmitTheGitVerdictWhenTheVersionDoesNotParse(t *testing.T) 
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"depsInstall":true}` {
 		t.Fatalf("worktree block = %s, want no git field at all", raw)
 	}
 }
@@ -381,7 +392,7 @@ func TestCapabilities_GitVerdictWireShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"depsInstall":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
 		t.Fatalf("worktree block = %s", raw)
 	}
 }

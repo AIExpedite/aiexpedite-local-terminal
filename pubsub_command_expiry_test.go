@@ -99,10 +99,7 @@ func TestCommandExpiry_IgnoredOnEveryOtherCommand(t *testing.T) {
 }
 
 func TestCommandExpiry_EveryWorktreeBuiltInHonoursIt(t *testing.T) {
-	for _, name := range []string{
-		worktreeEnsureCommand, worktreeListCommand, worktreeRemoveCommand,
-		worktreeEvictDepsCommand, rootRestoreCommand,
-	} {
+	for _, name := range worktreeBuiltIns() {
 		cmd := ensureAged(90*time.Second, 120*time.Second)
 		cmd.Command = name
 		if staleUnderOwnWindow(cmd) {
