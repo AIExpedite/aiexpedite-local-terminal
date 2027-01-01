@@ -432,64 +432,92 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	return report, nil
 }
 
-// setAside is the commits that aborting a stopped git operation would bring back.
-// Neither the worktree's HEAD nor its status shows them.
+// setAside is the work that only the worktree's own git directory names. Neither
+// its HEAD nor its status shows it.
 type setAside struct {
 	// edits is the autostash of a rebase or a merge: uncommitted edits.
 	edits []string
-	// starts is where a rebase or a bisect moved HEAD away from. A branch keeps
-	// those commits; in a detached worktree only its own git directory names them.
-	starts []string
+	// commits are where a stopped git operation began, what it brings in or has
+	// still to apply, and what the refs of this worktree alone name. A commit that
+	// only ORIG_HEAD or HEAD's log names is not among them: the person moved away
+	// from it.
+	commits []string
 }
 
-// setAsideFiles are where git keeps them, in the worktree's own git directory.
-var setAsideFiles = []string{"rebase-merge/autostash", "rebase-apply/autostash", "MERGE_AUTOSTASH",
-	"rebase-merge/orig-head", "rebase-apply/orig-head", "BISECT_START"}
+// unreadableCommit stands for a commit, or edits, whose name cannot be read.
+const unreadableCommit = "unreadable"
 
-// wtSetAside reads them for the worktree at path. An error is a read that ran out
-// of time.
+// The files it is read from, and a step that names a commit, such as
+// `pick 1a2b3c4 subject` or `fixup -C 1a2b3c4`.
+var (
+	setAsideEditFiles   = []string{"rebase-merge/autostash", "rebase-apply/autostash", "MERGE_AUTOSTASH"}
+	setAsideCommitFiles = []string{"rebase-merge/orig-head", "rebase-apply/orig-head", "BISECT_START",
+		"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"}
+	setAsideStepFiles   = []string{"sequencer/todo", "rebase-merge/git-rebase-todo"}
+	setAsideStepPattern = regexp.MustCompile(`(?m)^[a-z]+ (?:-[cC] )?([0-9a-f]{4,64})\b`)
+)
+
+// wtSetAside reads it for the worktree at path. An error is a read that ran out of
+// time.
 func wtSetAside(ctx context.Context, path string, gitDir ...string) (setAside, error) {
-	args := append(gitDir, "rev-parse")
-	for _, name := range setAsideFiles {
-		args = append(args, "--git-path", name)
-	}
-	out, err := wtGitRead(ctx, path, args...)
+	dir, err := wtGitRead(ctx, path, append(gitDir, "rev-parse", "--absolute-git-dir")...)
 	if err != nil {
 		return setAside{}, wtTimeoutOnly(err)
 	}
-	files := nonEmptyLines(out)
-	for i, file := range files {
-		if !filepath.IsAbs(file) {
-			files[i] = filepath.Join(path, file)
-		}
-	}
-	return readSetAside(files), nil
+	return readSetAside(dir), nil
 }
 
-// readSetAside reads the setAsideFiles that exist among files. One that cannot be
-// read counts, as "unreadable".
-func readSetAside(files []string) (aside setAside) {
-	for _, file := range files {
-		raw, err := os.ReadFile(file)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
+// readSetAside reads it from gitDir, the worktree's own git directory, which need
+// not be one that git can still use.
+func readSetAside(gitDir string) (aside setAside) {
+	// text is what the file holds, and false when there is no file.
+	text := func(path string) (string, bool) {
+		raw, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return unreadableCommit, true
 		}
-		commit := strings.TrimSpace(string(raw))
-		if err != nil {
-			commit = "unreadable"
-		}
-		switch filepath.Base(file) {
-		case "autostash", "MERGE_AUTOSTASH":
-			aside.edits = append(aside.edits, commit)
-		case "BISECT_START":
-			if err == nil && !gitShaPattern.MatchString(commit) {
-				continue // the name of the branch it began on
-			}
-			fallthrough
-		default:
-			aside.starts = append(aside.starts, commit)
+		return strings.TrimSpace(string(raw)), err == nil
+	}
+	in := func(name string) string { return filepath.Join(gitDir, filepath.FromSlash(name)) }
+	for _, name := range setAsideEditFiles {
+		if edits, ok := text(in(name)); ok {
+			aside.edits = append(aside.edits, edits)
 		}
 	}
+	for _, name := range setAsideCommitFiles {
+		held, ok := text(in(name))
+		if !ok || name == "BISECT_START" && held != unreadableCommit && !gitShaPattern.MatchString(held) {
+			continue // no such file, or the name of the branch the bisect began on
+		}
+		for _, commit := range strings.Split(held, "\n") {
+			if !gitShaPattern.MatchString(commit) {
+				commit = unreadableCommit
+			}
+			aside.commits = append(aside.commits, commit)
+		}
+	}
+	for _, name := range setAsideStepFiles {
+		steps, _ := text(in(name))
+		if steps == unreadableCommit {
+			aside.commits = append(aside.commits, unreadableCommit)
+		}
+		for _, step := range setAsideStepPattern.FindAllStringSubmatch(steps, -1) {
+			aside.commits = append(aside.commits, step[1])
+		}
+	}
+	_ = filepath.WalkDir(in("refs"), func(path string, d fs.DirEntry, err error) error {
+		commit := ""
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			commit = unreadableCommit
+		} else if err == nil && !d.IsDir() {
+			commit, _ = text(path)
+		}
+		// Anything else is a lock, or a ref that names another ref.
+		if commit == unreadableCommit || gitShaPattern.MatchString(commit) {
+			aside.commits = append(aside.commits, commit)
+		}
+		return nil
+	})
 	return aside
 }
 

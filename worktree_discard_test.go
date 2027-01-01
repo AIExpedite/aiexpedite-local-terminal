@@ -1171,6 +1171,134 @@ func TestRemovalSavesWhereADetachedOperationBegan(t *testing.T) {
 	}
 }
 
+// leftBehind is a worktree on its branch again after two commits on no branch,
+// which now only HEAD's log names. They and the branch's own commit all change the
+// same file.
+func leftBehind(t *testing.T, branch string) (fx wtFixture, path, first, last string) {
+	t.Helper()
+	fx, path = snapshotFixture(t, branch, nil, nil)
+	commit := func(body string) string {
+		wtWrite(t, filepath.Join(path, "README.md"), body)
+		wtMustGit(t, path, "commit", "-q", "-am", body)
+		return wtMustGit(t, path, "rev-parse", "HEAD")
+	}
+	wtMustGit(t, path, "checkout", "-q", "--detach")
+	first, last = commit("first\n"), commit("last\n")
+	wtMustGit(t, path, "switch", "-q", branch)
+	commit("the branch's\n")
+	return fx, path, first, last
+}
+
+// What git leaves behind when it stops, and a ref of the worktree's own.
+func TestSetAsideNamesTheCommitsOfAStoppedOperation(t *testing.T) {
+	fx, path, first, last := leftBehind(t, "feature/set-aside-commits")
+	adminDir := adminDirOf(t, fx, path)
+	cases := map[string]struct{ stop, undo []string }{
+		"merge":                     {[]string{"merge", last}, []string{"merge", "--abort"}},
+		"cherry-pick":               {[]string{"cherry-pick", last}, []string{"cherry-pick", "--abort"}},
+		"the rest of a cherry-pick": {[]string{"cherry-pick", first, last}, []string{"cherry-pick", "--abort"}},
+		"revert":                    {[]string{"revert", "--no-edit", last}, []string{"revert", "--abort"}},
+		"rebase":                    {[]string{"rebase", "--exec", "exit 1", "HEAD~1"}, []string{"rebase", "--abort"}},
+		"bisect":                    {[]string{"bisect", "start", last, "origin/main"}, []string{"bisect", "reset"}},
+		"a ref of its own":          {[]string{"update-ref", "refs/worktree/kept", last}, []string{"update-ref", "-d", "refs/worktree/kept"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, _ = wtGit(context.Background(), path, tc.stop...)
+			if name == "rebase" {
+				// A step the person added: `git rebase --edit-todo`.
+				wtWrite(t, filepath.Join(adminDir, "rebase-merge", "git-rebase-todo"), "exec true\nfixup -C "+last+" # last\n")
+			}
+			aside, err := wtSetAside(context.Background(), path)
+			if err != nil || !slices.ContainsFunc(aside.commits, func(c string) bool { return strings.HasPrefix(last, c) }) {
+				t.Fatalf("set aside %+v (%v), want %s in it", aside, err, last)
+			}
+			wtMustGit(t, path, tc.undo...)
+			if aside, err = wtSetAside(context.Background(), path); err != nil || len(aside.commits)+len(aside.edits) != 0 {
+				t.Fatalf("set aside %+v (%v) afterwards, want nothing", aside, err)
+			}
+		})
+	}
+}
+
+func TestRemovalSavesTheCommitsOnlyTheGitDirectoryNames(t *testing.T) {
+	discard := func(t *testing.T, fx wtFixture, _ string) worktreeRemoveRequest {
+		return fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
+	}
+	cases := map[string]struct {
+		stop     string // git's arguments, FIRST and LAST for the commits
+		before   string // the same, before it
+		remove   func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest
+		branches int // rescue branches made, the named one among them
+	}{
+		"a merge":                   {"merge LAST", "", discard, 1},
+		"the rest of a cherry-pick": {"cherry-pick FIRST LAST", "", discard, 1},
+		// HEAD is at the first then, which gets a branch of its own.
+		"a bisect of them":                {"bisect start LAST origin/main", "", discard, 2},
+		"a merge of a branch":             {"merge LAST", "branch the-persons LAST", discard, 0},
+		"a revert of a commit below HEAD": {"revert --no-edit FIRST", "checkout -q --detach LAST", discard, 1},
+		"a merge in a folder that is gone, with a record git cannot read": {"merge LAST", "", func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest {
+			wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "HEAD"), "")
+			_, err := linkSafeRemoveAll(path)
+			mustDo(t, err)
+			return fx.removeReq(fx.wtPath("demo"))
+		}, 1},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fx, path, first, last := leftBehind(t, "feature/left-behind")
+			args := func(line string) []string {
+				return strings.Fields(strings.NewReplacer("FIRST", first, "LAST", last).Replace(line))
+			}
+			if tc.before != "" {
+				wtMustGit(t, path, args(tc.before)...)
+			}
+			_, _ = wtGit(context.Background(), path, args(tc.stop)...)
+			if marker, _, err := wtOperationMarker(context.Background(), path); err != nil || marker == "" {
+				t.Fatalf("fixture: marker %q (%v), want a stopped operation", marker, err)
+			}
+			req := tc.remove(t, fx, path)
+			res := mustRemove(t, req)
+			if got := rescueBranchesOf(t, fx); !res.Removed || len(got) != tc.branches {
+				t.Fatalf("rescue branches = %v, want %d; res = %+v", got, tc.branches, res)
+			}
+			if tc.branches == 0 {
+				if res.RescueOutcome != rescueOutcomeBranchRetained {
+					t.Fatalf("res = %+v, want only the worktree's own branch named", res)
+				}
+				return
+			}
+			if got := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/"+res.RescueBranch); got != last || res.RescueOutcome != rescueOutcomeBranchCreated {
+				t.Fatalf("its branch is at %s, want %s; res = %+v", got, last, res)
+			}
+			if req.DiscardUncommitted && res.RescueCommits != 2 {
+				t.Fatalf("rescueCommits = %d, want both commits on %s", res.RescueCommits, res.RescueBranch)
+			}
+		})
+	}
+}
+
+// One commit does not lead to the other, so each needs a branch.
+func TestDiscardUncommittedSavesEveryCommitAMergeBringsIn(t *testing.T) {
+	fx, path, _, _ := leftBehind(t, "feature/two-at-once")
+	wtMustGit(t, path, "checkout", "-q", "--detach")
+	one := commitIn(t, path, "one.txt")
+	wtMustGit(t, path, "checkout", "-q", "--detach", "HEAD~1")
+	two := commitIn(t, path, "two.txt")
+	wtMustGit(t, path, "switch", "-q", "feature/two-at-once")
+	wtMustGit(t, path, "merge", "--no-commit", one, two)
+	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo"))))
+	assertDiscarded(t, fx, res, path, checkUncommittedDiscarded)
+	if got := rescueBranchesOf(t, fx); len(got) != 2 || !slices.Contains(got, res.RescueBranch) || res.RescueCommits != 1 {
+		t.Fatalf("res = %+v, rescue branches = %v, want one for each commit", res, got)
+	}
+	for _, commit := range []string{one, two} {
+		if held := wtMustGit(t, fx.MainRepo, "for-each-ref", "--points-at", commit, "refs/heads/aix/rescue/"); held == "" {
+			t.Fatalf("no rescue branch is at %s", commit)
+		}
+	}
+}
+
 func rescueBranchesOf(t *testing.T, fx wtFixture) []string {
 	t.Helper()
 	return nonEmptyLines(wtMustGit(t, fx.MainRepo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aix/rescue/"))
@@ -1195,12 +1323,23 @@ func TestDiscardUncommittedAnswersTheSameRescueBranchAgain(t *testing.T) {
 	}
 }
 
-func TestDiscardUncommittedKeepsAFolderWhoseOperationsStartCannotBeRead(t *testing.T) {
-	fx, path, _, _ := stoppedDetached(t, "feature/unreadable-start", "one.txt", "rebase", "origin/main")
-	wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "rebase-merge", "orig-head"), "")
-	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo"))))
-	assertKept(t, res, keptReasonRescueFailed, "", path)
-	assertStillRegistered(t, fx, path)
+func TestDiscardUncommittedKeepsAFolderWhoseSetAsideCommitsCannotBeRead(t *testing.T) {
+	for name, damage := range map[string]func(t *testing.T, adminDir string){
+		"where it began": func(t *testing.T, adminDir string) {
+			wtWrite(t, filepath.Join(adminDir, "rebase-merge", "orig-head"), "")
+		},
+		"its steps": func(t *testing.T, adminDir string) {
+			mustDo(t, os.MkdirAll(filepath.Join(adminDir, "sequencer", "todo"), 0o755))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, path, _, _ := stoppedDetached(t, "feature/unreadable", "one.txt", "rebase", "origin/main")
+			damage(t, adminDirOf(t, fx, path))
+			res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo"))))
+			assertKept(t, res, keptReasonRescueFailed, "", path)
+			assertStillRegistered(t, fx, path)
+		})
+	}
 }
 
 // stoppedMergeWithAutostash is a worktree whose merge stopped in a conflict with

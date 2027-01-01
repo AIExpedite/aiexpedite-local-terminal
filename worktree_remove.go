@@ -590,32 +590,31 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 				return res, nil
 			}
 		}
-		began := ""
+		aside := ""
 		if reviewed != nil {
-			// The commits that the operation this discard gives up moved HEAD away
-			// from, which the proof above did not look at.
+			// The commits that the discard would lose with the worktree's own git
+			// directory, which the proof above did not look at.
 			var n int
-			var berr error
-			if began, n, berr = rescueStarts(ctx, mainRepo, reviewed.seen.aside.starts, rescueRef); berr != nil {
-				if wtGitTimedOut(berr) {
-					res.setBusy(worktreeBusyStatusTimeout, 0, berr.Error())
+			var aerr error
+			if aside, n, aerr = rescueSetAside(ctx, mainRepo, state.Head, reviewed.seen.aside.commits, rescueRef); aerr != nil {
+				if wtGitTimedOut(aerr) {
+					res.setBusy(worktreeBusyStatusTimeout, 0, aerr.Error())
 					return res, nil
 				}
-				res.Kept, res.KeptReason, res.Detail = true, keptReasonRescueFailed, berr.Error()
+				res.Kept, res.KeptReason, res.Detail = true, keptReasonRescueFailed, aerr.Error()
 				return res, nil
 			}
-			if began != "" {
+			if aside != "" {
 				if res.RescueOutcome != "" {
-					// The answer has room for one branch: the one with the work as it
-					// was before the operation.
-					logLocalOnly("[worktree-rescue] %s: its HEAD is saved on %s, and the commits that the operation stopped in it began at on %s",
-						wt.Abs, res.RescueBranch, began)
+					// The answer has room for one branch, and HEAD's may be the
+					// worktree's own.
+					logLocalOnly("[worktree-rescue] %s: its HEAD is saved on %s", wt.Abs, res.RescueBranch)
 				}
-				res.RescueBranch, res.RescueOutcome, res.RescueCommits = began, rescueOutcomeBranchCreated, n
+				res.RescueBranch, res.RescueOutcome, res.RescueCommits = aside, rescueOutcomeBranchCreated, n
 				res.ChecksPassed = append(res.ChecksPassed, "rescue_branch_created")
 			}
 		}
-		if !unpushed && began == "" {
+		if !unpushed && aside == "" {
 			// ONLY when there was nothing to save. This token used to be appended
 			// unconditionally, so a retirement that had just rescued commits
 			// reported "nothing_unpushed" beside "rescue_pushed" — two claims that
