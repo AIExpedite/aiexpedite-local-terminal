@@ -20,7 +20,8 @@
 // and hourly token refresh are too slow."
 //
 // CADENCE AND WHAT IT COSTS (§6.1: sample every 30 s, report on a change of
-// ≥ 5 % or a state change, and at least every 5 minutes):
+// ≥ 5 % or a state change, and at least every 5 minutes; what counts as a change
+// in a volume or a session is in load_report_ext.go):
 //   - one HTTP POST and one Firestore document update per report;
 //   - 288 reports per computer per day when nothing moves (the 5-minute
 //     floor), and at most 2,880 — one per sample — on a machine whose load
@@ -41,6 +42,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -83,8 +86,16 @@ const (
 	// number of CLI processes on one computer.
 	loadRSSPidCap = 64
 	// loadReportSignedVersionCoverage is the first canonical that authenticates
-	// the RSS coverage qualifier, and the one this build signs with.
+	// the RSS coverage qualifier, and the one this build signs with until the
+	// server says it knows the next.
 	loadReportSignedVersionCoverage = 2
+	// loadReportSignedVersionExt is the first canonical that authenticates the
+	// extension (load_report_ext.go).
+	loadReportSignedVersionExt = 3
+	// loadReportExtHold is how long a refused v3 keeps the reports on v2. During
+	// a canary some requests reach a revision that does not know v3, so an
+	// answer that advertises it does not prove the next report will land.
+	loadReportExtHold = 30 * time.Minute
 )
 
 // Memory pressure (shared-constants MEM_PRESSURE_LEVELS). Mirrored here for
@@ -117,7 +128,7 @@ const (
 
 // deviceLoadReport is the signed body of POST /device/:agentId/load.
 //
-// No `omitempty` anywhere: every field is part of the signed canonical in a
+// No `omitempty` on a figure: every one is part of the signed canonical in a
 // fixed order, so an omitted field would make the signature ambiguous.
 // "Unreadable" is carried by loadMetricUnreadable, not by absence.
 type deviceLoadReport struct {
@@ -152,6 +163,14 @@ type deviceLoadReport struct {
 	// loadMetricUnreadable.
 	PresenceState   string `json:"presenceState"`
 	PresenceSinceMs int64  `json:"presenceSinceMs"`
+
+	// Ext is the extension's JSON text, on a v3 report only: an older server
+	// would refuse the body for its size.
+	Ext string `json:"ext,omitempty"`
+
+	// What Ext was built from, for materialChange. Never sent.
+	volumes  []loadVolume
+	sessions []loadSession
 }
 
 // buildDeviceLoadReportSignedMessage mirrors terminal-service's
@@ -173,6 +192,11 @@ type deviceLoadReport struct {
 // v2 — appends the RSS coverage and the version itself:
 //
 //	…:presenceSinceMs:cliRssRead:2
+//
+// v3 — puts the extension's digest before the version, lowercase hex over the
+// exact bytes of the string that is sent:
+//
+//	…:presenceSinceMs:cliRssRead:sha256(ext):3
 //
 // THE VERSION IS INSIDE THE MATERIAL IT SELECTS. Without it, flipping the
 // body's signedVersion would quietly choose the other canonical; with it the
@@ -212,7 +236,11 @@ func buildDeviceLoadReportSignedMessage(agentID string, r deviceLoadReport) stri
 	if r.SignedVersion < loadReportSignedVersionCoverage {
 		return v1
 	}
-	return fmt.Sprintf("%s:%d:%d", v1, r.CLIRssRead, r.SignedVersion)
+	if r.SignedVersion < loadReportSignedVersionExt {
+		return fmt.Sprintf("%s:%d:%d", v1, r.CLIRssRead, r.SignedVersion)
+	}
+	digest := sha256.Sum256([]byte(r.Ext))
+	return fmt.Sprintf("%s:%d:%s:%d", v1, r.CLIRssRead, hex.EncodeToString(digest[:]), r.SignedVersion)
 }
 
 // deviceLoadReportResponse is what terminal-service answers.
@@ -228,7 +256,15 @@ type deviceLoadReportResponse struct {
 	SampleIntervalMs *int64 `json:"sampleIntervalMs"`
 	MaxIntervalMs    *int64 `json:"maxIntervalMs"`
 	ChangePercent    *int64 `json:"changePercent"`
+	// SignedVersionMax is the newest canonical this server verifies.
+	SignedVersionMax *int64 `json:"signedVersionMax"`
+	// Code names the reason of a refusal.
+	Code *string `json:"code"`
 }
+
+// loadReportCodeUnsupportedVersion is terminal-service's answer to a canonical
+// it does not know.
+const loadReportCodeUnsupportedVersion = "UNSUPPORTED_REPORT_VERSION"
 
 /* --------------------------------------------------------------------------
    Sampling
@@ -346,17 +382,7 @@ func sampleDeviceLoad(now time.Time) deviceLoadReport {
 	sessions, pids := loadProbeSessionCounts()
 	report.ActiveSessions = int64(sessions)
 	report.CLIProcesses = int64(len(pids))
-	if len(pids) > loadRSSPidCap {
-		pids = pids[:loadRSSPidCap]
-	}
-	var rss uint64
-	read := 0
-	for _, pid := range pids {
-		if bytes, ok := loadProbeProcessRSS(pid); ok {
-			rss += bytes
-			read++
-		}
-	}
+	rss, read := measureRSS(pids, loadRSSPidCap)
 	// How many processes the figure covers, counted against the TRUE number
 	// tracked (report.CLIProcesses, set before the cap) rather than against
 	// the capped walk — so a fleet with more than loadRSSPidCap CLIs reports
@@ -403,7 +429,7 @@ func clampPct(v float64) int64 {
 // changePercent percentage points, memory measured against the machine's own
 // total so the threshold means the same on a 16 GB laptop and a 128 GB
 // workstation. Session and process counts are small integers: any change is
-// material.
+// material. extMaterialChange says what counts as a move of a volume or session.
 func materialChange(prev, next deviceLoadReport, changePercent int64) bool {
 	if prev.Timestamp == 0 {
 		return true
@@ -426,6 +452,10 @@ func materialChange(prev, next deviceLoadReport, changePercent int64) bool {
 	// contributes no usable RSS measurement at all. Precisely the dataset the
 	// qualifier was added to make usable. (Codex, PR #233.)
 	if prev.CLIRssRead != next.CLIRssRead {
+		return true
+	}
+	// Only a v3 report can carry what moved here.
+	if next.SignedVersion >= loadReportSignedVersionExt && extMaterialChange(prev, next) {
 		return true
 	}
 	// A metric that became readable (or stopped being readable) is a change.
@@ -511,6 +541,15 @@ type loadReporter struct {
 	sampleInterval time.Duration
 	maxInterval    time.Duration
 	changePercent  int64
+
+	// extAdvertised is what the latest answer that named signedVersionMax said
+	// about v3, and extHeldUntil the end of the v2 period after a refused v3.
+	extAdvertised bool
+	extHeldUntil  time.Time
+
+	// peaks is each open session's highest whole-tree memory, in MB. Only tick
+	// uses it.
+	peaks map[string]int64
 }
 
 var globalLoadReporter = &loadReporter{}
@@ -624,6 +663,7 @@ func resetLoadReporter() {
 	r.stopped = false
 	r.last, r.sentAt, r.lastNote = deviceLoadReport{}, time.Time{}, ""
 	r.sampleInterval, r.maxInterval, r.changePercent = 0, 0, 0
+	r.extAdvertised, r.extHeldUntil, r.peaks = false, time.Time{}, nil
 }
 
 // loop samples until ctx ends.
@@ -673,6 +713,7 @@ func (r *loadReporter) tick(ctx context.Context) {
 	r.mu.Lock()
 	cfg, last, sentAt, maxInterval, changePercent :=
 		r.cfg, r.last, r.sentAt, r.maxInterval, r.changePercent
+	extAdvertised, extHeldUntil := r.extAdvertised, r.extHeldUntil
 	r.mu.Unlock()
 	if cfg == nil {
 		return
@@ -689,6 +730,14 @@ func (r *loadReporter) tick(ctx context.Context) {
 
 	now := loadReportNow()
 	report := sampleDeviceLoad(now)
+	// Measured whichever version is signed, so a peak reached while v3 is held
+	// is not lost.
+	sessions := r.measureSessions()
+	if extAdvertised && !now.Before(extHeldUntil) {
+		report.SignedVersion = loadReportSignedVersionExt
+		report.volumes, report.sessions = loadProbeVolumes(now), sessions
+		report.Ext = buildLoadReportExt(report.volumes, report.sessions)
+	}
 
 	due := sentAt.IsZero() || now.Sub(sentAt) >= maxInterval
 	if !due && !materialChange(last, report, changePercent) {
@@ -709,6 +758,7 @@ func (r *loadReporter) tick(ctx context.Context) {
 		// is answered with new samples at the sampler's own pace rather than
 		// with a backlog of stale ones. Retrying a snapshot that is already
 		// out of date would spend the device's budget on nothing.
+		r.holdExtIfRefused(report, status, answer, now)
 		r.noteSkip(fmt.Sprintf("failed_%d", status))
 		return
 	}
@@ -719,6 +769,24 @@ func (r *loadReporter) tick(ctx context.Context) {
 	r.applyAnswer(answer)
 	r.noteSent(fmt.Sprintf("sent: mem_available=%dMB pressure=%s cpu=%d%% sessions=%d presence=%q",
 		report.MemAvailableMB, report.MemPressure, report.CPULoadPct, report.ActiveSessions, report.PresenceState))
+}
+
+// holdExtIfRefused puts the reports back on v2 for loadReportExtHold when a v3
+// one was refused for being v3: an older revision does not know the canonical,
+// or finds the body too large.
+func (r *loadReporter) holdExtIfRefused(report deviceLoadReport, status int, answer deviceLoadReportResponse, now time.Time) {
+	if report.SignedVersion < loadReportSignedVersionExt {
+		return
+	}
+	unknownVersion := status == http.StatusUnauthorized &&
+		answer.Code != nil && *answer.Code == loadReportCodeUnsupportedVersion
+	if !unknownVersion && status != http.StatusRequestEntityTooLarge {
+		return
+	}
+	r.mu.Lock()
+	r.extHeldUntil = now.Add(loadReportExtHold)
+	r.mu.Unlock()
+	logLoadReport(fmt.Sprintf("signing v2 for %v: the server refused v3 (%d)", loadReportExtHold, status))
 }
 
 // applyAnswer adopts what the server said, and only what it said.
@@ -732,6 +800,13 @@ func (r *loadReporter) applyAnswer(answer deviceLoadReportResponse) {
 	r.maxInterval = clampInterval(answer.MaxIntervalMs, r.maxInterval)
 	if answer.ChangePercent != nil && *answer.ChangePercent >= 0 && *answer.ChangePercent <= 100 {
 		r.changePercent = *answer.ChangePercent
+	}
+	if answer.SignedVersionMax != nil {
+		advertised := *answer.SignedVersionMax >= loadReportSignedVersionExt
+		if r.extAdvertised && !advertised {
+			logLoadReport(fmt.Sprintf("signing v2: the server knows version %d at most", *answer.SignedVersionMax))
+		}
+		r.extAdvertised = advertised
 	}
 }
 

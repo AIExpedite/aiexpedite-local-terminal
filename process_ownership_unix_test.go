@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -481,5 +482,39 @@ func TestFindOwningSession_NeverMatchesAReusedPID(t *testing.T) {
 	reused.StartTime = "another-start-time"
 	if got, ok := findOwningSession(rec.PID, []ownedSessionProcess{{SessionID: "s-a", Process: reused}}, owningSessionBootID); ok {
 		t.Fatalf("a reused PID was taken for session %q", got)
+	}
+}
+
+// TestSessionTreesListTheWholeGroup: the tree is the recorded process and what
+// it started; an exited leader leaves only the child.
+func TestSessionTreesListTheWholeGroup(t *testing.T) {
+	l := newOwningSessionLedger(t)
+	cmd, childPID := startOwnedSessionTree(t, l, "s-tree")
+	// A session of its own, whose group must not run into the other's.
+	other, _ := startLedgerChild(t, "grok-smoke-hang")
+	l.BeginSpawn("s-other")
+	l.TrackProcess("s-other", other.Process, false)
+
+	trees := l.sessionTrees()
+	if len(trees) != 2 || !trees[0].Known || !trees[1].Known {
+		t.Fatalf("trees = %+v, want two known trees", trees)
+	}
+	slices.Sort(trees[0].PIDs)
+	want := []int{cmd.Process.Pid, childPID}
+	slices.Sort(want)
+	if trees[0].SessionID != "s-tree" || !slices.Equal(trees[0].PIDs, want) {
+		t.Fatalf("tree = %+v, want %v", trees[0], want)
+	}
+	if trees[1].SessionID != "s-other" || !slices.Equal(trees[1].PIDs, []int{other.Process.Pid}) {
+		t.Fatalf("tree = %+v, want %d alone", trees[1], other.Process.Pid)
+	}
+
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if !waitUntil(time.Now().Add(10*time.Second), func() bool {
+		return slices.Equal(l.sessionTrees()[0].PIDs, []int{childPID})
+	}) {
+		t.Fatalf("tree = %+v, want only the child %d", l.sessionTrees()[0], childPID)
 	}
 }
