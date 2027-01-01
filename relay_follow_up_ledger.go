@@ -875,7 +875,7 @@ func cliLaunchVersion(cliAgentID, executable string) (string, versionProbeKey) {
 	if _, ok := liveFollowUpCertified[cliAgentID]; !ok || executable == "" {
 		return "", versionProbeKey{}
 	}
-	cachedProbeVersion(executable)
+	followUpProbeVersion(cliAgentID, executable)
 	v, key, ok := peekCachedProbeVersionIdentity(executable)
 	m := semverRe.FindStringSubmatch(v)
 	if !ok || m == nil {
@@ -897,6 +897,17 @@ func confirmCliLaunchVersion(executable, version string, key versionProbeKey) st
 		return ""
 	}
 	return version
+}
+
+// followUpProbeVersion is the cached `--version` read behind both follow-up
+// version checks. Grok has one probe (grokProbeVersion): a plain spawn would
+// hand it the inherited environment, and on Windows would cache "" for an npm
+// `grok.cmd` under the key every other reader shares.
+func followUpProbeVersion(cliAgentID, path string) string {
+	if cliAgentID == grokCliAgentID {
+		return grokProbeVersion(path)
+	}
+	return cachedProbeVersion(path)
 }
 
 // liveFollowUpInstalledVersion is the installed major.minor.patch of a
@@ -927,7 +938,7 @@ var liveFollowUpInstalledVersion = func(cliAgentID string) string {
 	if path == "" {
 		return ""
 	}
-	m := semverRe.FindStringSubmatch(cachedProbeVersion(path))
+	m := semverRe.FindStringSubmatch(followUpProbeVersion(cliAgentID, path))
 	if m == nil {
 		return ""
 	}

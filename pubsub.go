@@ -1970,10 +1970,10 @@ func prepareCLIUsageRefreshResult(secret, refreshID string, challengeTs int64, s
 	receipt, normalizedUsage, normalizedErrors, err := signCLIUsageRefreshReceipt(secret, refreshID, challengeTs, success, usage, errs)
 	if err == nil && success {
 		SetCachedCLIAgents(normalizedUsage)
-		// The refresh re-read every CLI's version: a newly installed or
-		// updated OpenCode can change which ACP drivers this computer runs.
-		// Off this goroutine, and a no-op unless the list changed.
-		scheduleACPDriversRefresh()
+		// The refresh re-read every CLI's version, which can change what this
+		// computer reports (the ACP drivers, the live follow-up list). Off
+		// this goroutine, and a no-op unless something changed.
+		scheduleCLIVersionCapabilitiesRefresh()
 	}
 	return receipt, normalizedUsage, normalizedErrors, err
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -66,18 +67,18 @@ func TestACPDriversAreRepublishedWhenTheListChanges(t *testing.T) {
 	machineInfoCache = &MachineInfo{Capabilities: newMachineCapabilities()}
 	machineInfoMu.Unlock()
 
-	if refreshACPDriversCapability() || sent != 0 {
+	if refreshCLIVersionCapabilities() || sent != 0 {
 		t.Fatal("an unchanged list was sent again")
 	}
 	pinACPDriverBinaries(t, map[string]acpDriverBinary{opencodeCliAgentID: installedACPBinary("/b/opencode", "2.2.7")})
-	if !refreshACPDriversCapability() || sent != 1 {
+	if !refreshCLIVersionCapabilities() || sent != 1 {
 		t.Fatalf("an OpenCode upgrade was not sent (sent %d)", sent)
 	}
 	if got := GetMachineInfo().Capabilities.ACPDrivers.Agents; !reflect.DeepEqual(got, []string{"opencode"}) {
 		t.Fatalf("cached drivers = %v", got)
 	}
 	pinACPDriverBinaries(t, map[string]acpDriverBinary{opencodeCliAgentID: installedACPBinary("/b/opencode", "1.19.5")})
-	if !refreshACPDriversCapability() || sent != 2 {
+	if !refreshCLIVersionCapabilities() || sent != 2 {
 		t.Fatal("a downgrade was not sent")
 	}
 	if got := GetMachineInfo().Capabilities.ACPDrivers.Agents; len(got) != 0 {
@@ -104,20 +105,21 @@ func TestLiveFollowUpInstalledVersionReadsTheACPDriver(t *testing.T) {
 	}
 }
 
-// pinACPDriversRefresh counts the capability re-reads scheduled during a test.
-func pinACPDriversRefresh(t *testing.T) *int {
+// pinCLIVersionCapabilitiesRefresh counts the capability re-reads scheduled
+// during a test.
+func pinCLIVersionCapabilitiesRefresh(t *testing.T) *int {
 	t.Helper()
 	n := 0
-	prev := scheduleACPDriversRefresh
-	scheduleACPDriversRefresh = func() { n++ }
-	t.Cleanup(func() { scheduleACPDriversRefresh = prev })
+	prev := scheduleCLIVersionCapabilitiesRefresh
+	scheduleCLIVersionCapabilitiesRefresh = func() { n++ }
+	t.Cleanup(func() { scheduleCLIVersionCapabilitiesRefresh = prev })
 	return &n
 }
 
 // A START that finds the CLI below its driver's minimum re-reads the drivers,
 // so terminal-service stops choosing a driver this computer cannot run.
 func TestATooOldStartRepublishesTheDrivers(t *testing.T) {
-	scheduled := pinACPDriversRefresh(t)
+	scheduled := pinCLIVersionCapabilitiesRefresh(t)
 	pinACPDriverBinaries(t, map[string]acpDriverBinary{opencodeCliAgentID: installedACPBinary("/b/opencode", "2.3.0")})
 	if _, err := prepareACPDriverBinary(openCodeACPProfile, "OpenCode"); err != nil || *scheduled != 0 {
 		t.Fatalf("an eligible CLI: %v, %d re-reads", err, *scheduled)
@@ -131,7 +133,7 @@ func TestATooOldStartRepublishesTheDrivers(t *testing.T) {
 // A successful CLI usage refresh re-read every CLI's version, so it re-reads
 // the drivers too.
 func TestAUsageRefreshRepublishesTheDrivers(t *testing.T) {
-	scheduled := pinACPDriversRefresh(t)
+	scheduled := pinCLIVersionCapabilitiesRefresh(t)
 	if _, _, _, err := prepareCLIUsageRefreshResult("secret", "refresh-1", time.Now().UnixMilli(), true, []cliAgentUsage{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -143,5 +145,89 @@ func TestAUsageRefreshRepublishesTheDrivers(t *testing.T) {
 	}
 	if *scheduled != 1 {
 		t.Fatal("a failed usage refresh re-read the drivers")
+	}
+}
+
+// The usage refresh re-reads the live follow-up list too, so a version check
+// that failed once recovers without waiting for the next full gather.
+func TestAUsageRefreshRecoversTheLiveFollowUpList(t *testing.T) {
+	coldFakeGrok(t, "grok 1.0.122")
+	pinACPDriverBinaries(t, nil)
+	sent := pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+	caps := newMachineCapabilities()
+	if caps.RelayFollowUps == nil || len(caps.RelayFollowUps.LiveAgents) != 0 {
+		t.Fatalf("the failed probe's capability = %+v", caps.RelayFollowUps)
+	}
+	machineInfoMu.Lock()
+	machineInfoCache = &MachineInfo{Capabilities: caps}
+	machineInfoMu.Unlock()
+
+	if !refreshCLIVersionCapabilities() || *sent != 1 {
+		t.Fatalf("the recovered list was not sent once (sent %d)", *sent)
+	}
+	if got := cachedLiveAgents(t); !reflect.DeepEqual(got, []string{"grok"}) {
+		t.Fatalf("liveAgents = %v", got)
+	}
+	if refreshCLIVersionCapabilities() || *sent != 1 {
+		t.Fatalf("an unchanged list was sent again (%d)", *sent)
+	}
+}
+
+func TestADriverAndLiveListChangeSendOnce(t *testing.T) {
+	coldFakeGrok(t, "grok 1.0.122")
+	pinACPDriverBinaries(t, nil)
+	sent := pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+	caps := newMachineCapabilities()
+	machineInfoMu.Lock()
+	machineInfoCache = &MachineInfo{Capabilities: caps}
+	machineInfoMu.Unlock()
+	pinACPDriverBinaries(t, map[string]acpDriverBinary{opencodeCliAgentID: installedACPBinary("/b/opencode", "2.2.7")})
+
+	if !refreshCLIVersionCapabilities() || *sent != 1 {
+		t.Fatalf("two changes sent %d times, want 1", *sent)
+	}
+	got := GetMachineInfo().Capabilities
+	if !reflect.DeepEqual(got.ACPDrivers.Agents, []string{"opencode"}) || !reflect.DeepEqual(cachedLiveAgents(t), []string{"grok"}) {
+		t.Fatalf("drivers = %v, liveAgents = %v", got.ACPDrivers.Agents, cachedLiveAgents(t))
+	}
+}
+
+// Without ownership there is no follow-up capability to compare: the cached one
+// stays, and another change is still sent.
+func TestARefreshWithoutTheLedgerKeepsTheFollowUpCapability(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		cached *relayFollowUpsCapability
+	}{
+		{"cached", &relayFollowUpsCapability{LiveAgents: []string{"grok"}, AttemptExpiry: true, LedgerID: "ledger-1"}},
+		{"none cached", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pinLiveFollowUpKinds(t, map[string]string{})
+			pinACPDriverBinaries(t, nil)
+			sent := pinFollowUpCapabilityPublish(t, &capabilitiesInfo{})
+			ledger := globalRelayFollowUpLedger
+			// A ledger already owned never asks again.
+			ledger.release()
+			owned := ledger.acquireOwnership
+			ledger.acquireOwnership = func() *os.File { return nil }
+			t.Cleanup(func() { ledger.acquireOwnership = owned })
+			caps := newMachineCapabilities()
+			caps.RelayFollowUps = c.cached
+			machineInfoMu.Lock()
+			machineInfoCache = &MachineInfo{Capabilities: caps}
+			machineInfoMu.Unlock()
+
+			if refreshCLIVersionCapabilities() || *sent != 0 {
+				t.Fatalf("an unchanged refresh sent %d times", *sent)
+			}
+			pinACPDriverBinaries(t, map[string]acpDriverBinary{opencodeCliAgentID: installedACPBinary("/b/opencode", "2.2.7")})
+			if !refreshCLIVersionCapabilities() || *sent != 1 {
+				t.Fatalf("a driver change was sent %d times, want 1", *sent)
+			}
+			if got := GetMachineInfo().Capabilities.RelayFollowUps; got != c.cached {
+				t.Fatalf("follow-up capability = %+v, want the cached %+v", got, c.cached)
+			}
+		})
 	}
 }

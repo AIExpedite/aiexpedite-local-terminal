@@ -295,7 +295,7 @@ func prepareMSPDriverBinary() (mspDriverBinary, error) {
 	if mspDriverEligible(b) {
 		return b, nil
 	}
-	scheduleACPDriversRefresh()
+	scheduleCLIVersionCapabilitiesRefresh()
 	var msg string
 	switch {
 	case !b.found:

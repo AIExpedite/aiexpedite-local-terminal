@@ -213,7 +213,7 @@ func TestMain(m *testing.M) {
 	// goroutine that could outlive the test that triggered it (a usage
 	// refresh, a too-old START) and race the next test's seams. The cases
 	// that exercise the trigger pin it (systemInfo_acp_test.go).
-	scheduleACPDriversRefresh = func() {}
+	scheduleCLIVersionCapabilitiesRefresh = func() {}
 	// …and Muse Code's MSP driver reads as not installed, so no gather spawns
 	// the developer's own `muse` for its schema; the cases that need a Muse
 	// pin one (pinMSPDriverBinary).

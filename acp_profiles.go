@@ -455,7 +455,7 @@ func prepareACPDriverBinary(p *acpAgentProfile, displayName string) (acpDriverBi
 	if acpDriverEligible(p, b) {
 		return b, nil
 	}
-	scheduleACPDriversRefresh()
+	scheduleCLIVersionCapabilitiesRefresh()
 	minVersion := acpDriverMinVersion(p)
 	msg := fmt.Sprintf("%s %s is older than %s, the oldest that runs on this driver — update %s, or reinstall it", displayName, orUnknown(b.version), minVersion, displayName)
 	if b.shim {
@@ -712,27 +712,32 @@ func sameACPDrivers(a, b *acpDriversCapability) bool {
 	return true
 }
 
-// scheduleACPDriversRefresh runs refreshACPDriversCapability off the caller's
-// goroutine: a version probe of another CLI must never hold a START or a
-// usage refresh. A var so the test suite can keep it from outliving the test
-// that triggered it (TestMain); refreshACPDriversCapability is tested directly.
-var scheduleACPDriversRefresh = func() { go refreshACPDriversCapability() }
+// scheduleCLIVersionCapabilitiesRefresh runs refreshCLIVersionCapabilities off
+// the caller's goroutine: a version probe of another CLI must never hold a
+// START or a usage refresh. A var so the test suite can keep it from outliving
+// the test that triggered it (TestMain); refreshCLIVersionCapabilities is
+// tested directly.
+var scheduleCLIVersionCapabilitiesRefresh = func() { go refreshCLIVersionCapabilities() }
 
-// refreshACPDriversCapability re-reads the installed CLIs and, when either
-// list changed, folds them into the cached MachineInfo and sends it to the
-// backend now (the republishRelayFollowUpCapability pattern), rather than
-// leaving terminal-service to choose a driver from a 6-hour-old report: the
-// ACP drivers (acpDrivers) and Muse Code's MSP driver (mspDrivers). Called
-// after every CLI usage refresh (which re-reads the versions) and whenever a
-// START finds the CLI no longer fit for its driver. Reports whether anything
-// changed.
-func refreshACPDriversCapability() bool {
+// refreshCLIVersionCapabilities re-reads what an installed CLI's version
+// decides — the ACP drivers (acpDrivers), Muse Code's MSP driver (mspDrivers),
+// the effort-change list, Claude turn-interrupt support, the permission modes
+// and the live follow-up list (relayFollowUps) — and, when any of them changed,
+// folds them into the cached MachineInfo and sends it to the backend now (the
+// republishRelayFollowUpCapability pattern), rather than leaving
+// terminal-service to act on a 6-hour-old report. Called after every CLI usage
+// refresh (which re-reads the versions) and whenever a START finds the CLI no
+// longer fit for its driver. Reports whether anything changed.
+func refreshCLIVersionCapabilities() bool {
 	caps := newACPDriversCapability()
 	mspCaps := newMSPDriversCapability()
 	// The installed `claude` decides the effort-change list and turn-interrupt
 	// support too, and is re-read here with the drivers' CLIs.
 	effortCaps := newSessionEffortChangeCapability()
 	claudeInterrupt := claudeTurnInterruptSupported()
+	// nil while another process owns the ledger or inbox, which never removes
+	// an advertised capability.
+	followUps := newRelayFollowUpsCapability()
 	machineInfoMu.Lock()
 	// The chat path's built-in level follows the drivers (permission_modes.go).
 	permCaps := newPermissionModesCapability(shutdownConfig)
@@ -741,7 +746,8 @@ func refreshACPDriversCapability() bool {
 			sameACPDrivers(machineInfoCache.Capabilities.MSPDrivers, mspCaps) &&
 			sameACPDrivers(machineInfoCache.Capabilities.SessionEffortChange, effortCaps) &&
 			machineInfoCache.Capabilities.ClaudeTurnInterrupt == claudeInterrupt &&
-			samePermissionModesCapability(machineInfoCache.Capabilities.PermissionModes, permCaps)) {
+			samePermissionModesCapability(machineInfoCache.Capabilities.PermissionModes, permCaps) &&
+			(followUps == nil || sameRelayFollowUps(machineInfoCache.Capabilities.RelayFollowUps, followUps))) {
 		machineInfoMu.Unlock()
 		return false
 	}
@@ -752,10 +758,17 @@ func refreshACPDriversCapability() bool {
 	updatedCaps.SessionEffortChange = effortCaps
 	updatedCaps.ClaudeTurnInterrupt = claudeInterrupt
 	updatedCaps.PermissionModes = permCaps
+	if followUps != nil {
+		updatedCaps.RelayFollowUps = followUps
+	}
 	updated.Capabilities = &updatedCaps
 	machineInfoCache = &updated
 	machineInfoMu.Unlock()
-	fmt.Printf("%s[acp] ACP drivers now %v, MSP drivers now %v%s\n", colorCyan, caps.Agents, mspCaps.Agents, colorReset)
+	live := []string{}
+	if updatedCaps.RelayFollowUps != nil {
+		live = updatedCaps.RelayFollowUps.LiveAgents
+	}
+	fmt.Printf("%s[acp] ACP drivers now %v, MSP drivers now %v, live follow-ups now %v%s\n", colorCyan, caps.Agents, mspCaps.Agents, live, colorReset)
 	if onMachineCapabilityAdded != nil {
 		onMachineCapabilityAdded()
 	}

@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -285,7 +286,9 @@ type capabilitiesInfo struct {
 	// follow-up attempt ledger (relay_follow_up_ledger.go) — attempts expire,
 	// a fenced attempt id is refused forever, and `relay_follow_up_query`
 	// answers from the ledger. `liveAgents` lists only CLIs certified for live
-	// follow-ups (empty until a certification run passes).
+	// follow-ups (empty until a certification run passes). A list that changes
+	// is sent at once (republishRelayFollowUpCapability,
+	// refreshCLIVersionCapabilities).
 	RelayFollowUps *relayFollowUpsCapability `json:"relayFollowUps,omitempty"`
 	// ACPDrivers (DEVICE_RELAY_CAPABILITIES.ACP_DRIVERS, acp_profiles.go): the
 	// selected ACP drivers this computer can run now — `opencode` on
@@ -295,7 +298,7 @@ type capabilitiesInfo struct {
 	// listed here, the reported CLI version meets the minimum, and its own
 	// switch names the agent. Never omitempty: present on every build that has
 	// the drivers, an empty list meaning "the CLI is too old or missing".
-	// Re-read after every CLI usage refresh (refreshACPDriversCapability).
+	// Re-read after every CLI usage refresh (refreshCLIVersionCapabilities).
 	ACPDrivers *acpDriversCapability `json:"acpDrivers"`
 	// MSPDrivers (DEVICE_RELAY_CAPABILITIES.MSP_DRIVERS,
 	// musecode_msp_driver.go): `museCode` when Muse Code 1.4.18 or newer is
@@ -357,6 +360,16 @@ type relayFollowUpsCapability struct {
 	LedgerID      string   `json:"ledgerId"`
 }
 
+// sameRelayFollowUps reports whether two follow-up capabilities advertise the
+// same thing. LiveAgents is built sorted, so order is comparable.
+func sameRelayFollowUps(a, b *relayFollowUpsCapability) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.LedgerID == b.LedgerID && a.AttemptExpiry == b.AttemptExpiry &&
+		slices.Equal(a.LiveAgents, b.LiveAgents)
+}
+
 // newRelayFollowUpsCapability reports the ledger and the certified live
 // agents, or nil when this process does not own BOTH the follow-up ledger and
 // the relay-turn inbox.
@@ -409,6 +422,8 @@ func newRelayFollowUpsCapabilityFor(l *relayFollowUpLedger, inbox *relayTurnInbo
 			live = append(live, id)
 		}
 	}
+	// Map order is random; an unsorted list would compare as changed.
+	sort.Strings(live)
 	return &relayFollowUpsCapability{
 		LiveAgents:    live,
 		AttemptExpiry: true,
@@ -416,12 +431,12 @@ func newRelayFollowUpsCapabilityFor(l *relayFollowUpLedger, inbox *relayTurnInbo
 	}
 }
 
-// republishRelayFollowUpCapability fills the follow-up capability into the
-// cached MachineInfo and reruns the post-store hook, so a gather that ran
-// while another process still owned the ledger or the turn inbox does not
-// leave this device
-// advertised as follow-up-less until the next 6h gather. It reports whether
-// the capability is now advertised (true also when it already was).
+// republishRelayFollowUpCapability folds the follow-up capability into the
+// cached MachineInfo and sends it now when it is missing or differs, so a
+// gather that ran while another process still owned the ledger or the turn
+// inbox, or that listed other live agents than this process now reads, does
+// not stand until the next 6h gather. It reports whether the capability is now
+// advertised (true also when it already was, unchanged).
 func republishRelayFollowUpCapability() bool {
 	caps := newRelayFollowUpsCapability()
 	if caps == nil {
@@ -432,7 +447,7 @@ func republishRelayFollowUpCapability() bool {
 		machineInfoMu.Unlock()
 		return false
 	}
-	if machineInfoCache.Capabilities.RelayFollowUps != nil {
+	if sameRelayFollowUps(machineInfoCache.Capabilities.RelayFollowUps, caps) {
 		machineInfoMu.Unlock()
 		return true
 	}
@@ -443,21 +458,23 @@ func republishRelayFollowUpCapability() bool {
 	machineInfoCache = &updated
 	machineInfoMu.Unlock()
 	// onMachineInfoStored only repeats a request that went out bare; one that
-	// already carried the capability-less MachineInfo must be re-sent too.
+	// already carried MachineInfo without this capability, or with an older
+	// one, must be re-sent too.
 	if onMachineCapabilityAdded != nil {
 		onMachineCapabilityAdded()
 	}
 	return true
 }
 
-// watchRelayFollowUpLedgerOwnership waits, on one background goroutine, for
-// the ledger AND the relay-turn inbox to become ownable and republishes the
-// capability as soon as both are. It only runs after a gather found one of
-// them owned elsewhere — the
-// overlapping process is transitional (an automatic update handing over), so
-// a short poll closes the window the 6h refresh cadence would otherwise
-// leave. Each poll is one non-blocking flock attempt. Giving up after the
-// window is safe: queued delivery keeps working, and the next gather retries.
+// watchRelayFollowUpLedgerOwnership republishes the follow-up capability at
+// once (which also corrects a changed live list) and, if it cannot be
+// advertised yet, waits on one background goroutine for the ledger AND the
+// relay-turn inbox to become ownable, republishing as soon as both are. The
+// wait only starts when one of them is owned elsewhere — the overlapping
+// process is transitional (an automatic update handing over), so a short poll
+// closes the window the 6h refresh cadence would otherwise leave. Each poll is
+// one non-blocking flock attempt. Giving up after the window is safe: queued
+// delivery keeps working, and the next gather retries.
 func watchRelayFollowUpLedgerOwnership() {
 	if republishRelayFollowUpCapability() {
 		return
@@ -717,10 +734,10 @@ func machineInfoStored(info *MachineInfo) {
 // package-initialization cycle through refreshMachineInfoAfterCatalogUpdate.
 var onMachineInfoStored func()
 
-// onMachineCapabilityAdded runs after a capability is folded into an already
-// cached MachineInfo and must reach the backend now, whether or not the last
-// token request carried machine info. Wired in auth.go's init() for the same
-// reason as onMachineInfoStored.
+// onMachineCapabilityAdded runs after a capability is added to, or changed in,
+// an already cached MachineInfo and must reach the backend now, whether or not
+// the last token request carried machine info. Wired in auth.go's init() for the
+// same reason as onMachineInfoStored.
 var onMachineCapabilityAdded func()
 
 // machineInfoGathersInFlight counts full machine gathers running on a
@@ -901,7 +918,8 @@ func StartMachineInfoGathering() {
 			// A gather that ran while another agent process still owned the
 			// follow-up ledger or the relay-turn inbox advertised no
 			// `relayFollowUps`; republish it as soon as ownership of both
-			// lands instead of after the next 6h gather.
+			// lands instead of after the next 6h gather. A live list that
+			// differs from the gather's is corrected here too.
 			watchRelayFollowUpLedgerOwnership()
 			time.Sleep(machineInfoRefreshInterval)
 		}
@@ -953,20 +971,6 @@ func gatherMachineInfoBounded(usageBudget time.Duration) *MachineInfo {
 		defer cancel()
 		extrasCh <- gatherSetupExtras(ctx, currentGOOS(), runSetupProbe)
 	}()
-
-	// Protocol capabilities first, before any probe can fail — see
-	// capabilitiesInfo. The concurrency hints are merged in at the end.
-	info.Capabilities = newMachineCapabilities()
-	// One case probe per cycle, on the home directory's volume (the folder
-	// voice grants usually sit under).
-	if home, err := os.UserHomeDir(); err == nil {
-		info.Capabilities.FolderCaseInsensitive = probeFolderCaseInsensitive(home)
-	}
-	// The git verdict (gitVersion, gitMeetsFloor, gitSubmoduleSafe under
-	// `capabilities.worktree`), after the protocol flags and never inside
-	// newMachineCapabilities: it comes from a probe, and none of the three is
-	// reported when git's version does not parse (worktree_git_version.go).
-	applyWorktreeGitVerdict(info.Capabilities)
 
 	// CPU — gopsutil reads /proc/cpuinfo, sysctl, or WMI as appropriate.
 	if cpus, err := cpu.Info(); err == nil && len(cpus) > 0 {
@@ -1082,6 +1086,22 @@ func gatherMachineInfoBounded(usageBudget time.Duration) *MachineInfo {
 	// honors the PATH that tray_darwin.go's init() augmented with
 	// /opt/homebrew/bin etc., so brew-installed agents are visible.
 	info.DetectedCliAgents = gatherCLIAgents()
+	// Protocol capabilities after CLI detection: several are decided by an
+	// installed CLI's version, so a first `--version` that timed out on a cold
+	// binary is answered (or asked again) before the capability reads it. A
+	// failed hardware probe below still leaves the protocol flags set — see
+	// capabilitiesInfo. The concurrency hints are merged in at the end.
+	info.Capabilities = newMachineCapabilities()
+	// One case probe per cycle, on the home directory's volume (the folder
+	// voice grants usually sit under).
+	if home, err := os.UserHomeDir(); err == nil {
+		info.Capabilities.FolderCaseInsensitive = probeFolderCaseInsensitive(home)
+	}
+	// The git verdict (gitVersion, gitMeetsFloor, gitSubmoduleSafe under
+	// `capabilities.worktree`), after the protocol flags and never inside
+	// newMachineCapabilities: it comes from a probe, and none of the three is
+	// reported when git's version does not parse (worktree_git_version.go).
+	applyWorktreeGitVerdict(info.Capabilities)
 	// Richer per-provider utilization snapshot — feeds the CLI Agents tab.
 	// Stable order so byte-equal Firestore payloads produce a delta-skip on
 	// the terminal-service side rather than a write per gather cycle. It runs

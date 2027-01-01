@@ -65,18 +65,18 @@ func TestMSPDriversAreRepublishedWhenTheyChange(t *testing.T) {
 	machineInfoCache = &MachineInfo{Capabilities: newMachineCapabilities()}
 	machineInfoMu.Unlock()
 
-	if refreshACPDriversCapability() || sent != 0 {
+	if refreshCLIVersionCapabilities() || sent != 0 {
 		t.Fatal("an unchanged report was sent again")
 	}
 	pinMSPDriverBinary(t, qualifyingMuse("/m/muse-bin-1.4.20", "1.4.20"))
-	if !refreshACPDriversCapability() || sent != 1 {
+	if !refreshCLIVersionCapabilities() || sent != 1 {
 		t.Fatalf("a Muse upgrade was not sent (sent %d)", sent)
 	}
 	if got := GetMachineInfo().Capabilities.MSPDrivers.Agents; !reflect.DeepEqual(got, []string{"museCode"}) {
 		t.Fatalf("cached MSP drivers = %v", got)
 	}
 	pinMSPDriverBinary(t, qualifyingMuse("/m/muse-bin-1.4.14", "1.4.14"))
-	if !refreshACPDriversCapability() || sent != 2 {
+	if !refreshCLIVersionCapabilities() || sent != 2 {
 		t.Fatal("a downgrade was not sent")
 	}
 	if got := GetMachineInfo().Capabilities.MSPDrivers.Agents; len(got) != 0 {

@@ -123,12 +123,13 @@ func resendTokenRequestWithMachineInfo() {
 var lastTokenSource atomic.Pointer[WIFTokenSource]
 
 // resendTokenRequestWithCapabilityChange repeats the /auth/token request now,
-// even when the last one already carried machine info, so a capability added
-// to the cached MachineInfo after that request (the follow-up ledger becoming
-// owned once an overlapping process exits) reaches the backend instead of
-// waiting for an unrelated token refresh. It also consumes a pending bare-
-// request re-send, which this request supersedes. Before any request has gone
-// out there is nothing to repeat: the first one reads the updated cache.
+// even when the last one already carried machine info, so a capability added or
+// changed in the cached MachineInfo after that request (the follow-up ledger
+// becoming owned once an overlapping process exits, or a recovered CLI version)
+// reaches the backend instead of waiting for an unrelated token refresh. It
+// also consumes a pending bare-request re-send, which this request supersedes.
+// Before any request has gone out there is nothing to repeat: the first one
+// reads the updated cache.
 func resendTokenRequestWithCapabilityChange() {
 	ts := tokenSourceAwaitingMachineInfo.Swap(nil)
 	if ts == nil {

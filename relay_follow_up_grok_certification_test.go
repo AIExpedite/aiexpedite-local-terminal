@@ -47,7 +47,7 @@ func TestGrokLiveFollowUpCertification(t *testing.T) {
 	if _, err := exec.LookPath(executable); err != nil {
 		t.Skip("no grok CLI on PATH or in its installer directory")
 	}
-	version := semverRe.FindString(cachedProbeVersion(executable))
+	version := semverRe.FindString(grokProbeVersion(executable))
 	if version == "" {
 		t.Fatalf("cannot read the grok version from %s", executable)
 	}
