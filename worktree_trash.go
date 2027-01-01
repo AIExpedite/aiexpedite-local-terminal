@@ -24,8 +24,9 @@
 //     clean tree was proved, so anything there was written after the proofs.
 //     Anything, or a check that cannot run, puts the folder back and answers
 //     busy `changing`. When the uncommitted work was saved in a snapshot, the
-//     check compares with the snapshot's index instead, and putting the folder
-//     back takes the snapshot's ref back too (worktree_snapshot.go);
+//     check compares with the snapshot's index instead, and HEAD and what is
+//     staged with what the snapshot was made from; putting the folder back takes
+//     the snapshot's ref back too (worktree_snapshot.go);
 //  3. the entry's `.git` pointer, and each checked-out submodule's, is
 //     unlinked BEFORE the admin record goes: git gives a freed admin directory
 //     name to the next worktree of the same repository folder name, in any
@@ -572,6 +573,9 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, adminDir s
 	if checkClean {
 		run := trashEntryStatus
 		if snap != nil {
+			if serr := snap.checkRecord(ctx); serr != nil {
+				return putBack(serr.Error())
+			}
 			run = snapshotStatusRunner(snap.index)
 		}
 		why, changed, found := trashEntryChanged(ctx, run, wt.Abs, adminDir, entry)

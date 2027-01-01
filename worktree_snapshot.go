@@ -25,9 +25,10 @@
 // THE FOLDER GOES ONLY WHEN W HOLDS ALL OF IT. What would be lost is refused:
 // a nested repository (git records a pointer to it, or only its files), a folder
 // git could not read (it only warns, and exits 0), and too much to copy. After
-// `git add`, a status against the copy must show nothing left over, and the
-// same status runs once more after the rename to trash (worktree_trash.go).
-// Ignored files are not saved; they are counted and reported.
+// `git add`, a status against the copy must show nothing left over, and HEAD and
+// what is staged must be what W was made from. Both checks run once more after
+// the rename to trash (worktree_trash.go). Ignored files are not saved; they are
+// counted and reported.
 //
 // A SNAPSHOT CAN HOLD A SECRET: an untracked `.env` that is not ignored, a
 // token file an agent wrote. It stays in the owner's own repository and nothing
@@ -117,9 +118,14 @@ var (
 // worktreeSnapshot is a verified snapshot W of one worktree's uncommitted work.
 type worktreeSnapshot struct {
 	mainRepo  string
+	adminDir  string // the worktree's admin record: its HEAD and its real index
 	refPrefix string // refs/aix/snapshots/<feature>/<repo>/
 	commit    string // W
 	staged    bool   // W has a second parent, the staged tree
+
+	// What W was made from (checkRecord).
+	head       string
+	stagedTree string
 
 	paths          []string
 	pathCount      int
@@ -271,7 +277,8 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 	if err != nil {
 		return nil, snapshotFailure("making a folder for its index copies", err)
 	}
-	s := &worktreeSnapshot{mainRepo: mainRepo, refPrefix: prefix, tempDir: tempDir, index: filepath.Join(tempDir, "index")}
+	s := &worktreeSnapshot{mainRepo: mainRepo, adminDir: adminDir, refPrefix: prefix, head: head,
+		tempDir: tempDir, index: filepath.Join(tempDir, "index")}
 	defer func() {
 		if err != nil {
 			s.cleanup()
@@ -299,12 +306,11 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 	}
 	name := wt.FeatureFolder + "/" + wt.RepoFolder
 	parents := []string{head}
-	stagedTree, err := snapshotGitCall{dir: wt.Abs, index: stagedIndex}.value(ctx, "write-tree")
-	if err != nil {
+	if s.stagedTree, err = s.treeOfIndex(ctx, stagedIndex); err != nil {
 		return nil, snapshotFailure("reading what is staged", err)
 	}
-	if stagedTree != headTree {
-		staged, err := snapshotCommit(ctx, mainRepo, stagedTree, parents, "aix snapshot "+name+" (staged)", date)
+	if s.stagedTree != headTree {
+		staged, err := snapshotCommit(ctx, mainRepo, s.stagedTree, parents, "aix snapshot "+name+" (staged)", date)
 		if err != nil {
 			return nil, snapshotFailure("saving what is staged", err)
 		}
@@ -320,7 +326,7 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 	}
 
 	worktreeSnapshotAfterAdd(wt.Abs)
-	if err := verifySnapshot(ctx, wt.Abs, s.index, head); err != nil {
+	if err := s.verify(ctx, wt.Abs); err != nil {
 		return nil, err
 	}
 	if err := s.describe(ctx, wt.Abs, head, stagedIndex); err != nil {
@@ -498,8 +504,8 @@ func changedTrackedFiles(ctx context.Context, call snapshotGitCall, paths ...str
 // folderWithItsOwnGit is the first folder above one of paths, below the
 // worktree's own, that holds a `.git`, or "". git calls such a folder a
 // repository only when it can read that `.git` and tracks no file in the folder;
-// otherwise it lists the files one by one and never mentions the `.git`, whose
-// history would go unsaved.
+// otherwise it lists the files one by one, or not at all when nobody changed
+// them, and never mentions the `.git`, whose history would go unsaved.
 func folderWithItsOwnGit(worktree string, paths []string) (string, error) {
 	seen := map[string]bool{}
 	for _, p := range paths {
@@ -594,12 +600,14 @@ func worktreeTreeInto(ctx context.Context, worktree, index string) (string, erro
 	return tree, os.Chtimes(index, before, before)
 }
 
-// verifySnapshot proves that the worktree still is what went into index, and
-// still on head. Anything else means somebody is working in it: busy
-// `changing`.
-func verifySnapshot(ctx context.Context, worktree, index, head string) error {
+// verify proves that the snapshot holds all of the worktree: its files are still
+// what went into the index copy, none of them is in a repository of its own, and
+// its admin record still is what W was made from. A change means somebody is
+// working in it: busy `changing`.
+func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 	const step = "checking what was saved"
-	out, err := snapshotGitCall{dir: worktree, index: index}.run(ctx, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	call := snapshotGitCall{dir: worktree, index: s.index}
+	out, err := call.run(ctx, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
 		return snapshotFailure(step, err)
 	}
@@ -608,15 +616,57 @@ func verifySnapshot(ctx context.Context, worktree, index, head string) error {
 		return &snapshotRefusedError{detail: fmt.Sprintf(
 			"files in %s were changing while its uncommitted work was being saved (%q), so nothing was removed", worktree, first)}
 	}
-	now, err := snapshotGitCall{dir: worktree}.value(ctx, "rev-parse", "--verify", "HEAD")
+	// Every file, and not only the changed ones measureUncommittedWork looked
+	// at: a repository made over committed files changes none of them.
+	if out, err = call.run(ctx, "ls-files", "-z"); err != nil {
+		return snapshotFailure(step, err)
+	}
+	nested, err := folderWithItsOwnGit(worktree, splitNul(out))
 	if err != nil {
 		return snapshotFailure(step, err)
 	}
-	if now != head {
+	if nested != "" {
+		return nestedRepositoryError(worktree, nested)
+	}
+	return s.checkRecord(ctx)
+}
+
+// checkRecord proves that the worktree's HEAD and its real index still hold what
+// W was made from. A commit, or a file staged and then edited again, goes with
+// the folder, and no file on disk shows it. It reads only the admin record, so
+// it runs before the rename to trash and after it. Trees are compared, not the
+// index file: any `git status` may rewrite that.
+func (s *worktreeSnapshot) checkRecord(ctx context.Context) error {
+	const step = "checking what was saved"
+	head, err := snapshotGitCall{dir: s.mainRepo}.value(ctx, "--git-dir="+s.adminDir, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return snapshotFailure(step, err)
+	}
+	if head != s.head {
 		return &snapshotRefusedError{detail: fmt.Sprintf(
-			"the HEAD of %s moved from %s to %s while its uncommitted work was being saved, so nothing was removed", worktree, head, now)}
+			"the HEAD of the worktree moved from %s to %s while its uncommitted work was being saved, so nothing was removed", s.head, head)}
+	}
+	now := filepath.Join(s.tempDir, "index-now")
+	if err := os.Remove(now); err != nil && !errors.Is(err, fs.ErrNotExist) { // the copy of an earlier check
+		return snapshotFailure(step, err)
+	}
+	if err := copyIndexKeepingTime(filepath.Join(s.adminDir, "index"), now); err != nil {
+		return snapshotFailure(step, err)
+	}
+	stagedTree, err := s.treeOfIndex(ctx, now)
+	if err != nil {
+		return snapshotFailure(step, err)
+	}
+	if stagedTree != s.stagedTree {
+		return &snapshotRefusedError{detail: "something was staged in the worktree while its uncommitted work was being saved, so nothing was removed"}
 	}
 	return nil
+}
+
+// treeOfIndex is the tree of what index, a copy of the worktree's own, holds as
+// staged.
+func (s *worktreeSnapshot) treeOfIndex(ctx context.Context, index string) (string, error) {
+	return snapshotGitCall{dir: s.mainRepo, index: index}.value(ctx, "--git-dir="+s.adminDir, "write-tree")
 }
 
 // unsavedStatusEntries keeps, from a `status --porcelain=v1 -z` read against a

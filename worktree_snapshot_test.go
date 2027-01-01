@@ -135,6 +135,13 @@ func onSnapshotAdd(t *testing.T, fn func(worktree string)) {
 	t.Cleanup(func() { worktreeSnapshotAfterAdd = prev })
 }
 
+func onSnapshotRef(t *testing.T, fn func(ref string)) {
+	t.Helper()
+	prev := worktreeSnapshotAfterRef
+	worktreeSnapshotAfterRef = fn
+	t.Cleanup(func() { worktreeSnapshotAfterRef = prev })
+}
+
 // stubSnapshotGit answers a snapshot's git calls through fn, which passes one on
 // by calling run.
 func stubSnapshotGit(t *testing.T, fn func(args []string, run func() (string, string, error)) (string, string, error)) {
@@ -593,6 +600,61 @@ func TestSnapshotIsBusyWhenSomebodyWorksInTheFolder(t *testing.T) {
 	}
 }
 
+// Nothing on disk shows a file that was staged and then put back, or a commit
+// that changes no file, and both go with the folder's admin record: in the gap
+// after the add, and in the one before the rename.
+func TestSnapshotIsBusyWhenTheAdminRecordMoves(t *testing.T) {
+	const onDisk, stagedOnly = "edited\n", "staged, then edited again\n"
+	for _, act := range []struct {
+		name  string
+		act   func(worktree string)
+		check func(t *testing.T, worktree string)
+	}{
+		{"something is staged", func(worktree string) {
+			wtWrite(t, filepath.Join(worktree, "README.md"), stagedOnly)
+			wtMustGit(t, worktree, "add", "README.md")
+			wtWrite(t, filepath.Join(worktree, "README.md"), onDisk)
+		}, func(t *testing.T, worktree string) {
+			if got := wtMustGit(t, worktree, "show", ":README.md"); got != strings.TrimSpace(stagedOnly) {
+				t.Errorf("staged README.md = %q, want %q", got, stagedOnly)
+			}
+		}},
+		{"a commit on a detached HEAD", func(worktree string) {
+			wtMustGit(t, worktree, "commit", "-q", "--allow-empty", "-m", "meanwhile")
+		}, func(t *testing.T, worktree string) {
+			if got := wtMustGit(t, worktree, "log", "-1", "--format=%s"); got != "meanwhile" {
+				t.Errorf("HEAD is %q, want the commit made meanwhile", got)
+			}
+		}},
+	} {
+		for _, gap := range []struct {
+			name string
+			set  func(t *testing.T, fn func())
+		}{
+			{"after the add", func(t *testing.T, fn func()) { onSnapshotAdd(t, func(string) { fn() }) }},
+			{"before the rename", func(t *testing.T, fn func()) { onSnapshotRef(t, func(string) { fn() }) }},
+		} {
+			t.Run(act.name+" "+gap.name, func(t *testing.T) {
+				fx, path := snapshotFixture(t, "feature/snapshot-record", nil, nil)
+				wtMustGit(t, path, "checkout", "-q", "--detach")
+				wtWrite(t, filepath.Join(path, "README.md"), onDisk)
+				ran := false
+				gap.set(t, func() { act.act(path); ran = true })
+				res := mustRemove(t, fx.snapshotReq())
+				if !ran {
+					t.Fatal("the premise never ran")
+				}
+				assertRemoveBusy(t, res, worktreeBusyChanging)
+				assertNotSnapshotted(t, fx, res, path)
+				act.check(t, path)
+				if got, _ := os.ReadFile(filepath.Join(path, "README.md")); string(got) != onDisk {
+					t.Errorf("README.md = %q, want %q", got, onDisk)
+				}
+			})
+		}
+	}
+}
+
 // core.ignoreStat makes `git add` mark what it stages as unchanged for good, so
 // the checks after the add would not see this edit.
 func TestSnapshotSeesALateEditUnderIgnoreStat(t *testing.T) {
@@ -703,6 +765,31 @@ func TestSnapshotKeepsANestedRepository(t *testing.T) {
 		res := mustRemove(t, fx.snapshotReq())
 		assertSnapshotKept(t, fx, res, path, keptCodeNestedRepository)
 	})
+	// Here git says nothing at all: every file is committed and unchanged. The
+	// second one is made after the add.
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("one over committed files nobody changed, late %v", late), func(t *testing.T) {
+			fx, path := snapshotFixture(t, "feature/snapshot-nested-unchanged", map[string]string{"lib/src/a.txt": "a\n"}, nil)
+			wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n")
+			lib := filepath.Join(path, "lib")
+			makeIt := func(string) {
+				wtMustGit(t, lib, "init", "-q")
+				wtConfigRepo(t, lib)
+				wtMustGit(t, lib, "add", "-A")
+				wtMustGit(t, lib, "commit", "-q", "-m", "nested")
+			}
+			if late {
+				onSnapshotAdd(t, makeIt)
+			} else {
+				makeIt("")
+			}
+			res := mustRemove(t, fx.snapshotReq())
+			assertSnapshotKept(t, fx, res, path, keptCodeNestedRepository)
+			if got := wtMustGit(t, lib, "log", "-1", "--format=%s"); got != "nested" {
+				t.Fatalf("the repository's last commit is %q", got)
+			}
+		})
+	}
 	// git add records it as a pointer, which the check after the add reads as
 	// saved.
 	t.Run("appears after the files were listed", func(t *testing.T) {
