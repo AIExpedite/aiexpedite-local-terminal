@@ -777,6 +777,54 @@ func TestDiscardUncommittedKeepsAFolderChangedWhileItRuns(t *testing.T) {
 	}
 }
 
+// git's status is the same whatever happens inside a repository of its own in
+// the worktree, and when it cannot be read at all.
+func TestDiscardUncommittedSeesEditsGitsStatusDoesNot(t *testing.T) {
+	setups := map[string]func(t *testing.T, path string) (edited string, reason string){
+		"in a nested repository": func(t *testing.T, path string) (string, string) {
+			nested := filepath.Join(path, "nested")
+			wtWrite(t, filepath.Join(nested, "deep", "mine.txt"), "mine\n")
+			wtMustGit(t, nested, "init", "-q")
+			wtConfigRepo(t, nested)
+			wtMustGit(t, nested, "add", "-A")
+			wtMustGit(t, nested, "commit", "-q", "-m", "nested")
+			return filepath.Join(nested, "deep", "mine.txt"), keptReasonUncommittedWork
+		},
+		"with an index that cannot be read": func(t *testing.T, path string) (string, string) {
+			wtWrite(t, filepath.Join(path, "deep", "mine.txt"), "mine\n")
+			corruptIndex(t, path)
+			return filepath.Join(path, "deep", "mine.txt"), keptReasonStateUnreadable
+		},
+	}
+	for name, setup := range setups {
+		for _, when := range []string{"after the review", "before the rename", "after the rename"} {
+			t.Run(name+" "+when, func(t *testing.T) {
+				fx, created := busyFixture(t, "feature/unseen-edit")
+				file, reason := setup(t, created.Path)
+				rel, err := filepath.Rel(created.Path, file)
+				mustDo(t, err)
+				report := reviewOf(t, fx, fx.wtPath("demo"))
+				edit := func(dir string) { wtWrite(t, filepath.Join(dir, rel), "mine, and more\n") }
+				switch when {
+				case "after the review":
+					edit(created.Path)
+				case "before the rename":
+					onRemoveCheck(t, checkUncommittedDiscarded, func() { edit(created.Path) })
+				default:
+					onTrashRename(t, edit)
+				}
+				res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+				assertChangedSinceReview(t, fx, res, created.Path, reason)
+				if raw, err := os.ReadFile(file); err != nil || string(raw) != "mine, and more\n" {
+					t.Fatalf("the edit is gone: %q, %v", raw, err)
+				}
+				worktreeRemoveAfterTrashRename = func(string) {}
+				assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), res.Report)), created.Path, checkUncommittedDiscarded)
+			})
+		}
+	}
+}
+
 // A check after the rename that cannot run proves nothing: the folder goes back
 // and is asked about again.
 func TestDiscardUncommittedIsBusyWhenTheLastCheckTimesOut(t *testing.T) {

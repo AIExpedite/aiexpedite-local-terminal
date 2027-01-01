@@ -67,7 +67,7 @@ const (
 	maxReportSample       = 200
 	maxReportSampleLength = 512
 	// maxReviewedFiles is how many of the listed files a review's content mark
-	// covers.
+	// covers, those inside a folder git lists whole included.
 	maxReviewedFiles = 20000
 	// maxRememberedReviews is how many folders' last reviews are remembered.
 	maxRememberedReviews = 256
@@ -211,27 +211,76 @@ func (r worktreeReview) entries() []string {
 	return entries
 }
 
-// reviewedContentMark is the size and the time of each listed file in the folder
-// at root. git's status is the same for a file edited once and twice, and so is
-// the digest: this is what tells the second edit, which nobody was shown.
-func reviewedContentMark(root string, entries []string) string {
+// contentPaths is where a content mark of the review looks: each listed path
+// relative to the worktree, a folder git lists whole (a repository of its own
+// inside the worktree) ending in a slash. Without a status it is everything.
+func (r worktreeReview) contentPaths() []string {
+	if r.statusErr != nil {
+		return []string{"./"}
+	}
+	var paths []string
+	for _, e := range r.entries() {
+		if len(e) > 3 {
+			paths = append(paths, e[3:])
+		}
+	}
+	return paths
+}
+
+// reviewedContentMark is the size and the time of each file at paths in the
+// folder at root. git's status is the same for a file edited once and twice, and
+// so is the digest: this is what tells the second edit, which nobody was shown.
+func reviewedContentMark(root string, paths []string) string {
 	h := sha256.New()
-	for i, e := range entries {
-		if i == maxReviewedFiles {
+	files := 0
+	add := func(path string, info fs.FileInfo) {
+		files++
+		rel, _ := filepath.Rel(root, path)
+		if info == nil {
+			fmt.Fprintf(h, "%s\x00gone\x00", rel)
+			return
+		}
+		fmt.Fprintf(h, "%s\x00%v %d %d\x00", rel, info.Mode(), info.Size(), info.ModTime().UnixNano())
+	}
+	for _, p := range paths {
+		if files >= maxReviewedFiles {
 			break
 		}
-		if len(e) < 4 {
+		path := filepath.Join(root, filepath.FromSlash(p))
+		info, err := os.Lstat(path)
+		if err != nil {
+			add(path, nil)
 			continue
 		}
-		info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(e[3:])))
-		switch {
-		case err != nil:
-			fmt.Fprintf(h, "%s\x00gone\x00", e[3:])
-		case info.IsDir():
-			fmt.Fprintf(h, "%s\x00folder\x00", e[3:])
-		default:
-			fmt.Fprintf(h, "%s\x00%v %d %d\x00", e[3:], info.Mode(), info.Size(), info.ModTime().UnixNano())
+		if !info.IsDir() || isWorktreeLink(info, path) {
+			add(path, info)
+			continue
 		}
+		if !strings.HasSuffix(p, "/") {
+			continue // a submodule, which has proofs of its own
+		}
+		_ = filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
+			if files >= maxReviewedFiles {
+				return filepath.SkipAll
+			}
+			if err != nil {
+				add(path, nil)
+				return nil
+			}
+			info, err := os.Lstat(path)
+			switch {
+			case err != nil:
+				add(path, nil)
+			case isWorktreeLink(info, path):
+				add(path, info)
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+			case !info.IsDir():
+				add(path, info)
+			}
+			return nil
+		})
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -246,7 +295,7 @@ var worktreeReviews = struct {
 type rememberedReview struct{ digest, mark string }
 
 func rememberReview(path string, r worktreeReview) {
-	mark := reviewedContentMark(path, r.entries())
+	mark := reviewedContentMark(path, r.contentPaths())
 	worktreeReviews.mu.Lock()
 	defer worktreeReviews.mu.Unlock()
 	if len(worktreeReviews.marks) >= maxRememberedReviews {
@@ -390,10 +439,10 @@ func boundedUTF16(s string, n int) string {
 type reviewedDiscard struct {
 	digest, head string
 	pins         submodulePinSource
-	// entries and mark are the files the review listed and their content mark,
+	// paths and mark are the files the review listed and their content mark,
 	// taken when the review was found to hold.
-	entries []string
-	mark    string
+	paths []string
+	mark  string
 	// before is the status the check after the rename compares with: the same
 	// command, run at the worktree's own path.
 	before    string
@@ -411,8 +460,8 @@ func (d *reviewedDiscard) bind(ctx context.Context, path string) (why string, no
 		return "", now, policyRefusal(ruleDiscardReviewStale, fmt.Sprintf(
 			"the review could not read the HEAD of %s, and it is now %s, so nothing was removed", path, now.head))
 	}
-	d.entries = now.entries()
-	d.mark = reviewedContentMark(path, d.entries)
+	d.paths = now.contentPaths()
+	d.mark = reviewedContentMark(path, d.paths)
 	if seen := rememberedReviewOf(path); seen.digest == d.digest && seen.mark != d.mark && now.digest() == d.digest {
 		return "a file the review listed has been changed again", now, nil
 	}
@@ -447,7 +496,7 @@ func (d *reviewedDiscard) holdsNow(ctx context.Context, wt resolvedWorktreePath,
 	if err != nil {
 		return "", err
 	}
-	if why = d.differenceIn(now); why == "" && reviewedContentMark(wt.Abs, d.entries) != d.mark {
+	if why = d.differenceIn(now); why == "" && reviewedContentMark(wt.Abs, d.paths) != d.mark {
 		why = "a file the review listed has been changed again"
 	}
 	return why, nil
@@ -484,7 +533,7 @@ func (d *reviewedDiscard) unchangedInTrash(ctx context.Context, wt resolvedWorkt
 		return "", nil
 	}
 	why, _, moved = trashEntryChanged(ctx, compare, wt.Abs, adminDir, entry)
-	if why == "" && reviewedContentMark(entry, d.entries) != d.mark {
+	if why == "" && reviewedContentMark(entry, d.paths) != d.mark {
 		return fmt.Sprintf("%s was not removed: a file the review listed was changed during its move into the trash", wt.Abs), true, nil
 	}
 	return why, changed, moved
