@@ -142,6 +142,37 @@ func onSnapshotRef(t *testing.T, fn func(ref string)) {
 	t.Cleanup(func() { worktreeSnapshotAfterRef = prev })
 }
 
+// lateMoments are the points at which a test can change a worktree behind the
+// back of a removal that is saving it. fn gets the folder at the path it has then.
+var lateMoments = []struct {
+	name string
+	set  func(t *testing.T, worktree string, fn func(worktree string))
+}{
+	{"after the add", func(t *testing.T, _ string, fn func(string)) { onSnapshotAdd(t, fn) }},
+	{"before the rename", func(t *testing.T, worktree string, fn func(string)) {
+		onSnapshotRef(t, func(string) { fn(worktree) })
+	}},
+	{"after the rename", func(t *testing.T, _ string, fn func(string)) { onTrashRename(t, fn) }},
+}
+
+// changeLate has change run once, at that moment of the next removal, and fails
+// the test when it never ran.
+func changeLate(t *testing.T, moment int, worktree string, change func(worktree string)) {
+	t.Helper()
+	ran := false
+	lateMoments[moment].set(t, worktree, func(at string) {
+		if !ran {
+			ran = true
+			change(at)
+		}
+	})
+	t.Cleanup(func() {
+		if !ran {
+			t.Error("the premise never ran")
+		}
+	})
+}
+
 // stubSnapshotGit answers a snapshot's git calls through fn, which passes one on
 // by calling run.
 func stubSnapshotGit(t *testing.T, fn func(args []string, run func() (string, string, error)) (string, string, error)) {
@@ -627,23 +658,13 @@ func TestSnapshotIsBusyWhenTheAdminRecordMoves(t *testing.T) {
 			}
 		}},
 	} {
-		for _, gap := range []struct {
-			name string
-			set  func(t *testing.T, fn func())
-		}{
-			{"after the add", func(t *testing.T, fn func()) { onSnapshotAdd(t, func(string) { fn() }) }},
-			{"before the rename", func(t *testing.T, fn func()) { onSnapshotRef(t, func(string) { fn() }) }},
-		} {
-			t.Run(act.name+" "+gap.name, func(t *testing.T) {
+		for i, moment := range lateMoments {
+			t.Run(act.name+" "+moment.name, func(t *testing.T) {
 				fx, path := snapshotFixture(t, "feature/snapshot-record", nil, nil)
 				wtMustGit(t, path, "checkout", "-q", "--detach")
 				wtWrite(t, filepath.Join(path, "README.md"), onDisk)
-				ran := false
-				gap.set(t, func() { act.act(path); ran = true })
+				changeLate(t, i, path, act.act)
 				res := mustRemove(t, fx.snapshotReq())
-				if !ran {
-					t.Fatal("the premise never ran")
-				}
 				assertRemoveBusy(t, res, worktreeBusyChanging)
 				assertNotSnapshotted(t, fx, res, path)
 				act.check(t, path)
@@ -652,6 +673,37 @@ func TestSnapshotIsBusyWhenTheAdminRecordMoves(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A tracked file that the index leaves out of the worktree and somebody writes
+// meanwhile: no git status says a word about it. The next removal saves it.
+func TestSnapshotIsBusyWhenALeftOutFileAppears(t *testing.T) {
+	for i, moment := range lateMoments {
+		t.Run(moment.name, func(t *testing.T) {
+			fx, path := snapshotFixture(t, "feature/snapshot-left-out", map[string]string{"out/left.txt": "l\n"}, nil)
+			wtMustGit(t, path, "update-index", "--skip-worktree", "out/left.txt")
+			if err := os.RemoveAll(filepath.Join(path, "out")); err != nil {
+				t.Fatal(err)
+			}
+			wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n")
+			changeLate(t, i, path, func(worktree string) {
+				wtWrite(t, filepath.Join(worktree, "out", "left.txt"), "written meanwhile\n")
+			})
+			res := mustRemove(t, fx.snapshotReq())
+			assertRemoveBusy(t, res, worktreeBusyChanging)
+			assertNotSnapshotted(t, fx, res, path)
+			if !strings.Contains(res.Detail, "out/left.txt") || strings.Contains(res.Detail, worktreeTrashSegment) {
+				t.Errorf("detail = %q, want the file named, at the worktree's own path", res.Detail)
+			}
+			if got := wtMustGit(t, path, "status", "--porcelain"); got != "?? untracked.txt" {
+				t.Fatalf("premise: git status shows %q, want nothing of the file left out", got)
+			}
+			blob := blobOf(t, path, "out/left.txt")
+			res = mustRemove(t, fx.snapshotReq())
+			assertSnapshotted(t, fx, res, path)
+			assertSavedBlob(t, fx, res.SnapshotRef, "out/left.txt", blob)
+		})
 	}
 }
 
@@ -766,38 +818,36 @@ func TestSnapshotKeepsANestedRepository(t *testing.T) {
 		assertSnapshotKept(t, fx, res, path, keptCodeNestedRepository)
 	})
 	// Here git says nothing at all: every file is committed and unchanged.
-	for _, made := range []struct {
-		when string
-		set  func(t *testing.T, worktree string, makeIn func(worktree string))
-		late bool // after the last look before the rename
-	}{
-		{"before the removal", func(t *testing.T, worktree string, makeIn func(string)) { makeIn(worktree) }, false},
-		{"after the add", func(t *testing.T, _ string, makeIn func(string)) { onSnapshotAdd(t, makeIn) }, false},
-		{"before the rename", func(t *testing.T, worktree string, makeIn func(string)) {
-			onSnapshotRef(t, func(string) { makeIn(worktree) })
-		}, true},
-		{"after the rename", func(t *testing.T, _ string, makeIn func(string)) { onTrashRename(t, makeIn) }, true},
-	} {
-		t.Run("one over committed files nobody changed, "+made.when, func(t *testing.T) {
-			fx, path := snapshotFixture(t, "feature/snapshot-nested-unchanged", map[string]string{"lib/src/a.txt": "a\n"}, nil)
-			wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n")
-			ran := false
-			made.set(t, path, func(worktree string) {
-				if ran {
-					return
-				}
-				ran = true
-				lib := filepath.Join(worktree, "lib")
-				wtMustGit(t, lib, "init", "-q")
-				wtConfigRepo(t, lib)
-				wtMustGit(t, lib, "add", "-A")
-				wtMustGit(t, lib, "commit", "-q", "-m", "nested")
-			})
+	makeOverLib := func(worktree string) {
+		lib := filepath.Join(worktree, "lib")
+		wtMustGit(t, lib, "init", "-q")
+		wtConfigRepo(t, lib)
+		wtMustGit(t, lib, "add", "-A")
+		wtMustGit(t, lib, "commit", "-q", "-m", "nested")
+	}
+	overLib := func(t *testing.T) (wtFixture, string) {
+		fx, path := snapshotFixture(t, "feature/snapshot-nested-unchanged", map[string]string{"lib/src/a.txt": "a\n"}, nil)
+		wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n")
+		return fx, path
+	}
+	assertLibKept := func(t *testing.T, fx wtFixture, res worktreeRemoveResult, path string) {
+		t.Helper()
+		assertSnapshotKept(t, fx, res, path, keptCodeNestedRepository)
+		if got := wtMustGit(t, filepath.Join(path, "lib"), "log", "-1", "--format=%s"); got != "nested" {
+			t.Fatalf("the repository's last commit is %q", got)
+		}
+	}
+	t.Run("one over committed files nobody changed", func(t *testing.T) {
+		fx, path := overLib(t)
+		makeOverLib(path)
+		assertLibKept(t, fx, mustRemove(t, fx.snapshotReq()), path)
+	})
+	for i, moment := range lateMoments {
+		t.Run("one over committed files nobody changed, "+moment.name, func(t *testing.T) {
+			fx, path := overLib(t)
+			changeLate(t, i, path, makeOverLib)
 			res := mustRemove(t, fx.snapshotReq())
-			if !ran {
-				t.Fatal("the premise never ran")
-			}
-			if made.late {
+			if i > 0 { // after the last look before the rename
 				assertRemoveBusy(t, res, worktreeBusyChanging)
 				assertNotSnapshotted(t, fx, res, path)
 				if !strings.Contains(res.Detail, "lib in ") || strings.Contains(res.Detail, worktreeTrashSegment) {
@@ -805,10 +855,7 @@ func TestSnapshotKeepsANestedRepository(t *testing.T) {
 				}
 				res = mustRemove(t, fx.snapshotReq()) // the next one sees it at once
 			}
-			assertSnapshotKept(t, fx, res, path, keptCodeNestedRepository)
-			if got := wtMustGit(t, filepath.Join(path, "lib"), "log", "-1", "--format=%s"); got != "nested" {
-				t.Fatalf("the repository's last commit is %q", got)
-			}
+			assertLibKept(t, fx, res, path)
 		})
 	}
 	// git add records it as a pointer, which the check after the add reads as

@@ -127,8 +127,10 @@ type worktreeSnapshot struct {
 	head       string
 	stagedTree string
 
-	// folders is every folder that holds a file of W (checkFolders).
+	// What no git status of the index copy shows (checkUnseen): every folder that
+	// holds a file of W, and the tracked files the index leaves out of the worktree.
 	folders []string
+	leftOut []string
 
 	paths          []string
 	pathCount      int
@@ -296,7 +298,7 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 	if err := copyIndexKeepingTime(s.index, stagedIndex); err != nil {
 		return nil, snapshotFailure("copying the index", err)
 	}
-	if err := showHiddenEdits(ctx, wt.Abs, s.index); err != nil {
+	if s.leftOut, err = showHiddenEdits(ctx, wt.Abs, s.index); err != nil {
 		return nil, err
 	}
 	if s.bytes, err = measureUncommittedWork(ctx, wt.Abs, s.index); err != nil {
@@ -380,26 +382,30 @@ func copyIndexKeepingTime(src, dst string) error {
 // a tracked file as unchanged whatever is on disk (assume-unchanged and
 // skip-worktree), so an edit behind one is saved too. A skip-worktree file that
 // is not on disk keeps its mark: a sparse checkout left it out, nobody deleted
-// it.
-func showHiddenEdits(ctx context.Context, worktree, index string) error {
+// it. Those are returned, because git would go on saying nothing of one that
+// appears later.
+func showHiddenEdits(ctx context.Context, worktree, index string) (leftOut []string, err error) {
 	const step = "reading the index"
 	call := snapshotGitCall{dir: worktree, index: index}
 	out, err := call.run(ctx, "ls-files", "-v", "-z")
 	if err != nil {
-		return snapshotFailure(step, err)
+		return nil, snapshotFailure(step, err)
 	}
 	var assumed, skipped strings.Builder
 	for _, rec := range splitNul(out) {
 		if len(rec) < 3 || rec[1] != ' ' {
-			return snapshotFailure(step, fmt.Errorf("git ls-files answered %q", rec))
+			return nil, snapshotFailure(step, fmt.Errorf("git ls-files answered %q", rec))
 		}
 		tag, name := rec[0], rec[2:]
 		lower := tag >= 'a' && tag <= 'z'
 		if tag == 'S' || tag == 's' {
-			if _, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(name))); errors.Is(err, fs.ErrNotExist) {
+			there, err := isOnDisk(worktree, name)
+			if err != nil {
+				return nil, snapshotFailure(step, err)
+			}
+			if !there {
+				leftOut = append(leftOut, name)
 				continue
-			} else if err != nil {
-				return snapshotFailure(step, err)
 			}
 			skipped.WriteString(name + "\x00")
 		}
@@ -416,10 +422,21 @@ func showHiddenEdits(ctx context.Context, worktree, index string) error {
 		}
 		call.stdin = mark.paths
 		if _, err := call.run(ctx, "update-index", mark.clear, "-z", "--stdin"); err != nil {
-			return snapshotFailure(step, err)
+			return nil, snapshotFailure(step, err)
 		}
 	}
-	return nil
+	return leftOut, nil
+}
+
+// isOnDisk reports whether something stands at rel, a slash-separated path git
+// gave, in the folder at root.
+func isOnDisk(root, rel string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel)))
+	// ENOTDIR: a folder above it is a file now.
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // measureUncommittedWork refuses what a snapshot cannot hold, and returns the
@@ -524,13 +541,10 @@ func foldersOf(paths []string) []string {
 // go unsaved.
 func folderWithItsOwnGit(worktree string, folders []string) (string, error) {
 	for _, dir := range folders {
-		_, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(dir), ".git"))
-		if err == nil {
-			return dir, nil
-		}
-		// ENOTDIR: a tracked folder that is a file now.
-		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+		if there, err := isOnDisk(worktree, dir+"/.git"); err != nil {
 			return "", err
+		} else if there {
+			return dir, nil
 		}
 	}
 	return "", nil
@@ -634,22 +648,32 @@ func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 		return snapshotFailure(step, err)
 	}
 	s.folders = foldersOf(splitNul(out))
-	if err := s.checkFolders(worktree, worktree); err != nil {
+	if err := s.checkUnseen(worktree, worktree); err != nil {
 		return err
 	}
 	return s.checkRecord(ctx)
 }
 
-// checkFolders proves that no folder of W's files is a repository of its own.
-// worktree is the path the answer names and at is where its files are, which
-// differ after the rename to trash: no status there shows such a repository.
-func (s *worktreeSnapshot) checkFolders(worktree, at string) error {
+// checkUnseen proves what no status of the index copy shows, so it runs wherever
+// that status does: no folder of W's files is a repository of its own, and no
+// file the index leaves out has appeared. worktree is the path the answer names,
+// at is where its files are: in the trash, after the rename.
+func (s *worktreeSnapshot) checkUnseen(worktree, at string) error {
+	const step = "checking what was saved"
 	nested, err := folderWithItsOwnGit(at, s.folders)
 	if err != nil {
-		return snapshotFailure("checking what was saved", err)
+		return snapshotFailure(step, err)
 	}
 	if nested != "" {
 		return nestedRepositoryError(worktree, nested)
+	}
+	for _, name := range s.leftOut {
+		if there, err := isOnDisk(at, name); err != nil {
+			return snapshotFailure(step, err)
+		} else if there {
+			return &snapshotRefusedError{detail: fmt.Sprintf(
+				"%s appeared in %s while its uncommitted work was being saved, so nothing was removed", name, worktree)}
+		}
 	}
 	return nil
 }
