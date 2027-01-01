@@ -1,0 +1,255 @@
+// File: worktree_branch_reset.go
+// -----------------------------------------------------------------------------
+// Moving a worktree's branch to its remote one, on request
+// (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md §4.4, "After a stage
+// regeneration resets the remote branch").
+//
+// A regenerated feature's remote branch is reset to the default branch, but the
+// local branch keeps the discarded commits, and createWorktree attaches a local
+// branch unchanged. So the next run would start on those commits, and a plain
+// push would publish them again.
+//
+// This is the one place the platform moves a ref. It runs only when the request
+// carries `resetBranchToRemote`, only in the feature's own worktree and on the
+// branch the request names, and only after this call fetched the target. Nothing
+// is lost by it: a dirty tree and a file the move would overwrite refuse it, and
+// an old tip that no remote ref holds is saved on a local `aix/rescue/...`
+// branch first, which is never pushed.
+// -----------------------------------------------------------------------------
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// worktreeResetTarget is the remote-tracking ref a reset moves the branch to.
+// Ref and Sha are empty when the remote has no such ref.
+type worktreeResetTarget struct {
+	Ref string // `<remote>/<branch>`
+	Sha string
+	// OthersStale: this call's fetch did not refresh the clone's other tracking
+	// refs, so one that holds a commit does not show that the remote does.
+	OthersStale bool
+}
+
+// freshWorktreeResetTarget is the remote's own branch, or else its default
+// branch, as this call's fetch left it. ensureWorktree calls it after its general
+// fetch succeeded and before it changes anything.
+//
+// That fetch brings only what the clone's refspec names, and a single-branch
+// clone can hold an old tracking ref of any other branch
+// (fetchWorktreeBaseBranch makes one). So unless the clone fetches every branch,
+// each candidate is fetched by name, and one the remote no longer has is no
+// target, whatever is left of it here.
+func freshWorktreeResetTarget(ctx context.Context, mainRepo, remote, branch, defaultBranch string) (worktreeResetTarget, error) {
+	fetchesAll, err := remoteFetchesEveryBranch(ctx, mainRepo, remote)
+	if err != nil {
+		return worktreeResetTarget{}, err
+	}
+	for _, name := range []string{branch, defaultBranch} {
+		if name == "" {
+			continue
+		}
+		ref := remote + "/" + name
+		if !fetchesAll {
+			ferr := fetchWorktreeBaseBranch(ctx, mainRepo, remote, name, ref+" may be out of date in this checkout")
+			var refused *worktreePolicyError
+			switch {
+			case ferr == nil:
+			case !errors.As(ferr, &refused):
+				return worktreeResetTarget{}, ferr
+			case refused.Rule == ruleBaseBranchMissing:
+				continue
+			default:
+				return worktreeResetTarget{}, policyRefusal(ruleResetBlockedFetchFailed, refused.Detail)
+			}
+		}
+		sha, rerr := wtRevParse(ctx, mainRepo, "refs/remotes/"+ref)
+		if rerr != nil {
+			return worktreeResetTarget{}, rerr
+		}
+		if sha != "" {
+			return worktreeResetTarget{Ref: ref, Sha: sha, OthersStale: !fetchesAll}, nil
+		}
+	}
+	return worktreeResetTarget{}, nil
+}
+
+// remoteFetchesEveryBranch reports whether a plain fetch of remote refreshes,
+// and with --prune drops, every one of its branches: git's default refspec, and
+// no negative one taking a branch out.
+func remoteFetchesEveryBranch(ctx context.Context, mainRepo, remote string) (bool, error) {
+	out, err := wtGit(ctx, mainRepo, "config", "--get-all", "remote."+remote+".fetch")
+	if err != nil {
+		if gitConfigKeyAbsent(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	refspecs := nonEmptyLines(out)
+	return slices.Contains(refspecs, "+refs/heads/*:refs/remotes/"+remote+"/*") &&
+		!slices.ContainsFunc(refspecs, func(r string) bool { return strings.HasPrefix(r, "^") }), nil
+}
+
+// noWorktreeResetTargetError is the refusal of a reset with nothing to reset to.
+func noWorktreeResetTargetError(remote, branch, defaultBranch string) error {
+	detail := fmt.Sprintf("%s has no branch %q", remote, branch)
+	if defaultBranch == "" {
+		return policyRefusal(ruleResetBlockedNoTarget, detail+", and the request named no default branch")
+	}
+	return policyRefusal(ruleResetBlockedNoTarget, fmt.Sprintf("%s and no branch %q", detail, defaultBranch))
+}
+
+// resetWorktreeBranchToRemote moves the branch checked out in wt to target, and
+// returns the worktree's state after it. state is a strict read
+// (wtReadStateStrict) of wt, on the branch the request named.
+//
+// A branch already at the target is synced and is not looked at further, so
+// uncommitted files there refuse nothing.
+func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
+	target worktreeResetTarget, state wtWorktreeState, res *worktreeEnsureResult) (wtWorktreeState, error) {
+	if state.Head == "" {
+		return state, errors.New("the worktree's HEAD could not be read, so its branch was not reset")
+	}
+	if state.Head == target.Sha {
+		res.BranchSynced = true
+		res.Notes = append(res.Notes, "branch already at "+target.Ref)
+		return state, nil
+	}
+	if state.Dirty {
+		return state, policyRefusal(ruleResetBlockedDirty, "uncommitted or untracked files: "+dirtySample(state))
+	}
+	// --keep protects changes to tracked files only: git overwrites an ignored
+	// file without a word, and that may be a `.env` nobody has a copy of.
+	inTheWay, err := pathsAResetWouldOverwrite(ctx, wt.Abs, state.Head, target.Sha)
+	if err != nil {
+		return state, err
+	}
+	if len(inTheWay) > 0 {
+		return state, policyRefusal(ruleResetBlockedIgnoredOverwrite, fmt.Sprintf(
+			"%s adds files at paths already on disk: %s", target.Ref, strings.Join(inTheWay, ", ")))
+	}
+	onRemote := "--remotes"
+	if target.OthersStale {
+		onRemote = target.Sha
+	}
+	unsaved, err := wtGitRead(ctx, wt.Abs, "rev-list", "-n", "1", state.Head, "--not", onRemote)
+	if err != nil {
+		return state, err
+	}
+	oldTip := "a remote branch still holds that commit"
+	if unsaved != "" {
+		ref, rerr := validateRescueRef("aix/rescue/" + refComponentFromFolder(wt.FeatureFolder) +
+			"/" + refComponentFromFolder(wt.RepoFolder))
+		if rerr == nil {
+			ref, rerr = createLocalRescueBranch(ctx, mainRepo, ref, state.Head)
+		}
+		if rerr != nil {
+			return state, fmt.Errorf("the branch was not reset, because its old tip could not be saved: %w", rerr)
+		}
+		res.RescueBranch = ref
+		oldTip = "that commit is saved on " + ref
+	}
+
+	_, resetErr := wtGit(ctx, wt.Abs, "reset", "--keep", target.Sha)
+	// What the worktree holds now decides, not git's exit code: on Windows a
+	// reset can stop part-way on a file another process holds open.
+	after, readErr := wtReadStateStrict(ctx, wt.Abs)
+	if readErr != nil || after.Head != target.Sha || after.Dirty {
+		var found []string
+		if resetErr != nil {
+			found = append(found, "git reset failed: "+worktreeGitDetail(wt.Abs, resetErr))
+		}
+		switch {
+		case readErr != nil:
+			found = append(found, "the worktree could not be read afterwards: "+worktreeGitDetail(wt.Abs, readErr))
+		case after.Head != target.Sha:
+			found = append(found, "HEAD is at "+after.Head)
+		}
+		if after.Dirty {
+			found = append(found, "uncommitted files: "+dirtySample(after))
+		}
+		return after, policyRefusal(ruleResetIncomplete, fmt.Sprintf(
+			"the branch was at %s (%s) and did not end clean at %s: %s",
+			state.Head, oldTip, target.Ref, strings.Join(found, "; ")))
+	}
+	res.BranchSynced, res.BranchReset = true, true
+	res.BranchResetFrom, res.BranchResetTo, res.BranchResetTarget = state.Head, target.Sha, target.Ref
+	return after, nil
+}
+
+// dirtySample names up to wtMaxDirtySample of a worktree's dirty paths, each
+// with git's status letters.
+func dirtySample(state wtWorktreeState) string {
+	paths := make([]string, 0, len(state.DirtyPaths))
+	for _, line := range state.DirtyPaths {
+		paths = append(paths, strings.TrimSpace(line))
+	}
+	return strings.Join(paths, ", ")
+}
+
+// pathsAResetWouldOverwrite is up to wtMaxDirtySample paths on disk that stand
+// where target adds a file, or where it needs a folder for one. The tree is
+// clean, so git has no copy of what stands there: it is ignored. The exceptions
+// are a tracked file whose place target gives to a folder (or the other way
+// round) and, on a volume that folds case, a file target renames by case only.
+// They are refused too, which loses nothing.
+func pathsAResetWouldOverwrite(ctx context.Context, worktree, head, target string) ([]string, error) {
+	out, err := wtGitReadRaw(ctx, worktree, "diff", "-z", "--name-only", "--no-renames", "--diff-filter=A", head, target)
+	if err != nil {
+		return nil, err
+	}
+	var inTheWay []string
+	folders := map[string]bool{}
+	for _, added := range strings.Split(out, "\x00") {
+		if added == "" {
+			continue
+		}
+		p, err := pathInTheWayOf(worktree, added, folders)
+		if err != nil {
+			return nil, err
+		}
+		if p == "" || slices.Contains(inTheWay, p) {
+			continue
+		}
+		if inTheWay = append(inTheWay, p); len(inTheWay) == wtMaxDirtySample {
+			break
+		}
+	}
+	return inTheWay, nil
+}
+
+// pathInTheWayOf is the first path on the way to rel (slash-separated, relative
+// to worktree) that keeps a file from being created there: rel itself, or a
+// parent that is not a real folder, a link to one included. "" when nothing
+// does. folders remembers the parents already seen to be folders.
+func pathInTheWayOf(worktree, rel string, folders map[string]bool) (string, error) {
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		sub := strings.Join(parts[:i+1], "/")
+		if folders[sub] && i < len(parts)-1 {
+			continue
+		}
+		full := filepath.Join(worktree, filepath.FromSlash(sub))
+		info, err := os.Lstat(full)
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("checking whether the reset would overwrite %s: %w", sub, err)
+		}
+		if i == len(parts)-1 || !info.IsDir() || isWorktreeLink(info, full) {
+			return sub, nil
+		}
+		folders[sub] = true
+	}
+	return "", nil
+}

@@ -431,11 +431,153 @@ func TestEnsureWorktreeRefusesWhenTheRootHoldsTheBranch(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	wtMustGit(t, fx.MainRepo, "checkout", "-b", "feature/held-by-root")
 	_, err := ensureWorktree(context.Background(), fx.ensureReq("feature/held-by-root"))
-	if err == nil {
-		t.Fatal("expected a refusal naming the root checkout")
+	assertEnsureRule(t, err, ruleBranchHeldByRoot)
+	want := fmt.Sprintf(`the root checkout %s holds "feature/held-by-root"; clear it with: git -C "%s" switch main`,
+		fx.MainRepo, fx.MainRepo)
+	if !strings.HasSuffix(err.Error(), want) {
+		t.Fatalf("refusal = %v\nwant it to end %s", err, want)
 	}
-	if !strings.Contains(err.Error(), "__root_restore__") {
-		t.Fatalf("the refusal should name the remedy, got: %v", err)
+
+	req := fx.ensureReq("feature/held-by-root")
+	req.DefaultBranch = ""
+	_, err = ensureWorktree(context.Background(), req)
+	assertEnsureRule(t, err, ruleBranchHeldByRoot)
+	if !strings.HasSuffix(err.Error(), "switch it to its default branch") {
+		t.Fatalf("with no default branch to name, the refusal reads: %v", err)
+	}
+}
+
+func TestEnsureOnAnotherBranchIsRefusedOnlyWhenAsked(t *testing.T) {
+	for name, tc := range map[string]struct {
+		move []string
+		want string
+	}{
+		"another branch":  {[]string{"switch", "-c", "feature/other"}, `worktree is on "feature/other", expected "feature/x"`},
+		"a detached HEAD": {[]string{"checkout", "--detach"}, `worktree is on a detached HEAD at `},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			ctx := context.Background()
+			req := fx.ensureReq("feature/x")
+			created, err := ensureWorktree(ctx, req)
+			if err != nil {
+				t.Fatalf("ensure: %v", err)
+			}
+			wtMustGit(t, created.Path, tc.move...)
+
+			noted, err := ensureWorktree(ctx, req)
+			if err != nil {
+				t.Fatalf("without the flag it was refused: %v", err)
+			}
+			if !slices.ContainsFunc(noted.Notes, func(n string) bool { return strings.Contains(n, `not the expected "feature/x"`) }) {
+				t.Fatalf("notes = %q, want the other branch noted", noted.Notes)
+			}
+
+			req.RefuseOtherBranch = true
+			_, err = ensureWorktree(ctx, req)
+			assertEnsureRule(t, err, ruleWrongBranch)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refusal = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// git's short name of a branch that shares its name with a tag is
+// `heads/<branch>`, which is no other branch.
+func TestEnsureKnowsItsBranchBesideATagOfTheSameName(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	wtMustGit(t, fx.MainRepo, "tag", "feature/x")
+	req := fx.ensureReq("feature/x")
+	req.RefuseOtherBranch = true
+	res, err := ensureWorktree(context.Background(), req)
+	if err != nil || res.Branch != "feature/x" {
+		t.Fatalf("branch = %q, %v; want feature/x accepted", res.Branch, err)
+	}
+}
+
+// A branch read that ran out of time says nothing about the branch, so it must
+// not refuse the worktree by a rule nobody retries.
+func TestEnsureNeverCallsABranchItCouldNotReadTheWrongOne(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	req := fx.ensureReq("feature/x")
+	if _, err := ensureWorktree(context.Background(), req); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	timeOutReadStateCall(t, "symbolic-ref")
+	req.RefuseOtherBranch = true
+	_, err := ensureWorktree(context.Background(), req)
+	if !wtGitTimedOut(err) || worktreePolicyRuleOf(err) != "" {
+		t.Fatalf("err = %v, want the timeout", err)
+	}
+}
+
+// A new branch does not track the default branch, and its counts name the base
+// they were taken against.
+func TestEnsureCountsANewBranchAgainstTheRightBase(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	created, err := ensureWorktree(ctx, fx.ensureReq("feature/x"))
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if created.HasUpstream {
+		t.Fatalf("created = %+v, a new branch has no upstream until it is pushed", created)
+	}
+	if up, err := wtGit(ctx, created.Path, "rev-parse", "--abbrev-ref", "@{u}"); err == nil {
+		t.Fatalf("the new branch tracks %s", up)
+	}
+	commitIn(t, created.Path, "work.txt")
+
+	local, err := ensureWorktree(ctx, fx.ensureReq("feature/x"))
+	if err != nil || local.Ahead != 1 || local.Behind != 0 || local.AheadBehindAgainst != "default" {
+		t.Fatalf("before the push: %+v, %v; want 1 ahead of the default branch", local, err)
+	}
+	wtMustGit(t, created.Path, "push", "origin", "HEAD")
+	pushed, err := ensureWorktree(ctx, fx.ensureReq("feature/x"))
+	if err != nil || pushed.Ahead != 0 || pushed.Behind != 0 || pushed.AheadBehindAgainst != "branch" {
+		t.Fatalf("after the push: %+v, %v; want it even with its remote branch", pushed, err)
+	}
+
+	// The remote's branch moves on, whatever the default branch does.
+	wtMustGit(t, created.Path, "reset", "--hard", "HEAD~1")
+	behind, err := ensureWorktree(ctx, fx.ensureReq("feature/x"))
+	if err != nil || behind.Ahead != 0 || behind.Behind != 1 || behind.AheadBehindAgainst != "branch" {
+		t.Fatalf("behind its remote branch: %+v, %v; want 1 behind", behind, err)
+	}
+
+	neither := fx.ensureReq("feature/x")
+	neither.DefaultBranch = ""
+	wtMustGit(t, fx.MainRepo, "update-ref", "-d", "refs/remotes/origin/feature/x")
+	none, err := ensureWorktree(ctx, neither)
+	if err != nil || none.Ahead != 0 || none.Behind != 0 || none.AheadBehindAgainst != "" {
+		t.Fatalf("with no base: %+v, %v; want zeros with no label", none, err)
+	}
+}
+
+// Ensure once gave a new branch the default branch as its upstream, and such
+// branches are still on computers: one pushed to its own remote branch holds
+// nothing unpushed.
+func TestRemoveWorktreeReadsAPushedBranchThatTracksTheDefaultAsPushed(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	ctx := context.Background()
+	created, err := ensureWorktree(ctx, fx.ensureReq("feature/x"))
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	wtMustGit(t, created.Path, "branch", "--set-upstream-to=origin/main")
+	commitIn(t, created.Path, "work.txt")
+	if unpushed, _, err := wtUnpushedCommits(ctx, created.Path, "origin", "main"); err != nil || !unpushed {
+		t.Fatalf("unpushed = %v, %v; want the commit read as unpushed before its push", unpushed, err)
+	}
+	wtMustGit(t, created.Path, "push", "origin", "HEAD")
+
+	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+	if err != nil || !res.Removed {
+		t.Fatalf("remove = %+v, %v", res, err)
+	}
+	if !slices.Contains(res.ChecksPassed, "nothing_unpushed") || res.RescueOutcome != "" {
+		t.Fatalf("res = %+v, want nothing_unpushed and no rescue", res)
 	}
 }
 

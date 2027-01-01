@@ -37,6 +37,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/mod/semver"
 )
 
 // wtGitTimeout bounds an ordinary local git call. A fetch and a push get
@@ -258,6 +260,23 @@ func wtGit(ctx context.Context, dir string, args ...string) (string, error) {
 // wtGitNetwork is wtRunGitIn with the network timeout (fetch, push).
 func wtGitNetwork(ctx context.Context, dir string, args ...string) (string, error) {
 	return wtRunGitIn(ctx, dir, wtGitNetworkTimeout, args...)
+}
+
+// minGitNoAutoMaintenance is the first git whose fetch takes
+// --no-auto-maintenance. An older one refuses the whole command on it.
+const minGitNoAutoMaintenance = "2.29.0"
+
+// wtFetchArgs is the arguments of a fetch the platform makes, and every such
+// fetch is built here. Automatic maintenance is turned off where git can do it:
+// it repacks the object store every worktree of the repository shares, in the
+// background, under a coding agent working in another of them. `--no-auto-gc`
+// is not the same thing, and a version that does not parse gets no flag.
+func wtFetchArgs(args ...string) []string {
+	out := []string{"fetch"}
+	if v, ok := worktreeGitVersion(); ok && semver.Compare("v"+v, "v"+minGitNoAutoMaintenance) >= 0 {
+		out = append(out, "--no-auto-maintenance")
+	}
+	return append(out, args...)
 }
 
 // gitWorktreeEntry is one record of `git worktree list --porcelain`.
@@ -503,9 +522,10 @@ func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wt
 	} else if failOnTimeout && wtGitTimedOut(err) {
 		return st, err
 	}
-	branch, berr := wtReadStateGit(ctx, path, "symbolic-ref", "--short", "-q", "HEAD")
+	// Not --short: git then answers `heads/<branch>` when a tag has the same name.
+	branch, berr := wtReadStateGit(ctx, path, "symbolic-ref", "-q", "HEAD")
 	if berr == nil && branch != "" {
-		st.Branch = branch
+		st.Branch = strings.TrimPrefix(branch, "refs/heads/")
 	} else if failOnTimeout && wtGitTimedOut(berr) {
 		return st, berr
 	} else {
@@ -670,12 +690,42 @@ func wtRemoteBranchExists(ctx context.Context, repo, remote, branch string) (boo
 	return sha != "", err
 }
 
+// wtAheadBehind counts the commits on HEAD that the remote's own branch lacks,
+// and the other way round, or against the remote's default branch while the
+// remote has no such branch. against says which: "branch", "default", or "" with
+// zeros when neither could be read. It is a report and never fails its caller.
+func wtAheadBehind(ctx context.Context, path, remote, branch, defaultBranch string) (ahead, behind int, against string) {
+	for _, base := range []struct{ name, label string }{{branch, "branch"}, {defaultBranch, "default"}} {
+		if base.name == "" {
+			continue
+		}
+		sha, err := wtRevParseWith(ctx, wtReadStateGit, path, "refs/remotes/"+remote+"/"+base.name)
+		if err != nil {
+			return 0, 0, ""
+		}
+		if sha == "" {
+			continue
+		}
+		counts, err := wtReadStateGit(ctx, path, "rev-list", "--left-right", "--count", sha+"...HEAD")
+		fields := strings.Fields(counts)
+		if err != nil || len(fields) != 2 {
+			return 0, 0, ""
+		}
+		behind, _ = strconv.Atoi(fields[0])
+		ahead, _ = strconv.Atoi(fields[1])
+		return ahead, behind, base.label
+	}
+	return 0, 0, ""
+}
+
 // wtUnpushedCommits returns the commits on the current branch that no remote
 // has, as a bounded sample, plus whether any exist.
 //
-// Two ways to be pushed, per §9.2: `@{u}..HEAD` is empty, OR the branch is
-// already reachable from `origin/<default>` (a merged PR whose branch was
-// deleted on the remote has no upstream any more).
+// Three ways to be pushed, per §9.2: HEAD is reachable from the branch's own
+// `<remote>/<branch>`, OR `@{u}..HEAD` is empty, OR HEAD is already reachable
+// from `<remote>/<default>` (a merged PR whose branch was deleted on the remote).
+// The first is not implied by the second: a branch cut before ensure passed
+// --no-track has `<remote>/<default>` as its upstream.
 //
 // Every call is a read (wtGitRead). A call that ran out of time is returned as
 // that error, wherever it happens (wtGitTimedOut is true for it): a stopped
@@ -684,6 +734,23 @@ func wtRemoteBranchExists(ctx context.Context, repo, remote, branch string) (boo
 // removal answers it busy `status_timeout` (worktree_remove.go); every other
 // failure still means "could not prove it is pushed".
 func wtUnpushedCommits(ctx context.Context, path, remote, defaultBranch string) (unpushed bool, sample []string, err error) {
+	head, herr := wtGitRead(ctx, path, "symbolic-ref", "-q", "HEAD")
+	if wtGitTimedOut(herr) {
+		return true, nil, herr
+	}
+	if branch, onBranch := strings.CutPrefix(head, "refs/heads/"); herr == nil && onBranch {
+		onRemote, perr := wtRevParseWith(ctx, wtGitRead, path, "refs/remotes/"+remote+"/"+branch)
+		pushed := false
+		if perr == nil && onRemote != "" {
+			pushed, perr = wtIsAncestorWith(ctx, wtGitRead, path, "HEAD", onRemote)
+		}
+		if wtGitTimedOut(perr) {
+			return true, nil, perr
+		}
+		if perr == nil && pushed {
+			return false, nil, nil
+		}
+	}
 	out, uerr := wtGitRead(ctx, path, "rev-list", "--max-count=10", "@{u}..HEAD")
 	if uerr == nil {
 		lines := nonEmptyLines(out)

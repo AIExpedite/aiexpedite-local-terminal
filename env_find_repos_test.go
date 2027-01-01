@@ -271,3 +271,21 @@ func TestSanitizeRemoteURL(t *testing.T) {
 		t.Fatalf("parsed %v", got)
 	}
 }
+
+// The platform's own worktrees are not the person's checkouts, however deep the
+// scan is asked to go.
+func TestFindRepositoryCheckoutsSkipsPlatformWorktrees(t *testing.T) {
+	root := t.TempDir()
+	config := "[remote \"origin\"]\n\turl = https://github.com/o/r.git\n"
+	refs := map[string]string{"refs/heads/main": shaA}
+	makeRepo(t, filepath.Join(root, "aixwt", "f", "r"), config, "ref: refs/heads/main", refs, "")
+	makeRepo(t, filepath.Join(root, "group", "f", "r"), config, "ref: refs/heads/main", refs, "")
+
+	res, err := findRepositoryCheckouts(context.Background(), envFindReposRequest{Roots: []string{root}, Depth: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Checkouts) != 1 || res.Checkouts[0].Path != filepath.Join(root, "group", "f", "r") {
+		t.Fatalf("checkouts = %+v, want only the one outside aixwt", res.Checkouts)
+	}
+}

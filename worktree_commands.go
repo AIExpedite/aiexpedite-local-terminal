@@ -342,7 +342,20 @@ type worktreeEnsureRequest struct {
 	// (T1.14)); nothing sends it yet. An older desktop app ignores it and
 	// creates the worktree, which is today's behaviour. The reuse of an
 	// existing worktree is never refused.
+	//
+	// It also decides the submodules of a new worktree on a git that lacks a
+	// submodule security fix (gitSubmoduleSafe): with it they are left out,
+	// reason git_unpatched; without it they are checked out, with a note.
 	EnforceGitFloor bool `json:"enforceGitFloor"`
+	// RefuseOtherBranch refuses a worktree that is not on Branch, rule
+	// wrong_branch; without it (and without ResetBranchToRemote) that is a note.
+	RefuseOtherBranch bool `json:"refuseOtherBranch"`
+	// ResetBranchToRemote moves Branch to the remote's own branch, or to its
+	// default branch when the remote has no such branch, after a fetch that runs
+	// even when Fetch is false (worktree_branch_reset.go). terminal-service sends
+	// it only to a computer that reports `capabilities.worktree.branchReset`.
+	// Ignored with Detach.
+	ResetBranchToRemote bool `json:"resetBranchToRemote"`
 }
 
 type worktreeSeedReport struct {
@@ -406,26 +419,45 @@ type worktreeSubmoduleResult struct {
 	// Count is how many submodule paths git reports as populated.
 	Count int `json:"count,omitempty"`
 	// Reason names WHY this is not initialised, in the vocabulary the server
-	// records: `disabled`, `gitmodules_not_a_file`, `timed_out`, `failed`.
+	// records: `disabled`, `gitmodules_not_a_file`, `git_unpatched`,
+	// `timed_out`, `failed`, `none_registered`.
 	Reason string `json:"reason,omitempty"`
 	Error  string `json:"error,omitempty"`
 }
 
 type worktreeEnsureResult struct {
-	Path        string   `json:"path"`
-	Rel         string   `json:"rel"`
-	Branch      string   `json:"branch"`
-	Head        string   `json:"head"`
-	Detached    bool     `json:"detached"`
-	Dirty       bool     `json:"dirty"`
-	DirtyPaths  []string `json:"dirtyPaths,omitempty"`
-	Ahead       int      `json:"ahead"`
-	Behind      int      `json:"behind"`
-	HasUpstream bool     `json:"hasUpstream"`
-	Registered  bool     `json:"registered"`
-	Created     bool     `json:"created"`
-	Fetched     bool     `json:"fetched"`
-	DepsReady   bool     `json:"depsReady"`
+	Path       string   `json:"path"`
+	Rel        string   `json:"rel"`
+	Branch     string   `json:"branch"`
+	Head       string   `json:"head"`
+	Detached   bool     `json:"detached"`
+	Dirty      bool     `json:"dirty"`
+	DirtyPaths []string `json:"dirtyPaths,omitempty"`
+	// Ahead and Behind count against the remote's own branch ("branch"), or
+	// against its default branch while the remote has none ("default"):
+	// AheadBehindAgainst says which (wtAheadBehind). HasUpstream is git's own
+	// upstream, which neither reads.
+	Ahead              int    `json:"ahead"`
+	Behind             int    `json:"behind"`
+	AheadBehindAgainst string `json:"aheadBehindAgainst,omitempty"`
+
+	HasUpstream bool `json:"hasUpstream"`
+	Registered  bool `json:"registered"`
+	Created     bool `json:"created"`
+	Fetched     bool `json:"fetched"`
+	DepsReady   bool `json:"depsReady"`
+
+	// What ResetBranchToRemote did. BranchSynced: HEAD is at the target this
+	// call fetched, moved there or not. BranchReset: the branch moved, from
+	// BranchResetFrom to BranchResetTo, which BranchResetTarget
+	// (`<remote>/<branch>`) names. RescueBranch: the local branch that saved the
+	// old tip, when no remote ref held it.
+	BranchSynced      bool   `json:"branchSynced,omitempty"`
+	BranchReset       bool   `json:"branchReset,omitempty"`
+	BranchResetFrom   string `json:"branchResetFrom,omitempty"`
+	BranchResetTo     string `json:"branchResetTo,omitempty"`
+	BranchResetTarget string `json:"branchResetTarget,omitempty"`
+	RescueBranch      string `json:"rescueBranch,omitempty"`
 
 	Deps        []worktreeDepsReport      `json:"deps,omitempty"`
 	Submodules  *worktreeSubmoduleResult  `json:"submodules,omitempty"`
@@ -442,7 +474,12 @@ var worktreeEnsureBeforeCreationHold = func() {}
 
 // ensureWorktree is §4.4 steps 1–5.
 func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEnsureResult, error) {
-	fetch := worktreeFetchOutcome{Skipped: req.Fetch != nil && !*req.Fetch}
+	branch, defaultBranch := strings.TrimSpace(req.Branch), strings.TrimSpace(req.DefaultBranch)
+	onBranch := branch != "" && !req.Detach
+	resetting := req.ResetBranchToRemote && onBranch
+	fetchDisabled := req.Fetch != nil && !*req.Fetch
+	// A reset only ever follows a fetch of this call, so it overrides `fetch`.
+	fetch := worktreeFetchOutcome{Skipped: fetchDisabled && !resetting}
 	var res worktreeEnsureResult
 	if len(req.Companions) > maxEnsureCompanions {
 		return res, fmt.Errorf("too many companions (%d, max %d)", len(req.Companions), maxEnsureCompanions)
@@ -482,11 +519,21 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	// is a note while the base ref is already here (assertWorktreeBaseRef). A
 	// stalled one ends while there is still time to create or to say so.
 	if !fetch.Skipped {
-		if _, ferr := wtRunGitIn(ctx, mainRepo, worktreeFetchBudget(ctx), "fetch", remote, "--prune"); ferr != nil {
+		if _, ferr := wtRunGitIn(ctx, mainRepo, worktreeFetchBudget(ctx), wtFetchArgs(remote, "--prune")...); ferr != nil {
 			fetch.Err = ferr
 			res.Notes = append(res.Notes, "fetch failed: "+ferr.Error())
 		} else {
 			res.Fetched = true
+		}
+	}
+	var resetTarget worktreeResetTarget
+	if resetting {
+		if fetch.Err != nil {
+			return res, policyRefusal(ruleResetBlockedFetchFailed, fmt.Sprintf("fetching from %s failed: %s",
+				remote, worktreeGitDetail(mainRepo, fetch.Err)))
+		}
+		if resetTarget, err = freshWorktreeResetTarget(ctx, mainRepo, remote, branch, defaultBranch); err != nil {
+			return res, err
 		}
 	}
 
@@ -542,6 +589,10 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		// point `git worktree add` would answer its raw "invalid reference".
 		if berr := assertWorktreeBaseRef(ctx, mainRepo, remote, req, fetch); berr != nil {
 			return res, berr
+		}
+		// Nor is a worktree created for a reset that has nothing to reset to.
+		if resetting && resetTarget.Sha == "" {
+			return res, noWorktreeResetTargetError(remote, branch, defaultBranch)
 		}
 		// Not while a removal holds this feature folder (worktree_trash.go),
 		// also BEFORE the stale admin record is cleared: a removal that has
@@ -627,17 +678,38 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		res.Registered = true
 	}
 
-	// Step 3 / 5: report state.
-	state, serr := wtReadState(ctx, wt.Abs)
+	// Step 3 / 5: report state. Read strictly when the branch decides anything:
+	// a branch read that ran out of time is not a detached HEAD.
+	branchDecides := onBranch && (req.RefuseOtherBranch || resetting)
+	readState := wtReadState
+	if branchDecides {
+		readState = wtReadStateStrict
+	}
+	state, serr := readState(ctx, wt.Abs)
 	if serr != nil {
 		return res, serr
 	}
+	if branchDecides && state.Branch != branch {
+		return res, wrongBranchError(state, branch)
+	}
+	// Before seeding and the submodules, so both start from the tree it leaves.
+	if resetting {
+		if resetTarget.Sha == "" {
+			return res, noWorktreeResetTargetError(remote, branch, defaultBranch)
+		}
+		if state, err = resetWorktreeBranchToRemote(ctx, mainRepo, wt, resetTarget, state, &res); err != nil {
+			return res, err
+		}
+	}
 	res.Branch, res.Head, res.Detached = state.Branch, state.Head, state.Detached
 	res.Dirty, res.DirtyPaths = state.Dirty, state.DirtyPaths
-	res.Ahead, res.Behind, res.HasUpstream = state.Ahead, state.Behind, state.HasUpstream
-	if req.Branch != "" && !req.Detach && state.Branch != req.Branch {
+	res.HasUpstream = state.HasUpstream
+	if state.Branch != "" {
+		res.Ahead, res.Behind, res.AheadBehindAgainst = wtAheadBehind(ctx, wt.Abs, remote, state.Branch, defaultBranch)
+	}
+	if onBranch && state.Branch != branch {
 		res.Notes = append(res.Notes,
-			fmt.Sprintf("worktree is on %q, not the expected %q", state.Branch, req.Branch))
+			fmt.Sprintf("worktree is on %q, not the expected %q", state.Branch, branch))
 	}
 
 	if parentErr != nil {
@@ -647,15 +719,24 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	// Step 4: seeding — ONCE, at creation only.
 	if res.Created {
 		res.SeededNow, res.Notes = seedAllowlistedFiles(mainRepo, wt, req.CopyUntracked, res.Notes)
-		res.Submodules = initSubmodules(ctx, wt, req.Submodules)
+		gitVersion, parsed := worktreeGitVersion()
+		if !parsed {
+			gitVersion = "unknown"
+		}
+		unpatched := !parsed || !gitSubmoduleSafe(gitVersion, currentGOOS())
+		res.Submodules = initSubmodules(ctx, wt, req.Submodules, unpatched && req.EnforceGitFloor)
+		if unpatched && res.Submodules.attempted() {
+			res.Notes = append(res.Notes, fmt.Sprintf("%s: git %s lacks a submodule security fix",
+				submoduleReasonGitUnpatched, gitVersion))
+		}
 	}
 	res.SeedReports = reportSeededFiles(mainRepo, wt, req.Seeded)
 
 	// Step 4: companions.
 	for _, c := range req.Companions {
-		// The same switch the top-level fetch above honours, and the same git
-		// floor.
-		companion := ensureCompanion(ctx, req.Root, c, !fetch.Skipped, req.EnforceGitFloor)
+		// The same switch the top-level fetch above honours (a reset overrides
+		// it there only), and the same git floor.
+		companion := ensureCompanion(ctx, req.Root, c, !fetchDisabled, req.EnforceGitFloor)
 		// The note is about this computer's git, not about one worktree, so an
 		// ensure that created several below the floor carries it once.
 		if companion.gitFloorNote != "" && !slices.Contains(res.Notes, companion.gitFloorNote) {
@@ -669,6 +750,26 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	return res, nil
 }
 
+// wrongBranchError is the refusal of a worktree that is not on the branch the
+// request names.
+func wrongBranchError(state wtWorktreeState, want string) error {
+	if state.Branch != "" {
+		return policyRefusal(ruleWrongBranch, fmt.Sprintf("worktree is on %q, expected %q", state.Branch, want))
+	}
+	return policyRefusal(ruleWrongBranch, fmt.Sprintf("worktree is on a detached HEAD at %s, expected %q",
+		state.Head[:min(7, len(state.Head))], want))
+}
+
+// branchHeldByRootError is the refusal of a branch the root checkout has checked
+// out. Switching a person's checkout is theirs to do, so it names the command.
+func branchHeldByRootError(mainRepo, branch, defaultBranch string) error {
+	remedy := "switch it to its default branch"
+	if defaultBranch != "" {
+		remedy = fmt.Sprintf(`clear it with: git -C "%s" switch %s`, mainRepo, defaultBranch)
+	}
+	return policyRefusal(ruleBranchHeldByRoot, fmt.Sprintf("the root checkout %s holds %q; %s", mainRepo, branch, remedy))
+}
+
 // createWorktree is §4.4 step 2. It NEVER resets a ref.
 //
 // `git worktree add -B` is documented as "create or reset a branch": on a local
@@ -677,7 +778,9 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 // transition — today's author creates the feature branch in the root checkout,
 // so an unpushed local branch of exactly this name is the EXPECTED inherited
 // state. So the three cases are: attach an existing local branch unchanged,
-// track a remote-only one into a new local branch, or branch from the default.
+// track a remote-only one into a new local branch, or branch from the default
+// without tracking it: an upstream of <remote>/<default> would make a plain
+// push aim there, and commits already on <remote>/<branch> read as unpushed.
 // The ahead/behind report then tells the run what to reconcile.
 //
 // Its one caller, ensureWorktree, has already refused the creation while a
@@ -729,7 +832,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 			continue
 		}
 		if pathIdentityKey(e.Path) == pathIdentityKey(mainRepo) {
-			return fmt.Errorf("the root checkout %s holds %q; restore the root first (__root_restore__)", mainRepo, branch)
+			return branchHeldByRootError(mainRepo, branch, defaultBranch)
 		}
 		return branchHeldByLiveWorktreeError(branch, e.Path)
 	}
@@ -754,7 +857,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 	if defaultBranch == "" {
 		return fmt.Errorf("neither %q nor %s/%s exists and no defaultBranch was given to branch from", branch, remote, branch)
 	}
-	_, err = wtGit(ctx, mainRepo, "worktree", "add", "-b", branch, wt.Abs, remote+"/"+defaultBranch)
+	_, err = wtGit(ctx, mainRepo, "worktree", "add", "--no-track", "-b", branch, wt.Abs, remote+"/"+defaultBranch)
 	return err
 }
 
@@ -837,7 +940,7 @@ func ensureCompanion(
 		// refusing a whole refresh because one companion's network call failed
 		// is worse than proceeding and reporting. The staleness is then bounded
 		// by whatever the last successful fetch left, and `fetchFailed` says so.
-		if _, ferr := wtGitNetwork(ctx, mainRepo, "fetch", remote, "--prune"); ferr != nil {
+		if _, ferr := wtGitNetwork(ctx, mainRepo, wtFetchArgs(remote, "--prune")...); ferr != nil {
 			out.FetchFailed = true
 			out.FetchError = redactSensitiveData(ferr.Error())
 		}
