@@ -979,6 +979,9 @@ func findSavedSnapshot(ctx context.Context, mainRepo string, wt resolvedWorktree
 // or it names no commit, as a branch whose ref file is broken does; an error
 // when it cannot be read.
 func recordHead(ctx context.Context, mainRepo, adminDir string, resolveBranch bool) (head string, detached bool, err error) {
+	if adminRecordRefTableError(adminDir) != nil {
+		return refTableHead(ctx, adminDir, resolveBranch)
+	}
 	raw, err := os.ReadFile(filepath.Join(adminDir, "HEAD"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", false, nil
@@ -1002,6 +1005,18 @@ func recordHead(ctx context.Context, mainRepo, adminDir string, resolveBranch bo
 		return "", false, nil
 	}
 	return text, true, nil
+}
+
+// refTableHead is recordHead for a record with its refs in reftable: HEAD is among
+// them, and the HEAD file names nothing.
+func refTableHead(ctx context.Context, adminDir string, resolveBranch bool) (head string, detached bool, err error) {
+	refs, err := refTableRefs(ctx, adminDir)
+	for _, ref := range refs {
+		if detached := ref.target == ""; ref.name == "HEAD" && (detached || resolveBranch) {
+			return ref.commit, detached, nil
+		}
+	}
+	return "", false, err
 }
 
 // splitNul splits git's `-z` output.

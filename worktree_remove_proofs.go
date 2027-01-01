@@ -134,6 +134,7 @@ func wtOperationMarker(ctx context.Context, path string) (name, operation string
 	if len(lines) != len(worktreeOperationMarkers) {
 		return "", "", fmt.Errorf("git rev-parse --git-path answered %d paths for %d markers", len(lines), len(worktreeOperationMarkers))
 	}
+	gitDir := ""
 	for i, line := range lines {
 		marker := strings.TrimSpace(line)
 		if marker == "" {
@@ -147,6 +148,17 @@ func wtOperationMarker(ctx context.Context, path string) (name, operation string
 			return m.name, m.operation, nil
 		} else if !os.IsNotExist(serr) {
 			return "", "", fmt.Errorf("reading %s: %w", marker, serr)
+		}
+		gitDir = filepath.Dir(marker)
+	}
+	// In reftable these two are refs, not files.
+	refs, err := refTableRefs(ctx, gitDir, "CHERRY_PICK_HEAD", "REVERT_HEAD")
+	if err != nil {
+		return "", "", err
+	}
+	for _, m := range worktreeOperationMarkers {
+		if slices.ContainsFunc(refs, func(ref tableRef) bool { return ref.name == m.name }) {
+			return m.name, m.operation, nil
 		}
 	}
 	return "", "", nil

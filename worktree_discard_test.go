@@ -504,18 +504,23 @@ func TestDiscardUnregisteredKeepsARepositoryMadeMeanwhile(t *testing.T) {
 			t.Fatalf("res = %+v, want kept git_is_directory", res)
 		}
 	})
-	t.Run("after its last check", func(t *testing.T) {
-		fx, path := setup(t)
-		onTrashRename(t, func(entry string) { wtMustGit(t, entry, "init", "-q") })
-		res := mustRemove(t, fx.deleteFolderReq(fx.wtPath("demo")))
-		assertRemoveBusy(t, res, worktreeBusyChanging)
-		if info, err := os.Lstat(filepath.Join(path, ".git")); err != nil || !info.IsDir() {
-			t.Fatalf("the new repository is gone: %v", err)
-		}
-		if names := trashEntryNames(t, fx.Root); len(names) != 0 {
-			t.Fatalf("the trash holds %v", names)
-		}
-	})
+	for name, made := range map[string]struct{ init, gitDir string }{
+		"after its last check":                 {"init -q", ".git"},
+		"after its last check, a bare one too": {"init -q --bare", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, path := setup(t)
+			onTrashRename(t, func(entry string) { wtMustGit(t, entry, strings.Fields(made.init)...) })
+			res := mustRemove(t, fx.deleteFolderReq(fx.wtPath("demo")))
+			assertRemoveBusy(t, res, worktreeBusyChanging)
+			if !isGitDirectory(filepath.Join(path, made.gitDir)) {
+				t.Fatal("the new repository is gone")
+			}
+			if names := trashEntryNames(t, fx.Root); len(names) != 0 {
+				t.Fatalf("the trash holds %v", names)
+			}
+		})
+	}
 	t.Run("the worktree is repaired", func(t *testing.T) {
 		fx, created := busyFixture(t, "feature/repaired")
 		pointer, err := os.ReadFile(filepath.Join(created.Path, ".git"))
@@ -1468,12 +1473,27 @@ func TestRemovalSavesWhereADetachedOperationBegan(t *testing.T) {
 	}
 }
 
+// inRefTables makes the main repository of fx, which has no worktree yet, keep its
+// refs in reftable.
+func inRefTables(t *testing.T, fx wtFixture) {
+	t.Helper()
+	if _, err := wtGit(context.Background(), fx.MainRepo, "refs", "migrate", "--ref-format=reftable"); err != nil {
+		t.Skipf("this git cannot move a repository's refs to reftable (%v)", err)
+	}
+}
+
 // leftBehind is a worktree on its branch again after two commits on no branch,
 // which now only HEAD's log names. They and the branch's own commit all change the
-// same file.
-func leftBehind(t *testing.T, branch string) (fx wtFixture, path, first, last string) {
+// same file. before is done to the main repository before the worktree is made.
+func leftBehind(t *testing.T, branch string, before ...func(*testing.T, wtFixture)) (fx wtFixture, path, first, last string) {
 	t.Helper()
-	fx, path = snapshotFixture(t, branch, nil, nil)
+	fx = newWorktreeFixture(t)
+	for _, prepare := range before {
+		prepare(t, fx)
+	}
+	created, err := ensureWorktree(context.Background(), fx.ensureReq(branch))
+	mustDo(t, err)
+	path = created.Path
 	commit := func(body string) string {
 		wtWrite(t, filepath.Join(path, "README.md"), body)
 		wtMustGit(t, path, "commit", "-q", "-am", body)
@@ -1488,7 +1508,12 @@ func leftBehind(t *testing.T, branch string) (fx wtFixture, path, first, last st
 
 // What git leaves behind when it stops, and a ref of the worktree's own.
 func TestSetAsideNamesTheCommitsOfAStoppedOperation(t *testing.T) {
-	fx, path, first, last := leftBehind(t, "feature/set-aside-commits")
+	t.Run("refs in files", func(t *testing.T) { setAsideOfEachOperation(t) })
+	t.Run("refs in reftable", func(t *testing.T) { setAsideOfEachOperation(t, inRefTables) })
+}
+
+func setAsideOfEachOperation(t *testing.T, before ...func(*testing.T, wtFixture)) {
+	fx, path, first, last := leftBehind(t, "feature/set-aside-commits", before...)
 	adminDir := adminDirOf(t, fx, path)
 	cases := map[string]struct{ stop, undo []string }{
 		"merge":                     {[]string{"merge", last}, []string{"merge", "--abort"}},
@@ -1510,12 +1535,66 @@ func TestSetAsideNamesTheCommitsOfAStoppedOperation(t *testing.T) {
 			if err != nil || !slices.ContainsFunc(aside.commits, func(c string) bool { return strings.HasPrefix(last, c) }) {
 				t.Fatalf("set aside %+v (%v), want %s in it", aside, err, last)
 			}
+			if marker, _, err := wtOperationMarker(context.Background(), path); err != nil || (marker == "") != (name == "a ref of its own") {
+				t.Fatalf("marker %q (%v), want one for a stopped operation only", marker, err)
+			}
 			wtMustGit(t, path, tc.undo...)
 			if aside, err = wtSetAside(context.Background(), path); err != nil || len(aside.commits)+len(aside.edits) != 0 {
 				t.Fatalf("set aside %+v (%v) afterwards, want nothing", aside, err)
 			}
 		})
 	}
+	t.Run("a merge over an edit", func(t *testing.T) {
+		wtWrite(t, filepath.Join(path, "README.md"), "an edit\n")
+		_, _ = wtGit(context.Background(), path, "merge", "--autostash", last)
+		aside, err := wtSetAside(context.Background(), path)
+		if err != nil || len(aside.edits) != 1 || !gitShaPattern.MatchString(aside.edits[0]) {
+			t.Fatalf("set aside %+v (%v), want the edit in it", aside, err)
+		}
+	})
+}
+
+// In a reftable repository no file names a worktree's own refs, or the commit its
+// HEAD is at.
+func TestRemovalSavesTheCommitsOnlyReftableNames(t *testing.T) {
+	deleteFolder := func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest {
+		mustDo(t, os.Remove(filepath.Join(path, ".git")))
+		return fx.deleteFolderReq(fx.wtPath("demo"))
+	}
+	for name, remove := range map[string]func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest{
+		"a worktree": func(t *testing.T, fx wtFixture, _ string) worktreeRemoveRequest {
+			return fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
+		},
+		"a folder git does not know": deleteFolder,
+		"a folder that is gone": func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest {
+			_, err := linkSafeRemoveAll(path)
+			mustDo(t, err)
+			return fx.removeReq(fx.wtPath("demo"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, path, _, last := leftBehind(t, "feature/in-tables", inRefTables)
+			wtMustGit(t, path, "update-ref", "refs/worktree/kept", last)
+			wtMustGit(t, path, "checkout", "-q", "--detach")
+			head := commitIn(t, path, "detached.txt")
+			wtWrite(t, filepath.Join(path, "README.md"), "an edit\n")
+			res := mustRemove(t, remove(t, fx, path))
+			if !res.Removed || res.RescueOutcome != rescueOutcomeBranchCreated {
+				t.Fatalf("res = %+v, want removed with %s", res, rescueOutcomeBranchCreated)
+			}
+			for what, commit := range map[string]string{"its own ref": last, "its HEAD": head} {
+				if held := wtMustGit(t, fx.MainRepo, "for-each-ref", "--contains", commit, "refs/heads"); held == "" {
+					t.Errorf("no branch holds %s, where %s was", commit, what)
+				}
+			}
+		})
+	}
+	t.Run("git can read nothing from it", func(t *testing.T) {
+		fx, path, _, _ := leftBehind(t, "feature/damaged-tables", inRefTables)
+		wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "reftable", "tables.list"), "")
+		res := mustRemove(t, deleteFolder(t, fx, path))
+		assertKept(t, res, keptReasonRescueFailed, "", path)
+	})
 }
 
 func TestRemovalSavesTheCommitsOnlyTheGitDirectoryNames(t *testing.T) {

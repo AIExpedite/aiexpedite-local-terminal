@@ -277,11 +277,15 @@ func rescueRecordCommits(ctx context.Context, mainRepo, adminDir, head string, d
 			return "", err
 		}
 	}
-	aside, _, err := rescueSetAside(ctx, mainRepo, head, readSetAside(adminDir).commits, rescueRef)
-	if err != nil || aside == "" {
+	aside, err := readSetAside(ctx, adminDir)
+	if err != nil {
 		return rescued, err
 	}
-	return aside, nil
+	ref, _, err := rescueSetAside(ctx, mainRepo, head, aside.commits, rescueRef)
+	if err != nil || ref == "" {
+		return rescued, err
+	}
+	return ref, nil
 }
 
 // rescueRefSha answers the THREE states a ref read actually has, because

@@ -41,6 +41,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf16"
 )
@@ -468,6 +469,9 @@ var (
 		"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"}
 	setAsideStepFiles   = []string{"sequencer/todo", "rebase-merge/git-rebase-todo"}
 	setAsideStepPattern = regexp.MustCompile(`(?m)^[a-z]+ (?:-[cC] )?([0-9a-f]{4,64})\b`)
+	// What a repository that keeps its refs in reftable has there, and not in files.
+	setAsideTableRefs = []string{"MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+		"refs/worktree", "refs/bisect", "refs/rewritten"}
 )
 
 // wtSetAside reads it for the worktree at path. An error is a read that ran out of
@@ -477,12 +481,12 @@ func wtSetAside(ctx context.Context, path string, gitDir ...string) (setAside, e
 	if err != nil {
 		return setAside{}, wtTimeoutOnly(err)
 	}
-	return readSetAside(dir), nil
+	return readSetAside(ctx, dir)
 }
 
 // readSetAside reads it from gitDir, the worktree's own git directory, which need
-// not be one that git can still use.
-func readSetAside(gitDir string) (aside setAside) {
+// not be one that git can still use: git is asked only about refs in reftable.
+func readSetAside(ctx context.Context, gitDir string) (aside setAside, err error) {
 	// text is what the file holds, and false when there is no file.
 	text := func(path string) (string, bool) {
 		raw, err := os.ReadFile(path)
@@ -531,7 +535,53 @@ func readSetAside(gitDir string) (aside setAside) {
 		}
 		return nil
 	})
-	return aside
+	refs, err := refTableRefs(ctx, gitDir, setAsideTableRefs...)
+	if wtGitTimedOut(err) {
+		return setAside{}, err
+	}
+	if err != nil {
+		aside.commits = append(aside.commits, unreadableCommit)
+	}
+	for _, ref := range refs {
+		switch ref.name {
+		case "HEAD":
+		case "MERGE_AUTOSTASH":
+			aside.edits = append(aside.edits, ref.commit)
+		default:
+			aside.commits = append(aside.commits, ref.commit)
+		}
+	}
+	return aside, nil
+}
+
+// tableRef is a ref that refTableRefs found. target is the ref it stands for, which
+// is HEAD's branch, and "" for one that names its commit itself.
+type tableRef struct{ name, commit, target string }
+
+// refTableRefs is HEAD and those of names, each a ref or a folder of refs, that the
+// worktree whose git directory is gitDir has in reftable, where no file names them.
+// A branch without a commit is left out. The list is empty for a repository that
+// keeps its refs as files: git is not asked about one.
+func refTableRefs(ctx context.Context, gitDir string, names ...string) (refs []tableRef, err error) {
+	if adminRecordRefTableError(gitDir) == nil {
+		return nil, nil
+	}
+	out, err := wtGitRead(ctx, gitDir, append([]string{"--git-dir=" + gitDir, "for-each-ref",
+		"--include-root-refs", "--format=%(refname) %(objectname) %(symref)", "HEAD"}, names...)...)
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range nonEmptyLines(out) {
+		ref := append(strings.Fields(line), "", "")
+		refs = append(refs, tableRef{name: ref[0], commit: ref[1], target: ref[2]})
+	}
+	if !slices.ContainsFunc(refs, func(ref tableRef) bool { return ref.name == "HEAD" }) {
+		// Its branch has no commit, or git lists nothing from tables it cannot read.
+		if _, err := wtGitRead(ctx, gitDir, "--git-dir="+gitDir, "symbolic-ref", "HEAD"); err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
 }
 
 // boundedUTF16 is the start of s, at most n UTF-16 units.
@@ -740,9 +790,9 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, mai
 		return putTrashEntryBack(wt, entry, fmt.Sprintf(
 			"%s was not removed: what was moved into the trash is not a folder (%v)", wt.Abs, derr), res)
 	}
-	if gitPointerText(entry) != pointer {
+	if gitPointerText(entry) != pointer || isGitDirectory(entry) {
 		return putTrashEntryBack(wt, entry, fmt.Sprintf(
-			"%s was not removed: its .git changed between its check and its move into the trash", wt.Abs), res)
+			"%s was not removed: its .git changed, or it became a repository, between its check and its move into the trash", wt.Abs), res)
 	}
 
 	// Done: from here on every answer is removed. A pointer that cannot be
