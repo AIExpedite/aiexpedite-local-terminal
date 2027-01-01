@@ -73,17 +73,20 @@ func (fx wtFixture) deleteFolderReq(rel string) worktreeRemoveRequest {
 	return req
 }
 
-// forgetReviews is what a restart of the app does to the reviews it remembers.
-func forgetReviews() {
-	worktreeReviews.mu.Lock()
-	defer worktreeReviews.mu.Unlock()
-	clear(worktreeReviews.marks)
-}
-
-// reviewStatusOf is git's status as the card's digest covers it, read by the test.
-func reviewStatusOf(t *testing.T, dir string) string {
+// reviewDigestOf is a review's digest as the test works it out: HEAD, git's
+// status, and a hash of the staged versions and of each listed file's size and
+// time.
+func reviewDigestOf(t *testing.T, dir, head string, listed ...string) string {
 	t.Helper()
-	return wtMustGitRaw(t, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	status := wtMustGitRaw(t, dir, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	staged := wtMustGitRaw(t, dir, "ls-files", "--stage", "-z")
+	work := fmt.Sprintf("\x00%d\x00%s", len(staged), staged)
+	for _, file := range listed {
+		info, err := os.Lstat(filepath.Join(dir, file))
+		mustDo(t, err)
+		work += fmt.Sprintf("%s\x00%v %d %d\x00", file, info.Mode(), info.Size(), info.ModTime().UnixNano())
+	}
+	return digestOf(head + "\n" + status + "\n" + digestOf(work))
 }
 
 func digestOf(s string) string { return sha256Hex([]byte(s)) }
@@ -576,8 +579,8 @@ func TestReportOnlyReportsAndChangesNothing(t *testing.T) {
 	old := time.Now().Add(-time.Hour)
 	mustDo(t, os.Chtimes(filepath.Join(created.Path, "committed.txt"), old, old))
 
-	status := wtMustGitRaw(t, created.Path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	head := wtMustGit(t, created.Path, "rev-parse", "HEAD")
+	digest := reviewDigestOf(t, created.Path, head, "README.md", filepath.Join("new folder", "a b.txt"))
 	adminDir := adminDirOf(t, fx, created.Path)
 	files, record, refs := treeOf(t, created.Path), treeOf(t, adminDir), allRefsOf(t, fx)
 
@@ -592,7 +595,7 @@ func TestReportOnlyReportsAndChangesNothing(t *testing.T) {
 	}
 	report, _ := answer["report"].(map[string]any)
 	want := map[string]any{
-		"head": head, "digest": digestOf(head + "\n" + status), "dirtyCount": 2.0, "unpushedCount": 1.0,
+		"head": head, "digest": digest, "dirtyCount": 2.0, "unpushedCount": 1.0,
 		"dirtySample": []any{" M README.md", "?? new folder/a b.txt"}, "keptReason": keptReasonUncommittedWork,
 	}
 	if fmt.Sprint(report) != fmt.Sprint(want) {
@@ -639,8 +642,9 @@ func TestReportOnlyBoundsItsSample(t *testing.T) {
 	if got := len(report.DirtySample[1]); got > maxReportSampleLength || runtime.GOOS != "windows" && got != maxReportSampleLength {
 		t.Fatalf("dirtySample[1] is %d long, want it cut to %d", got, maxReportSampleLength)
 	}
-	if want := digestOf(*report.Head + "\n" + reviewStatusOf(t, created.Path)); report.Digest != want {
-		t.Fatalf("digest = %s, want %s", report.Digest, want)
+	wtWrite(t, filepath.Join(created.Path, "f249.txt"), "x, and more\n")
+	if reviewOf(t, fx, fx.wtPath("demo")).Digest == report.Digest {
+		t.Fatal("the digest ends where the sample does")
 	}
 	if got := boundedUTF16("a😀b", 2); got != "a" {
 		t.Fatalf("boundedUTF16 cut a pair in two: %q", got)
@@ -774,7 +778,7 @@ func TestDiscardUncommittedKeepsAFolderChangedWhileItRuns(t *testing.T) {
 				}
 				res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
 				assertChangedSinceReview(t, fx, res, path, keptReasonUncommittedWork)
-				if res.Report.Digest == report.Digest && name != "a listed file edited again" {
+				if res.Report.Digest == report.Digest {
 					t.Fatal("the fresh report has the old digest")
 				}
 				assertStillRegistered(t, fx, path)
@@ -850,20 +854,6 @@ func TestDiscardUncommittedIsBusyWhenTheLastCheckTimesOut(t *testing.T) {
 	assertStillRegistered(t, fx, created.Path)
 }
 
-// After a restart only the digest is left, which still tells every change git's
-// status shows. A second edit of a listed file is the named limit.
-func TestDiscardUncommittedAfterARestartIsBoundByItsDigest(t *testing.T) {
-	fx, created := busyFixture(t, "feature/restart")
-	wtWrite(t, filepath.Join(created.Path, "mine.txt"), "mine\n")
-	report := reviewOf(t, fx, fx.wtPath("demo"))
-	forgetReviews()
-	wtWrite(t, filepath.Join(created.Path, "later.txt"), "later\n")
-	assertChangedSinceReview(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), report)), created.Path, keptReasonUncommittedWork)
-	mustDo(t, os.Remove(filepath.Join(created.Path, "later.txt")))
-	forgetReviews()
-	assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), report)), created.Path, checkUncommittedDiscarded)
-}
-
 var deviceRefusalPattern = regexp.MustCompile(`^(?:__[a-z_]+__: )?path policy refused \(([a-z0-9_]{1,64})\)`)
 
 func assertDeviceRefusal(t *testing.T, err error, rule string) {
@@ -904,7 +894,7 @@ func TestDiscardUncommittedOfAWorktreeWithoutAHead(t *testing.T) {
 	}
 	report := answer["report"].(map[string]any)
 	head, present := report["head"]
-	if !present || head != nil || report["digest"] != digestOf("\n"+reviewStatusOf(t, created.Path)) {
+	if !present || head != nil || !reviewDigestPattern.MatchString(fmt.Sprint(report["digest"])) {
 		t.Fatalf("report = %v, want head null and a digest", report)
 	}
 	if _, present := report["unpushedCount"]; present {
@@ -1031,8 +1021,8 @@ func TestDiscardOfAWorktreeWhoseStateCannotBeRead(t *testing.T) {
 		fx, path, _ := setup(t)
 		report := reviewOf(t, fx, fx.wtPath("demo"))
 		if report.StatusError == "" || report.DirtyCount != nil || report.DirtySample != nil || report.KeptReason != keptReasonStateUnreadable ||
-			report.Digest != digestOf(*report.Head+"\nstatus_unreadable\n") {
-			t.Fatalf("report = %+v, want a status error and the digest of one", report)
+			!reviewDigestPattern.MatchString(report.Digest) {
+			t.Fatalf("report = %+v, want a status error and a digest", report)
 		}
 		assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), report)), path, checkUncommittedDiscarded)
 		if got := localBranchSha(t, fx, "feature/corrupt"); got != *report.Head {
@@ -1329,25 +1319,19 @@ func TestDiscardUncommittedSeesACommitInAListedSubmodule(t *testing.T) {
 	}
 }
 
-// One command can arrive twice: the queue delivers it again, or the server sends
-// a claim again whose answer was lost. Its first answer showed the change; nobody
-// has confirmed it yet.
-func TestDiscardUncommittedSentTwiceIsRefusedTwice(t *testing.T) {
-	fx, created := busyFixture(t, "feature/sent-twice")
+// Another window can have asked for the later review, and one command can arrive
+// twice.
+func TestDiscardUncommittedIsBoundToTheReviewItConfirms(t *testing.T) {
+	fx, created := busyFixture(t, "feature/two-reviews")
 	mine := filepath.Join(created.Path, "mine.txt")
 	wtWrite(t, mine, "mine\n")
-	report := reviewOf(t, fx, fx.wtPath("demo"))
+	first := reviewOf(t, fx, fx.wtPath("demo"))
 	wtWrite(t, mine, "mine, and more\n")
-	req := fx.discardReq(fx.wtPath("demo"), report)
-	req.ClaimedAt = time.Now().UnixMilli()
-	assertChangedSinceReview(t, fx, mustRemove(t, req), created.Path, keptReasonUncommittedWork)
-	assertChangedSinceReview(t, fx, mustRemove(t, req), created.Path, keptReasonUncommittedWork)
-	shown := reviewOf(t, fx, fx.wtPath("demo"))
-	assertChangedSinceReview(t, fx, mustRemove(t, req), created.Path, keptReasonUncommittedWork)
-
-	again := fx.discardReq(fx.wtPath("demo"), shown)
-	again.ClaimedAt = req.ClaimedAt + 1
-	assertDiscarded(t, fx, mustRemove(t, again), created.Path, checkUncommittedDiscarded)
+	second := reviewOf(t, fx, fx.wtPath("demo"))
+	for range 2 {
+		assertChangedSinceReview(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), first)), created.Path, keptReasonUncommittedWork)
+	}
+	assertDiscarded(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), second)), created.Path, checkUncommittedDiscarded)
 }
 
 // Work that only the admin record holds is in no status and in no file of the
@@ -1390,7 +1374,7 @@ func TestDiscardUncommittedSeesWorkOnlyTheAdminRecordHolds(t *testing.T) {
 				}
 				res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
 				assertChangedSinceReview(t, fx, res, path, keptReasonUncommittedWork)
-				if res.Report.Digest != report.Digest {
+				if !slices.Equal(res.Report.DirtySample, report.DirtySample) {
 					t.Fatal("premise: git's status shows the change")
 				}
 				assertStillRegistered(t, fx, path)
@@ -1401,20 +1385,35 @@ func TestDiscardUncommittedSeesWorkOnlyTheAdminRecordHolds(t *testing.T) {
 	}
 }
 
-// Installed dependencies can hold more files than a content mark covers, and
-// come before the person's own files.
-func TestDiscardUncommittedLooksPastInstalledDependencies(t *testing.T) {
-	prev := maxReviewedFiles
-	maxReviewedFiles = 10
-	t.Cleanup(func() { maxReviewedFiles = prev })
+func TestDiscardUncommittedSeesAnEditInInstalledDependencies(t *testing.T) {
 	fx, created := busyFixture(t, "feature/dependencies")
-	for i := range maxReviewedFiles {
-		wtWrite(t, filepath.Join(created.Path, "node_modules", fmt.Sprintf("package-%d", i), "index.js"), "installed\n")
-	}
-	mine := filepath.Join(created.Path, "src", "mine.txt")
-	wtWrite(t, mine, "mine\n")
+	patched := filepath.Join(created.Path, "node_modules", "package", "index.js")
+	wtWrite(t, patched, "installed\n")
 	corruptIndex(t, created.Path)
 	report := reviewOf(t, fx, fx.wtPath("demo"))
-	wtWrite(t, mine, "mine, and more\n")
+	wtWrite(t, patched, "installed, and patched\n")
 	assertChangedSinceReview(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), report)), created.Path, keptReasonStateUnreadable)
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A review of only some of the files would be confirmed for all of them.
+func TestReviewThatRunsOutOfTimeIsNoReview(t *testing.T) {
+	dir := t.TempDir()
+	wtWrite(t, filepath.Join(dir, "nested", "a.txt"), "a\n")
+	wtWrite(t, filepath.Join(dir, "nested", "b.txt"), "b\n")
+	for name, listed := range map[string][]string{"listed one by one": {"nested/a.txt", "nested/b.txt"}, "listed whole": {"nested/"}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		files := 0
+		err := markFiles(ctx, writerFunc(func(p []byte) (int, error) {
+			files++
+			cancel()
+			return len(p), nil
+		}), dir, listed)
+		if !wtGitTimedOut(err) || files != 1 {
+			t.Errorf("%s: %d files read, err = %v; want it to end as out of time after the first", name, files, err)
+		}
+	}
 }

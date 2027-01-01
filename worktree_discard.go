@@ -5,14 +5,14 @@
 // what is in it, and the two discards a person confirms.
 //
 // `reportOnly` answers what is in the folder now and changes nothing. Its digest
-// covers HEAD and git's whole status, never the short sample on the row, which
-// can be a week old.
+// covers HEAD, git's whole status and the work behind that status (workMark),
+// never the short sample on the row, which can be a week old.
 //
-// `discardUncommitted` is bound to that review. The digest and the head are read
-// again before anything happens, again right before the rename, and the tree is
-// compared once more where the rename put it (reviewedDiscard); so is the work
-// that only the admin record holds (recordHeldWork). Any difference keeps the
-// folder and answers a fresh review. It gives up uncommitted files and
+// `discardUncommitted` is bound to that review by its digest alone, however often
+// the folder was reviewed since, and also after a restart of the app. The folder
+// is read again before anything happens, again right before the rename, and
+// compared once more where the rename put it (reviewedDiscard). Any difference
+// keeps it and answers a fresh review. The discard gives up uncommitted files and
 // a stopped operation, and nothing else: commits are kept on their branch or
 // saved on a local one, and work in a submodule keeps the folder.
 //
@@ -35,12 +35,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"unicode/utf16"
 )
 
@@ -67,14 +67,7 @@ const (
 const (
 	maxReportSample       = 200
 	maxReportSampleLength = 512
-	// maxRememberedReviews is how many folders' last reviews are remembered.
-	maxRememberedReviews = 256
 )
-
-// maxReviewedFiles is how many of the listed files a review's content mark
-// covers, those inside a folder git lists whole included. A variable so that
-// tests can lower it.
-var maxReviewedFiles = 20000
 
 // registrationCodeDiscardable reports whether a folder that failed this check
 // may be discarded unread: shared-constants
@@ -165,12 +158,13 @@ type worktreeRemoveReport struct {
 	KeptCode   string `json:"keptCode,omitempty"`
 }
 
-// worktreeReview is HEAD and git's status of a worktree, as a digest covers
-// them.
+// worktreeReview is what a review of a worktree covers.
 type worktreeReview struct {
 	head      string // "" when it cannot be read
 	status    string // `git status -z`, byte for byte
 	statusErr error
+	autostash string // wtAutostash
+	mark      string // workMark
 }
 
 // readWorktreeReview reads the worktree at path. An error is a read that ran out
@@ -184,16 +178,20 @@ func readWorktreeReview(ctx context.Context, path string) (worktreeReview, error
 		return r, err
 	}
 	r.status, r.statusErr = wtGitReadRaw(ctx, path, "status", "--porcelain=v1", "-z", "--untracked-files=all")
-	return r, wtTimeoutOnly(r.statusErr)
+	if err = wtTimeoutOnly(r.statusErr); err != nil {
+		return r, err
+	}
+	r.mark, r.autostash, err = workMark(ctx, path, r.contentPaths())
+	return r, err
 }
 
-// digest is the review's identity on the wire. The dialog shows what it covers.
+// digest is the review's identity on the wire. The server only hands it back.
 func (r worktreeReview) digest() string {
-	text := r.head + "\n" + r.status
+	status := r.status
 	if r.statusErr != nil {
-		text = r.head + "\nstatus_unreadable\n"
+		status = "status_unreadable\n"
 	}
-	sum := sha256.Sum256([]byte(text))
+	sum := sha256.Sum256([]byte(r.head + "\n" + status + "\n" + r.mark))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -214,9 +212,9 @@ func (r worktreeReview) entries() []string {
 	return entries
 }
 
-// contentPaths is where a content mark of the review looks: each listed path
-// relative to the worktree, a folder git lists whole (a repository of its own
-// inside the worktree) ending in a slash. Without a status it is everything.
+// contentPaths is where the review's mark looks: each listed path relative to the
+// worktree, a folder git lists whole (a repository of its own inside the worktree)
+// ending in a slash. Without a status it is everything.
 func (r worktreeReview) contentPaths() []string {
 	if r.statusErr != nil {
 		return []string{"./"}
@@ -230,14 +228,35 @@ func (r worktreeReview) contentPaths() []string {
 	return paths
 }
 
-// reviewedContentMark is the size and the time of each file at paths in the
-// folder at root. git's status is the same for a file edited once and twice, and
-// so is the digest: this is what tells the second edit, which nobody was shown.
-func reviewedContentMark(root string, paths []string) string {
+// workMark is a hash of the uncommitted work of the worktree at root that git's
+// status reads the same when it changes: the edits a stopped operation set aside,
+// the staged version of every file, and the size and the time of each listed file.
+// Every listed file counts, however many there are. It also returns the autostash.
+// After a move gitDir is the worktree's `--git-dir`. An error is a read that ran
+// out of time.
+func workMark(ctx context.Context, root string, listed []string, gitDir ...string) (mark, autostash string, err error) {
+	if autostash, err = wtAutostash(ctx, root, gitDir...); err != nil {
+		return "", "", err
+	}
+	staged, err := wtGitReadRaw(ctx, root, append(gitDir, "ls-files", "--stage", "-z")...)
+	if err != nil {
+		if wtGitTimedOut(err) {
+			return "", "", err
+		}
+		staged = "unreadable"
+	}
 	h := sha256.New()
-	files := 0
+	fmt.Fprintf(h, "%s\x00%d\x00%s", autostash, len(staged), staged)
+	if err := markFiles(ctx, h, root, listed); err != nil {
+		return "", "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), autostash, nil
+}
+
+// markFiles writes the size and the time of each file at listed, under root, to
+// h. An error is ctx's: it ended before every file was read.
+func markFiles(ctx context.Context, h io.Writer, root string, listed []string) error {
 	add := func(path string, info fs.FileInfo) {
-		files++
 		rel, _ := filepath.Rel(root, path)
 		if info == nil {
 			fmt.Fprintf(h, "%s\x00gone\x00", rel)
@@ -245,9 +264,9 @@ func reviewedContentMark(root string, paths []string) string {
 		}
 		fmt.Fprintf(h, "%s\x00%v %d %d\x00", rel, info.Mode(), info.Size(), info.ModTime().UnixNano())
 	}
-	for _, p := range paths {
-		if files >= maxReviewedFiles {
-			break
+	for _, p := range listed {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		path := filepath.Join(root, filepath.FromSlash(p))
 		info, err := os.Lstat(path)
@@ -259,17 +278,16 @@ func reviewedContentMark(root string, paths []string) string {
 			add(path, info)
 			continue
 		}
-		if git, gerr := os.Lstat(filepath.Join(path, ".git")); gerr == nil && git.Mode().IsRegular() && !strings.HasSuffix(p, "/") {
-			// A submodule. Its files and commits have proofs of their own, but a
-			// commit made after them leaves the status that lists it the same.
+		if git, gerr := os.Lstat(filepath.Join(path, ".git")); gerr == nil && git.Mode().IsRegular() {
+			// Its commits are not in this folder, and one made in it leaves the
+			// status that lists it the same.
 			gitDir, commonDir, _ := resolveGitDirs(path)
 			sha, _ := readGitHead(gitDir, commonDir)
 			fmt.Fprintf(h, "%s\x00%s\x00", p, sha)
-			continue
 		}
-		_ = filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
-			if files >= maxReviewedFiles {
-				return filepath.SkipAll
+		err = filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
 			if err != nil {
 				add(path, nil)
@@ -279,9 +297,6 @@ func reviewedContentMark(root string, paths []string) string {
 			switch {
 			case err != nil:
 				add(path, nil)
-			case d.IsDir() && d.Name() == "node_modules":
-				// It alone can use up the bound, before the files a person edits.
-				return filepath.SkipDir
 			case isWorktreeLink(info, path):
 				add(path, info)
 				if d.IsDir() {
@@ -292,50 +307,11 @@ func reviewedContentMark(root string, paths []string) string {
 			}
 			return nil
 		})
+		if err != nil {
+			return err
+		}
 	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// worktreeReviews is the last review answered for a folder, by its path. In
-// memory only: after a restart a discard is bound by its digest alone.
-var worktreeReviews = struct {
-	mu    sync.Mutex
-	marks map[string]rememberedReview
-}{marks: map[string]rememberedReview{}}
-
-type rememberedReview struct {
-	digest, mark string
-	held         recordHeldWork
-	// refused is the newest claimedAt of a discard that was answered
-	// changed_since_review. The same command can arrive again, and must not pass
-	// by the fresh review its own answer made.
-	refused int64
-}
-
-func rememberReview(path string, r worktreeReview, held recordHeldWork) {
-	mark := reviewedContentMark(path, r.contentPaths())
-	worktreeReviews.mu.Lock()
-	defer worktreeReviews.mu.Unlock()
-	if len(worktreeReviews.marks) >= maxRememberedReviews {
-		clear(worktreeReviews.marks)
-	}
-	key := pathIdentityKey(path)
-	worktreeReviews.marks[key] = rememberedReview{digest: r.digest(), mark: mark, held: held, refused: worktreeReviews.marks[key].refused}
-}
-
-func rememberRefusedDiscard(path string, claimedAt int64) {
-	worktreeReviews.mu.Lock()
-	defer worktreeReviews.mu.Unlock()
-	key := pathIdentityKey(path)
-	seen := worktreeReviews.marks[key]
-	seen.refused = max(seen.refused, claimedAt)
-	worktreeReviews.marks[key] = seen
-}
-
-func rememberedReviewOf(path string) rememberedReview {
-	worktreeReviews.mu.Lock()
-	defer worktreeReviews.mu.Unlock()
-	return worktreeReviews.marks[pathIdentityKey(path)]
+	return nil
 }
 
 // reportWorktreeOnly answers a review (`reportOnly`): it changes nothing, and
@@ -362,15 +338,14 @@ func reportWorktreeOnly(ctx context.Context, mainRepo string, wt resolvedWorktre
 	return res
 }
 
-// reportWorktree reads what is in the registered worktree wt now, and remembers
-// it as the folder's last review. pins needs no Head. An error is a read that
-// ran out of time.
+// reportWorktree reads what is in the registered worktree wt now. pins needs no
+// Head. An error is a read that ran out of time.
 func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir string, pins submodulePinSource) (*worktreeRemoveReport, error) {
 	review, err := readWorktreeReview(ctx, wt.Abs)
 	if err != nil {
 		return nil, err
 	}
-	report := &worktreeRemoveReport{Digest: review.digest()}
+	report := &worktreeRemoveReport{Digest: review.digest(), Autostash: review.autostash != ""}
 	if review.head != "" {
 		report.Head = &review.head
 		out, cerr := wtGitRead(ctx, wt.Abs, "rev-list", "--count", review.head, "--not", "--remotes")
@@ -407,11 +382,6 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		keep(keptReasonUncommittedWork, keptCodeOperationInProgress)
 	}
 	report.OperationMarker = marker
-	held, err := readRecordHeldWork(ctx, wt.Abs)
-	if err != nil {
-		return nil, err
-	}
-	report.Autostash = held.autostash != ""
 	unmerged, err := wtUnmergedPaths(ctx, wt.Abs)
 	if wtGitTimedOut(err) {
 		return nil, err
@@ -429,44 +399,7 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		}
 		keep(work.KeptReason, keptCodeSubmoduleWork)
 	}
-	rememberReview(wt.Abs, review, held)
 	return report, nil
-}
-
-// recordHeldWork is the uncommitted work that stands in a worktree's admin
-// record and not in its folder. git's status is the same when it changes, and a
-// content mark reads the folder only.
-type recordHeldWork struct {
-	autostash string // wtAutostash
-	// index is a hash of the version of every file git has staged, "" when the
-	// index cannot be read.
-	index string
-}
-
-// readRecordHeldWork reads it for the worktree at path. After a move gitDir is
-// its `--git-dir`. An error is a read that ran out of time.
-func readRecordHeldWork(ctx context.Context, path string, gitDir ...string) (held recordHeldWork, err error) {
-	if held.autostash, err = wtAutostash(ctx, path, gitDir...); err != nil {
-		return held, err
-	}
-	out, err := wtGitReadRaw(ctx, path, append(gitDir, "ls-files", "--stage", "-z")...)
-	if err != nil {
-		return held, wtTimeoutOnly(err)
-	}
-	sum := sha256.Sum256([]byte(out))
-	held.index = hex.EncodeToString(sum[:])
-	return held, nil
-}
-
-// differenceFrom says what of it is not as it was before, "" when all is.
-func (h recordHeldWork) differenceFrom(before recordHeldWork) string {
-	if h.autostash != before.autostash {
-		return "the edits a stopped git operation set aside are not the ones the review saw"
-	}
-	if h.index != before.index {
-		return "what is staged in it is not what the review saw"
-	}
-	return ""
 }
 
 // wtAutostash names the commit in which a stopped rebase or merge of the
@@ -508,15 +441,10 @@ func boundedUTF16(s string, n int) string {
 // reviewedDiscard binds an owner's Discard to the review it confirms.
 type reviewedDiscard struct {
 	digest, head string
-	claimedAt    int64 // 0 when the request names none
 	pins         submodulePinSource
-	// paths and mark are the files the review listed and their content mark, and
-	// held what its admin record held, all taken when the review was found to hold.
-	paths []string
-	mark  string
-	held  recordHeldWork
-	// before is the status the check after the rename compares with: the same
-	// command, run at the worktree's own path.
+	// seen is the last review read at the worktree's own path, and before the
+	// status the check after the rename compares with: the same command, run there.
+	seen      worktreeReview
 	before    string
 	beforeErr error
 }
@@ -524,42 +452,28 @@ type reviewedDiscard struct {
 // bind reads the worktree and says what differs from the review, "" when it
 // still holds. An error is a read that ran out of time, or, for a review that
 // could not read HEAD where HEAD can be read now, the refusal.
-func (d *reviewedDiscard) bind(ctx context.Context, path string) (why string, now worktreeReview, err error) {
-	if now, err = readWorktreeReview(ctx, path); err != nil {
-		return "", now, err
+func (d *reviewedDiscard) bind(ctx context.Context, path string) (why string, err error) {
+	if why, err = d.difference(ctx, path); err != nil {
+		return "", err
 	}
-	if d.head == "" && now.head != "" {
-		return "", now, policyRefusal(ruleDiscardReviewStale, fmt.Sprintf(
-			"the review could not read the HEAD of %s, and it is now %s, so nothing was removed", path, now.head))
+	if d.head == "" && d.seen.head != "" {
+		return "", policyRefusal(ruleDiscardReviewStale, fmt.Sprintf(
+			"the review could not read the HEAD of %s, and it is now %s, so nothing was removed", path, d.seen.head))
 	}
-	d.paths = now.contentPaths()
-	d.mark = reviewedContentMark(path, d.paths)
-	if d.held, err = readRecordHeldWork(ctx, path); err != nil {
-		return "", now, err
-	}
-	seen := rememberedReviewOf(path)
-	if d.claimedAt != 0 && d.claimedAt <= seen.refused {
-		return "this discard was already refused for a change, and the change has not been confirmed since", now, nil
-	}
-	if seen.digest == d.digest && now.digest() == d.digest {
-		if seen.mark != d.mark {
-			return "a file the review listed has been changed again", now, nil
-		}
-		if why = d.held.differenceFrom(seen.held); why != "" {
-			return why, now, nil
-		}
-	}
-	return d.differenceIn(now), now, nil
+	return why, nil
 }
 
-func (d *reviewedDiscard) differenceIn(now worktreeReview) string {
-	if now.head != d.head {
-		return fmt.Sprintf("HEAD was %s and is %s", orUnreadable(d.head), orUnreadable(now.head))
+func (d *reviewedDiscard) difference(ctx context.Context, path string) (why string, err error) {
+	if d.seen, err = readWorktreeReview(ctx, path); err != nil {
+		return "", err
 	}
-	if now.digest() != d.digest {
-		return "its uncommitted files are not the ones the review saw"
+	if d.seen.head != d.head {
+		return fmt.Sprintf("HEAD was %s and is %s", orUnreadable(d.head), orUnreadable(d.seen.head)), nil
 	}
-	return ""
+	if d.seen.digest() != d.digest {
+		return "its uncommitted work is not what the review saw", nil
+	}
+	return "", nil
 }
 
 func orUnreadable(head string) string {
@@ -576,21 +490,7 @@ func (d *reviewedDiscard) holdsNow(ctx context.Context, wt resolvedWorktreePath,
 	if wtGitTimedOut(d.beforeErr) {
 		return "", d.beforeErr
 	}
-	now, err := readWorktreeReview(ctx, wt.Abs)
-	if err != nil {
-		return "", err
-	}
-	if why = d.differenceIn(now); why != "" {
-		return why, nil
-	}
-	if reviewedContentMark(wt.Abs, d.paths) != d.mark {
-		return "a file the review listed has been changed again", nil
-	}
-	held, err := readRecordHeldWork(ctx, wt.Abs)
-	if err != nil {
-		return "", err
-	}
-	return held.differenceFrom(d.held), nil
+	return d.difference(ctx, wt.Abs)
 }
 
 // unchangedInTrash is the check after the rename: wt, now at entry, still has
@@ -600,7 +500,7 @@ func (d *reviewedDiscard) holdsNow(ctx context.Context, wt resolvedWorktreePath,
 //
 // The status is compared with the one from before the rename, not by the digest:
 // a status here must leave the submodules out (trashEntryStatusArgs), which the
-// review's does not.
+// review's does not. The work behind it is compared by its mark.
 func (d *reviewedDiscard) unchangedInTrash(ctx context.Context, wt resolvedWorktreePath, adminDir, entry string) (why string, changed bool, moved []trashMovedSubmodule) {
 	head, err := wtGitRead(ctx, entry, "--git-dir="+adminDir, "rev-parse", "--verify", "-q", "HEAD")
 	if wtGitTimedOut(err) {
@@ -627,15 +527,12 @@ func (d *reviewedDiscard) unchangedInTrash(ctx context.Context, wt resolvedWorkt
 	if why != "" {
 		return why, changed, moved
 	}
-	if reviewedContentMark(entry, d.paths) != d.mark {
-		return fmt.Sprintf("%s was not removed: a file the review listed was changed during its move into the trash", wt.Abs), true, nil
-	}
-	held, err := readRecordHeldWork(ctx, entry, "--git-dir="+adminDir)
+	mark, _, err := workMark(ctx, entry, d.seen.contentPaths(), "--git-dir="+adminDir)
 	if err != nil {
-		return fmt.Sprintf("%s was not removed: its admin record could not be read after the move into the trash: %v", wt.Abs, err), false, nil
+		return fmt.Sprintf("%s was not removed: its files could not be read again after the move into the trash: %v", wt.Abs, err), false, nil
 	}
-	if why = held.differenceFrom(d.held); why != "" {
-		return fmt.Sprintf("%s was not removed: %s", wt.Abs, why), true, nil
+	if mark != d.seen.mark {
+		return fmt.Sprintf("%s was not removed: its uncommitted work changed during its move into the trash", wt.Abs), true, nil
 	}
 	return "", false, moved
 }
@@ -648,7 +545,6 @@ func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePa
 		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 		return res
 	}
-	rememberRefusedDiscard(wt.Abs, d.claimedAt)
 	res.Busy, res.BusyReason, res.BusyObservedAgeMs = false, "", 0
 	res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeChangedSinceReview
 	if report.StatusError != "" {
