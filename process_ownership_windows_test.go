@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -406,6 +407,83 @@ func TestSessionTreesNeverTakeAReusedPIDForTheSession(t *testing.T) {
 	if !trees[1].Known || !slices.Contains(trees[1].PIDs, pid) {
 		t.Fatalf("trees = %+v, want the new session to keep its job", trees)
 	}
+}
+
+// TestSessionTreesGiveAJobToItsOwnRecordOnly: two records name one PID, the
+// kept one of a process that is gone and the one whose process got its number.
+// A job is counted for the process it was made for, whatever still runs.
+func TestSessionTreesGiveAJobToItsOwnRecordOnly(t *testing.T) {
+	// The ledger has the session "s" with a job that holds cmd and child.
+	setup := func(t *testing.T, before func(*spawnLedger)) (l *spawnLedger, cmd *exec.Cmd, child int) {
+		t.Helper()
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		cmd, stdin := startOwnedChild(t, "ledger-tree-on-stdin", mockSessionKillChildPidEnv, pidFile)
+		l = newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), "boot-two")
+		before(l)
+		l.TrackProcess("s", cmd.Process, startedSuspended(cmd))
+		if _, err := stdin.Write([]byte("go\n")); err != nil {
+			t.Fatal(err)
+		}
+		child = readPIDFile(t, pidFile)
+		childProc, err := os.FindProcess(child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = childProc.Kill() })
+		return l, cmd, child
+	}
+
+	t.Run("both processes have exited", func(t *testing.T) {
+		l, cmd, child := setup(t, func(l *spawnLedger) { l.OpenLogicalSession("s-old") })
+		rec := recordedProcess(t, cmd.Process)
+		stale := rec
+		stale.StartTime += "1"
+		l.mu.Lock()
+		l.entries[0].PIDs = []ledgerProcess{stale}
+		l.mu.Unlock()
+		_ = cmd.Process.Kill()
+		waitForProbe(t, rec, processGone, 10*time.Second)
+		trees := l.sessionTrees()
+		if trees[0].Known || len(trees[0].PIDs) != 0 {
+			t.Fatalf("tree = %+v, want nothing for the old session", trees[0])
+		}
+		if !trees[1].Known || !slices.Contains(trees[1].PIDs, child) {
+			t.Fatalf("tree = %+v, want the child %d that the process left", trees[1], child)
+		}
+	})
+
+	// The old session's process, renamed as gone, and its job.
+	age := func(l *spawnLedger, pid int) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.entries[0].PIDs[0].StartTime += "1"
+		l.jobStarts[pid] += "1"
+	}
+
+	t.Run("the later process got no job", func(t *testing.T) {
+		l, cmd, child := setup(t, func(*spawnLedger) {})
+		pid := cmd.Process.Pid
+		age(l, pid)
+		l.attachJob = func(*os.Process, bool) (uintptr, bool, error) { return 0, false, errors.New("no job") }
+		l.TrackProcess("s-new", cmd.Process, false)
+		trees := l.sessionTrees()
+		if !trees[0].Known || !slices.Contains(trees[0].PIDs, child) {
+			t.Fatalf("tree = %+v, want the old session to keep its job", trees[0])
+		}
+		if trees[1].Known || !slices.Equal(trees[1].PIDs, []int{pid}) {
+			t.Fatalf("tree = %+v, want the later process alone", trees[1])
+		}
+	})
+
+	t.Run("the later process is not recorded", func(t *testing.T) {
+		l, cmd, _ := setup(t, func(*spawnLedger) {})
+		age(l, cmd.Process.Pid)
+		l.startToken = func(int) (string, error) { return "", errors.New("unread") }
+		l.TrackProcess("s-new", cmd.Process, false)
+		if tree := l.sessionTrees()[0]; tree.Known || len(tree.PIDs) != 0 {
+			t.Fatalf("tree = %+v, want nothing for the old session", tree)
+		}
+	})
 }
 
 // TestJobProcessIDsGrowsToTheWholeList: more processes than the first buffer

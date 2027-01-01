@@ -63,6 +63,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -169,6 +170,9 @@ type ledgerEntry struct {
 	// be recorded (the ledger was full). This entry's OS boot says nothing
 	// about when that generation ran, so the OS-reboot proof never applies.
 	UnrecordedGeneration bool `json:"unrecordedGeneration,omitempty"`
+	// unrecorded: the processes of this boot that PIDs misses (Incomplete), until
+	// they are untracked. Not in the file.
+	unrecorded []int
 }
 
 type ledgerFileData struct {
@@ -187,6 +191,9 @@ type spawnLedger struct {
 	prevBootID string
 	entries    []*ledgerEntry
 	jobs       map[int]uintptr // pid → Job Object handle (Windows)
+	// jobStarts is pid → the start time of the process its job was made for. A
+	// kept record can name the same PID, and the job is not that one's.
+	jobStarts map[int]string
 	// overTrees holds the records whose whole tree sessionTrees saw gone. Their
 	// PIDs and group ids may be anybody's now. Replaced, never changed.
 	overTrees map[ledgerProcess]bool
@@ -229,6 +236,7 @@ func newSpawnLedger(path func() string, bootID string) *spawnLedger {
 		path:         path,
 		bootID:       bootID,
 		jobs:         make(map[int]uintptr),
+		jobStarts:    make(map[int]string),
 		reapDone:     make(chan struct{}),
 		now:          time.Now,
 		writeFile:    writeLedgerFileAtomic,
@@ -583,6 +591,7 @@ func (l *spawnLedger) TrackProcess(sessionID string, proc *os.Process, suspended
 			l.releaseJob(old)
 		}
 		l.jobs[proc.Pid] = job
+		l.jobStarts[proc.Pid] = token
 	}
 	e := l.currentLocked(sessionID)
 	l.reopenLocked(e)
@@ -600,8 +609,10 @@ func (l *spawnLedger) TrackProcess(sessionID string, proc *os.Process, suspended
 		e.Incomplete = true
 		fmt.Printf("%s[ledger] No start time for session %s PID %d (%v): it will never be reported reaped%s\n",
 			colorYellow, sessionID, proc.Pid, tokenErr, colorReset)
+		e.unrecorded = append(e.unrecorded, proc.Pid)
 	case len(e.PIDs) >= spawnLedgerMaxPIDs:
 		e.Incomplete = true
+		e.unrecorded = append(e.unrecorded, proc.Pid)
 	default:
 		e.PIDs = append(e.PIDs, ledgerProcess{PID: proc.Pid, StartTime: token, PGID: pgid, Contained: contained})
 	}
@@ -623,6 +634,7 @@ func (l *spawnLedger) UntrackProcess(sessionID string, pid int) {
 		l.releaseJobLocked(pid)
 		return
 	}
+	e.unrecorded = slices.DeleteFunc(e.unrecorded, func(p int) bool { return p == pid })
 	kept := e.PIDs[:0]
 	for _, p := range e.PIDs {
 		if p.PID != pid {
@@ -801,6 +813,7 @@ func (l *spawnLedger) ReleaseSession(sessionID string) {
 		e.PIDs = kept
 		e.Logical = false
 		e.PendingSpawns = 0
+		e.unrecorded = nil
 		e.Released = true
 		l.touch(e)
 	}
@@ -869,6 +882,7 @@ func (l *spawnLedger) releaseJobLocked(pid int) {
 	if job, ok := l.jobs[pid]; ok {
 		l.releaseJob(job)
 		delete(l.jobs, pid)
+		delete(l.jobStarts, pid)
 	}
 }
 
@@ -1156,9 +1170,9 @@ type sessionTree struct {
 	Released bool
 	PIDs     []int
 	// Known: PIDs is the whole Job Object (Windows) or process group (Unix) of
-	// every process recorded. Otherwise something is missing: the children of a
-	// process that is listed alone, or a tree that could not be proved to be the
-	// session's and is left out.
+	// every process of the session. Otherwise something is missing: the children
+	// of a process that is listed alone, a tree that could not be proved to be the
+	// session's, or a process that the ledger could not record.
 	Known bool
 }
 
@@ -1179,6 +1193,7 @@ type processTree struct {
 func (l *spawnLedger) sessionTrees() []sessionTree {
 	var trees []sessionTree
 	var counts []int
+	var unrecorded []bool
 	var owned []ownedSessionProcess
 	l.mu.Lock()
 	for _, e := range l.entries {
@@ -1187,8 +1202,13 @@ func (l *spawnLedger) sessionTrees() []sessionTree {
 		}
 		trees = append(trees, sessionTree{SessionID: e.SessionID, Released: e.Released})
 		counts = append(counts, len(e.PIDs))
+		unrecorded = append(unrecorded, len(e.unrecorded) > 0)
 		for _, p := range e.PIDs {
-			owned = append(owned, ownedSessionProcess{SessionID: e.SessionID, Process: p, Job: l.jobs[p.PID]})
+			o := ownedSessionProcess{SessionID: e.SessionID, Process: p}
+			if l.jobStarts[p.PID] == p.StartTime {
+				o.Job = l.jobs[p.PID]
+			}
+			owned = append(owned, o)
 		}
 	}
 	jobs := jobTreeMembers(owned)
@@ -1208,6 +1228,7 @@ func (l *spawnLedger) sessionTrees() []sessionTree {
 
 	for i, n := range counts {
 		trees[i].PIDs, trees[i].Known = joinTrees(parts[:n])
+		trees[i].Known = trees[i].Known && !unrecorded[i]
 		parts = parts[n:]
 	}
 	return trees

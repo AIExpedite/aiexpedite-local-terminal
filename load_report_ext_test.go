@@ -4,8 +4,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -266,6 +269,44 @@ func TestSessionTreesLeaveOutAPIDThatIsNoLongerTheRecordedProcess(t *testing.T) 
 	want := []sessionTree{{SessionID: "open", PIDs: []int{11}}}
 	if trees := l.sessionTrees(); !reflect.DeepEqual(trees, want) {
 		t.Fatalf("trees = %+v, want %+v", trees, want)
+	}
+}
+
+// A process that the ledger could not record is missing from its session's tree
+// until it ends.
+func TestSessionTreesAreNotKnownWhileAProcessIsUnrecorded(t *testing.T) {
+	for name, refuse := range map[string]func(l *spawnLedger){
+		"its start time was not read": func(l *spawnLedger) {
+			l.startToken = func(int) (string, error) { return "", errors.New("unread") }
+		},
+		"the session has too many": func(l *spawnLedger) {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			for e := l.entries[0]; len(e.PIDs) < spawnLedgerMaxPIDs; {
+				e.PIDs = append(e.PIDs, e.PIDs[0])
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), "boot-now")
+			first, _ := startLedgerChild(t, "grok-smoke-hang")
+			second, _ := startLedgerChild(t, "grok-smoke-hang")
+			expect := func(step string, known bool) {
+				t.Helper()
+				tree := l.sessionTrees()[0]
+				if tree.Known != known || !slices.Contains(tree.PIDs, first.Process.Pid) || slices.Contains(tree.PIDs, second.Process.Pid) {
+					t.Fatalf("%s: tree = %+v, want %d without %d, known %v", step, tree, first.Process.Pid, second.Process.Pid, known)
+				}
+			}
+			l.TrackProcess("s", first.Process, false)
+			expect("recorded", true)
+			refuse(l)
+			l.TrackProcess("s", second.Process, false)
+			expect("the second runs", false)
+			_ = second.Process.Kill()
+			l.UntrackProcess("s", second.Process.Pid)
+			expect("the second ended", true)
+		})
 	}
 }
 

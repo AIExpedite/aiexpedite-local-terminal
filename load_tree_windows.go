@@ -11,19 +11,19 @@
 
 package main
 
-// jobTreeMembers answers, by recorded PID, the processes in that one's job.
+// jobTreeMembers answers, by recorded process, the processes in its own job.
 // A record without a readable job is missing from the answer.
 //
 // THE CALLER HOLDS THE LEDGER'S LOCK: releaseJobLocked closes these handles
 // under it, and Windows may give a closed handle's value to another object.
-func jobTreeMembers(owned []ownedSessionProcess) map[int][]int {
-	members := make(map[int][]int, len(owned))
+func jobTreeMembers(owned []ownedSessionProcess) map[ledgerProcess][]int {
+	members := make(map[ledgerProcess][]int, len(owned))
 	for _, o := range owned {
 		if o.Job == 0 {
 			continue
 		}
 		if pids, err := jobProcessIDs(o.Job); err == nil {
-			members[o.Process.PID] = pids
+			members[o.Process] = pids
 		}
 	}
 	return members
@@ -31,22 +31,13 @@ func jobTreeMembers(owned []ownedSessionProcess) map[int][]int {
 
 // processTrees answers the tree of each recorded process, in their order, from
 // what jobTreeMembers read. Call it without the ledger's lock.
-//
-// The ledger keeps one job per PID. When two records name one PID, a kept one
-// and the process that got its number, the job is the live one's.
-func (l *spawnLedger) processTrees(owned []ownedSessionProcess, jobs map[int][]int, _ map[ledgerProcess]bool) []processTree {
-	records := make(map[int]int, len(owned))
-	for _, o := range owned {
-		records[o.Process.PID]++
-	}
+func (l *spawnLedger) processTrees(owned []ownedSessionProcess, jobs map[ledgerProcess][]int, _ map[ledgerProcess]bool) []processTree {
 	trees := make([]processTree, len(owned))
 	for i, o := range owned {
-		pids, read := jobs[o.Process.PID]
-		switch {
-		case !read:
-			trees[i] = l.treeAlone(o.Process)
-		case records[o.Process.PID] == 1 || l.probe(o.Process) == processOurs:
+		if pids, read := jobs[o.Process]; read {
 			trees[i] = processTree{PIDs: pids, Known: true}
+		} else {
+			trees[i] = l.treeAlone(o.Process)
 		}
 	}
 	return trees

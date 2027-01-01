@@ -23,14 +23,16 @@
 
 package main
 
+import "slices"
+
 // jobTreeMembers is Windows-only (Job Objects).
-func jobTreeMembers(owned []ownedSessionProcess) map[int][]int { return nil }
+func jobTreeMembers(owned []ownedSessionProcess) map[ledgerProcess][]int { return nil }
 
 // processTrees answers the tree of each recorded process, in their order.
 //
 // Call it without the ledger's lock: every spawn takes that lock, and on Linux
 // this reads all of /proc.
-func (l *spawnLedger) processTrees(owned []ownedSessionProcess, _ map[int][]int, over map[ledgerProcess]bool) []processTree {
+func (l *spawnLedger) processTrees(owned []ownedSessionProcess, _ map[ledgerProcess][]int, over map[ledgerProcess]bool) []processTree {
 	var pgids []int
 	for _, o := range owned {
 		if leadsGroup(o.Process) && !over[o.Process] {
@@ -49,8 +51,7 @@ func (l *spawnLedger) processTrees(owned []ownedSessionProcess, _ map[int][]int,
 		case over[o.Process]:
 			trees[i] = processTree{Known: true, Over: true}
 		case leadsGroup(o.Process):
-			members, read := groups[o.Process.PGID]
-			trees[i] = l.groupTree(o, members, read)
+			trees[i] = l.groupTree(o, groups[o.Process.PGID])
 		default:
 			trees[i] = l.treeAlone(o.Process)
 		}
@@ -61,9 +62,9 @@ func (l *spawnLedger) processTrees(owned []ownedSessionProcess, _ map[int][]int,
 func leadsGroup(p ledgerProcess) bool { return p.PGID > 0 && p.PGID == p.PID }
 
 // groupTree is the tree of a process recorded as the leader of a group whose
-// members were listed (read), or could not be. Exited members hold no memory and
-// are left out.
-func (l *spawnLedger) groupTree(o ownedSessionProcess, members []groupMember, read bool) processTree {
+// members were listed; none are when the group could not be read. Exited members
+// hold no memory and are left out.
+func (l *spawnLedger) groupTree(o ownedSessionProcess, members []groupMember) processTree {
 	p := o.Process
 	var live []int
 	for _, m := range members {
@@ -73,6 +74,7 @@ func (l *spawnLedger) groupTree(o ownedSessionProcess, members []groupMember, re
 	}
 	tree := processTree{PIDs: live, Known: true}
 
+	listed := slices.ContainsFunc(members, func(m groupMember) bool { return m.PID == p.PID })
 	leader := l.probe(p)
 	if leader == processGone {
 		if token, err := l.startToken(p.PID); err == nil {
@@ -80,14 +82,15 @@ func (l *spawnLedger) groupTree(o ownedSessionProcess, members []groupMember, re
 				return processTree{Known: true, Over: true}
 			}
 			// Exited and not reaped yet: it still holds the number.
-			leader = processOurs
+			leader, listed = processOurs, len(members) > 0
 		}
 	}
 	switch {
-	case leader == processOurs && read:
+	case leader == processOurs && listed:
 		return tree
 	case leader == processOurs:
-		return l.treeAlone(p)
+		// Not read, or the leader has moved to another group.
+		return processTree{PIDs: append(live, l.treeAlone(p).PIDs...)}
 	case len(live) == 0 && l.treeGone(p, 0):
 		return processTree{Known: true, Over: true}
 	case len(live) == 0:

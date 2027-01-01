@@ -223,6 +223,18 @@ func TestSessionTreesLeaveOutAReusedPIDThatLeadsNoGroup(t *testing.T) {
 	expectTree(t, "recorded without a group", l, false)
 }
 
+// TestGroupTreeCountsALeaderMissingFromTheList: the recorded process is there but
+// was not among the members, so it is counted and the list is not the whole tree.
+func TestGroupTreeCountsALeaderMissingFromTheList(t *testing.T) {
+	l := newOwningSessionLedger(t)
+	cmd, child := startOwnedSessionTree(t, l, "s")
+	o := ownedSessionProcess{SessionID: "s", Process: recordedProcess(t, cmd.Process)}
+	tree := l.groupTree(o, []groupMember{{PID: child}})
+	if tree.Known || tree.Over || !slices.Equal(tree.PIDs, []int{child, cmd.Process.Pid}) {
+		t.Fatalf("tree = %+v, want %d and its leader %d, not known", tree, child, cmd.Process.Pid)
+	}
+}
+
 // TestSessionTreesTrustAnUnreapedLeader: an exited leader that nobody waited
 // for still holds the number, so no marker is needed.
 func TestSessionTreesTrustAnUnreapedLeader(t *testing.T) {
