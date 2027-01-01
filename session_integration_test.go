@@ -308,6 +308,12 @@ func runMockCLI(mode string) {
 	case mockAgentMessagingCallerMode:
 		runMockAgentMessagingCaller()
 
+	case mockSessionEndpointCallerMode:
+		runMockSessionEndpointCaller()
+
+	case mockSessionAttachmentsCommandMode:
+		runMockSessionAttachmentsCommand()
+
 	case "opencode":
 		// The OpenCode usage parser probes `opencode models` and
 		// `opencode auth list`. Replay the exact output a real 1.18.15 install

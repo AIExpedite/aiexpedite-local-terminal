@@ -169,6 +169,117 @@ func TestCodexAgentMessagingArgs_OnlyWithTheSignedFlagAndNeverReadOnly(t *testin
 	}
 }
 
+// The tools of sent files are registered like the messaging ones, each feature
+// from its own flag: the one server is started for the features the start
+// turned on and no other, and a read-only session gets none of them.
+func TestCodexSessionToolArgs_NameTheFeaturesOfTheStart(t *testing.T) {
+	stubCodexMessagingExecutable(t, "/opt/AI Expedite/aiexpedite")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("APPDATA", "")
+
+	for _, c := range []struct {
+		name     string
+		tools    codexSessionTools
+		readOnly bool
+		// args is the server's argument list, or "" when there is no override.
+		args string
+	}{
+		{"neither feature", codexSessionTools{}, false, ""},
+		{"messaging alone, as it always was", codexSessionTools{messaging: true}, false, "['mcp']"},
+		{"sent files alone", codexSessionTools{attachments: true}, false, "['mcp', '--features=attachments']"},
+		{"both", codexSessionTools{messaging: true, attachments: true}, false, "['mcp', '--features=messaging,attachments']"},
+		{"sent files, read-only", codexSessionTools{attachments: true}, true, ""},
+		{"both, read-only", codexSessionTools{messaging: true, attachments: true}, true, ""},
+	} {
+		got := codexSessionToolArgs(c.tools, c.readOnly)
+		if c.args == "" {
+			if got != nil {
+				t.Errorf("%s: got an override %#v", c.name, got)
+			}
+			continue
+		}
+		want := []string{
+			"-c", "mcp_servers.aiexpedite.command='/opt/AI Expedite/aiexpedite'",
+			"-c", "mcp_servers.aiexpedite.args=" + c.args,
+			"-c", "mcp_servers.aiexpedite.env_vars=['AIEXPEDITE_SESSION_OWNER']",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: codexSessionToolArgs = %#v, want %#v", c.name, got, want)
+		}
+	}
+}
+
+// Turning the tools on changes nothing else about the launch: the argv with
+// them is the argv without them and then the three entries of the app's own
+// server. None of them is a sandbox, network, allowed-folder or approval
+// setting, so what the session may do stays what the person set.
+func TestCodexSessionToolArgs_ChangeNoSandboxNetworkOrApprovalSetting(t *testing.T) {
+	stubCodexMessagingExecutable(t, "/opt/AI Expedite/aiexpedite")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("APPDATA", "")
+
+	extra := []string{"-c", `model="gpt-5.4"`, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="on-request"`}
+	without := buildCodexAppServerLaunchArgs(extra, codexSessionToolArgs(codexSessionTools{}, false))
+	own := map[string]bool{
+		"mcp_servers.aiexpedite.command":  true,
+		"mcp_servers.aiexpedite.args":     true,
+		"mcp_servers.aiexpedite.env_vars": true,
+	}
+	for _, tools := range []codexSessionTools{{messaging: true}, {attachments: true}, {messaging: true, attachments: true}} {
+		with := buildCodexAppServerLaunchArgs(extra, codexSessionToolArgs(tools, false))
+		if len(with) != len(without)+2*len(own) || !reflect.DeepEqual(with[:len(without)], without) {
+			t.Fatalf("%+v: launch argv = %#v, want %#v and then the app's own server", tools, with, without)
+		}
+		seen := map[string]bool{}
+		for i, arg := range with[len(without):] {
+			if i%2 == 0 {
+				if arg != "-c" {
+					t.Errorf("%+v: %q is no override", tools, arg)
+				}
+				continue
+			}
+			key, value, _ := strings.Cut(arg, "=")
+			if !own[key] || seen[key] {
+				t.Errorf("%+v: the launch sets %q", tools, key)
+			}
+			seen[key] = true
+			for _, word := range []string{"sandbox", "network", "approval", "writable", "trust", "permission", "bypass"} {
+				if strings.Contains(strings.ToLower(value), word) {
+					t.Errorf("%+v: %q names %q", tools, arg, word)
+				}
+			}
+		}
+	}
+}
+
+// Each feature counts only from its own flag inside a signed start. A computer
+// with no command secret checks no signature, so there either flag is
+// anybody's to set: such a start gets no tools at all.
+func TestSignedCodexSessionTools_EachFeatureNeedsItsOwnSignedFlag(t *testing.T) {
+	signed := &Config{CommandSecret: "command-secret"}
+	both := commandMsg{AgentMessagingEnabled: true, SessionAttachmentsEnabled: true}
+	for _, c := range []struct {
+		name string
+		cfg  *Config
+		cmd  commandMsg
+		want codexSessionTools
+	}{
+		{"neither flag", signed, commandMsg{}, codexSessionTools{}},
+		{"messaging", signed, commandMsg{AgentMessagingEnabled: true}, codexSessionTools{messaging: true}},
+		{"sent files", signed, commandMsg{SessionAttachmentsEnabled: true}, codexSessionTools{attachments: true}},
+		{"both", signed, both, codexSessionTools{messaging: true, attachments: true}},
+		{"both, no command secret", &Config{}, both, codexSessionTools{}},
+		{"both, no configuration", nil, both, codexSessionTools{}},
+		// The session was given files, but the feature is off for this start.
+		{"files were sent, the feature is off", signed,
+			commandMsg{SessionHasAttachments: true, AttachmentImageIds: []string{"sa_0123456789abcdef0123456789abcdef"}}, codexSessionTools{}},
+	} {
+		if got := signedCodexSessionTools(c.cfg, c.cmd); got != c.want {
+			t.Errorf("%s: signedCodexSessionTools = %+v, want %+v", c.name, got, c.want)
+		}
+	}
+}
+
 // A path the override cannot carry leaves the session without the tools
 // instead of starting it with a broken or re-read value.
 // The flag counts only inside a signed start. A computer with no command
