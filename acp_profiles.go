@@ -712,10 +712,11 @@ func sameACPDrivers(a, b *acpDriversCapability) bool {
 	return true
 }
 
-// scheduleCLIVersionCapabilitiesRefresh runs refreshCLIVersionCapabilities off the caller's
-// goroutine: a version probe of another CLI must never hold a START or a
-// usage refresh. A var so the test suite can keep it from outliving the test
-// that triggered it (TestMain); refreshCLIVersionCapabilities is tested directly.
+// scheduleCLIVersionCapabilitiesRefresh runs refreshCLIVersionCapabilities off
+// the caller's goroutine: a version probe of another CLI must never hold a
+// START or a usage refresh. A var so the test suite can keep it from outliving
+// the test that triggered it (TestMain); refreshCLIVersionCapabilities is
+// tested directly.
 var scheduleCLIVersionCapabilitiesRefresh = func() { go refreshCLIVersionCapabilities() }
 
 // refreshCLIVersionCapabilities re-reads what an installed CLI's version

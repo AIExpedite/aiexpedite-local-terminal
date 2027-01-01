@@ -105,7 +105,8 @@ func TestLiveFollowUpInstalledVersionReadsTheACPDriver(t *testing.T) {
 	}
 }
 
-// pinCLIVersionCapabilitiesRefresh counts the capability re-reads scheduled during a test.
+// pinCLIVersionCapabilitiesRefresh counts the capability re-reads scheduled
+// during a test.
 func pinCLIVersionCapabilitiesRefresh(t *testing.T) *int {
 	t.Helper()
 	n := 0

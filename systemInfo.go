@@ -458,7 +458,8 @@ func republishRelayFollowUpCapability() bool {
 	machineInfoCache = &updated
 	machineInfoMu.Unlock()
 	// onMachineInfoStored only repeats a request that went out bare; one that
-	// already carried the capability-less MachineInfo must be re-sent too.
+	// already carried MachineInfo without this capability, or with an older
+	// one, must be re-sent too.
 	if onMachineCapabilityAdded != nil {
 		onMachineCapabilityAdded()
 	}
@@ -468,9 +469,9 @@ func republishRelayFollowUpCapability() bool {
 // watchRelayFollowUpLedgerOwnership republishes the follow-up capability at
 // once (which also corrects a changed live list) and, if it cannot be
 // advertised yet, waits on one background goroutine for the ledger AND the
-// relay-turn inbox to become ownable, republishing as soon as both are. The wait only starts when one of them is owned elsewhere — the
-// overlapping process is transitional (an automatic update handing over), so
-// a short poll closes the window the 6h refresh cadence would otherwise
+// relay-turn inbox to become ownable, republishing as soon as both are. The
+// wait only starts when one of them is owned elsewhere — the overlapping
+// process is transitional (an automatic update handing over), so a short poll closes the window the 6h refresh cadence would otherwise
 // leave. Each poll is one non-blocking flock attempt. Giving up after the
 // window is safe: queued delivery keeps working, and the next gather retries.
 func watchRelayFollowUpLedgerOwnership() {
@@ -916,7 +917,8 @@ func StartMachineInfoGathering() {
 			// A gather that ran while another agent process still owned the
 			// follow-up ledger or the relay-turn inbox advertised no
 			// `relayFollowUps`; republish it as soon as ownership of both
-			// lands instead of after the next 6h gather.
+			// lands instead of after the next 6h gather. A live list that
+			// differs from the gather's is corrected here too.
 			watchRelayFollowUpLedgerOwnership()
 			time.Sleep(machineInfoRefreshInterval)
 		}
