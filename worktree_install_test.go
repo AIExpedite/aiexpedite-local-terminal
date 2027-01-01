@@ -611,6 +611,18 @@ func TestInstallAProjectWithNoDependencies(t *testing.T) {
 	}
 }
 
+// npm links such a project into its own node_modules.
+func TestInstallAProjectThatDependsOnItself(t *testing.T) {
+	requireNpm(t)
+	fx := newInstallFixture(t)
+	fx.write(t, "bin/cli.js", "#!/usr/bin/env node\n")
+	fx.write(t, "package.json", `{"name":"demo","version":"1.0.0","bin":{"demo":"bin/cli.js"},"dependencies":{"demo":"file:."}}`)
+	fx.write(t, "package-lock.json", `{"name":"demo","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{
+		"":{"name":"demo","version":"1.0.0","dependencies":{"demo":"file:."}},
+		"node_modules/demo":{"resolved":"","link":true}}}`)
+	requireInstalled(t, fx.install(t))
+}
+
 // ─── the token rule and the environment ─────────────────────────────────────
 
 func TestWorktreeInstallEnvPassesATokenOnlyToAnAllowedRegistry(t *testing.T) {
@@ -794,6 +806,10 @@ func TestInstallDeclines(t *testing.T) {
 		}
 	}
 
+	selfLink := func(resolved string) func(*testing.T, *installFixture) {
+		return lock("node_modules/demo", `{"link":true,"resolved":"`+resolved+`"}`)
+	}
+
 	cases := map[string]struct {
 		set    func(*testing.T, *installFixture)
 		reason string
@@ -855,6 +871,17 @@ func TestInstallDeclines(t *testing.T) {
 			`{"version":"1.0.0","bin":["bin\\precious\\file"]}`)), installReasonExternalLink, ""},
 		"a program of a package's own node_modules": {lock("node_modules/x",
 			`{"version":"1.0.0","resolved":"https://registry.npmjs.org/x.tgz","bin":{"k":"node_modules/y/file"}}`), installReasonExternalLink, "node_modules/x"},
+		"a program of its own NODE_MODULES": {lock("node_modules/x",
+			`{"version":"1.0.0","resolved":"https://registry.npmjs.org/x.tgz","bin":{"k":"NODE_MODULES/y/file"}}`), installReasonExternalLink, "node_modules/x"},
+		"an entry under Node_Modules": {lock("Node_Modules/x", `{"version":"1.0.0"}`), installReasonExternalLink, "Node_Modules/x"},
+
+		// The lockfile does not say so, and npm takes it from package.json.
+		"the root's program behind a link": {both(link("bin"), selfLink(""),
+			write("package.json", `{"name":"demo","version":"1.0.0","bin":{"demo":"bin/precious/file"}}`)), installReasonExternalLink, "package.json"},
+		"the root's program, by another path to it": {both(link("bin"), selfLink("packages/.."),
+			write("package.json", `{"name":"demo","version":"1.0.0","bin":"bin/precious/file"}`)), installReasonExternalLink, "package.json"},
+		"the root's folder of programs": {both(link("bin"), selfLink("."),
+			write("package.json", `{"name":"demo","version":"1.0.0","directories":{"bin":"bin/precious"}}`)), installReasonExternalLink, "package.json"},
 
 		"ignore-scripts":              {npmrc("ignore-scripts=false"), installReasonNpmrcKeyNotAllowed, "ignore-scripts"},
 		"a quoted key":                {npmrc(`"ignore-scripts"=false`), installReasonNpmrcKeyNotAllowed, ""},

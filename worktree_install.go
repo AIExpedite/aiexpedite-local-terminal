@@ -404,7 +404,8 @@ func checkInstallPackages(wt resolvedWorktreePath) (installLock, *installRefusal
 	sum := sha256.Sum256(raw)
 	lock.Digest = hex.EncodeToString(sum[:])
 
-	if refusal := checkInstallPackageManager(wt); refusal != nil {
+	manifest, refusal := checkInstallPackageManager(wt)
+	if refusal != nil {
 		return lock, refusal
 	}
 
@@ -469,6 +470,9 @@ func checkInstallPackages(wt resolvedWorktreePath) (installLock, *installRefusal
 			if !inside || refuseLinkedComponents(wt.Abs, target) != nil || !lock.addFolder(wt, target) {
 				return lock, refuseInstall(installReasonExternalLink, "%s", key)
 			}
+			if target == "." && rootBinBehindLink(wt, manifest) {
+				return lock, refuseInstall(installReasonExternalLink, "the bin of package.json, which %s leads to", key)
+			}
 			continue
 		}
 		source := strings.ToLower(resolved)
@@ -510,43 +514,61 @@ func binBehindLink(wt resolvedWorktreePath, rel string, packaged bool, raw json.
 	return slices.ContainsFunc(files, func(f any) bool {
 		file, _ := f.(string)
 		file = path.Join("/", strings.ReplaceAll(file, `\`, "/")) // as npm reads it: `..` stops at the folder
-		return strings.Contains(file+"/", "/node_modules/") ||
+		return slices.ContainsFunc(strings.Split(file, "/"), isNodeModules) ||
 			!packaged && refuseLinkedComponents(wt.Abs, rel+file) != nil
 	})
 }
 
-// checkInstallPackageManager declines a repository that is not npm's.
-func checkInstallPackageManager(wt resolvedWorktreePath) *installRefusal {
+// rootBinBehindLink is binBehindLink for the root, for a package that depends
+// on itself. npm takes the root's programs from package.json, not from the
+// lockfile. Without a bin they are the files under directories.bin, which some
+// versions of npm also read through a link there, so that is never accepted.
+func rootBinBehindLink(wt resolvedWorktreePath, manifest map[string]json.RawMessage) bool {
+	directories, err := jsonField[map[string]json.RawMessage](manifest, "directories")
+	return err == nil && len(directories["bin"]) > 0 || binBehindLink(wt, "", false, manifest["bin"])
+}
+
+// isNodeModules is true in any case: most Macs and every Windows take
+// NODE_MODULES for the same folder.
+func isNodeModules(name string) bool { return strings.EqualFold(name, "node_modules") }
+
+// checkInstallPackageManager declines a repository that is not npm's, and
+// answers the fields of package.json for one that is.
+func checkInstallPackageManager(wt resolvedWorktreePath) (map[string]json.RawMessage, *installRefusal) {
 	raw, err := readPlainFile(filepath.Join(wt.Abs, "package.json"), maxLockfileBytes)
 	if err != nil {
-		return refuseInstall(installReasonNotCertified, "package.json: %v", err)
+		return nil, refuseInstall(installReasonNotCertified, "package.json: %v", err)
 	}
 	manifest, err := jsonFields(bytes.TrimPrefix(raw, utf8BOM))
 	if err != nil {
-		return refuseInstall(installReasonNotCertified, "package.json: %v", err)
+		return nil, refuseInstall(installReasonNotCertified, "package.json: %v", err)
 	}
 	if manager, err := jsonField[string](manifest, "packageManager"); err != nil || (manager != "" && !strings.HasPrefix(manager, "npm@")) {
-		return refuseInstall(installReasonOtherPackageManager, "packageManager %s", manager)
+		return nil, refuseInstall(installReasonOtherPackageManager, "packageManager %s", manager)
 	}
 	for _, name := range []string{"yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"} {
 		if _, err := os.Lstat(filepath.Join(wt.Abs, name)); err == nil {
-			return refuseInstall(installReasonOtherPackageManager, "%s", name)
+			return nil, refuseInstall(installReasonOtherPackageManager, "%s", name)
 		}
 	}
 	// npm reads it in place of package-lock.json, and nothing here checked it.
 	if _, err := os.Lstat(filepath.Join(wt.Abs, "npm-shrinkwrap.json")); err == nil {
-		return refuseInstall(installReasonNotCertified, "npm-shrinkwrap.json")
+		return nil, refuseInstall(installReasonNotCertified, "npm-shrinkwrap.json")
 	}
-	return nil
+	return manifest, nil
 }
 
 // lockPathInside cleans a path of a lockfile, which is relative to the worktree
-// with forward slashes, and reports whether it stays inside.
+// with forward slashes, and reports whether it stays inside. A node_modules in
+// another case is refused: npm takes it for a folder of the repository.
 func lockPathInside(p string) (string, bool) {
 	if strings.HasPrefix(p, "/") || strings.ContainsAny(p, `\:`) {
 		return "", false
 	}
 	p = path.Clean(p)
+	if slices.ContainsFunc(strings.Split(p, "/"), func(part string) bool { return part != "node_modules" && isNodeModules(part) }) {
+		return "", false
+	}
 	return p, p != ".." && !strings.HasPrefix(p, "../")
 }
 
