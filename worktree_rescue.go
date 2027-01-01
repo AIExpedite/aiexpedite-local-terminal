@@ -47,7 +47,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -197,6 +200,56 @@ func rescueGoneDetachedHead(ctx context.Context, mainRepo, head, rescueRef strin
 		return "", nil
 	}
 	return createLocalRescueBranch(ctx, mainRepo, rescueRef, head)
+}
+
+// rescueStarts gives the commits that a stopped rebase or bisect began at
+// (setAside.starts) a rescue branch when no branch of the person's, no
+// remote-tracking branch and no tag reaches them. It returns the last branch that
+// holds such a commit, "" when there is none, and how many commits it saved. A
+// branch that an earlier attempt made is found again, so its answer can name it.
+func rescueStarts(ctx context.Context, mainRepo string, starts []string, rescueRef string) (ref string, commits int, err error) {
+	for _, start := range starts {
+		if !gitShaPattern.MatchString(start) {
+			return "", 0, errors.New("the commit that the git operation stopped in it began at cannot be read, so it cannot be preserved")
+		}
+		count, rerr := wtGitRead(ctx, mainRepo, "rev-list", "--ignore-missing", "--count", start,
+			"--not", "--exclude=aix/rescue/*", "--branches", "--remotes", "--tags")
+		if rerr != nil {
+			return "", 0, fmt.Errorf("reading whether a branch holds %s, where the git operation stopped in it began: %w", start, rerr)
+		}
+		n, _ := strconv.Atoi(count)
+		if n == 0 {
+			continue
+		}
+		if ref, err = createLocalRescueBranch(ctx, mainRepo, rescueRef, start); err != nil {
+			return "", 0, err
+		}
+		commits += n
+	}
+	return ref, commits, nil
+}
+
+// rescueRecordCommits saves the commits that only the admin record adminDir, which
+// is about to go without its folder, may name: its detached HEAD
+// (rescueGoneDetachedHead) and where a rebase or a bisect stopped in it began
+// (rescueStarts). It returns the branch to report, "" when nothing needed one.
+func rescueRecordCommits(ctx context.Context, mainRepo, adminDir, head string, detached bool, rescueRef string) (string, error) {
+	rescued := ""
+	if detached {
+		var err error
+		if rescued, err = rescueGoneDetachedHead(ctx, mainRepo, head, rescueRef); err != nil {
+			return "", err
+		}
+	}
+	files := make([]string, 0, len(setAsideFiles))
+	for _, name := range setAsideFiles {
+		files = append(files, filepath.Join(adminDir, filepath.FromSlash(name)))
+	}
+	began, _, err := rescueStarts(ctx, mainRepo, readSetAside(files).starts, rescueRef)
+	if err != nil || began == "" {
+		return rescued, err
+	}
+	return began, nil
 }
 
 // rescueRefSha answers the THREE states a ref read actually has, because

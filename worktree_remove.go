@@ -589,7 +589,33 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 				}
 				return res, nil
 			}
-		} else {
+		}
+		began := ""
+		if reviewed != nil {
+			// The commits that the operation this discard gives up moved HEAD away
+			// from, which the proof above did not look at.
+			var n int
+			var berr error
+			if began, n, berr = rescueStarts(ctx, mainRepo, reviewed.seen.aside.starts, rescueRef); berr != nil {
+				if wtGitTimedOut(berr) {
+					res.setBusy(worktreeBusyStatusTimeout, 0, berr.Error())
+					return res, nil
+				}
+				res.Kept, res.KeptReason, res.Detail = true, keptReasonRescueFailed, berr.Error()
+				return res, nil
+			}
+			if began != "" {
+				if res.RescueOutcome != "" {
+					// The answer has room for one branch: the one with the work as it
+					// was before the operation.
+					logLocalOnly("[worktree-rescue] %s: its HEAD is saved on %s, and the commits that the operation stopped in it began at on %s",
+						wt.Abs, res.RescueBranch, began)
+				}
+				res.RescueBranch, res.RescueOutcome, res.RescueCommits = began, rescueOutcomeBranchCreated, n
+				res.ChecksPassed = append(res.ChecksPassed, "rescue_branch_created")
+			}
+		}
+		if !unpushed && began == "" {
 			// ONLY when there was nothing to save. This token used to be appended
 			// unconditionally, so a retirement that had just rescued commits
 			// reported "nothing_unpushed" beside "rescue_pushed" — two claims that
@@ -791,9 +817,9 @@ func removeRecordOfGoneFolder(ctx context.Context, wt resolvedWorktreePath, main
 // agent.log: the record that goes here is the last thing that said where that
 // write is.
 //
-// The record can also be the last thing that names a commit: a detached HEAD
-// that is on no remote is given a rescue branch first (rescueGoneDetachedHead),
-// and a rescue that fails keeps the record, as a command error. And when a
+// The record can also be the last thing that names a commit, which is given a
+// rescue branch first (rescueRecordCommits), and a rescue that fails keeps the
+// record, as a command error. And when a
 // snapshot was asked for, the one an earlier attempt took is reported, because
 // that attempt's answer may be what was lost (lostSnapshotOf).
 func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath, mainRepo string, req worktreeRemoveRequest, res worktreeRemoveResult) (worktreeRemoveResult, error) {
@@ -856,11 +882,9 @@ func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath
 	if err != nil {
 		return res, fmt.Errorf("%s was not removed: the HEAD of its admin record %s cannot be read: %w", wt.Abs, adminDir, err)
 	}
-	rescued := ""
-	if detached {
-		if rescued, err = rescueGoneDetachedHead(ctx, mainRepo, head, res.RescueBranch); err != nil {
-			return res, fmt.Errorf("%s was not removed: its detached HEAD could not be saved, so its admin record %s is kept: %w", wt.Abs, adminDir, err)
-		}
+	rescued, err := rescueRecordCommits(ctx, mainRepo, adminDir, head, detached, res.RescueBranch)
+	if err != nil {
+		return res, fmt.Errorf("%s was not removed: the commits only its admin record names could not be saved, so the record %s is kept: %w", wt.Abs, adminDir, err)
 	}
 	saved, err := lostSnapshotOf(ctx, mainRepo, wt, req, head)
 	if err != nil {

@@ -163,7 +163,7 @@ type worktreeReview struct {
 	head      string // "" when it cannot be read
 	status    string // `git status -z`, byte for byte
 	statusErr error
-	autostash string // wtAutostash
+	aside     setAside
 	mark      string // workMark
 }
 
@@ -181,7 +181,7 @@ func readWorktreeReview(ctx context.Context, path string) (worktreeReview, error
 	if err = wtTimeoutOnly(r.statusErr); err != nil {
 		return r, err
 	}
-	r.mark, r.autostash, err = workMark(ctx, path, r.contentPaths())
+	r.mark, r.aside, err = workMark(ctx, path, r.contentPaths())
 	return r, err
 }
 
@@ -228,29 +228,28 @@ func (r worktreeReview) contentPaths() []string {
 	return paths
 }
 
-// workMark is a hash of the uncommitted work of the worktree at root that git's
-// status reads the same when it changes: the edits a stopped operation set aside,
-// the staged version of every file, and the size and the time of each listed file.
-// Every listed file counts, however many there are. It also returns the autostash.
-// After a move gitDir is the worktree's `--git-dir`. An error is a read that ran
-// out of time.
-func workMark(ctx context.Context, root string, listed []string, gitDir ...string) (mark, autostash string, err error) {
-	if autostash, err = wtAutostash(ctx, root, gitDir...); err != nil {
-		return "", "", err
+// workMark is a hash of the work in the worktree at root that git's status reads
+// the same when it changes: what a stopped operation set aside, the staged version
+// of every file, and the size and the time of each listed file. Every listed file
+// counts, however many there are. It also returns what was set aside. After a move
+// gitDir is the worktree's `--git-dir`. An error is a read that ran out of time.
+func workMark(ctx context.Context, root string, listed []string, gitDir ...string) (mark string, aside setAside, err error) {
+	if aside, err = wtSetAside(ctx, root, gitDir...); err != nil {
+		return "", aside, err
 	}
 	staged, err := wtGitReadRaw(ctx, root, append(gitDir, "ls-files", "--stage", "-z")...)
 	if err != nil {
 		if wtGitTimedOut(err) {
-			return "", "", err
+			return "", aside, err
 		}
 		staged = "unreadable"
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%d\x00%s", autostash, len(staged), staged)
+	fmt.Fprintf(h, "%v\x00%d\x00%s", aside, len(staged), staged)
 	if err := markFiles(ctx, h, root, listed); err != nil {
-		return "", "", err
+		return "", aside, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), autostash, nil
+	return hex.EncodeToString(h.Sum(nil)), aside, nil
 }
 
 // markFiles writes the size and the time of each file at listed, under root, to
@@ -345,7 +344,7 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	if err != nil {
 		return nil, err
 	}
-	report := &worktreeRemoveReport{Digest: review.digest(), Autostash: review.autostash != ""}
+	report := &worktreeRemoveReport{Digest: review.digest(), Autostash: len(review.aside.edits) > 0}
 	if review.head != "" {
 		report.Head = &review.head
 		out, cerr := wtGitRead(ctx, wt.Abs, "rev-list", "--count", review.head, "--not", "--remotes")
@@ -402,27 +401,65 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	return report, nil
 }
 
-// wtAutostash names the commit in which a stopped rebase or merge of the
-// worktree at path set uncommitted edits aside, "" when there is none. An error
-// is a read that ran out of time.
-func wtAutostash(ctx context.Context, path string, gitDir ...string) (string, error) {
-	out, err := wtGitRead(ctx, path, append(gitDir, "rev-parse", "--git-path", "rebase-merge/autostash",
-		"--git-path", "rebase-apply/autostash", "--git-path", "MERGE_AUTOSTASH")...)
+// setAside is the commits that aborting a stopped git operation would bring back.
+// Neither the worktree's HEAD nor its status shows them.
+type setAside struct {
+	// edits is the autostash of a rebase or a merge: uncommitted edits.
+	edits []string
+	// starts is where a rebase or a bisect moved HEAD away from. A branch keeps
+	// those commits; in a detached worktree only its own git directory names them.
+	starts []string
+}
+
+// setAsideFiles are where git keeps them, in the worktree's own git directory.
+var setAsideFiles = []string{"rebase-merge/autostash", "rebase-apply/autostash", "MERGE_AUTOSTASH",
+	"rebase-merge/orig-head", "rebase-apply/orig-head", "BISECT_START"}
+
+// wtSetAside reads them for the worktree at path. An error is a read that ran out
+// of time.
+func wtSetAside(ctx context.Context, path string, gitDir ...string) (setAside, error) {
+	args := append(gitDir, "rev-parse")
+	for _, name := range setAsideFiles {
+		args = append(args, "--git-path", name)
+	}
+	out, err := wtGitRead(ctx, path, args...)
 	if err != nil {
-		return "", wtTimeoutOnly(err)
+		return setAside{}, wtTimeoutOnly(err)
 	}
-	for _, file := range nonEmptyLines(out) {
-		file = strings.TrimSpace(file)
+	files := nonEmptyLines(out)
+	for i, file := range files {
 		if !filepath.IsAbs(file) {
-			file = filepath.Join(path, file)
-		}
-		if raw, rerr := os.ReadFile(file); rerr == nil {
-			return "commit " + strings.TrimSpace(string(raw)), nil
-		} else if !errors.Is(rerr, fs.ErrNotExist) {
-			return "unreadable", nil
+			files[i] = filepath.Join(path, file)
 		}
 	}
-	return "", nil
+	return readSetAside(files), nil
+}
+
+// readSetAside reads the setAsideFiles that exist among files. One that cannot be
+// read counts, as "unreadable".
+func readSetAside(files []string) (aside setAside) {
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		commit := strings.TrimSpace(string(raw))
+		if err != nil {
+			commit = "unreadable"
+		}
+		switch filepath.Base(file) {
+		case "autostash", "MERGE_AUTOSTASH":
+			aside.edits = append(aside.edits, commit)
+		case "BISECT_START":
+			if err == nil && !gitShaPattern.MatchString(commit) {
+				continue // the name of the branch it began on
+			}
+			fallthrough
+		default:
+			aside.starts = append(aside.starts, commit)
+		}
+	}
+	return aside
 }
 
 // boundedUTF16 is the start of s, at most n UTF-16 units.
@@ -564,8 +601,9 @@ func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePa
 // and proved the registration code discardable.
 //
 // That record can be what keeps work of this path, although the folder no longer
-// leads to it: a detached HEAD is given a rescue branch, and commits in a
-// submodule's own repository keep the folder.
+// leads to it: the commits only it names are given a rescue branch
+// (rescueRecordCommits), and commits in a submodule's own repository keep the
+// folder.
 func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, mainRepo string, req worktreeRemoveRequest, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	record, err := findAdminDirForPath(mainRepo, wt.Abs)
 	if err != nil {
@@ -680,11 +718,11 @@ func saveRecordOfUnregistered(ctx context.Context, wt resolvedWorktreePath, main
 	}
 	head, detached, err := recordHead(ctx, mainRepo, record, false)
 	rescued := ""
-	if err == nil && detached {
-		rescued, err = rescueGoneDetachedHead(ctx, mainRepo, head, res.RescueBranch)
+	if err == nil {
+		rescued, err = rescueRecordCommits(ctx, mainRepo, record, head, detached, res.RescueBranch)
 	}
 	if err != nil {
-		detail := fmt.Sprintf("the HEAD of its admin record %s could not be saved: %v", record, err)
+		detail := fmt.Sprintf("the commits of its admin record %s could not be saved: %v", record, err)
 		if wtGitTimedOut(err) {
 			res.setBusy(worktreeBusyStatusTimeout, 0, detail)
 			return true

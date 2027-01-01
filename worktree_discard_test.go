@@ -80,7 +80,7 @@ func reviewDigestOf(t *testing.T, dir, head string, listed ...string) string {
 	t.Helper()
 	status := wtMustGitRaw(t, dir, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	staged := wtMustGitRaw(t, dir, "ls-files", "--stage", "-z")
-	work := fmt.Sprintf("\x00%d\x00%s", len(staged), staged)
+	work := fmt.Sprintf("{[] []}\x00%d\x00%s", len(staged), staged)
 	for _, file := range listed {
 		info, err := os.Lstat(filepath.Join(dir, file))
 		mustDo(t, err)
@@ -1089,6 +1089,116 @@ rm "$1.new"
 	if got := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/"+res.RescueBranch); got != rebased || !strings.HasPrefix(res.RescueBranch, "aix/rescue/") {
 		t.Fatalf("%s is at %s, want %s", res.RescueBranch, got, rebased)
 	}
+	// The commits it began with stay on their own branch.
+	if got := rescueBranchesOf(t, fx); len(got) != 1 {
+		t.Fatalf("rescue branches = %v, want one", got)
+	}
+}
+
+// stoppedDetached is a worktree on no branch with two commits of its own, changing
+// one.txt and then two.txt, while the default branch got a commit that changes the
+// file theirs. git args then stops part-way, with HEAD away from those two commits.
+// began is the newer of them, and head where HEAD is now.
+func stoppedDetached(t *testing.T, branch, theirs string, args ...string) (fx wtFixture, path, began, head string) {
+	t.Helper()
+	fx, path = snapshotFixture(t, branch, map[string]string{"one.txt": "one\n", "two.txt": "two\n"}, nil)
+	commit := func(file, body string) {
+		wtWrite(t, filepath.Join(path, file), body)
+		wtMustGit(t, path, "commit", "-q", "-am", body+file)
+	}
+	wtMustGit(t, path, "checkout", "-q", "--detach", "origin/main")
+	commit(theirs, "theirs\n")
+	merged := wtMustGit(t, path, "rev-parse", "HEAD")
+	wtMustGit(t, path, "checkout", "-q", "--detach", "origin/main")
+	commit("one.txt", "mine\n")
+	commit("two.txt", "mine\n")
+	began = wtMustGit(t, path, "rev-parse", "HEAD")
+	wtMustGit(t, path, "update-ref", "refs/remotes/origin/main", merged)
+	_, _ = wtGit(context.Background(), path, args...)
+	head = wtMustGit(t, path, "rev-parse", "HEAD")
+	if marker, _, err := wtOperationMarker(context.Background(), path); err != nil || marker == "" || head == began {
+		t.Fatalf("fixture: marker %q (%v), HEAD %s, want a stopped operation away from %s", marker, err, head, began)
+	}
+	return fx, path, began, head
+}
+
+// In a worktree on no branch nothing but its own git directory names the commits
+// that a stopped rebase or bisect moved HEAD away from.
+func TestRemovalSavesWhereADetachedOperationBegan(t *testing.T) {
+	discard := func(t *testing.T, fx wtFixture, _ string) worktreeRemoveRequest {
+		return fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
+	}
+	rebase, bisect := []string{"rebase", "origin/main"}, []string{"bisect", "start", "HEAD", "HEAD~2"}
+	cases := map[string]struct {
+		theirs string
+		args   []string
+		remove func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest
+	}{
+		"a rebase at its first commit":  {"one.txt", rebase, discard},
+		"a rebase at its second commit": {"two.txt", rebase, discard},
+		"a rebase that applies patches": {"two.txt", []string{"rebase", "--apply", "origin/main"}, discard},
+		"a bisect":                      {"one.txt", bisect, discard},
+		"a rebase in a folder git does not know": {"two.txt", rebase, func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest {
+			mustDo(t, os.Remove(filepath.Join(path, ".git")))
+			return fx.deleteFolderReq(fx.wtPath("demo"))
+		}},
+		"a bisect in a folder that is gone": {"one.txt", bisect, func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest {
+			_, err := linkSafeRemoveAll(path)
+			mustDo(t, err)
+			return fx.removeReq(fx.wtPath("demo"))
+		}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fx, path, began, head := stoppedDetached(t, "feature/began", tc.theirs, tc.args...)
+			req := tc.remove(t, fx, path)
+			res := mustRemove(t, req)
+			if !res.Removed || res.RescueOutcome != rescueOutcomeBranchCreated || slices.Contains(res.ChecksPassed, "nothing_unpushed") {
+				t.Fatalf("res = %+v, want removed with %s", res, rescueOutcomeBranchCreated)
+			}
+			if got := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/"+res.RescueBranch); got != began {
+				t.Fatalf("%s is at %s, want %s, where the operation began", res.RescueBranch, got, began)
+			}
+			if held := wtMustGit(t, fx.MainRepo, "for-each-ref", "--contains", head); held == "" {
+				t.Fatalf("no ref holds %s, where HEAD was", head)
+			}
+			if req.DiscardUncommitted && res.RescueCommits != 2 {
+				t.Fatalf("rescueCommits = %d, want both commits on %s", res.RescueCommits, res.RescueBranch)
+			}
+		})
+	}
+}
+
+func rescueBranchesOf(t *testing.T, fx wtFixture) []string {
+	t.Helper()
+	return nonEmptyLines(wtMustGit(t, fx.MainRepo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aix/rescue/"))
+}
+
+func TestDiscardUncommittedAnswersTheSameRescueBranchAgain(t *testing.T) {
+	fx, _, began, _ := stoppedDetached(t, "feature/twice", "one.txt", "rebase", "origin/main")
+	req := fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
+	ctx, cancel := context.WithCancel(context.Background())
+	onRemoveCheck(t, "folder_not_in_use_before_delete", cancel)
+	res, err := removeWorktree(ctx, req)
+	mustDo(t, err)
+	if !res.Busy {
+		t.Fatalf("res = %+v, want busy", res)
+	}
+	res = mustRemove(t, req)
+	if !res.Removed || res.RescueOutcome != rescueOutcomeBranchCreated || !slices.Equal(rescueBranchesOf(t, fx), []string{res.RescueBranch}) {
+		t.Fatalf("res = %+v, rescue branches = %v, want the one of the first attempt", res, rescueBranchesOf(t, fx))
+	}
+	if got := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/"+res.RescueBranch); got != began {
+		t.Fatalf("%s is at %s, want %s", res.RescueBranch, got, began)
+	}
+}
+
+func TestDiscardUncommittedKeepsAFolderWhoseOperationsStartCannotBeRead(t *testing.T) {
+	fx, path, _, _ := stoppedDetached(t, "feature/unreadable-start", "one.txt", "rebase", "origin/main")
+	wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "rebase-merge", "orig-head"), "")
+	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo"))))
+	assertKept(t, res, keptReasonRescueFailed, "", path)
+	assertStillRegistered(t, fx, path)
 }
 
 // stoppedMergeWithAutostash is a worktree whose merge stopped in a conflict with
@@ -1343,6 +1453,11 @@ func TestDiscardUncommittedSeesWorkOnlyTheAdminRecordHolds(t *testing.T) {
 			fx, path := stoppedMergeWithAutostash(t, "feature/set-aside")
 			file, other := filepath.Join(adminDirOf(t, fx, path), "MERGE_AUTOSTASH"), wtMustGit(t, path, "rev-parse", "HEAD")
 			// What aborting, editing and merging again leaves, as far as a review tells.
+			return fx, path, func() { wtWrite(t, file, other+"\n") }
+		},
+		"another start of the stopped rebase": func(t *testing.T) (wtFixture, string, func()) {
+			fx, path, began, _ := stoppedDetached(t, "feature/other-start", "one.txt", "rebase", "origin/main")
+			file, other := filepath.Join(adminDirOf(t, fx, path), "rebase-merge", "orig-head"), wtMustGit(t, path, "rev-parse", began+"~1")
 			return fx, path, func() { wtWrite(t, file, other+"\n") }
 		},
 		"another version staged": func(t *testing.T) (wtFixture, string, func()) {
