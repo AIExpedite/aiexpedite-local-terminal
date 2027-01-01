@@ -524,6 +524,11 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if parentErr != nil {
 			return res, parentErr
 		}
+		// The disk floor, ahead of every step below that writes: the base ref's
+		// fetch, the stale admin record and the creation itself.
+		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
+			return res, derr
+		}
 		// The git floor (D34), for a NEW worktree only, and BEFORE the stale
 		// admin record is cleared: a refusal changes nothing on disk or in
 		// git's bookkeeping. Reuse, listing and removal never read the version.
@@ -842,6 +847,11 @@ func ensureCompanion(
 
 	if !wt.Exists {
 		// Before the feature folder is made, so a refusal creates nothing.
+		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
+			out.Error = derr.Error()
+			out.Reason = worktreePolicyRuleOf(derr)
+			return out
+		}
 		gitNote, gerr := worktreeGitFloorGate(enforceGitFloor)
 		if gerr != nil {
 			out.Error = gerr.Error()

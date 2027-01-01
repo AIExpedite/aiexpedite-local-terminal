@@ -34,6 +34,7 @@ func newWorktreeCapabilities() *worktreeCapabilities {
 		SubmoduleProof: true,
 		ScopedBusy:     processCwdScanSupported || trashRenameIsBusyProbe,
 		Trash:          true,
+		DiskFloor:      true,
 	}
 }
 
@@ -70,6 +71,13 @@ type worktreeCapabilities struct {
 	// the same on every computer. It shows which computers answer without the
 	// in-place delete.
 	Trash bool `json:"trash"`
+
+	// DiskFloor (DEVICE_WORKTREE_FEATURES.DISK_FLOOR): `__worktree_ensure__`
+	// refuses to CREATE a worktree or a companion, with rule `disk_low`, while
+	// its own reading of the root's free space is below the hard floor
+	// (worktree_disk_floor.go). No server gates on it, because the app refuses
+	// on its own.
+	DiskFloor bool `json:"diskFloor"`
 
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they
