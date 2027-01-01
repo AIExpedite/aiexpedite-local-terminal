@@ -1,0 +1,17 @@
+{
+  "name": "scripts-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "preinstall": "node -e \"require('fs').writeFileSync('@SENTINELS@/root-preinstall', '')\"",
+    "install": "node -e \"require('fs').writeFileSync('@SENTINELS@/root-install', '')\"",
+    "postinstall": "node -e \"require('fs').writeFileSync('@SENTINELS@/root-postinstall', '')\"",
+    "prepare": "node -e \"require('fs').writeFileSync('@SENTINELS@/root-prepare', '')\""
+  },
+  "dependencies": {
+    "aix-dependency": "1.0.0"
+  }
+}

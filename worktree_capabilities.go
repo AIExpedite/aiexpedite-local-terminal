@@ -35,6 +35,7 @@ func newWorktreeCapabilities() *worktreeCapabilities {
 		ScopedBusy:     processCwdScanSupported || trashRenameIsBusyProbe,
 		Trash:          true,
 		DiskFloor:      true,
+		DepsInstall:    true,
 		BranchReset:    true,
 		SnapshotRescue: true,
 	}
@@ -80,6 +81,11 @@ type worktreeCapabilities struct {
 	// (worktree_disk_floor.go). No server gates on it, because the app refuses
 	// on its own.
 	DiskFloor bool `json:"diskFloor"`
+
+	// DepsInstall (DEVICE_WORKTREE_FEATURES.DEPS_INSTALL): this build answers
+	// `__worktree_install_deps__` (worktree_install.go). It says nothing about
+	// the computer's npm: one without it declines `npm_not_found`.
+	DepsInstall bool `json:"depsInstall"`
 
 	// BranchReset (DEVICE_WORKTREE_FEATURES.BRANCH_RESET): `__worktree_ensure__`
 	// honours `resetBranchToRemote` (worktree_branch_reset.go).

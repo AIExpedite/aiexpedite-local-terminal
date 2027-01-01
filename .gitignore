@@ -37,6 +37,9 @@ dist/
 node_modules/
 package.json
 package-lock.json
+# ...except the npm projects worktree_install_test.go installs.
+!testdata/worktree_install/**/package.json
+!testdata/worktree_install/**/package-lock.json
 
 # Installer configuration
 *.iss

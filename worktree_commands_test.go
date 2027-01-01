@@ -1244,7 +1244,7 @@ func markDirForTest(t *testing.T, wtPath, rel string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := recordDepsMarker(wt, worktreeDepsSpec{Ecosystem: "npm", Dir: rel}, cand.Abs, "lockdigest"); err != nil {
+	if _, err := recordDepsMarker(context.Background(), wt, worktreeDepsSpec{Ecosystem: "npm", Dir: rel}, cand.Abs, "lockdigest"); err != nil {
 		t.Fatal(err)
 	}
 }

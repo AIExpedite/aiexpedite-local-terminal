@@ -7,6 +7,7 @@
 //	__worktree_list__         registered worktrees with clean/dirty/ahead/behind
 //	__worktree_remove__       remove ONE worktree, link-safe
 //	__worktree_evict_deps__   reclaim rebuildable directories, stay resumable
+//	__worktree_install_deps__ install npm dependencies, running no repository code
 //	__root_restore__          return a root checkout to its default branch
 //
 // They are modelled on __env_find_repos__: the app intercepts the command name
@@ -48,11 +49,12 @@ import (
 )
 
 const (
-	worktreeEnsureCommand    = "__worktree_ensure__"
-	worktreeListCommand      = "__worktree_list__"
-	worktreeRemoveCommand    = "__worktree_remove__"
-	worktreeEvictDepsCommand = "__worktree_evict_deps__"
-	rootRestoreCommand       = "__root_restore__"
+	worktreeEnsureCommand      = "__worktree_ensure__"
+	worktreeListCommand        = "__worktree_list__"
+	worktreeRemoveCommand      = "__worktree_remove__"
+	worktreeEvictDepsCommand   = "__worktree_evict_deps__"
+	worktreeInstallDepsCommand = "__worktree_install_deps__"
+	rootRestoreCommand         = "__root_restore__"
 )
 
 // Bounds. Every one is FIXED, never derived from an installed enum's length: a
@@ -83,7 +85,7 @@ const (
 func isWorktreeDeviceCommand(command string) bool {
 	switch command {
 	case worktreeEnsureCommand, worktreeListCommand, worktreeRemoveCommand,
-		worktreeEvictDepsCommand, rootRestoreCommand:
+		worktreeEvictDepsCommand, worktreeInstallDepsCommand, rootRestoreCommand:
 		return true
 	}
 	return false
@@ -148,6 +150,11 @@ func runWorktreeDeviceCommand(ctx context.Context, cmd commandMsg) (string, erro
 		var req worktreeEvictDepsRequest
 		if err = decodeEnvSetupArgs(cmd.Args, &req); err == nil {
 			result, err = evictWorktreeDeps(ctx, req)
+		}
+	case worktreeInstallDepsCommand:
+		var req worktreeInstallDepsRequest
+		if err = decodeEnvSetupArgs(cmd.Args, &req); err == nil {
+			result, err = installWorktreeDeps(ctx, req)
 		}
 	case rootRestoreCommand:
 		var req rootRestoreRequest
@@ -1168,7 +1175,7 @@ func reconcileDeps(wt resolvedWorktreePath, specs []worktreeDepsSpec, markDeps b
 		exists := serr == nil && info.IsDir() && !isWorktreeLink(info, abs)
 
 		if markDeps && exists {
-			marker, merr := recordDepsMarker(wt, spec, abs, digest)
+			marker, merr := recordDepsMarker(context.Background(), wt, spec, abs, digest)
 			if merr != nil {
 				rep.State, rep.Error = "unknown", merr.Error()
 				ready = false
@@ -1217,12 +1224,12 @@ func reconcileDeps(wt resolvedWorktreePath, specs []worktreeDepsSpec, markDeps b
 // recordDepsMarker is the device half of `prepare`: it writes the provenance
 // marker, its baseline manifest and its content digest for a directory the
 // platform has just created or cloned.
-func recordDepsMarker(wt resolvedWorktreePath, spec worktreeDepsSpec, abs, lockDigest string) (*depsProvenanceMarker, error) {
+func recordDepsMarker(ctx context.Context, wt resolvedWorktreePath, spec worktreeDepsSpec, abs, lockDigest string) (*depsProvenanceMarker, error) {
 	baseline, complete, err := scanBaseline(abs)
 	if err != nil {
 		return nil, err
 	}
-	treeDigest, digestComplete, err := digestTree(abs)
+	treeDigest, digestComplete, err := digestTree(ctx, abs)
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,7 @@
+{
+  "name": "aix-tool",
+  "version": "1.0.0",
+  "scripts": {
+    "postinstall": "node -e \"require('fs').writeFileSync('@SENTINELS@/workspace-postinstall', '')\""
+  }
+}
