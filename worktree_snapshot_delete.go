@@ -77,7 +77,11 @@ func deleteWorktreeSnapshot(ctx context.Context, req worktreeSnapshotDeleteReque
 		return res, policyRefusal(ruleSnapshotCommitInvalid, fmt.Sprintf("%q is not a full commit id", req.Commit))
 	}
 
-	commit, err := readSnapshotRef(ctx, mainRepo, req.Ref)
+	repo, err := openSnapshotRepo(mainRepo)
+	if err != nil {
+		return res, err
+	}
+	commit, err := repo.readRef(ctx, req.Ref)
 	if err != nil {
 		return res, fmt.Errorf("the snapshot ref could not be read: %w", err)
 	}
@@ -88,7 +92,7 @@ func deleteWorktreeSnapshot(ctx context.Context, req worktreeSnapshotDeleteReque
 	}
 	// git refuses when the ref has moved since the read. --no-deref: of a ref
 	// that names another one, git would otherwise delete that other ref.
-	if _, err := (snapshotGitCall{dir: mainRepo}).run(ctx, "update-ref", "--no-deref", "-d", req.Ref, req.Commit); err != nil {
+	if _, err := repo.git.run(ctx, "update-ref", "--no-deref", "-d", req.Ref, req.Commit); err != nil {
 		return res, fmt.Errorf("the snapshot ref could not be deleted: %w", err)
 	}
 	res.Deleted = true
@@ -108,13 +112,33 @@ func checkSnapshotRefOf(wt resolvedWorktreePath, ref string) error {
 	return nil
 }
 
-// readSnapshotRef is the commit ref points at, or "" when there is no such ref.
+// snapshotRepo is the one repository whose snapshot refs are read and deleted.
+type snapshotRepo struct {
+	git       snapshotGitCall
+	commonDir string // its git folder, which holds the refs
+}
+
+// openSnapshotRepo names the git folder to git. git would otherwise look for one
+// from mainRepo upwards, and read the enclosing repository when the HEAD of this
+// one is damaged.
+func openSnapshotRepo(mainRepo string) (snapshotRepo, error) {
+	_, commonDir, ok := resolveGitDirs(mainRepo)
+	if !ok {
+		return snapshotRepo{}, fmt.Errorf("the git folder of %s could not be read", mainRepo)
+	}
+	return snapshotRepo{
+		git:       snapshotGitCall{dir: mainRepo, env: []string{"GIT_DIR=" + commonDir}},
+		commonDir: commonDir,
+	}, nil
+}
+
+// readRef is the commit ref points at, or "" when there is no such ref.
 //
 // for-each-ref exits 0 either way, where a `rev-parse` of a missing ref and one
 // killed at its deadline fail alike (wtRevParse). It also exits 0 without the
 // ref when it could not read it, so its silence alone is not absence.
-func readSnapshotRef(ctx context.Context, mainRepo, ref string) (string, error) {
-	out, err := snapshotGitCall{dir: mainRepo}.run(ctx, "for-each-ref", "--format=%(refname) %(objectname)", ref)
+func (r snapshotRepo) readRef(ctx context.Context, ref string) (string, error) {
+	out, err := r.git.run(ctx, "for-each-ref", "--format=%(refname) %(objectname)", ref)
 	if err != nil {
 		return "", err
 	}
@@ -128,19 +152,14 @@ func readSnapshotRef(ctx context.Context, mainRepo, ref string) (string, error) 
 		}
 		return commit, nil
 	}
-	return "", checkNoRefFile(mainRepo, ref)
+	return "", r.checkNoRefFile(ref)
 }
 
-// checkNoRefFile fails unless mainRepo has no file for ref, which git did not
-// list. git only warns about a damaged ref file, says nothing about a folder it
-// may not open, and reads the enclosing repository when this one's HEAD is
-// damaged.
-func checkNoRefFile(mainRepo, ref string) error {
-	_, commonDir, ok := resolveGitDirs(mainRepo)
-	if !ok {
-		return fmt.Errorf("the git folder of %s could not be read", mainRepo)
-	}
-	_, err := os.Lstat(filepath.Join(commonDir, filepath.FromSlash(ref)))
+// checkNoRefFile fails unless the repository has no file for ref, which git did
+// not list. git only warns about a damaged ref file, and says nothing about a
+// folder it may not open.
+func (r snapshotRepo) checkNoRefFile(ref string) error {
+	_, err := os.Lstat(filepath.Join(r.commonDir, filepath.FromSlash(ref)))
 	if err == nil {
 		return fmt.Errorf("git does not list %s, and its file is there", ref)
 	}

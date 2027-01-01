@@ -260,7 +260,8 @@ func TestSnapshotDeleteFailedGitCallIsACommandError(t *testing.T) {
 
 // git answers for a ref it cannot read as if it were not there, with exit code 0:
 // with a warning for a damaged ref file, without a word for a folder it may not
-// open, and from the enclosing repository when this one's HEAD is damaged.
+// open, and, left to find the repository itself, from the enclosing one when this
+// one's HEAD is damaged.
 func TestSnapshotDeleteOfARefGitCannotReadIsACommandError(t *testing.T) {
 	fx, req := savedSnapshotFixture(t, "feature/snapshot-delete-unreadable", false)
 	gitDir := filepath.Join(fx.MainRepo, ".git")
@@ -294,7 +295,7 @@ func TestSnapshotDeleteOfARefGitCannotReadIsACommandError(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(filepath.Dir(file), 0o755) })
 		refuse(t)
 	})
-	t.Run("a repository git walks past", func(t *testing.T) {
+	walkedPast := func(t *testing.T) {
 		wtMustGit(t, fx.Root, "init", "-q")
 		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(fx.Root, ".git")) })
 		emptied(t, filepath.Join(gitDir, "HEAD"))
@@ -302,6 +303,15 @@ func TestSnapshotDeleteOfARefGitCannotReadIsACommandError(t *testing.T) {
 			t.Fatalf("git still reads %s", top)
 		}
 		refuse(t)
+	}
+	t.Run("a repository git walks past", walkedPast)
+	// The ref has no file of its own then. This subtest comes last: it stays packed.
+	t.Run("a repository git walks past, with its refs packed", func(t *testing.T) {
+		wtMustGit(t, fx.MainRepo, "pack-refs", "--all")
+		if _, err := os.Lstat(file); err == nil {
+			t.Fatalf("%s is still there", file)
+		}
+		walkedPast(t)
 	})
 	if res := mustSendSnapshotDelete(t, req); !res.Deleted {
 		t.Fatalf("res = %+v, want the snapshot still there to delete", res)
