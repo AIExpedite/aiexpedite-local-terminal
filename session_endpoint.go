@@ -4,8 +4,8 @@ package main
 // started.
 //
 // A session's own commands connect here: `aiexpedite sessions …`
-// (agent_messaging.go) and `aiexpedite mcp`, the same operations as tools
-// (agent_messaging_mcp.go).
+// (agent_messaging.go), `aiexpedite attachments …` (session_attachments.go)
+// and `aiexpedite mcp`, the same operations as tools (agent_messaging_mcp.go).
 // The endpoint is a Unix socket in the config directory, or a named pipe on
 // Windows, both for the current user only (session_endpoint_unix.go /
 // _windows.go). For each connection the app
@@ -29,8 +29,9 @@ package main
 // already read the device secret. This check stops one agent posing as another
 // by mistake or by argument, not hostile code under the same account.
 //
-// What a feature does with a proven caller is in a file of its own: messages
-// between a person's sessions are in agent_messaging_endpoint.go.
+// Two features are served, each in a file of its own: messages between a
+// person's sessions (agent_messaging_endpoint.go) and the files a person sent
+// to a session (session_attachments.go).
 
 import (
 	"bufio"
@@ -57,7 +58,13 @@ import (
 
 const (
 	// The local exchange: one request line, one answer line.
-	sessionEndpointVersion = 1
+	//
+	// Version 1 is cross-session messaging alone, as every app with an
+	// endpoint speaks it. A request of version 2 names the feature it is for.
+	// An app that knows only version 1 answers it "update the desktop app": it
+	// can never take `attachments list` for messaging's `list`.
+	sessionEndpointVersion        = 1
+	sessionEndpointFeatureVersion = 2
 
 	sessionEndpointMaxRequestBytes  = 128 * 1024
 	sessionEndpointMaxResponseBytes = 4 * 1024 * 1024
@@ -73,6 +80,10 @@ const (
 	// An answer of terminal-service to a signed request is a few records.
 	sessionDeviceMaxAnswerBytes = 2 * 1024 * 1024
 )
+
+// sessionEndpointFeatureAttachments is the `feature` of a request for the
+// files a person sent to the session. Messaging has none: it is version 1.
+const sessionEndpointFeatureAttachments = "attachments"
 
 // An Accept that fails is tried again after a short, growing pause; after
 // this many failures in a row the endpoint closes, so a caller is told at
@@ -103,7 +114,8 @@ const (
 )
 
 // sessionEndpointListening is true while the local endpoint accepts callers.
-// capabilities.agentMessaging is reported only then.
+// capabilities.agentMessaging and capabilities.sessionAttachments are reported
+// only then.
 var sessionEndpointListening atomic.Bool
 
 // sessionEndpointConn is one caller's connection. PeerPID is the connecting
@@ -129,9 +141,22 @@ type sessionEndpointListener interface {
 // nothing. Params are the feature's own, by operation.
 type sessionEndpointRequest struct {
 	Version   int             `json:"v"`
+	Feature   string          `json:"feature,omitempty"`
 	Operation string          `json:"operation"`
 	Owner     string          `json:"owner,omitempty"`
 	Params    json.RawMessage `json:"params"`
+}
+
+// readable reports a request this app knows how to read: messaging in
+// version 1, a named feature in version 2.
+func (r sessionEndpointRequest) readable() bool {
+	switch r.Version {
+	case sessionEndpointVersion:
+		return r.Feature == ""
+	case sessionEndpointFeatureVersion:
+		return r.Feature == sessionEndpointFeatureAttachments
+	}
+	return false
 }
 
 // The three things the desktop app can say back.
@@ -151,6 +176,18 @@ type sessionEndpointResponse struct {
 	Code    string          `json:"code,omitempty"`
 	Message string          `json:"message,omitempty"`
 	Status  int             `json:"status,omitempty"`
+	// Image is a picture's preview for the MCP server, which alone asks for
+	// it: a command never prints one (session_attachments.go).
+	Image *sessionEndpointImage `json:"image,omitempty"`
+
+	// afterWrite, when set, is told whether the line was written to the caller.
+	afterWrite func(written bool)
+}
+
+// sessionEndpointImage is a picture as text: base64, never raw bytes.
+type sessionEndpointImage struct {
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data"`
 }
 
 // sessionEndpointUnreadable answers a request this app cannot read: another
@@ -273,10 +310,12 @@ func (c sessionEndpointClient) ask(request sessionEndpointRequest) (sessionEndpo
 }
 
 // sessionCommandOutcome is what an operation gives its caller, whichever way
-// it was asked: one JSON object and the exit code that goes with it.
+// it was asked: one JSON object and the exit code that goes with it. Image is
+// a picture for an MCP tool result, never for a command's output.
 type sessionCommandOutcome struct {
-	JSON []byte
-	Exit int
+	JSON  []byte
+	Exit  int
+	Image *sessionEndpointImage
 }
 
 // sessionCommandFailure is the outcome when there is no answer to give: a code
@@ -487,7 +526,8 @@ type sessionRequestBody interface {
 }
 
 // sessionDeviceRequests signs a session's requests with the device secret and
-// posts them to terminal-service.
+// posts them to terminal-service. The endpoint and the attachment transfers
+// share one, so both use the same live registration.
 type sessionDeviceRequests struct {
 	// credentials are the live agent id and device secret, read on every
 	// request, so a new registration is picked up without a restart.
@@ -622,32 +662,38 @@ type sessionEndpoint struct {
 	// background is the work that outlives a caller's answer.
 	background sync.WaitGroup
 
-	messaging *agentMessagingState
+	messaging   *agentMessagingState
+	attachments *sessionAttachmentService
 }
 
 func newSessionEndpoint(listener sessionEndpointListener, cfg *Config) *sessionEndpoint {
 	ctx, cancel := context.WithCancel(context.Background())
+	device := newSessionDeviceRequests(cfg)
 	return &sessionEndpoint{
 		listener:              listener,
 		identify:              defaultSessionCallerIdentifier().identify,
-		sessionDeviceRequests: newSessionDeviceRequests(cfg),
+		sessionDeviceRequests: device,
 		ctx:                   ctx,
 		cancel:                cancel,
 		messaging:             newAgentMessagingState(),
+		attachments:           newSessionAttachmentService(ctx, device, appSessionAttachmentStore()),
 	}
 }
 
 // startSessionEndpoint opens the local endpoint and serves it until the app
 // shuts down. A computer where it cannot listen simply does not report
-// capabilities.agentMessaging.
+// capabilities.agentMessaging or capabilities.sessionAttachments.
 func startSessionEndpoint(cfg *Config, stop <-chan struct{}) {
 	listener, err := listenSessionEndpoint(sessionEndpointAddress())
 	if err != nil {
-		fmt.Printf("%s[session-endpoint] The local endpoint is not listening, so cross-session messaging is not offered: %v%s\n",
+		fmt.Printf("%s[session-endpoint] The local endpoint is not listening, so cross-session messaging and sent files are not offered: %v%s\n",
 			colorYellow, sessionEndpointRootCause(err), colorReset)
 		return
 	}
 	endpoint := newSessionEndpoint(listener, cfg)
+	// The app that listens is the one running app of this config directory:
+	// whatever an earlier run staged belongs to sessions that are gone.
+	startSessionAttachments(endpoint.attachments, stop)
 	sessionEndpointListening.Store(true)
 	go func() {
 		endpoint.serve()
@@ -657,7 +703,7 @@ func startSessionEndpoint(cfg *Config, stop <-chan struct{}) {
 		<-stop
 		endpoint.Close()
 	}()
-	fmt.Println("[aiexpedite] Session endpoint ready (cross-session messaging)")
+	fmt.Println("[aiexpedite] Session endpoint ready (cross-session messaging, sent files)")
 }
 
 // sessionEndpointRootCause is the innermost error of err: the cause without
@@ -718,8 +764,9 @@ func (e *sessionEndpoint) serve() {
 	}
 }
 
-// Close stops accepting callers and ends every `continue` still open: the
-// outbox job of terminal-service carries those reconnects on.
+// Close stops accepting callers and ends the work still open for them: every
+// `continue` (the outbox job of terminal-service carries those reconnects on)
+// and every transfer.
 func (e *sessionEndpoint) Close() {
 	e.cancel()
 	_ = e.listener.Close()
@@ -740,7 +787,7 @@ func (e *sessionEndpoint) handle(conn sessionEndpointConn) {
 	}
 	watchdog.Stop()
 	var request sessionEndpointRequest
-	if err := json.Unmarshal(line, &request); err != nil || request.Version != sessionEndpointVersion {
+	if err := json.Unmarshal(line, &request); err != nil || !request.readable() {
 		e.reply(conn, sessionEndpointUnreadable())
 		return
 	}
@@ -751,9 +798,10 @@ func (e *sessionEndpoint) handle(conn sessionEndpointConn) {
 }
 
 // answerInTurn answers one request as one of the callers the endpoint serves
-// at once. The count covers the work only (the checks and the signed request):
-// a caller that connects and sends nothing, or leaves its end open after the
-// answer, is ended by its own timer and takes no one's turn meanwhile.
+// at once. The count covers the work only (the checks, the signed request and
+// a transfer): a caller that connects and sends nothing, or leaves its end
+// open after the answer, is ended by its own timer and takes no one's turn
+// meanwhile.
 func (e *sessionEndpoint) answerInTurn(pid int, request sessionEndpointRequest) sessionEndpointResponse {
 	if e.callers.Add(1) > sessionEndpointMaxCallers {
 		e.callers.Add(-1)
@@ -764,6 +812,9 @@ func (e *sessionEndpoint) answerInTurn(pid int, request sessionEndpointRequest) 
 		}
 	}
 	defer e.callers.Add(-1)
+	if request.Feature == sessionEndpointFeatureAttachments {
+		return e.answerAttachments(pid, request)
+	}
 	return e.answerMessaging(pid, request)
 }
 
@@ -773,7 +824,11 @@ func (e *sessionEndpoint) answerInTurn(pid int, request sessionEndpointRequest) 
 func (e *sessionEndpoint) reply(conn sessionEndpointConn, response sessionEndpointResponse) {
 	closer := time.AfterFunc(sessionEndpointCloseTimeout, func() { _ = conn.Close() })
 	defer closer.Stop()
-	if _, err := conn.Write(append(sessionEndpointJSON(response), '\n')); err != nil {
+	_, err := conn.Write(append(sessionEndpointJSON(response), '\n'))
+	if response.afterWrite != nil {
+		response.afterWrite(err == nil)
+	}
+	if err != nil {
 		return
 	}
 	_, _ = io.Copy(io.Discard, conn)

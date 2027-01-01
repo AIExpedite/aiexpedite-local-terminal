@@ -352,6 +352,15 @@ type capabilitiesInfo struct {
 	// `agentMessagingEnabled` on a Codex start only to a computer that reports
 	// it, and shows one without it as unavailable.
 	AgentMessaging *agentMessagingCapability `json:"agentMessaging,omitempty"`
+	// SessionAttachments (shared-constants SESSION_ATTACHMENTS_CAPABILITY_KEY,
+	// deviceSupportsSessionAttachments): this build takes the files a person
+	// sends to a coding session at `contractVersion` — the `attachments`
+	// subcommand, the attachment tools of `mcp`, the local endpoint they reach
+	// the app through and the three signed command fields
+	// (session_attachments.go). Reported only while that endpoint is
+	// listening. terminal-service sends a message's files, and signs those
+	// fields, only to a computer that reports it.
+	SessionAttachments *sessionAttachmentsCapability `json:"sessionAttachments,omitempty"`
 }
 
 type relayFollowUpsCapability struct {
@@ -528,6 +537,7 @@ func newMachineCapabilities() *capabilitiesInfo {
 		WebPull:                  currentWebPullCapability(),
 		MemoryQuestions:          currentMemoryQuestionCapability(),
 		AgentMessaging:           currentAgentMessagingCapability(),
+		SessionAttachments:       currentSessionAttachmentsCapability(),
 		ACPDrivers:               acpDrivers,
 		MSPDrivers:               mspDrivers,
 		SessionEffortChange:      newSessionEffortChangeCapability(),

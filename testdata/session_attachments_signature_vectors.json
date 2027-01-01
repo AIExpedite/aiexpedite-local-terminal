@@ -1,0 +1,50 @@
+{
+  "comment": "Shared by aiexpedite-local-terminal and terminal-service (testdata/session_attachments_signature_vectors.json in both): keep identical. signedBody = session-attachments:<operation>:<sha256hex(rawBody)>; signature = hex HMAC-SHA256(agentSecret, agentId:timestamp:sha256hex(signedBody)). rawBody is the exact UTF-8 bytes of the request body.",
+  "vectors": [
+    {
+      "agentId": "agent-1",
+      "agentSecret": "secret",
+      "timestamp": 1800000000000,
+      "operation": "list",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-1\",\"callerSessionId\":\"session-1\",\"nonce\":\"00112233445566778899aabbccddeeff\"}",
+      "signedBody": "session-attachments:list:ff3da4eb9fd4cd9fd7d32175bb5cdcdc72740727d887b0afe279900bd92d9e72",
+      "signature": "dd3190a35eed9bb98f881de72bd27ba7e3db4696702e66fab32394b331a10925"
+    },
+    {
+      "agentId": "agent-1",
+      "agentSecret": "secret",
+      "timestamp": 1800000000001,
+      "operation": "preview",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-1\",\"callerSessionId\":\"session-1\",\"nonce\":\"0123456789abcdef0123456789abcdef\",\"attachmentId\":\"sa_0123456789abcdef0123456789abcdef\"}",
+      "signedBody": "session-attachments:preview:ea7ca5625a597b5601f6a78beb787c30bed967ea94a9121bfa71664b676c1e89",
+      "signature": "094f2ed6d07f61791fa023063713d3e2c7f5e1fb3a47ef7bd7c7f10813d27961"
+    },
+    {
+      "agentId": "a9f3c2d1-7b64-4e0a-9c55-2f1e8d7a6b40",
+      "agentSecret": "5f2b6c1d9e8a47b3a0c4d7e6f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0",
+      "timestamp": 1800000000002,
+      "operation": "original",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-1\",\"callerSessionId\":\"session-1\",\"nonce\":\"ffeeddccbbaa99887766554433221100\",\"attachmentId\":\"sa_0123456789abcdef0123456789abcdef\"}",
+      "signedBody": "session-attachments:original:e88aaab19fc2545409335db18f1c1a4194c9f6337ffff12472ab2ecf76db23b2",
+      "signature": "c75b2a0b9a856a2cf6d8cb3091e46c19bd449eccdeaaea5bcfa2a0d30aff503e"
+    },
+    {
+      "agentId": "agent-1",
+      "agentSecret": "secret",
+      "timestamp": 1800000000003,
+      "operation": "outcome",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-1\",\"callerSessionId\":\"session-1\",\"nonce\":\"89abcdef0123456789abcdef01234567\",\"attachmentId\":\"sa_0123456789abcdef0123456789abcdef\",\"transfer\":\"original\",\"delivered\":true,\"ms\":1840,\"bytes\":10485760}",
+      "signedBody": "session-attachments:outcome:1160a55857c7f7e8429c4d642c64888ab95c81a323d7ae754e04a62b11c28dca",
+      "signature": "b280518dd26f0ffa40d6b93f34215b1ec463f6ff1c9afb597d9417f7d028c874"
+    },
+    {
+      "agentId": "agent-1",
+      "agentSecret": "secret",
+      "timestamp": 1800000000004,
+      "operation": "outcome",
+      "rawBody": "{\"contractVersion\":1,\"workspaceID\":\"ws-1\",\"callerSessionId\":\"session-1\",\"nonce\":\"76543210fedcba9876543210fedcba98\",\"attachmentId\":\"sa_0123456789abcdef0123456789abcdef\",\"transfer\":\"preview\",\"delivered\":false,\"code\":\"SESSION_ATTACHMENT_PREVIEW_TIMEOUT\",\"ms\":10000}",
+      "signedBody": "session-attachments:outcome:906cda911f8c39b6adab30eab5bb863adeebea7dcefdaf0b904c7ddaa5d4ef88",
+      "signature": "360890919f64a6d73fed6b52efb32e757165ef6b70be03e1501ea1fe974b47ef"
+    }
+  ]
+}

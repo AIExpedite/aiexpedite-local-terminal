@@ -915,6 +915,7 @@ func isSigFailRateLimited() bool {
 // refreshId, riskLevel, executionId, cwd, conversationId, ackedTurnIds,
 // cliAgentCatalog, deliveryExpiresAt, cwdFence, approvalDefault,
 // approvalDisposition, instructionId, permissionMode, agentMessagingEnabled,
+// sessionAttachmentsEnabled, sessionHasAttachments, attachmentImageIds,
 // readOnly
 //
 // That list is a contract, not a description. Go marshals struct fields in
@@ -1072,7 +1073,7 @@ type signaturePayload struct {
 	PermissionMode string `json:"permissionMode,omitempty"`
 	// agentMessagingEnabled tells a `codex_appserver_start` to register the
 	// cross-session messaging MCP server for that launch (commandMsg
-	// AgentMessagingEnabled, codexAgentMessagingArgs). Signed, because it
+	// AgentMessagingEnabled, codexSessionToolArgs). Signed, because it
 	// decides whether the session gets tools that reach the person's other
 	// sessions: an injected `true` would hand them to a session whose policy
 	// says no, a stripped one would quietly take them away. Node's signCommand
@@ -1084,6 +1085,24 @@ type signaturePayload struct {
 	// without it and rejects the command. Pinned by
 	// TestSignedAgentMessagingEnabled_SitsBetweenPermissionModeAndReadOnly.
 	AgentMessagingEnabled bool `json:"agentMessagingEnabled,omitempty"`
+	// The three fields of the files a person sent to a coding session
+	// (session_attachments.go; commandMsg has what each one does). Signed,
+	// because each decides what this app does: an injected
+	// sessionAttachmentsEnabled would hand a Codex session tools its policy
+	// withholds, a stripped sessionHasAttachments would let a picture an agent
+	// prints through unfiltered, and a swapped attachmentImageIds would show
+	// the agent another file. Node's signCommand appends them after
+	// agentMessagingEnabled and before readOnly, in this order: each flag only
+	// when exactly true, the ids only as a non-empty list. omitempty drops
+	// false and an empty list here, so every other command keeps its
+	// byte-identical canonical. terminal-service sends them only to a device
+	// reporting capabilities.sessionAttachments — an older agent computes a
+	// canonical without them and rejects the command. Both sides are pinned to
+	// testdata/session_attachments_command_vectors.json
+	// (TestSignedSessionAttachmentFields_MatchTheSharedVectors).
+	SessionAttachmentsEnabled bool     `json:"sessionAttachmentsEnabled,omitempty"`
+	SessionHasAttachments     bool     `json:"sessionHasAttachments,omitempty"`
+	AttachmentImageIds        []string `json:"attachmentImageIds,omitempty"`
 	// readOnly asks for an ENFORCED read-only session (readonly_session.go).
 	// Signed so it can be neither stripped (a read-only review would run
 	// writable) nor injected. Node's signCommand appends `canonical.readOnly =
@@ -1150,7 +1169,11 @@ func signatureCanonical(cmd commandMsg) ([]byte, error) {
 		PermissionMode:      cmd.PermissionMode,
 		// Ungated: Node signs the flag whenever the command carries it as true.
 		AgentMessagingEnabled: cmd.AgentMessagingEnabled,
-		ReadOnly:              cmd.ReadOnly,
+		// Ungated as well: whatever the command carries is what was signed.
+		SessionAttachmentsEnabled: cmd.SessionAttachmentsEnabled,
+		SessionHasAttachments:     cmd.SessionHasAttachments,
+		AttachmentImageIds:        cmd.AttachmentImageIds,
+		ReadOnly:                  cmd.ReadOnly,
 	}
 
 	// Use json.NewEncoder with SetEscapeHTML(false) to match Node.js JSON.stringify behavior.
@@ -1392,12 +1415,32 @@ type commandMsg struct {
 
 	// AgentMessagingEnabled on a `codex_appserver_start` registers the
 	// cross-session messaging MCP server for that launch (`aiexpedite mcp`,
-	// codexAgentMessagingArgs): Codex's tool list is fixed when it starts, so
+	// codexSessionToolArgs): Codex's tool list is fixed when it starts, so
 	// terminal-service decides it per start from the session's policy. Absent
 	// or false, and on a read-only start, the session gets no such tools.
 	// Every other command type ignores it. SIGNED (see
 	// signaturePayload.AgentMessagingEnabled).
 	AgentMessagingEnabled bool `json:"agentMessagingEnabled,omitempty"`
+
+	// The files a person sent to a coding session (session_attachments.go).
+	// All three are SIGNED (see signaturePayload.SessionAttachmentsEnabled),
+	// and a command that was not signed is never believed: read them through
+	// signedSessionAttachmentsEnabled, signedSessionHasAttachments and
+	// signedAttachmentImageIds, never directly.
+	//
+	// SessionAttachmentsEnabled on a `codex_appserver_start` registers the
+	// attachment tools for that launch (`aiexpedite mcp`,
+	// codexSessionToolArgs), as AgentMessagingEnabled does for messaging.
+	// Every other command type ignores it: the other agents reach the same
+	// operations through `aiexpedite attachments`.
+	SessionAttachmentsEnabled bool `json:"sessionAttachmentsEnabled,omitempty"`
+	// SessionHasAttachments on any start says the session it continues was
+	// given files before, so its output is filtered from the first line.
+	SessionHasAttachments bool `json:"sessionHasAttachments,omitempty"`
+	// AttachmentImageIds on a send are the pictures this app fetches a
+	// preview of and puts on the turn: at most four ids of files the person
+	// sent to this session.
+	AttachmentImageIds []string `json:"attachmentImageIds,omitempty"`
 
 	// ReadOnly asks for an ENFORCED read-only coding-agent session
 	// (readonly_session.go): only a generic session_start of the bare `claude`
@@ -1685,6 +1728,9 @@ func invalidateRegistration(cfg *Config, reason string) {
 	// A deregistered computer keeps no WhatsApp session: log every link out
 	// and wipe it before the credentials go.
 	globalWhatsAppSupervisor.WipeAll()
+	// Nor a file a person sent to a coding session: the staged originals go,
+	// and every transfer under way ends (session_attachment_store.go).
+	appSessionAttachmentStore().removeAllSoon()
 
 	if err := cfg.MutateAndSave(ConfigPath(), func() {
 		cfg.AgentID = ""
@@ -7349,7 +7395,7 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		allowCommand = "codex"
 		allowArgs = buildCodexAppServerLaunchArgs(
 			codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode),
-			codexAgentMessagingArgs(signedAgentMessagingEnabled(cfg, cmd), cmd.ReadOnly),
+			codexSessionToolArgs(signedCodexSessionTools(cfg, cmd), cmd.ReadOnly),
 		)
 		dialogArgs = allowArgs
 		denyOutput = "codex app-server denied by user: not in allow list"
@@ -7998,13 +8044,14 @@ func handleCodexAppServerCommand(ctx context.Context, topic *pubsub.Publisher, c
 
 		// The signed coding-agent level becomes the launch's approval and
 		// sandbox defaults (permission_modes.go); empty keeps today's argv.
-		// The signed messaging flag adds the app's own MCP server override,
-		// after everything the caller sent (codexAgentMessagingArgs).
+		// The signed messaging and sent-files flags add the app's own MCP
+		// server override, after everything the caller sent
+		// (codexSessionToolArgs). They change nothing else of the launch.
 		err := globalCodexAppServerManager.StartWithMessaging(
 			cmd.SessionID,
 			cmd.Cwd,
 			codexAppServerPermissionArgs(cfg, cmd.Args, cmd.PermissionMode),
-			codexAgentMessagingArgs(signedAgentMessagingEnabled(cfg, cmd), cmd.ReadOnly),
+			codexSessionToolArgs(signedCodexSessionTools(cfg, cmd), cmd.ReadOnly),
 			cmd.WorkspaceID,
 			cmd.UID,
 			publishFn,

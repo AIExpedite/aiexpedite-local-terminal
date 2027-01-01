@@ -153,6 +153,14 @@ func sandboxTestConfigDir() (removeSandbox func() (failures int, err error)) {
 
 	fenceSandboxFromEnclosingRepositories(dir)
 
+	// The originals of sent files are staged under the per-user cache folder
+	// (session_attachment_store.go). On Windows that is %LOCALAPPDATA%, which
+	// none of the variables above moves, and moving it for the whole suite
+	// would take the Go build cache and PowerShell's own folders along. The
+	// store's own seam is moved instead; only the app stages, never a child.
+	cacheDir := filepath.Join(dir, "cache")
+	sessionAttachmentCacheDir = func() (string, error) { return cacheDir, nil }
+
 	baseDir = resolveBaseDir(runtime.GOOS, EnvConfigSuffix, dir, appData, xdgConfigHome)
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "sandboxTestConfigDir: cannot create %s: %v\n", baseDir, err)

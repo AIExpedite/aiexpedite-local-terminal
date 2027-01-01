@@ -142,11 +142,11 @@ func TestCodexAgentMessagingArgs_OnlyWithTheSignedFlagAndNeverReadOnly(t *testin
 		{"read-only without the flag", false, true},
 		{"read-only with the flag", true, true},
 	} {
-		if got := codexAgentMessagingArgs(c.enabled, c.readOnly); got != nil {
+		if got := codexSessionToolArgs(codexSessionTools{messaging: c.enabled}, c.readOnly); got != nil {
 			t.Errorf("%s: got an override %#v", c.name, got)
 		}
 		want := []string{"app-server", "--listen", "stdio://", "-c", `model="gpt-5.4"`}
-		got := buildCodexAppServerLaunchArgs([]string{"-c", `model="gpt-5.4"`}, codexAgentMessagingArgs(c.enabled, c.readOnly))
+		got := buildCodexAppServerLaunchArgs([]string{"-c", `model="gpt-5.4"`}, codexSessionToolArgs(codexSessionTools{messaging: c.enabled}, c.readOnly))
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: launch argv = %#v, want %#v", c.name, got, want)
 		}
@@ -157,9 +157,9 @@ func TestCodexAgentMessagingArgs_OnlyWithTheSignedFlagAndNeverReadOnly(t *testin
 		"-c", "mcp_servers.aiexpedite.args=['mcp']",
 		"-c", "mcp_servers.aiexpedite.env_vars=['AIEXPEDITE_SESSION_OWNER']",
 	}
-	got := codexAgentMessagingArgs(true, false)
+	got := codexSessionToolArgs(codexSessionTools{messaging: true}, false)
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("codexAgentMessagingArgs(true, false) = %#v, want %#v", got, want)
+		t.Fatalf("codexSessionToolArgs(messaging, writable) = %#v, want %#v", got, want)
 	}
 	// It comes last, after everything the caller sent.
 	argv := buildCodexAppServerLaunchArgs([]string{"-c", `model="gpt-5.4"`}, got)
@@ -196,7 +196,7 @@ func TestSignedAgentMessagingEnabled_NeedsACommandSecret(t *testing.T) {
 func TestCodexAgentMessagingArgs_NoneWhenTheAppPathCannotBeWritten(t *testing.T) {
 	for _, path := range []string{"", "/opt/ai\nexpedite"} {
 		stubCodexMessagingExecutable(t, path)
-		if got := codexAgentMessagingArgs(true, false); got != nil {
+		if got := codexSessionToolArgs(codexSessionTools{messaging: true, attachments: true}, false); got != nil {
 			t.Errorf("path %q: got an override %#v", path, got)
 		}
 	}
@@ -283,11 +283,11 @@ func TestBuildCodexAppServerArgs_CallerCannotRegisterTheMessagingServer(t *testi
 		kept := []string{"-c", `model="gpt-5.4"`, "--enable", "foo"}
 
 		for _, readOnly := range []bool{false, true} {
-			if got, want := buildCodexAppServerLaunchArgs(args, codexAgentMessagingArgs(false, readOnly)), append(append([]string{}, base...), kept...); !reflect.DeepEqual(got, want) {
+			if got, want := buildCodexAppServerLaunchArgs(args, codexSessionToolArgs(codexSessionTools{}, readOnly)), append(append([]string{}, base...), kept...); !reflect.DeepEqual(got, want) {
 				t.Errorf("%s (no flag, readOnly=%t): argv = %#v, want %#v", name, readOnly, got, want)
 			}
 		}
-		own := codexAgentMessagingArgs(true, false)
+		own := codexSessionToolArgs(codexSessionTools{messaging: true, attachments: true}, false)
 		got := buildCodexAppServerLaunchArgs(args, own)
 		want := append(append(append([]string{}, base...), kept...), own...)
 		if !reflect.DeepEqual(got, want) {

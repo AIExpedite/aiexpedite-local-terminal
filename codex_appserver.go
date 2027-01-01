@@ -557,10 +557,11 @@ func (m *CodexAppServerManager) Start(id, cwd string, extraArgs []string, worksp
 }
 
 // StartWithMessaging is Start with the launch override that registers the
-// cross-session messaging MCP server (codexAgentMessagingArgs): nil for a
-// session that does not get the tools. messagingArgs are the app's own and are
-// appended AFTER extraArgs was sanitized, so nothing a caller sends can stand
-// in for them or change them.
+// app's own MCP server, for cross-session messaging, for the files a person
+// sent, or for both (codexSessionToolArgs): nil for a session that gets none
+// of the tools. messagingArgs are the app's own and are appended AFTER
+// extraArgs was sanitized, so nothing a caller sends can stand in for them or
+// change them.
 func (m *CodexAppServerManager) StartWithMessaging(id, cwd string, extraArgs, messagingArgs []string, workspaceID, uid string, publishFn PublishFunc) error {
 	if id == "" {
 		return fmt.Errorf("sessionID is required")
@@ -606,9 +607,9 @@ func (m *CodexAppServerManager) StartWithMessaging(id, cwd string, extraArgs, me
 	launchedVersion, launchedKey := cliLaunchVersion(codexCliAgentID, executable)
 	args := buildCodexAppServerLaunchArgs(extraArgs, messagingArgs)
 
-	// The messaging override holds this app's own path: the line says only
-	// whether the session got it.
-	fmt.Printf("%s[codex-appserver] Starting session %s: %s %s (messaging tools: %t)%s\n",
+	// The override holds this app's own path: the line says only whether the
+	// session got it.
+	fmt.Printf("%s[codex-appserver] Starting session %s: %s %s (AI Expedite tools: %t)%s\n",
 		colorCyan, id, executable, strings.Join(args[:len(args)-len(messagingArgs)], " "), len(messagingArgs) > 0, colorReset)
 
 	proc := exec.Command(executable, args...)
@@ -1480,16 +1481,18 @@ func buildCodexAppServerArgs(extraArgs []string) []string {
 }
 
 // buildCodexAppServerLaunchArgs is the argv a session really starts with:
-// buildCodexAppServerArgs, then the app's own messaging override
-// (codexAgentMessagingArgs; nil for none). The override comes last and after
+// buildCodexAppServerArgs, then the override of the app's own MCP server
+// (codexSessionToolArgs; nil for none). The override comes last and after
 // the caller's arguments were sanitized, which removed every caller override
 // of the same server (codexConfigKeyNamesMessagingServer).
 func buildCodexAppServerLaunchArgs(extraArgs, messagingArgs []string) []string {
 	return append(buildCodexAppServerArgs(extraArgs), messagingArgs...)
 }
 
-// codexAgentMessagingServerName is the name the cross-session messaging MCP
-// server is registered under in a Codex session's launch config. Reserved: a
+// codexAgentMessagingServerName is the name the app's own MCP server is
+// registered under in a Codex session's launch config. Cross-session
+// messaging and the files a person sent are tools of this one server
+// (shared-constants SESSION_ATTACHMENTS_MCP_SERVER_NAME). Reserved: a
 // caller's override of it never reaches Codex.
 const codexAgentMessagingServerName = "aiexpedite"
 
@@ -1546,25 +1549,49 @@ func codexAgentMessagingEnvVars(goos string, getenv func(string) string) []strin
 	return vars
 }
 
-// codexAgentMessagingArgs is the launch override that gives a Codex session
-// the cross-session messaging tools: `-c mcp_servers.aiexpedite.…` entries that
-// register `<this app> mcp` (agent_messaging_mcp.go) for this one launch. The
-// person's own Codex config file is never touched.
+// codexSessionTools are the features of the app's own MCP server one Codex
+// launch gets: the tools of cross-session messaging, of the files a person
+// sent to the session, of both or of neither.
+type codexSessionTools struct {
+	messaging   bool
+	attachments bool
+}
+
+// signedCodexSessionTools reads them off a start, each from its own signed
+// field (signedAgentMessagingEnabled, signedSessionAttachmentsEnabled).
+func signedCodexSessionTools(cfg *Config, cmd commandMsg) codexSessionTools {
+	return codexSessionTools{
+		messaging:   signedAgentMessagingEnabled(cfg, cmd),
+		attachments: signedSessionAttachmentsEnabled(cfg, cmd),
+	}
+}
+
+// codexSessionToolArgs is the launch override that gives a Codex session the
+// app's own tools: `-c mcp_servers.aiexpedite.…` entries that register
+// `<this app> mcp` (agent_messaging_mcp.go) for this one launch, started for
+// the features the session gets and no other. The person's own Codex config
+// file is never touched.
 //
-// It is nil unless the SIGNED start says agentMessagingEnabled, and nil for a
+// The three entries name a command, its arguments and the variables it is
+// handed, and nothing else: no sandbox, network, allowed-folder or approval
+// setting of the session is among them, with or without the tools. The server
+// is only ever a client of the running app, which makes every network call
+// itself (session_attachments.go).
+//
+// It is nil unless the SIGNED start turns a feature on, and nil for a
 // read-only session whatever else is signed: such a session reviews untrusted
-// content and gets no way to reach another session. Codex's tool list is fixed
-// at launch, so this is also what turning messaging on or off changes at the
-// next start or reconnect.
+// content and gets no way to reach another session or a sent file. Codex's
+// tool list is fixed at launch, so this is also what turning a feature on or
+// off changes at the next start or reconnect.
 //
-// "Signed" is the caller's to establish: signedAgentMessagingEnabled.
-func codexAgentMessagingArgs(enabled, readOnly bool) []string {
-	if !enabled || readOnly {
+// "Signed" is the caller's to establish: signedCodexSessionTools.
+func codexSessionToolArgs(tools codexSessionTools, readOnly bool) []string {
+	if (!tools.messaging && !tools.attachments) || readOnly {
 		return nil
 	}
 	command, ok := codexTOMLString(codexAgentMessagingExecutable())
 	if !ok || command == "''" {
-		fmt.Printf("%s[codex-appserver] This app's own path cannot be written into a launch override: the session starts without the messaging tools%s\n",
+		fmt.Printf("%s[codex-appserver] This app's own path cannot be written into a launch override: the session starts without AI Expedite's tools%s\n",
 			colorYellow, colorReset)
 		return nil
 	}
@@ -1572,10 +1599,16 @@ func codexAgentMessagingArgs(enabled, readOnly bool) []string {
 	for i, name := range envVars {
 		envVars[i] = "'" + name + "'"
 	}
+	// Messaging alone is started as it always was; any other set names its
+	// features.
+	serverArgs := "'" + agentMessagingMCPArg + "'"
+	if features := sessionMCPFeatureArg(tools.messaging, tools.attachments); features != "" {
+		serverArgs += ", '" + features + "'"
+	}
 	prefix := "mcp_servers." + codexAgentMessagingServerName + "."
 	return []string{
 		"-c", prefix + "command=" + command,
-		"-c", prefix + "args=['" + agentMessagingMCPArg + "']",
+		"-c", prefix + "args=[" + serverArgs + "]",
 		"-c", prefix + "env_vars=[" + strings.Join(envVars, ", ") + "]",
 	}
 }
@@ -1635,8 +1668,8 @@ func sanitizeCodexAppServerExtraArgs(extraArgs []string) []string {
 			continue
 		case (lower == "-c" || lower == "--config") && i+1 < len(extraArgs) &&
 			codexConfigKeyNamesMessagingServer(extraArgs[i+1]):
-			// The messaging MCP server is the app's own to register
-			// (codexAgentMessagingArgs): a caller's override of it is dropped
+			// The app's MCP server is its own to register
+			// (codexSessionToolArgs): a caller's override of it is dropped
 			// with its flag, whether or not this launch gets the server.
 			skipNext = true
 			continue

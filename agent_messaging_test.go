@@ -278,7 +278,7 @@ type mcpTestResponse struct {
 func runMCP(t *testing.T, deps sessionEndpointClient, input string) []mcpTestResponse {
 	t.Helper()
 	var stdout bytes.Buffer
-	if code := runAgentMessagingMCPServer(strings.NewReader(input), &stdout, deps); code != 0 {
+	if code := runSessionMCPServer(strings.NewReader(input), &stdout, messagingMCPServer(deps)); code != 0 {
 		t.Fatalf("mcp exited %d", code)
 	}
 	var responses []mcpTestResponse

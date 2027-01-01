@@ -1448,6 +1448,9 @@ func openLedgerLogicalSession(sessionID string) {
 // (relay_turn_inbox.go): a turn for a session that is gone cannot run again.
 // And it always releases the session's feature-folder registration
 // (worktree_busy.go): one left behind would make its folder busy for ever.
+// The originals of files the person sent to the session go too
+// (session_attachment_store.go), on a goroutine of their own: a file another
+// program holds open never delays the end of a session.
 // What the session may have left running is counted a little later.
 func releaseLedgerSession(sessionID string) {
 	globalSpawnLedger.ReleaseSession(sessionID)
@@ -1455,6 +1458,7 @@ func releaseLedgerSession(sessionID string) {
 	releaseRelayTurnInboxSession(sessionID)
 	keepAwakeRelease(sessionID)
 	releaseLiveWorkDir(sessionID)
+	releaseSessionAttachments(sessionID)
 }
 
 // releaseRelayTurnInboxSession is a seam so tests can observe teardown.

@@ -1,0 +1,82 @@
+{
+  "comment": "Shared by aiexpedite-local-terminal and terminal-service (testdata/session_attachments_command_vectors.json in both): keep identical. canonical is the exact JSON a command's signature covers (terminal-service hmac.util.js signCommand, the desktop app's signaturePayload); signature = hex HMAC-SHA256(agentSecret, canonical). The three attachment fields stand after agentMessagingEnabled and before readOnly, each left out when it says nothing.",
+  "agentSecret": "secret",
+  "vectors": [
+    {
+      "name": "a Codex start with the attachment tools, for a conversation that was given files before",
+      "payload": {
+        "id": "cmd-1",
+        "ts": 1800000000000,
+        "type": "codex_appserver_start",
+        "sessionID": "session-1",
+        "permissionMode": "ask",
+        "agentMessagingEnabled": true,
+        "sessionAttachmentsEnabled": true,
+        "sessionHasAttachments": true
+      },
+      "canonical": "{\"id\":\"cmd-1\",\"command\":\"\",\"args\":[],\"ts\":1800000000000,\"type\":\"codex_appserver_start\",\"sessionID\":\"session-1\",\"input\":\"\",\"signal\":\"\",\"permissionMode\":\"ask\",\"agentMessagingEnabled\":true,\"sessionAttachmentsEnabled\":true,\"sessionHasAttachments\":true}",
+      "signature": "20e5b11883f63b9dbdc8b42fabb5926bd49c3e408c2d833c5d56d6a5d0f77473"
+    },
+    {
+      "name": "a start of a session that was given files before",
+      "payload": {
+        "id": "cmd-2",
+        "ts": 1800000000001,
+        "type": "claude_native_start",
+        "sessionID": "session-2",
+        "sessionHasAttachments": true
+      },
+      "canonical": "{\"id\":\"cmd-2\",\"command\":\"\",\"args\":[],\"ts\":1800000000001,\"type\":\"claude_native_start\",\"sessionID\":\"session-2\",\"input\":\"\",\"signal\":\"\",\"sessionHasAttachments\":true}",
+      "signature": "9fbdb411f86ea3bc9750c23c54a6f60cd97aba372c58cf4f88e2fdbe83c0d594"
+    },
+    {
+      "name": "a send with two pictures for the turn",
+      "payload": {
+        "id": "cmd-3",
+        "ts": 1800000000002,
+        "type": "claude_native_send",
+        "sessionID": "session-2",
+        "input": "Look at these",
+        "attachmentImageIds": [
+          "sa_0123456789abcdef0123456789abcdef",
+          "sa_fedcba9876543210fedcba9876543210"
+        ]
+      },
+      "canonical": "{\"id\":\"cmd-3\",\"command\":\"\",\"args\":[],\"ts\":1800000000002,\"type\":\"claude_native_send\",\"sessionID\":\"session-2\",\"input\":\"Look at these\",\"signal\":\"\",\"attachmentImageIds\":[\"sa_0123456789abcdef0123456789abcdef\",\"sa_fedcba9876543210fedcba9876543210\"]}",
+      "signature": "97441015ea158826242ad06470b0bd828faddf67ffa13c368e764901793bc201"
+    },
+    {
+      "name": "the three fields stand after agentMessagingEnabled and before readOnly",
+      "payload": {
+        "id": "cmd-4",
+        "ts": 1800000000003,
+        "type": "codex_appserver_start",
+        "sessionID": "session-3",
+        "agentMessagingEnabled": true,
+        "sessionAttachmentsEnabled": true,
+        "sessionHasAttachments": true,
+        "attachmentImageIds": [
+          "sa_0123456789abcdef0123456789abcdef"
+        ],
+        "readOnly": true
+      },
+      "canonical": "{\"id\":\"cmd-4\",\"command\":\"\",\"args\":[],\"ts\":1800000000003,\"type\":\"codex_appserver_start\",\"sessionID\":\"session-3\",\"input\":\"\",\"signal\":\"\",\"agentMessagingEnabled\":true,\"sessionAttachmentsEnabled\":true,\"sessionHasAttachments\":true,\"attachmentImageIds\":[\"sa_0123456789abcdef0123456789abcdef\"],\"readOnly\":true}",
+      "signature": "ad1cc586714d1e432fb22dc4eeb4608f495ef55ea97389a7b0633e640a36b357"
+    },
+    {
+      "name": "a false flag and an empty list leave the canonical as it was before these fields",
+      "payload": {
+        "id": "cmd-5",
+        "ts": 1800000000004,
+        "type": "claude_native_send",
+        "sessionID": "session-2",
+        "input": "No files",
+        "sessionAttachmentsEnabled": false,
+        "sessionHasAttachments": false,
+        "attachmentImageIds": []
+      },
+      "canonical": "{\"id\":\"cmd-5\",\"command\":\"\",\"args\":[],\"ts\":1800000000004,\"type\":\"claude_native_send\",\"sessionID\":\"session-2\",\"input\":\"No files\",\"signal\":\"\"}",
+      "signature": "6104d36eddf116d699ed9fbb6014d81243a3582076edb442d7f956e8d4019202"
+    }
+  ]
+}

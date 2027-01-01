@@ -66,11 +66,23 @@ func main() {
 		os.Exit(runAgentMessagingCommand(os.Args[2:], os.Stdin, stdout, stderr, defaultAgentMessagingClient()))
 	}
 
-	// The same three operations as an MCP server on stdio, for Codex:
-	// `<binary> mcp` (agent_messaging_mcp.go). Stdout carries the protocol and
-	// nothing else.
+	// The files a person sent to this session: `<binary> attachments list |
+	// preview <id> | get <id>` asks the running app over the same endpoint
+	// (session_attachments.go). The answer is JSON text, never a file's bytes;
+	// on Windows it is printed in ASCII alone, so Windows PowerShell 5.1
+	// cannot damage it. Before the log tee: a file's name and text do not
+	// belong in agent.log.
+	if len(os.Args) > 1 && os.Args[1] == sessionAttachmentsArg {
+		stdout, stderr := promptOutput()
+		os.Exit(runSessionAttachmentsCommand(os.Args[2:], stdout, stderr,
+			defaultSessionAttachmentsClient(), runtime.GOOS == "windows"))
+	}
+
+	// The same operations as an MCP server on stdio, for Codex: `<binary> mcp`
+	// with the features the session was started for (agent_messaging_mcp.go).
+	// Stdout carries the protocol and nothing else.
 	if len(os.Args) > 1 && os.Args[1] == agentMessagingMCPArg {
-		os.Exit(runAgentMessagingMCPServer(os.Stdin, os.Stdout, defaultAgentMessagingClient()))
+		os.Exit(runSessionMCPCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 
 	// Print version and exit. Used by CI smoke tests (and humans) to verify
@@ -1174,6 +1186,12 @@ func handleUninstall() {
 		} else if changed && !quiet {
 			fmt.Println("→ Restored Claude Code status line")
 		}
+	}
+
+	// The originals of sent files that are still staged go with the app:
+	// nothing would clear them afterwards (session_attachment_store.go).
+	if appSessionAttachmentStore().removeStore() && !quiet {
+		fmt.Println("→ Removed the files sent to coding sessions")
 	}
 
 	// Remove config.json only (keep allowed-commands.txt for re-registration)
