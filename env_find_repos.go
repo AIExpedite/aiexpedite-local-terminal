@@ -138,9 +138,11 @@ func findRepositoryCheckouts(ctx context.Context, req envFindReposRequest) (envF
 	return res, nil
 }
 
-// skipFindReposDescent: never walk into dependency / cache trees when depth > 1.
+// skipFindReposDescent: never walk into dependency / cache trees when depth > 1,
+// nor into the folder of the platform's own worktrees, which are not checkouts
+// of the person's.
 func skipFindReposDescent(name string) bool {
-	return strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor"
+	return strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == worktreeRootSegment
 }
 
 // pathIdentityKey dedupes the same directory reached from two roots.

@@ -27,11 +27,34 @@ import (
 // marked exited when it is a zombie (or dead): such a member has no
 // environment to read and can neither run nor be signalled.
 func processGroupMembers(pgid int) ([]groupMember, error) {
-	entries, err := os.ReadDir("/proc")
+	groups, err := readProcessGroups([]int{pgid})
+	return groups[pgid], err
+}
+
+// processGroupMembersMap answers the members of each group, an empty list for
+// one that has none. It is nil when /proc cannot be read.
+func processGroupMembersMap(pgids []int) map[int][]groupMember {
+	groups, err := readProcessGroups(pgids)
+	if err != nil {
+		return nil
+	}
+	return groups
+}
+
+// listProc is a seam, so a test can count the walks.
+var listProc = func() ([]os.DirEntry, error) { return os.ReadDir("/proc") }
+
+// readProcessGroups walks /proc ONCE for all the groups: a process's group is
+// found only by reading the process.
+func readProcessGroups(pgids []int) (map[int][]groupMember, error) {
+	entries, err := listProc()
 	if err != nil {
 		return nil, err
 	}
-	var out []groupMember
+	out := make(map[int][]groupMember, len(pgids))
+	for _, pgid := range pgids {
+		out[pgid] = nil
+	}
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 0 {
@@ -41,8 +64,12 @@ func processGroupMembers(pgid int) ([]groupMember, error) {
 		if err != nil {
 			continue // exited meanwhile
 		}
-		if g, state, ok := pgrpFromStat(raw); ok && g == pgid {
-			out = append(out, groupMember{PID: pid, Exited: state == 'Z' || state == 'X' || state == 'x'})
+		g, state, ok := pgrpFromStat(raw)
+		if !ok {
+			continue
+		}
+		if members, wanted := out[g]; wanted {
+			out[g] = append(members, groupMember{PID: pid, Exited: state == 'Z' || state == 'X' || state == 'x'})
 		}
 	}
 	return out, nil

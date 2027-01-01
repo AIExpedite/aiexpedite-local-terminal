@@ -49,6 +49,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,7 +76,38 @@ func wtSubmoduleSafeTransport() []string {
 	return []string{"-c", "protocol.ext.allow=never"}
 }
 
-// initSubmodules checks out the submodules a new worktree declares.
+// The reasons for which git was never run on a checkout's submodules. The same
+// words as shared-constants WORKTREE_SUBMODULE_REASONS.
+const (
+	submoduleReasonDisabled = "disabled"
+	submoduleReasonNotAFile = "gitmodules_not_a_file"
+	// This computer's git lacks a fix for a vulnerability `.gitmodules` reaches
+	// (gitSubmoduleSafe).
+	submoduleReasonGitUnpatched = "git_unpatched"
+)
+
+// submoduleGitVersion is this computer's git, and whether it lacks a fix that
+// makes it safe with a repository's submodules (gitSubmoduleSafe).
+func submoduleGitVersion() (version string, unpatched bool) {
+	version, parsed := worktreeGitVersion()
+	if !parsed {
+		return "unknown", true
+	}
+	return version, !gitSubmoduleSafe(version, currentGOOS())
+}
+
+// noteUnpatchedSubmoduleGit notes that git ran on submodules although it lacks a
+// fix for them.
+func noteUnpatchedSubmoduleGit(res *worktreeEnsureResult) {
+	if version, unpatched := submoduleGitVersion(); unpatched {
+		res.Notes = append(res.Notes, fmt.Sprintf("%s: git %s lacks a submodule security fix",
+			submoduleReasonGitUnpatched, version))
+	}
+}
+
+// initSubmodules checks out the submodules a new worktree declares. With
+// refuseUnpatched, which is for a git that is not safe to do it with, it only
+// answers git_unpatched.
 //
 // Returns nil when the checkout declares none, so a repository without
 // submodules reports nothing at all rather than a row of zeroes.
@@ -85,7 +117,7 @@ func wtSubmoduleSafeTransport() []string {
 // still a valid checkout of the superproject, and the brief can tell the agent
 // to finish the job. Failing the whole prepare instead would send the run back
 // to the shared root checkout, which is strictly worse.
-func initSubmodules(ctx context.Context, wt resolvedWorktreePath, enabled *bool) *worktreeSubmoduleResult {
+func initSubmodules(ctx context.Context, wt resolvedWorktreePath, enabled *bool, refuseUnpatched bool) *worktreeSubmoduleResult {
 	modules := filepath.Join(wt.Abs, ".gitmodules")
 	info, err := os.Lstat(modules)
 	if err != nil {
@@ -93,13 +125,17 @@ func initSubmodules(ctx context.Context, wt resolvedWorktreePath, enabled *bool)
 		return nil
 	}
 	if enabled != nil && !*enabled {
-		return &worktreeSubmoduleResult{Present: true, Reason: "disabled"}
+		return &worktreeSubmoduleResult{Present: true, Reason: submoduleReasonDisabled}
 	}
 	if isWorktreeLink(info, modules) || !info.Mode().IsRegular() {
 		// A link or a directory where git expects a tracked file. Nothing is
 		// read through it and nothing is initialised from it: the same rule the
 		// seed allowlist and the eviction walk apply.
-		return &worktreeSubmoduleResult{Present: true, Reason: "gitmodules_not_a_file"}
+		return &worktreeSubmoduleResult{Present: true, Reason: submoduleReasonNotAFile}
+	}
+
+	if refuseUnpatched {
+		return &worktreeSubmoduleResult{Present: true, Reason: submoduleReasonGitUnpatched}
 	}
 
 	out := &worktreeSubmoduleResult{Present: true}
@@ -130,6 +166,18 @@ func initSubmodules(ctx context.Context, wt resolvedWorktreePath, enabled *bool)
 		out.Reason = "none_registered"
 	}
 	return out
+}
+
+// attempted reports whether the submodule checkout ran, whatever came of it.
+func (r *worktreeSubmoduleResult) attempted() bool {
+	if r == nil {
+		return false
+	}
+	switch r.Reason {
+	case submoduleReasonDisabled, submoduleReasonNotAFile, submoduleReasonGitUnpatched:
+		return false
+	}
+	return true
 }
 
 // countSubmodules reports how many submodule paths are populated and how many

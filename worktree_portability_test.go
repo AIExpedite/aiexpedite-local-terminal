@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -72,9 +73,9 @@ func TestEnclosingRepositoryOfReadsBothGitShapes(t *testing.T) {
 
 // THE SINGLE-REPOSITORY CASE, which is most other people's case: the Default
 // working directory IS the repository, so `<root>/aixwt/...` lands inside that
-// repository's working tree. `git clean -fdx` there deletes every worktree we
-// made, and the owner's `git status` reports our scaffolding as their own
-// uncommitted work.
+// repository's working tree. `git clean -ffdx` there deletes every worktree we
+// made (`-fdx` skips a nested repository), and the owner's `git status` lists
+// our scaffolding as untracked.
 func TestEnsureRefusesAWorktreeParentInsideARepository(t *testing.T) {
 	fx := newWorktreeFixture(t)
 
@@ -91,6 +92,11 @@ func TestEnsureRefusesAWorktreeParentInsideARepository(t *testing.T) {
 	// The remedy is the owner's setting, so the message has to name it.
 	if !strings.Contains(err.Error(), "Default working directory") {
 		t.Fatalf("the refusal does not say what to change: %v", err)
+	}
+	// With one -f git skips a nested repository, so `-fdx` would name a command
+	// that deletes nothing.
+	if !strings.Contains(err.Error(), "`git clean -ffdx`") {
+		t.Fatalf("the refusal does not name the command that deletes the worktrees: %v", err)
 	}
 
 	// NOTHING WAS CREATED, and the repository is exactly as it was. This is the
@@ -268,7 +274,7 @@ func TestEnclosingRepositoryWalkStopsAtTheCeiling(t *testing.T) {
 	}
 
 	// PRODUCTION IGNORES GIT'S VARIABLE. The rule protects the owner from their
-	// own later `git clean -fdx`, which runs in their shell; an inherited
+	// own later `git clean -ffdx`, which runs in their shell; an inherited
 	// environment variable must not switch it off.
 	worktreeParentWalkCeiling = ""
 	t.Setenv("GIT_CEILING_DIRECTORIES", inner)
@@ -537,6 +543,54 @@ func TestEnsureSkipsSubmodulesWhenTheRequestSaysSo(t *testing.T) {
 	}
 }
 
+// The checkout of submodules a branch controls is the vulnerable step, so it is
+// left out only when the server asks, and always named.
+func TestEnsureOnAnUnpatchedGitLeavesSubmodulesOutWhenAsked(t *testing.T) {
+	const unpatched = "2.40.0" // above the worktree floor, below every newer fix
+	for name, tc := range map[string]struct {
+		version    string
+		parsed     bool
+		enforce    bool
+		checkedOut bool
+		note       string
+	}{
+		"enforced":                     {unpatched, true, true, false, ""},
+		"enforced, an unknown version": {"", false, true, false, ""},
+		"not enforced":                 {unpatched, true, false, true, "git_unpatched: git 2.40.0 lacks a submodule security fix"},
+		"not enforced, unknown":        {"", false, false, true, "git_unpatched: git unknown lacks a submodule security fix"},
+		"a patched git, enforced":      {"2.56.1", true, true, true, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			subRemote, _, subHead := newSubmoduleRemote(t, fx, "sub")
+			addSubmodule(t, fx, filepath.ToSlash(subRemote), subHead)
+			allowLocalSubmoduleClones(t, fx)
+			pinWorktreeGitVersion(t, tc.version, tc.parsed)
+
+			req := fx.ensureReq("feature/x")
+			req.EnforceGitFloor = tc.enforce
+			res, err := ensureWorktree(context.Background(), req)
+			if err != nil || res.Submodules == nil || !res.Submodules.Present {
+				t.Fatalf("ensure = %+v, %v; want its submodules reported", res, err)
+			}
+			files, err := os.ReadDir(filepath.Join(res.Path, "sub"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(files) > 0; got != tc.checkedOut || res.Submodules.Initialised != tc.checkedOut {
+				t.Fatalf("submodule files = %v, report = %+v; want checked out = %v", files, res.Submodules, tc.checkedOut)
+			}
+			if !tc.checkedOut && res.Submodules.Reason != submoduleReasonGitUnpatched {
+				t.Fatalf("reason = %q, want %s", res.Submodules.Reason, submoduleReasonGitUnpatched)
+			}
+			noted := slices.ContainsFunc(res.Notes, func(n string) bool { return strings.HasPrefix(n, submoduleReasonGitUnpatched) })
+			if noted != (tc.note != "") || (noted && !slices.Contains(res.Notes, tc.note)) {
+				t.Fatalf("notes = %q, want %q", res.Notes, tc.note)
+			}
+		})
+	}
+}
+
 // A repository WITHOUT submodules says nothing at all, rather than reporting a
 // row of zeroes the server would then have to interpret.
 func TestEnsureReportsNoSubmodulesWhenTheRepositoryDeclaresNone(t *testing.T) {
@@ -620,7 +674,7 @@ func TestEnsureSubmodulesAreCheckedOutWhateverTheUpdateModeSays(t *testing.T) {
 // `checkWorktreePathLinkFree` resolves the root rather than refusing it — so a
 // lexical walk over `<base>/alias` finds no `.git` even when the directories
 // physically land inside the repository, where that repository's
-// `git clean -fdx` deletes the files themselves. (Codex P2, #263.)
+// `git clean -ffdx` deletes the files themselves. (Codex P2, #263.)
 func TestEnsureRefusesARootAliasedIntoARepository(t *testing.T) {
 	fx := newWorktreeFixture(t)
 

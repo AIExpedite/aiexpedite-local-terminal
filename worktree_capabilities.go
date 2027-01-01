@@ -36,6 +36,7 @@ func newWorktreeCapabilities() *worktreeCapabilities {
 		Trash:          true,
 		DiskFloor:      true,
 		DepsInstall:    true,
+		BranchReset:    true,
 	}
 }
 
@@ -85,6 +86,12 @@ type worktreeCapabilities struct {
 	// the computer's npm: one without it declines `npm_not_found`.
 	DepsInstall bool `json:"depsInstall"`
 
+	// BranchReset (DEVICE_WORKTREE_FEATURES.BRANCH_RESET): `__worktree_ensure__`
+	// honours `resetBranchToRemote` (worktree_branch_reset.go).
+	// terminal-service sends it only to a computer that reports this, because an
+	// older build would ignore the field and answer on the old commits.
+	BranchReset bool `json:"branchReset"`
+
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they
 	// come from a probe, and the flags above do not.
@@ -103,8 +110,8 @@ type worktreeCapabilities struct {
 	GitMeetsFloor *bool `json:"gitMeetsFloor,omitempty"`
 	// GitSubmoduleSafe (`gitSubmoduleSafe`) is whether git carries every fix
 	// for the vulnerabilities a branch-controlled `.gitmodules` reaches
-	// (gitSubmoduleFixes). The reader is this desktop app itself, once T4.7
-	// skips the submodule init on a git that is not safe; nothing reads it
-	// yet. A pointer for the same reason as GitMeetsFloor.
+	// (gitSubmoduleFixes). The desktop app itself decides a new worktree's
+	// submodules on the same verdict (ensureWorktree). A pointer for the same
+	// reason as GitMeetsFloor.
 	GitSubmoduleSafe *bool `json:"gitSubmoduleSafe,omitempty"`
 }

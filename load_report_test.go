@@ -10,6 +10,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ func withLoadProbes(
 	t.Helper()
 	prevVmem, prevSwap, prevCPU, prevCounts, prevRSS :=
 		loadProbeVirtualMemory, loadProbeSwapMemory, loadProbeCPUPercent, loadProbeSessionCounts, loadProbeProcessRSS
+	withExtProbes(t, nil, nil)
 
 	loadProbeVirtualMemory = func() (*mem.VirtualMemoryStat, error) { return vmem, nil }
 	loadProbeSwapMemory = func() (*mem.SwapMemoryStat, error) { return swap, nil }
@@ -40,6 +43,15 @@ func withLoadProbes(
 		loadProbeVirtualMemory, loadProbeSwapMemory, loadProbeCPUPercent, loadProbeSessionCounts, loadProbeProcessRSS =
 			prevVmem, prevSwap, prevCPU, prevCounts, prevRSS
 	})
+}
+
+// withExtProbes pins what the extension is built from.
+func withExtProbes(t *testing.T, volumes []loadVolume, trees []sessionTree) {
+	t.Helper()
+	prevVolumes, prevTrees := loadProbeVolumes, loadProbeSessionTrees
+	loadProbeVolumes = func(time.Time) []loadVolume { return volumes }
+	loadProbeSessionTrees = func() []sessionTree { return trees }
+	t.Cleanup(func() { loadProbeVolumes, loadProbeSessionTrees = prevVolumes, prevTrees })
 }
 
 // withBatteryProbe pins the AC reading and clears the cache around the test.
@@ -597,6 +609,163 @@ func TestTickSendsASignedReportAndAdoptsTheAnswer(t *testing.T) {
 	}
 	if got.report.PresenceState != presenceStateActive {
 		t.Fatalf("presence = %q", got.report.PresenceState)
+	}
+}
+
+// The negotiation, step by step. Each report is due (the clock passes the floor
+// between ticks), so what varies is only the version it is signed with.
+func TestTickSignsV3OnlyWhileTheServerAsksForIt(t *testing.T) {
+	refusedCode, otherCode := loadReportCodeUnsupportedVersion, "INVALID_SIGNATURE"
+	maxOf := func(v int64) deviceLoadReportResponse { return deviceLoadReportResponse{SignedVersionMax: &v} }
+
+	type step struct {
+		after  time.Duration
+		status int
+		answer deviceLoadReportResponse
+		signed int64
+	}
+	floor := loadReportMaxInterval
+	hold := loadReportExtHold
+	for _, c := range []struct {
+		name  string
+		steps []step
+	}{
+		{"an older server never answers the field and keeps v2", []step{
+			{0, 202, deviceLoadReportResponse{}, 2},
+			{floor, 202, deviceLoadReportResponse{}, 2},
+		}},
+		{"an answer of 3 turns v3 on, one without the field keeps it, one of 2 turns it off", []step{
+			{0, 202, maxOf(3), 2},
+			{floor, 202, deviceLoadReportResponse{}, 3},
+			{floor, 202, maxOf(2), 3},
+			{floor, 202, deviceLoadReportResponse{}, 2},
+			{floor, 202, maxOf(4), 2},
+			{floor, 202, maxOf(4), 3},
+		}},
+		{"an unknown version holds v2 for 30 minutes whatever later answers say", []step{
+			{0, 202, maxOf(3), 2},
+			{floor, 401, deviceLoadReportResponse{Code: &refusedCode}, 3},
+			{floor, 202, maxOf(3), 2},
+			{hold - floor - time.Second, 202, maxOf(3), 2},
+			{floor, 202, maxOf(3), 3},
+		}},
+		{"a body the server finds too large holds v2 as well", []step{
+			{0, 202, maxOf(3), 2},
+			{floor, 413, deviceLoadReportResponse{}, 3},
+			{hold - time.Second, 202, maxOf(3), 2},
+			{floor, 202, maxOf(3), 3},
+		}},
+		{"any other failure is not about the version", []step{
+			{0, 202, maxOf(3), 2},
+			{floor, 401, deviceLoadReportResponse{Code: &otherCode}, 3},
+			{floor, 401, deviceLoadReportResponse{}, 3},
+			{floor, 503, deviceLoadReportResponse{}, 3},
+			{floor, 400, deviceLoadReportResponse{}, 3},
+			{floor, 202, maxOf(3), 3},
+		}},
+		{"the hold ends in the latest decision, not in v3", []step{
+			{0, 202, maxOf(3), 2},
+			{floor, 413, deviceLoadReportResponse{}, 3},
+			{floor, 202, maxOf(2), 2},
+			{hold, 202, deviceLoadReportResponse{}, 2},
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			withQuietMachine(t)
+			withExtProbes(t, []loadVolume{{Mount: "/", Drive: "/dev/sda1", TotalMB: 4096, FreeMB: 2048}}, nil)
+			advance := withFrozenClock(t, time.Unix(1790000000, 0))
+			reporter := newTestReporter(t)
+			for i, s := range c.steps {
+				advance(s.after)
+				sent := withStubbedSend(t, s.status, s.answer)
+				reporter.tick(context.Background())
+				if len(*sent) != 1 {
+					t.Fatalf("step %d sent %d reports, want 1", i, len(*sent))
+				}
+				report := (*sent)[0].report
+				if report.SignedVersion != s.signed {
+					t.Fatalf("step %d signed v%d, want v%d", i, report.SignedVersion, s.signed)
+				}
+				if want := generateHMAC(buildDeviceLoadReportSignedMessage("agent-1", report), "secret"); report.Signature != want {
+					t.Fatalf("step %d: the signature does not cover the report that was sent", i)
+				}
+				raw, err := json.Marshal(report)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var body map[string]any
+				if err := json.Unmarshal(raw, &body); err != nil {
+					t.Fatal(err)
+				}
+				// What the server decodes must be the very text that was signed.
+				ext, present := body["ext"]
+				if present != (s.signed == loadReportSignedVersionExt) || (present && ext != report.Ext) {
+					t.Fatalf("step %d: v%d body %s", i, s.signed, raw)
+				}
+				if present && !strings.Contains(report.Ext, `"mount":"/"`) {
+					t.Fatalf("step %d: ext = %s", i, report.Ext)
+				}
+			}
+		})
+	}
+}
+
+// Going to v3 is itself worth a report: until it lands the server knows no
+// volume. On v2 a disk move is not, because the report could not say it.
+func TestTickReportsADiskMoveOnlyOnV3(t *testing.T) {
+	withQuietMachine(t)
+	volume := loadVolume{Mount: "/", Drive: "/dev/sda1", TotalMB: 50 * 1024, FreeMB: 20 * 1024}
+	withExtProbes(t, nil, nil)
+	loadProbeVolumes = func(time.Time) []loadVolume { return []loadVolume{volume} }
+	advance := withFrozenClock(t, time.Unix(1790000000, 0))
+	reporter := newTestReporter(t)
+	tick := func(answer deviceLoadReportResponse) int {
+		t.Helper()
+		sent := withStubbedSend(t, 202, answer)
+		reporter.tick(context.Background())
+		advance(loadSampleInterval)
+		return len(*sent)
+	}
+
+	tick(deviceLoadReportResponse{})
+	volume.FreeMB -= 2048
+	if tick(deviceLoadReportResponse{}) != 0 {
+		t.Fatal("a disk move was reported on v2, which cannot carry it")
+	}
+	three := int64(3)
+	reporter.applyAnswer(deviceLoadReportResponse{SignedVersionMax: &three})
+	if tick(deviceLoadReportResponse{}) != 1 {
+		t.Fatal("the first v3 report waited for the floor")
+	}
+	if tick(deviceLoadReportResponse{}) != 0 {
+		t.Fatal("an unchanged v3 sample was sent inside the floor")
+	}
+	volume.FreeMB -= 1024
+	if tick(deviceLoadReportResponse{}) != 1 {
+		t.Fatal("a 1 GB move was not reported")
+	}
+}
+
+// A peak that came and went while the reports were on v2 is in the first v3 one.
+func TestTickKeepsAPeakReachedBeforeV3(t *testing.T) {
+	withQuietMachine(t)
+	rss := map[int]uint64{7: 900 * bytesPerMB}
+	loadProbeProcessRSS = func(pid int) (uint64, bool) { return rss[pid], true }
+	withExtProbes(t, nil, []sessionTree{{SessionID: "s", PIDs: []int{7}, Known: true}})
+	withFrozenClock(t, time.Unix(1790000000, 0))
+	three := int64(3)
+	sent := withStubbedSend(t, 202, deviceLoadReportResponse{SignedVersionMax: &three})
+	reporter := newTestReporter(t)
+
+	reporter.tick(context.Background())
+	rss[7] = 100 * bytesPerMB
+	reporter.tick(context.Background())
+
+	if len(*sent) != 2 {
+		t.Fatalf("sent %d reports, want 2", len(*sent))
+	}
+	if want := `{"id":"s","rssMB":100,"peakMB":900,"procs":1,"read":1}`; !strings.Contains((*sent)[1].report.Ext, want) {
+		t.Fatalf("ext = %s, want %s in it", (*sent)[1].report.Ext, want)
 	}
 }
 

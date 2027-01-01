@@ -65,6 +65,9 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			if !caps.LoadReport {
 				t.Fatalf("caps = %+v, want the load-report flag true", *caps)
 			}
+			if !caps.LoadReportExt {
+				t.Fatalf("caps = %+v, want the load-extension flag true", *caps)
+			}
 			if caps.RecommendedConcurrentTests != 0 || caps.RecommendedConcurrentBuilds != 0 {
 				t.Fatalf("caps = %+v, want no concurrency hints without both probes", *caps)
 			}
@@ -132,17 +135,18 @@ func TestCapabilities_FailedHardwareProbeKeepsRelayFlags(t *testing.T) {
 			// feature-folder fence and busy check (worktree_busy.go): true
 			// only on a build whose probe works, Linux and macOS (the process
 			// scan) and Windows (the rename to trash), `trash` with the
-			// rename to trash and its reaper (worktree_trash.go),
-			// `diskFloor` with the disk floor of a creation
-			// (worktree_disk_floor.go), and `depsInstall` with the npm
-			// install (worktree_install.go);
+			// rename to trash and its reaper (worktree_trash.go), `diskFloor`
+			// with the disk floor of a creation (worktree_disk_floor.go),
+			// `depsInstall` with the npm install (worktree_install.go), and
+			// `branchReset` with the ensure's reset of a regenerated branch
+			// (worktree_branch_reset.go);
 			// `claudeTurnInterrupt` with in-place Claude turn interrupts
 			// (claude_native_interrupt.go);
 			// `permissionModes` with the signed coding-agent permission level
 			// (permission_modes.go): off and the built-in levels here, as no
 			// config is loaded and no driver CLI qualifies.
 			scopedBusy := scopedBusyOnThisBuild()
-			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true,"diskFloor":true,"depsInstall":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
+			if string(raw) != `{"relayTurnInbox":true,"loadReport":true,"loadReportExt":true,"relayAckWatermark":true,"relayPermissionPrompts":true,"relayOriginApprovals":true,"relayCwdFence":true,"nativeLaunchArgs":true,"openCodeAuthRefusalFrame":true,"readOnlySessions":true,"cliSessionDiscovery":{"engines":["claudeCode","codex","grok","opencode","antigravity","museCode"],"protocol":4},"worktreeBuiltIns":true,"worktree":{"submoduleProof":true,"scopedBusy":`+scopedBusy+`,"trash":true,"diskFloor":true,"depsInstall":true,"branchReset":true},"signedExecutionId":true,"signedCommandExpiry":true,"whatsapp":`+string(waRaw)+`,"acpDrivers":{"protocol":1,"agents":[]},"mspDrivers":{"protocol":2,"agents":[]},"sessionEffortChange":`+string(effortRaw)+claudeInterruptField+`,"permissionModes":{"version":1,"remoteAllowed":false,"builtIn":{"antigravity":"ask","claudeCode":"ask","codex":"ask","grok":"ask","museCode":"ask","opencode":"ask"}},"browserControl":`+string(bcRaw)+`}` {
 				t.Fatalf("capabilities JSON = %s", raw)
 			}
 		})
@@ -177,7 +181,7 @@ func TestCapabilities_ReportSubmoduleProofInTheWorktreeBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(off) != `{"submoduleProof":false,"scopedBusy":false,"trash":false,"diskFloor":false,"depsInstall":false}` {
+	if string(off) != `{"submoduleProof":false,"scopedBusy":false,"trash":false,"diskFloor":false,"depsInstall":false,"branchReset":false}` {
 		t.Fatalf("worktreeCapabilities{} = %s, want the false flags sent", off)
 	}
 }
@@ -248,6 +252,16 @@ func TestCapabilities_ReportDepsInstallInTheWorktreeBlock(t *testing.T) {
 	block := worktreeBlockOf(t, newMachineCapabilities())
 	if flag, present := block["depsInstall"]; !present || flag != true {
 		t.Fatalf("worktree block = %v, want depsInstall: true", block)
+	}
+}
+
+// Contract pin: `branchReset` is shared-constants
+// DEVICE_WORKTREE_FEATURES.BRANCH_RESET, inside the `worktree` block. The literal
+// IS the assertion.
+func TestCapabilities_ReportBranchResetInTheWorktreeBlock(t *testing.T) {
+	block := worktreeBlockOf(t, newMachineCapabilities())
+	if flag, present := block["branchReset"]; !present || flag != true {
+		t.Fatalf("worktree block = %v, want branchReset: true", block)
 	}
 }
 
@@ -377,7 +391,7 @@ func TestCapabilities_OmitTheGitVerdictWhenTheVersionDoesNotParse(t *testing.T) 
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"depsInstall":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"depsInstall":true,"branchReset":true}` {
 		t.Fatalf("worktree block = %s, want no git field at all", raw)
 	}
 }
@@ -394,7 +408,7 @@ func TestCapabilities_GitVerdictWireShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"depsInstall":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
+	if string(raw) != `{"submoduleProof":true,"scopedBusy":`+scopedBusyOnThisBuild()+`,"trash":true,"diskFloor":true,"depsInstall":true,"branchReset":true,"gitVersion":"2.56.1","gitMeetsFloor":true,"gitSubmoduleSafe":true}` {
 		t.Fatalf("worktree block = %s", raw)
 	}
 }

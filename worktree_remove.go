@@ -1077,7 +1077,7 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 			continue
 		}
 		if pathIdentityKey(e.Path) == pathIdentityKey(mainRepo) {
-			return false, nil, nil // createWorktree refuses: restore the root first
+			return false, nil, nil // createWorktree refuses: branch_held_by_root
 		}
 		if _, lerr := os.Lstat(e.Path); !errors.Is(lerr, fs.ErrNotExist) {
 			if lerr != nil {

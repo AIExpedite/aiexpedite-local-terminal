@@ -143,11 +143,84 @@
       },
       "message": "agent-1:1790000000000:16384:8192:warn:0:12:2:300:1:1:idle:600000:2:2",
       "signature": "69421dd3ec2412d35343588f69795e00faeed480bd46b866f14ef9a8daeb190f"
+    },
+    {
+      "name": "v3-volumes-and-sessions",
+      "secret": "secret",
+      "agentId": "agent-1",
+      "timestamp": 1790000000000,
+      "report": {
+        "memTotalMB": 65536,
+        "memAvailableMB": 20480,
+        "memPressure": "normal",
+        "swapUsedMB": 2048,
+        "cpuLoadPct": 37,
+        "cliProcesses": 3,
+        "cliRssMB": 1536,
+        "cliRssRead": 3,
+        "activeSessions": 1,
+        "onBattery": false,
+        "presenceState": "active",
+        "presenceSinceMs": 42000,
+        "signedVersion": 3,
+        "ext": "{\"v\":1,\"volumes\":[{\"mount\":\"C:\",\"drive\":\"C:\",\"totalMB\":953000,\"freeMB\":30720},{\"mount\":\"D:\",\"drive\":\"D:\",\"totalMB\":1907000,\"freeMB\":512000}],\"volumesOmitted\":0,\"sessions\":[{\"id\":\"session-1\",\"rssMB\":2400,\"peakMB\":3100,\"procs\":9,\"read\":9}],\"sessionsOmitted\":0}"
+      },
+      "message": "agent-1:1790000000000:65536:20480:normal:2048:37:3:1536:1:0:active:42000:3:0edf9e2aaa9ad8c2f145937d66d8ec78518006559acc79c00cc9f3bdaf5b4242:3",
+      "signature": "83826dee981613184a791adb4d98644f54288d12b867102dcf84c9730f778bb7"
+    },
+    {
+      "name": "v3-empty-ext",
+      "secret": "secret",
+      "agentId": "agent-1",
+      "timestamp": 1790000000000,
+      "report": {
+        "memTotalMB": 65536,
+        "memAvailableMB": 20480,
+        "memPressure": "normal",
+        "swapUsedMB": 2048,
+        "cpuLoadPct": 37,
+        "cliProcesses": 3,
+        "cliRssMB": 1536,
+        "cliRssRead": 3,
+        "activeSessions": 1,
+        "onBattery": false,
+        "presenceState": "active",
+        "presenceSinceMs": 42000,
+        "signedVersion": 3,
+        "ext": ""
+      },
+      "message": "agent-1:1790000000000:65536:20480:normal:2048:37:3:1536:1:0:active:42000:3:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855:3",
+      "signature": "d26ecc2379152a6da17fedcd365529e075cdb280f46a321a9d2dc86c5705049e"
+    },
+    {
+      "name": "v3-non-ascii-mount",
+      "secret": "secret",
+      "agentId": "agent-1",
+      "timestamp": 1790000000000,
+      "report": {
+        "memTotalMB": 65536,
+        "memAvailableMB": 20480,
+        "memPressure": "normal",
+        "swapUsedMB": 2048,
+        "cpuLoadPct": 37,
+        "cliProcesses": 3,
+        "cliRssMB": 1536,
+        "cliRssRead": 3,
+        "activeSessions": 1,
+        "onBattery": false,
+        "presenceState": "active",
+        "presenceSinceMs": 42000,
+        "signedVersion": 3,
+        "ext": "{\"v\":1,\"volumes\":[{\"mount\":\"/Volumes/Données\",\"drive\":\"/dev/disk4s1\",\"totalMB\":476000,\"freeMB\":120000}],\"volumesOmitted\":0,\"sessions\":[],\"sessionsOmitted\":0}"
+      },
+      "message": "agent-1:1790000000000:65536:20480:normal:2048:37:3:1536:1:0:active:42000:3:f3c938de0cdcc0483bf6eca8c1a90af418962640856218d1aa11c6e2cff7b295:3",
+      "signature": "902847df5719c7f65af25a78cf75d8f4afa0995c1ad07384ccc7aa2642dd525f"
     }
   ],
   "signedCanonicalVersions": {
     "v1": 1,
     "v2": 2,
-    "max": 2
+    "v3": 3,
+    "max": 3
   }
 }

@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -332,5 +335,210 @@ func TestEndLeftoverProcessTree_NeverTouchesALiveRecordedProcess(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if got := probeRecordedProcess(rec); got != processOurs {
 		t.Fatalf("a live recorded process was killed (probe = %v)", got)
+	}
+}
+
+// TestSessionTreesListTheWholeJob: the tree is the recorded process and what it
+// started, read again after the session was released with both still running.
+func TestSessionTreesListTheWholeJob(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	cmd, stdin := startOwnedChild(t, "ledger-tree-on-stdin", mockSessionKillChildPidEnv, pidFile)
+	l := newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), "boot-tree")
+	l.BeginSpawn("s-tree")
+	l.TrackProcess("s-tree", cmd.Process, startedSuspended(cmd))
+	if _, err := stdin.Write([]byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	child := readPIDFile(t, pidFile)
+	// The job that would end it is given up below.
+	childProc, err := os.FindProcess(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = childProc.Kill() })
+
+	// Both are in the list; a console host may be as well.
+	expect := func(released bool) {
+		t.Helper()
+		trees := l.sessionTrees()
+		if len(trees) != 1 || trees[0].SessionID != "s-tree" || !trees[0].Known || trees[0].Released != released {
+			t.Fatalf("trees = %+v, want one known tree, released %v", trees, released)
+		}
+		if pids := trees[0].PIDs; !slices.Contains(pids, cmd.Process.Pid) || !slices.Contains(pids, child) {
+			t.Fatalf("pids = %v, want %d and its child %d", pids, cmd.Process.Pid, child)
+		}
+	}
+	expect(false)
+	l.ReleaseSession("s-tree")
+	expect(true)
+
+	// A session whose job assignment failed counts its recorded process alone.
+	l.mu.Lock()
+	l.releaseJobLocked(cmd.Process.Pid)
+	l.mu.Unlock()
+	if tree := l.sessionTrees()[0]; tree.Known || !slices.Equal(tree.PIDs, []int{cmd.Process.Pid}) {
+		t.Fatalf("tree without a job = %+v", tree)
+	}
+}
+
+// TestSessionTreesNeverTakeAReusedPIDForTheSession: a kept record names a PID
+// that another process has now. Without a job the process is not listed, and
+// the job of another session's process with that PID is not the record's.
+func TestSessionTreesNeverTakeAReusedPIDForTheSession(t *testing.T) {
+	l := newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), "boot-reused")
+	cmd, _ := startOwnedChild(t, "grok-smoke-hang")
+	pid := cmd.Process.Pid
+	stale := recordedProcess(t, cmd.Process)
+	stale.StartTime += "1"
+	l.OpenLogicalSession("s-old")
+	l.mu.Lock()
+	l.entries[0].PIDs = []ledgerProcess{stale}
+	l.mu.Unlock()
+	if tree := l.sessionTrees()[0]; tree.Known || len(tree.PIDs) != 0 {
+		t.Fatalf("tree = %+v, want nothing of the process that has the PID now", tree)
+	}
+
+	l.BeginSpawn("s-new")
+	l.TrackProcess("s-new", cmd.Process, startedSuspended(cmd))
+	trees := l.sessionTrees()
+	if len(trees) != 2 || trees[0].Known || len(trees[0].PIDs) != 0 {
+		t.Fatalf("trees = %+v, want the old session without the other's job", trees)
+	}
+	if !trees[1].Known || !slices.Contains(trees[1].PIDs, pid) {
+		t.Fatalf("trees = %+v, want the new session to keep its job", trees)
+	}
+}
+
+// TestSessionTreesGiveAJobToItsOwnRecordOnly: two records name one PID, the
+// kept one of a process that is gone and the one whose process got its number.
+// A job is counted for the process it was made for, whatever still runs.
+func TestSessionTreesGiveAJobToItsOwnRecordOnly(t *testing.T) {
+	// The ledger has the session "s" with a job that holds cmd and child.
+	setup := func(t *testing.T, before func(*spawnLedger)) (l *spawnLedger, cmd *exec.Cmd, child int) {
+		t.Helper()
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		cmd, stdin := startOwnedChild(t, "ledger-tree-on-stdin", mockSessionKillChildPidEnv, pidFile)
+		l = newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), "boot-two")
+		before(l)
+		l.TrackProcess("s", cmd.Process, startedSuspended(cmd))
+		if _, err := stdin.Write([]byte("go\n")); err != nil {
+			t.Fatal(err)
+		}
+		child = readPIDFile(t, pidFile)
+		childProc, err := os.FindProcess(child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = childProc.Kill() })
+		return l, cmd, child
+	}
+
+	t.Run("both processes have exited", func(t *testing.T) {
+		l, cmd, child := setup(t, func(l *spawnLedger) { l.OpenLogicalSession("s-old") })
+		rec := recordedProcess(t, cmd.Process)
+		stale := rec
+		stale.StartTime += "1"
+		l.mu.Lock()
+		l.entries[0].PIDs = []ledgerProcess{stale}
+		l.mu.Unlock()
+		_ = cmd.Process.Kill()
+		waitForProbe(t, rec, processGone, 10*time.Second)
+		trees := l.sessionTrees()
+		if trees[0].Known || len(trees[0].PIDs) != 0 {
+			t.Fatalf("tree = %+v, want nothing for the old session", trees[0])
+		}
+		if !trees[1].Known || !slices.Contains(trees[1].PIDs, child) {
+			t.Fatalf("tree = %+v, want the child %d that the process left", trees[1], child)
+		}
+	})
+
+	// The old session's process, renamed as gone, and its job.
+	age := func(l *spawnLedger, pid int) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.entries[0].PIDs[0].StartTime += "1"
+		l.jobStarts[pid] += "1"
+	}
+
+	t.Run("the later process got no job", func(t *testing.T) {
+		l, cmd, child := setup(t, func(*spawnLedger) {})
+		pid := cmd.Process.Pid
+		age(l, pid)
+		l.attachJob = func(*os.Process, bool) (uintptr, bool, error) { return 0, false, errors.New("no job") }
+		l.TrackProcess("s-new", cmd.Process, false)
+		trees := l.sessionTrees()
+		if !trees[0].Known || !slices.Contains(trees[0].PIDs, child) {
+			t.Fatalf("tree = %+v, want the old session to keep its job", trees[0])
+		}
+		if trees[1].Known || !slices.Equal(trees[1].PIDs, []int{pid}) {
+			t.Fatalf("tree = %+v, want the later process alone", trees[1])
+		}
+	})
+
+	t.Run("the later process is not recorded", func(t *testing.T) {
+		l, cmd, _ := setup(t, func(*spawnLedger) {})
+		age(l, cmd.Process.Pid)
+		l.startToken = func(int) (string, error) { return "", errors.New("unread") }
+		l.TrackProcess("s-new", cmd.Process, false)
+		if tree := l.sessionTrees()[0]; tree.Known || len(tree.PIDs) != 0 {
+			t.Fatalf("tree = %+v, want nothing for the old session", tree)
+		}
+	})
+}
+
+// TestJobProcessIDsGrowsToTheWholeList: more processes than the first buffer
+// holds are still all listed.
+func TestJobProcessIDsGrowsToTheWholeList(t *testing.T) {
+	previous := jobPIDListFirst
+	jobPIDListFirst = 1
+	t.Cleanup(func() { jobPIDListFirst = previous })
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	cmd, stdin := startOwnedChild(t, "ledger-tree-on-stdin", mockSessionKillChildPidEnv, pidFile)
+	job, _, err := attachSessionJob(cmd.Process, true)
+	if err != nil || job == 0 {
+		t.Fatalf("attachSessionJob: %v", err)
+	}
+	defer windows.CloseHandle(windows.Handle(job)) // ends the tree
+	if _, err := stdin.Write([]byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	child := readPIDFile(t, pidFile)
+	pids, err := jobProcessIDs(job)
+	if err != nil || !slices.Contains(pids, cmd.Process.Pid) || !slices.Contains(pids, child) {
+		t.Fatalf("pids = %v (%v), want %d and %d", pids, err, cmd.Process.Pid, child)
+	}
+}
+
+// TestSessionTreesWhileAJobIsReleased: a job's handle is closed by
+// ReleaseSession on another goroutine. Under -race this proves the handles map
+// and the handle are read under the ledger's lock.
+func TestSessionTreesWhileAJobIsReleased(t *testing.T) {
+	l := newRealLedger(t, filepath.Join(t.TempDir(), spawnLedgerFileName), "boot-race")
+	for i := range 3 {
+		id := fmt.Sprintf("s-%d", i)
+		cmd, _ := startOwnedChild(t, "grok-smoke-hang")
+		l.BeginSpawn(id)
+		l.TrackProcess(id, cmd.Process, startedSuspended(cmd))
+		_ = cmd.Process.Kill()
+	}
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		for i := range 3 {
+			l.ReleaseSession(fmt.Sprintf("s-%d", i))
+		}
+	}()
+	for reading := true; reading; {
+		select {
+		case <-released:
+			reading = false
+		default:
+		}
+		for _, tree := range l.sessionTrees() {
+			if !tree.Known {
+				t.Errorf("tree = %+v, want a readable job for as long as the entry is there", tree)
+			}
+		}
 	}
 }
