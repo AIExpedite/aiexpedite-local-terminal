@@ -403,10 +403,11 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	return report, nil
 }
 
-// wtHasAutostash reports whether a stopped rebase of the worktree at path set
-// uncommitted edits aside. An error is a read that ran out of time.
+// wtHasAutostash reports whether a stopped rebase or merge of the worktree at
+// path set uncommitted edits aside. An error is a read that ran out of time.
 func wtHasAutostash(ctx context.Context, path string) (bool, error) {
-	out, err := wtGitRead(ctx, path, "rev-parse", "--git-path", "rebase-merge/autostash", "--git-path", "rebase-apply/autostash")
+	out, err := wtGitRead(ctx, path, "rev-parse", "--git-path", "rebase-merge/autostash",
+		"--git-path", "rebase-apply/autostash", "--git-path", "MERGE_AUTOSTASH")
 	if err != nil {
 		return false, wtTimeoutOnly(err)
 	}

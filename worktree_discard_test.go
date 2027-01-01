@@ -619,8 +619,8 @@ func TestReportOnlyOfACleanWorktree(t *testing.T) {
 func TestReportOnlyBoundsItsSample(t *testing.T) {
 	fx, created := busyFixture(t, "feature/big-review")
 	wtMustGit(t, created.Path, "mv", "README.md", "RENAMED.md")
-	// 3 bytes and 1 UTF-16 unit each.
-	long := strings.Repeat("長", 60)
+	// Listed first. Windows allows no path this long.
+	long := strings.Repeat("a", 60)
 	deep := filepath.Join(created.Path, long)
 	if runtime.GOOS != "windows" {
 		deep = filepath.Join(deep, long, long, long, long, long, long, long, long)
@@ -635,6 +635,9 @@ func TestReportOnlyBoundsItsSample(t *testing.T) {
 	}
 	if report.DirtySample[0] != "R  RENAMED.md" {
 		t.Fatalf("dirtySample[0] = %q, want the rename as one entry", report.DirtySample[0])
+	}
+	if got := len(report.DirtySample[1]); got > maxReportSampleLength || runtime.GOOS != "windows" && got != maxReportSampleLength {
+		t.Fatalf("dirtySample[1] is %d long, want it cut to %d", got, maxReportSampleLength)
 	}
 	if want := digestOf(*report.Head + "\n" + statusOf(t, created.Path)); report.Digest != want {
 		t.Fatalf("digest = %s, want %s", report.Digest, want)
@@ -729,6 +732,9 @@ func TestDiscardUncommittedKeepsAFolderChangedSinceItsReview(t *testing.T) {
 			req.DiscardChanges = true
 			res := mustRemove(t, req)
 			assertChangedSinceReview(t, fx, res, path, keptReasonUncommittedWork)
+			if hasCheck(res, "unchanged_since_review") {
+				t.Fatalf("checks = %v, want it found before anything else ran", res.ChecksPassed)
+			}
 			assertSameTree(t, "the folder", before, treeOf(t, path))
 			assertStillRegistered(t, fx, path)
 
@@ -1092,6 +1098,23 @@ rm "$1.new"
 	assertDiscarded(t, fx, res, created.Path, checkUncommittedDiscarded)
 	if got := wtMustGit(t, fx.MainRepo, "rev-parse", "refs/heads/"+res.RescueBranch); got != rebased || !strings.HasPrefix(res.RescueBranch, "aix/rescue/") {
 		t.Fatalf("%s is at %s, want %s", res.RescueBranch, got, rebased)
+	}
+}
+
+func TestReportOnlyNamesTheEditsAStoppedMergeSetAside(t *testing.T) {
+	fx, path := snapshotFixture(t, "feature/stopped-merge", map[string]string{"other.txt": "one\n"}, nil)
+	wtMustGit(t, path, "switch", "-q", "-c", "side")
+	wtWrite(t, filepath.Join(path, "README.md"), "demo\nside\n")
+	wtMustGit(t, path, "commit", "-q", "-am", "side")
+	wtMustGit(t, path, "switch", "-q", "feature/stopped-merge")
+	wtWrite(t, filepath.Join(path, "README.md"), "demo\nmine\n")
+	wtMustGit(t, path, "commit", "-q", "-am", "mine")
+	wtWrite(t, filepath.Join(path, "other.txt"), "the person's edit\n")
+	if _, err := wtGit(context.Background(), path, "merge", "--autostash", "side"); err == nil {
+		t.Fatal("fixture: the merge should stop in a conflict")
+	}
+	if report := reviewOf(t, fx, fx.wtPath("demo")); report.OperationMarker != "MERGE_HEAD" || !report.Autostash {
+		t.Fatalf("report = %+v, want a stopped merge with an autostash", report)
 	}
 }
 
