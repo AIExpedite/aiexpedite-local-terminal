@@ -46,6 +46,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -271,7 +272,9 @@ func scanBaseline(dir string) ([]baselineEntry, bool, error) {
 //
 // Link targets are hashed rather than followed, for the same reason the delete
 // walk unlinks them: following one leaves the directory's frame of reference.
-func digestTree(dir string) (string, bool, error) {
+//
+// The digest is incomplete when ctx ends first: a large tree takes minutes.
+func digestTree(ctx context.Context, dir string) (string, bool, error) {
 	entries, complete, err := scanBaseline(dir)
 	if err != nil {
 		return "", false, err
@@ -296,7 +299,7 @@ func digestTree(dir string) (string, bool, error) {
 			}
 			h.Write([]byte(e.Target))
 		case "f":
-			if bytesRead+e.Size > maxTreeDigestBytes {
+			if ctx.Err() != nil || bytesRead+e.Size > maxTreeDigestBytes {
 				complete = false
 				continue
 			}

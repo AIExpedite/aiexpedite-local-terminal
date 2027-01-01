@@ -41,6 +41,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shirou/gopsutil/v4/disk"
 )
@@ -155,9 +156,12 @@ type installRefusal struct {
 }
 
 func refuseInstall(reason, format string, args ...any) *installRefusal {
-	// Bounded: a repository chooses how long its names are.
-	detail := strings.ToValidUTF8(truncateString(fmt.Sprintf(format, args...), installDetailSize), "")
-	return &installRefusal{Reason: reason, Detail: detail}
+	return &installRefusal{Reason: reason, Detail: installDetail(fmt.Sprintf(format, args...))}
+}
+
+// installDetail bounds a detail: a repository chooses how long its names are.
+func installDetail(s string) string {
+	return strings.ToValidUTF8(truncateString(s, installDetailSize), "")
 }
 
 func installWorktreeDeps(ctx context.Context, req worktreeInstallDepsRequest) (worktreeInstallDepsResult, error) {
@@ -199,6 +203,10 @@ func installWorktreeDepsOnce(ctx context.Context, req worktreeInstallDepsRequest
 	defer releaseLiveWorkDir(liveKey)
 
 	decline := func(r *installRefusal) (worktreeInstallDepsResult, error) {
+		// A check that was cut short found nothing out.
+		if err := ctx.Err(); err != nil {
+			return res, fmt.Errorf("the checks ran out of time before npm started: %w", err)
+		}
 		res.Outcome, res.Reason, res.Detail = installOutcomeDeclined, r.Reason, r.Detail
 		return res, nil
 	}
@@ -303,14 +311,14 @@ func installWorktreeDepsOnce(ctx context.Context, req worktreeInstallDepsRequest
 	if reason != "" {
 		res.Outcome, res.Reason = installOutcomeFailed, reason
 		if err := removeInstalledTrees(wt, trees); err != nil {
-			res.Reason, res.Detail = installReasonCleanupFailed, err.Error()
+			res.Reason, res.Detail = installReasonCleanupFailed, installDetail(err.Error())
 		}
 		return res, nil
 	}
 
 	res.Outcome = installOutcomeInstalled
-	if err := markInstalledTrees(wt, trees, lock.Digest, &res); err != nil {
-		res.Detail = err.Error()
+	if err := markInstalledTrees(ctx, wt, trees, lock.Digest, &res); err != nil {
+		res.Detail = installDetail(err.Error())
 	}
 	return res, nil
 }
@@ -426,6 +434,11 @@ func checkInstallPackages(wt resolvedWorktreePath) (installLock, *installRefusal
 		if key == "" {
 			continue
 		}
+		// Go decodes half of a surrogate pair as U+FFFD and npm keeps it, so
+		// two entries of npm's can be one here, the other one unchecked.
+		if strings.ContainsRune(key, utf8.RuneError) {
+			return unreadable(key, errors.New("not valid Unicode"))
+		}
 		entry, err := jsonFields(packages[key])
 		if err != nil {
 			return unreadable(key, err)
@@ -446,6 +459,9 @@ func checkInstallPackages(wt resolvedWorktreePath) (installLock, *installRefusal
 		packaged := strings.Contains("/"+rel+"/", "/node_modules/")
 		if packaged && !optional {
 			lock.NeedsTree = true
+		}
+		if binBehindLink(wt, rel, packaged, entry["bin"]) {
+			return lock, refuseInstall(installReasonExternalLink, "the bin of %s", key)
 		}
 
 		if link {
@@ -471,6 +487,32 @@ func checkInstallPackages(wt resolvedWorktreePath) (installLock, *installRefusal
 		}
 	}
 	return lock, nil
+}
+
+// binBehindLink reports whether a program of a packages entry is reached
+// through a link, or through a node_modules, where npm may make one. npm makes
+// every program executable: on macOS and Linux that would change the mode of
+// whatever file of the owner's the link names.
+func binBehindLink(wt resolvedWorktreePath, rel string, packaged bool, raw json.RawMessage) bool {
+	var bin any
+	if len(raw) == 0 || json.Unmarshal(raw, &bin) != nil {
+		return false
+	}
+	var files []any
+	switch bin := bin.(type) {
+	case string:
+		files = []any{bin}
+	case []any:
+		files = bin
+	case map[string]any:
+		files = slices.Collect(maps.Values(bin))
+	}
+	return slices.ContainsFunc(files, func(f any) bool {
+		file, _ := f.(string)
+		file = path.Join("/", strings.ReplaceAll(file, `\`, "/")) // as npm reads it: `..` stops at the folder
+		return strings.Contains(file+"/", "/node_modules/") ||
+			!packaged && refuseLinkedComponents(wt.Abs, rel+file) != nil
+	})
 }
 
 // checkInstallPackageManager declines a repository that is not npm's.
@@ -548,8 +590,9 @@ type installTree struct {
 
 // markInstalledTrees records what this install made, in a marker for each tree
 // and in res. The root's marker is the one an ensure reads, so it comes last:
-// an error on the way leaves the install unmarked.
-func markInstalledTrees(wt resolvedWorktreePath, trees []installTree, lockDigest string, res *worktreeInstallDepsResult) error {
+// an error on the way leaves the install unmarked. When ctx ends first the
+// marker has no content digest: the install is ready, and never replaced.
+func markInstalledTrees(ctx context.Context, wt resolvedWorktreePath, trees []installTree, lockDigest string, res *worktreeInstallDepsResult) error {
 	files, size, complete := 0, int64(0), true
 	for _, tree := range slices.Backward(trees) {
 		if exists, _ := plainDirExists(tree.Abs); !exists {
@@ -557,7 +600,7 @@ func markInstalledTrees(wt resolvedWorktreePath, trees []installTree, lockDigest
 		}
 		spec := worktreeInstallSpec
 		spec.Dir = tree.Rel
-		marker, err := recordDepsMarker(wt, spec, tree.Abs, lockDigest)
+		marker, err := recordDepsMarker(ctx, wt, spec, tree.Abs, lockDigest)
 		if err != nil {
 			return err
 		}
@@ -670,7 +713,10 @@ var npmrcRef = regexp.MustCompile(`\$\{([^${}]+)\}`)
 func npmrcRefs(s string) []string {
 	var names []string
 	for _, m := range npmrcRef.FindAllStringSubmatch(s, -1) {
-		names = append(names, strings.TrimSuffix(m[1], "?"))
+		// The system reads a name up to a NUL, so node gives npm NAME for
+		// `${NAME<NUL>x}`.
+		name, _, _ := strings.Cut(strings.TrimSuffix(m[1], "?"), "\x00")
+		names = append(names, name)
 	}
 	return names
 }

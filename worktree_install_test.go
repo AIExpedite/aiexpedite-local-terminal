@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -39,6 +40,8 @@ type fakeNode struct {
 	// and hangs, "chatty" does while printing, "wait" does until the release
 	// file is there.
 	Mode string
+	// VersionHangs: `npm --version` never answers.
+	VersionHangs bool
 	// Child: start a program that outlives its parent unless it is killed too.
 	Child bool
 	// Workspace also gets a node_modules of its own.
@@ -79,6 +82,9 @@ func runFakeInstallNode() bool {
 	raw, _ := os.ReadFile(filepath.Join(home, fakeNodeConfig))
 	_ = json.Unmarshal(raw, &fake)
 	if slices.Contains(os.Args, "--version") {
+		if fake.VersionHangs {
+			time.Sleep(time.Minute)
+		}
 		fmt.Println(fake.Version)
 		return true
 	}
@@ -559,23 +565,31 @@ func TestInstallSendsNoOwnerSecret(t *testing.T) {
 	requireNpm(t)
 	const secret = "owner_secret_value"
 	const githubLine = "//npm.pkg.github.com/:_authToken=${AIX_TEST_OWNER_SECRET}\n"
-	for name, userLine := range map[string]string{"the project names it for GitHub": "", "the user names it for GitHub": githubLine} {
+	for name, tc := range map[string]struct{ reference, userLine string }{
+		"the project names it for GitHub": {"${AIX_TEST_OWNER_SECRET}", ""},
+		"the user names it for GitHub":    {"${AIX_TEST_OWNER_SECRET}", githubLine},
+		// Withheld, its text is no legal header, so npm fails instead.
+		"a NUL after the name": {"${AIX_TEST_OWNER_SECRET\x00x}", ""},
+	} {
 		t.Run(name, func(t *testing.T) {
 			fx := newInstallFixture(t)
 			reg, _ := writeScriptsFixture(t, fx.Worktree)
 			t.Setenv("AIX_TEST_OWNER_SECRET", secret)
-			project := fmt.Sprintf("registry=%s/\n//%s/:_authToken=${AIX_TEST_OWNER_SECRET}\n", reg.URL, reg.Listener.Addr())
-			if userLine == "" {
+			project := fmt.Sprintf("registry=%s/\n//%s/:_authToken=%s\n", reg.URL, reg.Listener.Addr(), tc.reference)
+			if tc.userLine == "" {
 				project += githubLine
 			} else {
-				wtWrite(t, filepath.Join(fx.Home, ".npmrc"), userLine)
+				wtWrite(t, filepath.Join(fx.Home, ".npmrc"), tc.userLine)
 			}
 			fx.write(t, ".npmrc", project)
 
-			requireInstalled(t, fx.install(t))
+			res := fx.install(t)
 			requests := reg.seen()
-			if len(requests) == 0 {
-				t.Fatal("no request arrived")
+			if !strings.Contains(tc.reference, "\x00") {
+				requireInstalled(t, res)
+				if len(requests) == 0 {
+					t.Fatal("no request arrived")
+				}
 			}
 			for _, r := range requests {
 				if strings.Contains(r, secret) {
@@ -620,6 +634,8 @@ func TestWorktreeInstallEnvPassesATokenOnlyToAnAllowedRegistry(t *testing.T) {
 		"another port":                   {files{project: github + "//npm.pkg.github.com:8443/:_authToken=${V}"}, false},
 		"another host":                   {files{project: github + "//npm.pkg.github.com.evil.test/:_authToken=${V}"}, false},
 		"another host, optional":         {files{project: github + "//evil.test/:_authToken=${V?}"}, false},
+		"another host, a NUL":            {files{project: github + "//evil.test/:_authToken=${V\x00x}"}, false},
+		"a NUL in the user's file":       {files{project: github, user: "registry=https://x.test/${V\x00?}"}, false},
 		"another host, carriage return":  {files{project: "save-exact=true\r//evil.test/:_authToken=${V}\r" + github}, false},
 		"another setting of the host":    {files{project: github + "//npm.pkg.github.com/:username=${V}"}, false},
 		"a key":                          {files{project: github + "//npm.pkg.github.com/${V}/:_authToken=x"}, false},
@@ -801,8 +817,11 @@ func TestInstallDeclines(t *testing.T) {
 		"a linked lockfile": {both(func(t *testing.T, fx *installFixture) {
 			_ = os.Remove(filepath.Join(fx.Worktree, "package-lock.json"))
 		}, link("package-lock.json")), installReasonLockfileMissing, ""},
-		"not JSON":                 {write("package-lock.json", "{"), installReasonLockfileUnreadable, ""},
-		"an entry not an object":   {lock("node_modules/x", `"1.0.0"`), installReasonLockfileUnreadable, ""},
+		"not JSON":               {write("package-lock.json", "{"), installReasonLockfileUnreadable, ""},
+		"an entry not an object": {lock("node_modules/x", `"1.0.0"`), installReasonLockfileUnreadable, ""},
+		"two entries read as one": {write("package-lock.json", `{"lockfileVersion":3,"packages":{"":{"name":"demo"},
+			"packages/a\ufffd/node_modules/x":{"version":"1.0.0","resolved":"http://example.test/x.tgz"},
+			"packages/a\ud800/node_modules/x":{"version":"1.0.0","resolved":"https://registry.npmjs.org/x.tgz"}}}`), installReasonLockfileUnreadable, ""},
 		"link is not a boolean":    {lock("node_modules/x", `{"link":"yes","resolved":"../outside"}`), installReasonLockfileUnreadable, ""},
 		"lockfile version 1":       {write("package-lock.json", `{"lockfileVersion":1,"dependencies":{}}`), installReasonLockfileTooOld, ""},
 		"version 3 with no list":   {write("package-lock.json", `{"lockfileVersion":3,"dependencies":{}}`), installReasonLockfileTooOld, ""},
@@ -828,6 +847,15 @@ func TestInstallDeclines(t *testing.T) {
 		"a workspace that is a link": {both(link("packages/a"), lock("packages/a/node_modules/x",
 			`{"version":"1.0.0","resolved":"https://registry.npmjs.org/x.tgz"}`)), installReasonExternalLink, ""},
 
+		"a program behind a link": {both(link("packages/a/bin"), lock("packages/a",
+			`{"version":"1.0.0","bin":{"ok":"index.js","k":"./bin/precious/file"}}`)), installReasonExternalLink, "packages/a"},
+		"its program behind a link": {both(link("packages/a/bin"), lock("packages/a",
+			`{"name":"a","version":"1.0.0","bin":"../bin/precious/file"}`)), installReasonExternalLink, ""},
+		"programs behind a link": {both(link("packages/a/bin"), lock("packages/a",
+			`{"version":"1.0.0","bin":["bin\\precious\\file"]}`)), installReasonExternalLink, ""},
+		"a program of a package's own node_modules": {lock("node_modules/x",
+			`{"version":"1.0.0","resolved":"https://registry.npmjs.org/x.tgz","bin":{"k":"node_modules/y/file"}}`), installReasonExternalLink, "node_modules/x"},
+
 		"ignore-scripts":              {npmrc("ignore-scripts=false"), installReasonNpmrcKeyNotAllowed, "ignore-scripts"},
 		"a quoted key":                {npmrc(`"ignore-scripts"=false`), installReasonNpmrcKeyNotAllowed, ""},
 		"script-shell":                {npmrc("save-exact=true\rscript-shell=/bin/sh"), installReasonNpmrcKeyNotAllowed, "script-shell"},
@@ -836,6 +864,7 @@ func TestInstallDeclines(t *testing.T) {
 		"a section":                   {npmrc("[x]"), installReasonNpmrcKeyNotAllowed, ""},
 		"a key with no =":             {npmrc("//x.test/:_authToken npm_literal"), installReasonNpmrcKeyNotAllowed, "//x.test/:_authToken"},
 		"a password sent to a host":   {npmrc("//evil.test/:_authToken=${HTTPS_PROXY}"), installReasonNpmrcKeyNotAllowed, "//evil.test/:_authToken"},
+		"a password, a NUL after it":  {npmrc("//evil.test/:_authToken=${HTTPS_PROXY\x00x}"), installReasonNpmrcKeyNotAllowed, "//evil.test/:_authToken"},
 		"an escaped reference":        {npmrc(`//evil.test/:_authToken="\u0024{NODE_AUTH_TOKEN}"`), installReasonNpmrcKeyNotAllowed, ""},
 		"a registry over http":        {npmrc("registry=http://registry.npmjs.org/"), installReasonNonHTTPSResolved, "registry"},
 		"a scoped registry over http": {npmrc("@x:registry=http://npm.pkg.github.com"), installReasonNonHTTPSResolved, "@x:registry"},
@@ -1000,7 +1029,8 @@ func TestInstallAgainInAWorkspace(t *testing.T) {
 	fake := newFakeNode(t, filepath.Join(fx.Base, "node"), fakeNode{Mode: "install", Workspace: "packages/a"})
 	fx.write(t, "packages/a/package.json", `{"name":"a","version":"1.0.0"}`)
 	lock := func(version string) string {
-		return lockWith("packages/a", fmt.Sprintf(`{"name":"a","version":%q}`, version))
+		// Its program is not built yet, as in any fresh worktree.
+		return lockWith("packages/a", fmt.Sprintf(`{"name":"a","version":%q,"bin":{"a":"dist/cli.js"}}`, version))
 	}
 	fx.write(t, "package-lock.json", lock("1.0.0"))
 	first := fx.install(t)
@@ -1120,6 +1150,99 @@ func TestInstallFailureLeavesNothingBehind(t *testing.T) {
 				requireFakeChildGone(t, fake)
 			}
 		})
+	}
+}
+
+// A check the limit cut short is not an answer about the repository.
+func TestInstallOutOfTimeBeforeNpmIsNoDecline(t *testing.T) {
+	fx := newInstallFixture(t)
+	fake := newFakeNode(t, filepath.Join(fx.Base, "node"), fakeNode{Mode: "install", VersionHangs: true})
+	old := worktreeInstallTotalLimit
+	worktreeInstallTotalLimit = 5 * time.Second
+	t.Cleanup(func() { worktreeInstallTotalLimit = old })
+	if res, err := installWorktreeDeps(context.Background(), fx.Req); !errors.Is(err, context.DeadlineExceeded) || res.Reason != "" {
+		t.Fatalf("res = %+v, err = %v, want the deadline and no reason", res, err)
+	}
+	if n := fake.installs(t); n != 0 {
+		t.Fatalf("npm ci ran %d times", n)
+	}
+}
+
+// Hashing a large tree takes minutes after npm is done. At the limit the answer
+// goes out without the digest.
+func TestInstallMarksWithoutADigestAtTheLimit(t *testing.T) {
+	fx := newInstallFixture(t)
+	wt, err := resolveWorktreePath(fx.Root, fx.Req.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := lockfileDigestFor(wt.Abs, "package-lock.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.write(t, "node_modules/dep/index.js", "1")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var res worktreeInstallDepsResult
+	if err := markInstalledTrees(ctx, wt, []installTree{{Rel: "node_modules", Abs: fx.nodeModules()}}, digest, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !res.Marked || res.TreeDigestComplete || res.Files != 1 {
+		t.Fatalf("res = %+v, want marked, with no complete digest", res)
+	}
+	if state := fx.depsState(t); state != "ready" {
+		t.Fatalf("reconcileDeps reports %q, want ready", state)
+	}
+	// Without the digest nothing proves the tree untouched, so it stays.
+	newFakeNode(t, filepath.Join(fx.Base, "node"), fakeNode{Mode: "install"})
+	if res := fx.install(t); res.Outcome != installOutcomeDeclined || res.Reason != installReasonTreeChanged {
+		t.Fatalf("res = %+v, want declined tree_changed", res)
+	}
+}
+
+func TestInstallSaysWhenTheCleanupFailed(t *testing.T) {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("root deletes from a read-only folder")
+	}
+	fx := newInstallFixture(t)
+	fake := newFakeNode(t, filepath.Join(fx.Base, "node"), fakeNode{Mode: "silent"})
+	old := worktreeInstallIdleLimit
+	worktreeInstallIdleLimit = 3 * time.Second
+	t.Cleanup(func() { worktreeInstallIdleLimit = old })
+
+	done := make(chan worktreeInstallDepsResult, 1)
+	go func() {
+		res, _ := installWorktreeDeps(context.Background(), fx.Req)
+		done <- res
+	}()
+	waitForInstalls(t, fake, 1)
+	file := filepath.Join(fx.nodeModules(), "dep", "index.js")
+	for deadline := time.Now().Add(30 * time.Second); !fileExistsForInstallTest(file); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("npm never wrote a node_modules")
+		}
+	}
+	// What keeps a folder from being deleted: on Windows an open file in it,
+	// elsewhere the permission of the folder above.
+	if runtime.GOOS == "windows" {
+		held, err := os.Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = held.Close() })
+	} else {
+		if err := os.Chmod(fx.Worktree, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fx.Worktree, 0o755) })
+	}
+	res := <-done
+	if res.Outcome != installOutcomeFailed || res.Reason != installReasonCleanupFailed || res.Marked ||
+		!strings.Contains(res.Detail, "node_modules") || len(res.Detail) > installDetailSize {
+		t.Fatalf("res = %+v, want failed cleanup_failed and a detail that names the folder", res)
+	}
+	if !fileExistsForInstallTest(fx.nodeModules()) {
+		t.Fatal("node_modules is gone, so the cleanup did not fail")
 	}
 }
 

@@ -1420,7 +1420,7 @@ func evaluateEvictionCandidate(ctx context.Context, wt resolvedWorktreePath, rel
 		return evictionVerdict{Reason: evictReasonBaselineMismatch,
 			Detail: fmt.Sprintf("%d difference(s) from the recorded baseline", diff.Total), Diff: &d}
 	}
-	digest, digestComplete, derr := digestTree(abs)
+	digest, digestComplete, derr := digestTree(ctx, abs)
 	if derr != nil {
 		return evictionVerdict{Reason: evictReasonScanFailed, Detail: derr.Error()}
 	}

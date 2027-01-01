@@ -1074,7 +1074,7 @@ func reconcileDeps(wt resolvedWorktreePath, specs []worktreeDepsSpec, markDeps b
 		exists := serr == nil && info.IsDir() && !isWorktreeLink(info, abs)
 
 		if markDeps && exists {
-			marker, merr := recordDepsMarker(wt, spec, abs, digest)
+			marker, merr := recordDepsMarker(context.Background(), wt, spec, abs, digest)
 			if merr != nil {
 				rep.State, rep.Error = "unknown", merr.Error()
 				ready = false
@@ -1123,12 +1123,12 @@ func reconcileDeps(wt resolvedWorktreePath, specs []worktreeDepsSpec, markDeps b
 // recordDepsMarker is the device half of `prepare`: it writes the provenance
 // marker, its baseline manifest and its content digest for a directory the
 // platform has just created or cloned.
-func recordDepsMarker(wt resolvedWorktreePath, spec worktreeDepsSpec, abs, lockDigest string) (*depsProvenanceMarker, error) {
+func recordDepsMarker(ctx context.Context, wt resolvedWorktreePath, spec worktreeDepsSpec, abs, lockDigest string) (*depsProvenanceMarker, error) {
 	baseline, complete, err := scanBaseline(abs)
 	if err != nil {
 		return nil, err
 	}
-	treeDigest, digestComplete, err := digestTree(abs)
+	treeDigest, digestComplete, err := digestTree(ctx, abs)
 	if err != nil {
 		return nil, err
 	}
