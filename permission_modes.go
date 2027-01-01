@@ -610,7 +610,7 @@ func samePermissionModesCapability(a, b *permissionModesCapability) bool {
 
 // refreshPermissionModesCapability folds the current setting into the cached
 // MachineInfo and sends it now when it changed (the tray toggle, or a driver
-// that became runnable), the refreshACPDriversCapability pattern. Reports
+// that became runnable), the refreshCLIVersionCapabilities pattern. Reports
 // whether anything changed.
 func refreshPermissionModesCapability(cfg *Config) bool {
 	machineInfoMu.Lock()

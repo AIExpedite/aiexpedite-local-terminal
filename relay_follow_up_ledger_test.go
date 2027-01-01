@@ -1771,7 +1771,6 @@ func TestAQueuedFollowUpTurnFencedAfterTheClaimIsRefusedAtAcceptance(t *testing.
 // ledger and turn inbox this process owns.
 func pinFollowUpCapabilityPublish(t *testing.T, caps *capabilitiesInfo) *int {
 	t.Helper()
-	resetFencedSessions(t)
 	ledger, _ := newEstablishedTestFollowUpLedger(t)
 	inbox := newRelayTurnInbox(func() string { return filepath.Join(filepath.Dir(ledger.path()), relayTurnInboxFileName) })
 	t.Cleanup(inbox.release)

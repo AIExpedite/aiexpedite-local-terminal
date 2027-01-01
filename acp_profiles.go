@@ -455,7 +455,7 @@ func prepareACPDriverBinary(p *acpAgentProfile, displayName string) (acpDriverBi
 	if acpDriverEligible(p, b) {
 		return b, nil
 	}
-	scheduleACPDriversRefresh()
+	scheduleCLIVersionCapabilitiesRefresh()
 	minVersion := acpDriverMinVersion(p)
 	msg := fmt.Sprintf("%s %s is older than %s, the oldest that runs on this driver — update %s, or reinstall it", displayName, orUnknown(b.version), minVersion, displayName)
 	if b.shim {
@@ -712,24 +712,22 @@ func sameACPDrivers(a, b *acpDriversCapability) bool {
 	return true
 }
 
-// scheduleACPDriversRefresh runs refreshACPDriversCapability off the caller's
+// scheduleCLIVersionCapabilitiesRefresh runs refreshCLIVersionCapabilities off the caller's
 // goroutine: a version probe of another CLI must never hold a START or a
 // usage refresh. A var so the test suite can keep it from outliving the test
-// that triggered it (TestMain); refreshACPDriversCapability is tested directly.
-var scheduleACPDriversRefresh = func() { go refreshACPDriversCapability() }
+// that triggered it (TestMain); refreshCLIVersionCapabilities is tested directly.
+var scheduleCLIVersionCapabilitiesRefresh = func() { go refreshCLIVersionCapabilities() }
 
-// refreshACPDriversCapability re-reads the installed CLIs and, when either
-// list changed, folds them into the cached MachineInfo and sends it to the
-// backend now (the republishRelayFollowUpCapability pattern), rather than
-// leaving terminal-service to choose a driver from a 6-hour-old report: the
-// ACP drivers (acpDrivers) and Muse Code's MSP driver (mspDrivers). With them
-// it re-reads what else an installed version decides: the effort-change list,
-// Claude turn-interrupt support, the permission modes and the live follow-up
-// list (relayFollowUps). Called
-// after every CLI usage refresh (which re-reads the versions) and whenever a
-// START finds the CLI no longer fit for its driver. Reports whether anything
-// changed.
-func refreshACPDriversCapability() bool {
+// refreshCLIVersionCapabilities re-reads what an installed CLI's version
+// decides — the ACP drivers (acpDrivers), Muse Code's MSP driver (mspDrivers),
+// the effort-change list, Claude turn-interrupt support, the permission modes
+// and the live follow-up list (relayFollowUps) — and, when any of them changed,
+// folds them into the cached MachineInfo and sends it to the backend now (the
+// republishRelayFollowUpCapability pattern), rather than leaving
+// terminal-service to act on a 6-hour-old report. Called after every CLI usage
+// refresh (which re-reads the versions) and whenever a START finds the CLI no
+// longer fit for its driver. Reports whether anything changed.
+func refreshCLIVersionCapabilities() bool {
 	caps := newACPDriversCapability()
 	mspCaps := newMSPDriversCapability()
 	// The installed `claude` decides the effort-change list and turn-interrupt

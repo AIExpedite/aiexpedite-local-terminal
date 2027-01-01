@@ -345,7 +345,7 @@ func TestReadInstalledMSPDriverBinaryRefusesABareWindowsLauncher(t *testing.T) {
 // ACP_CLI_TOO_OLD (typed, missing Muse included, so terminal-service settles
 // it from the code) and the drivers are re-read.
 func TestAMuseCodeMSPStartRefusesAMuseThatNoLongerQualifies(t *testing.T) {
-	scheduled := pinACPDriversRefresh(t)
+	scheduled := pinCLIVersionCapabilitiesRefresh(t)
 	for name, b := range map[string]mspDriverBinary{
 		"not installed":      {},
 		"too old":            qualifyingMuse("/m/muse-bin-1.4.14", "1.4.14"),
@@ -371,7 +371,7 @@ func TestAMuseCodeMSPStartRefusesAMuseThatNoLongerQualifies(t *testing.T) {
 // under Muse Code's own error type.
 func TestMuseCodeMSPStartRefusalsKeepTheSettlePrefixAndTheirCode(t *testing.T) {
 	acks := captureFollowUpAcks(t)
-	pinACPDriversRefresh(t)
+	pinCLIVersionCapabilitiesRefresh(t)
 	prev := globalMuseCodeMSPManager
 	globalMuseCodeMSPManager = newACPManager(nil, museCodeMSPProfile)
 	t.Cleanup(func() { globalMuseCodeMSPManager = prev })

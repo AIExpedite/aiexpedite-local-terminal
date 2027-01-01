@@ -288,7 +288,7 @@ type capabilitiesInfo struct {
 	// answers from the ledger. `liveAgents` lists only CLIs certified for live
 	// follow-ups (empty until a certification run passes). A list that changes
 	// is sent at once (republishRelayFollowUpCapability,
-	// refreshACPDriversCapability).
+	// refreshCLIVersionCapabilities).
 	RelayFollowUps *relayFollowUpsCapability `json:"relayFollowUps,omitempty"`
 	// ACPDrivers (DEVICE_RELAY_CAPABILITIES.ACP_DRIVERS, acp_profiles.go): the
 	// selected ACP drivers this computer can run now — `opencode` on
@@ -298,7 +298,7 @@ type capabilitiesInfo struct {
 	// listed here, the reported CLI version meets the minimum, and its own
 	// switch names the agent. Never omitempty: present on every build that has
 	// the drivers, an empty list meaning "the CLI is too old or missing".
-	// Re-read after every CLI usage refresh (refreshACPDriversCapability).
+	// Re-read after every CLI usage refresh (refreshCLIVersionCapabilities).
 	ACPDrivers *acpDriversCapability `json:"acpDrivers"`
 	// MSPDrivers (DEVICE_RELAY_CAPABILITIES.MSP_DRIVERS,
 	// musecode_msp_driver.go): `museCode` when Muse Code 1.4.18 or newer is
@@ -465,10 +465,10 @@ func republishRelayFollowUpCapability() bool {
 	return true
 }
 
-// watchRelayFollowUpLedgerOwnership waits, on one background goroutine, for
-// the ledger AND the relay-turn inbox to become ownable and republishes the
-// capability as soon as both are. It only runs after a gather found one of
-// them owned elsewhere — the
+// watchRelayFollowUpLedgerOwnership republishes the follow-up capability at
+// once (which also corrects a changed live list) and, if it cannot be
+// advertised yet, waits on one background goroutine for the ledger AND the
+// relay-turn inbox to become ownable, republishing as soon as both are. The wait only starts when one of them is owned elsewhere — the
 // overlapping process is transitional (an automatic update handing over), so
 // a short poll closes the window the 6h refresh cadence would otherwise
 // leave. Each poll is one non-blocking flock attempt. Giving up after the
