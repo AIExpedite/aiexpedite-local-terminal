@@ -472,6 +472,10 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if rerr := assertWorktreeRemote(ctx, mainRepo, remote); rerr != nil {
 			return res, rerr
 		}
+		// The disk floor, ahead of the fetch: that fills a disk as well.
+		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
+			return res, derr
+		}
 	}
 
 	// Step 1: one fetch in the main checkout serves every worktree. A failed one
@@ -796,6 +800,14 @@ func ensureCompanion(
 		out.Error = "companion has no defaultBranch"
 		out.Reason = "no_default_branch"
 		return out
+	}
+	// The disk floor of a missing companion, ahead of its fetch, as above.
+	if !wt.Exists {
+		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
+			out.Error = derr.Error()
+			out.Reason = worktreePolicyRuleOf(derr)
+			return out
+		}
 	}
 	// FETCH THIS COMPANION'S OWN REPOSITORY FIRST. Step 1 of the ensure
 	// sequence fetches the top-level repository, and a companion is usually a
