@@ -12,8 +12,9 @@
 //     ensure asks (`enforceGitFloor`) ensureWorktree refuses to create one,
 //     rule git_too_old;
 //   - is git patched for the vulnerabilities a branch-controlled `.gitmodules`
-//     reaches (gitSubmoduleSafe)? Nothing reads it yet: T4.7 is to skip the
-//     submodule init on a git that is not safe (reason `git_unpatched`).
+//     reaches (gitSubmoduleSafe)? On one that is not, a new worktree's
+//     submodules are left out (reason `git_unpatched`) when the ensure asks for
+//     the floor to be enforced, and checked out with a note when it does not.
 //
 // Both are reported under `capabilities.worktree` (gitVersion, gitMeetsFloor,
 // gitSubmoduleSafe; worktree_capabilities.go). The server never parses
@@ -24,7 +25,7 @@
 // values and refuses nothing. shared-constants `deviceGitBelowWorktreeFloor`
 // (T1.1), the one reader terminal-service is to use (Not built (T1.14)), reads
 // an absent `gitMeetsFloor` as not below the floor, so an unknown version
-// never turns worktrees off; and T4.7 is to read an absent `gitSubmoduleSafe`
+// never turns worktrees off. For the submodules alone an unknown version reads
 // as not safe.
 //
 // A version compare cannot see a fix that a distribution backported (Ubuntu's

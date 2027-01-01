@@ -92,9 +92,9 @@ const (
 	// An ensure whose branch git records in ANOTHER worktree that it may not
 	// clear: one on disk, one that is not a platform path, a locked one, one of
 	// ANOTHER feature (a different feature key), or one whose admin record
-	// cannot be matched or keeps work (clearVanishedBranchHolder). The
-	// name T4.7 reserves, built early for the worktree case; the root
-	// checkout's own refusal is unchanged.
+	// cannot be matched or keeps work (clearVanishedBranchHolder). A branch
+	// the ROOT checkout holds is branch_held_by_root
+	// (worktree_ensure_refusals.go).
 	ruleBranchHeldByWorktree = "branch_held_by_worktree"
 	// An ensure recreating a worktree whose folder is gone, while that path's
 	// own stale admin record keeps work found nowhere else: submodule
@@ -406,7 +406,7 @@ func enclosingRepositoryOf(dir string) string {
 // sandbox.
 //
 // Deliberately NOT read from GIT_CEILING_DIRECTORIES. The rule protects the
-// owner's data from their own later `git clean -fdx`, which runs in THEIR shell,
+// owner's data from their own later `git clean -ffdx`, which runs in THEIR shell,
 // not in the agent's environment; an inherited variable must not be able to
 // switch that protection off.
 var worktreeParentWalkCeiling string
@@ -530,10 +530,12 @@ const worktreeLinkHops = 8
 // worktree we make inside that repository's WORKING TREE. Three things then go
 // wrong at once, and all three happen to somebody else's data:
 //
-//  1. `git clean -fdx` in the enclosing checkout deletes every worktree we
-//     made — and that command is in a great many repositories' own scripts;
-//  2. the enclosing repository's `git status` fills with our directories, so
-//     the owner's tooling reads our scaffolding as their uncommitted work;
+//  1. `git clean -ffdx` in the enclosing checkout deletes every worktree we
+//     made (with one `-f` git skips a nested repository) — and that command
+//     is in many repositories' own scripts;
+//  2. the enclosing repository's `git status` lists our directories as
+//     untracked, so the owner's tooling reads our scaffolding as their
+//     uncommitted work;
 //  3. a worktree of the same repository nested inside its own checkout is a
 //     shape git itself does not expect, and the link-safe delete walk would be
 //     recursing through a tree that holds a live `.git`.
@@ -553,7 +555,7 @@ func assertWorktreeParentOutsideRepository(root string) error {
 	// ways and the policy deliberately ALLOWS an aliased root (see
 	// checkWorktreePathLinkFree, which resolves it rather than refusing it).
 	//
-	//   - the path as recorded: a `.git` above it means `git clean -fdx` in that
+	//   - the path as recorded: a `.git` above it means `git clean -ffdx` in that
 	//     repository deletes the alias, and every worktree we made becomes
 	//     unreachable at the path the registry holds, even though the files are
 	//     still somewhere;
@@ -590,7 +592,7 @@ func resolvedWalkCeiling(resolvedRoot, ceiling string) string {
 // parentInsideRepositoryRemedy is the whole server-bound text of a
 // parent_inside_repository refusal: the rule's consequence and the remedy, and
 // never a path (see assertWorktreeParentOutsideRepository).
-const parentInsideRepositoryRemedy = "the worktree root is inside a git checkout, so worktrees would be created inside that repository's working tree — where `git clean -fdx` deletes them and `git status` reports them as its own. Point the Default working directory at a folder ABOVE your checkouts."
+const parentInsideRepositoryRemedy = "the worktree root is inside a git checkout, so worktrees would be created inside that repository's working tree, where `git clean -ffdx` deletes them and `git status` lists them as untracked. Point the Default working directory at a folder ABOVE your checkouts."
 
 // parentInsideRepositoryNote is the note ensureWorktree attaches when it REUSES
 // an existing worktree under such a root. Path-free for the same reason as the

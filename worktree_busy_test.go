@@ -943,6 +943,7 @@ func timeOutReadStateCall(t *testing.T, sub string) {
 func TestWtReadStateReportsWhatItReadAndOnlyTheRemovalsReadFailsOnATimeout(t *testing.T) {
 	_, created := busyFixture(t, "feature/state-timeouts")
 	ctx := context.Background()
+	wtMustGit(t, created.Path, "branch", "--set-upstream-to=origin/main")
 	full, err := wtReadState(ctx, created.Path)
 	if err != nil || full.Head == "" || full.Branch == "" || full.Detached || !full.HasUpstream {
 		t.Fatalf("fixture: state = %+v, %v; want a head, a branch and an upstream", full, err)
