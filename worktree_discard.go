@@ -643,6 +643,14 @@ func (d *reviewedDiscard) unchangedInTrash(ctx context.Context, wt resolvedWorkt
 	if mark != d.seen.mark {
 		return fmt.Sprintf("%s was not removed: its uncommitted work changed during its move into the trash", wt.Abs), true, nil
 	}
+	// A commit in a repository over files that did not change shows in none of these.
+	nested, err := wtNestedWork(ctx, entry, adminDir)
+	if err != nil {
+		return fmt.Sprintf("%s was not removed: %v", wt.Abs, err), false, nil
+	}
+	if nested != "" {
+		return fmt.Sprintf("%s was not removed: %s", wt.Abs, nested), true, nil
+	}
 	return "", false, moved
 }
 

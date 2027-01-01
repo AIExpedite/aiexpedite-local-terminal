@@ -234,6 +234,15 @@ func unregisteredCases() map[string]unregistered {
 			mustDo(t, os.Remove(dotGit(path)))
 			wtMustGit(t, path, "init", "-q")
 		}},
+		"a bare repository": {keptCodeGitIsDirectory, false, func(t *testing.T, _ wtFixture, path string) {
+			mustDo(t, os.RemoveAll(path))
+			bareRepository(t, path, false)
+		}},
+		"a bare repository with a pointer to nothing": {keptCodeGitIsDirectory, false, func(t *testing.T, fx wtFixture, path string) {
+			mustDo(t, os.RemoveAll(path))
+			bareRepository(t, path, false)
+			pointGitAt(t, path, filepath.Join(fx.MainRepo, ".git", "worktrees", "gone"))
+		}},
 		"a worktree of another repository": {keptCodeOtherRepository, false, func(t *testing.T, fx wtFixture, path string) {
 			seed := filepath.Join(fx.Base, "seed")
 			other := filepath.Join(fx.Base, "seed-worktree")
@@ -986,9 +995,9 @@ func TestDiscardUncommittedNeverDiscardsASubmodulesWork(t *testing.T) {
 		}
 		assertStillRegistered(t, sw.fx, sw.path)
 	})
-	t.Run("nothing in it", func(t *testing.T) {
+	t.Run("nothing in it, beside a bare repository", func(t *testing.T) {
 		sw := newSubmoduleWorktree(t, "feature/discard-sub-clean")
-		wtWrite(t, filepath.Join(sw.path, "dirty.txt"), "dirty\n")
+		bareRepository(t, filepath.Join(sw.path, "nested.git"), true)
 		res := mustRemove(t, sw.fx.discardReq(sw.fx.wtPath("demo"), reviewOf(t, sw.fx, sw.fx.wtPath("demo"))))
 		assertDiscarded(t, sw.fx, res, sw.path, checkUncommittedDiscarded)
 		if _, err := os.Lstat(filepath.Join(onlyTrashEntry(t, sw.fx.Root), "sub", ".git")); !errors.Is(err, fs.ErrNotExist) {
@@ -1177,6 +1186,22 @@ func TestDiscardUncommittedSeesACommitMadeRightBeforeTheRename(t *testing.T) {
 	})
 	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
 	assertKept(t, res, keptReasonUncommittedWork, keptCodeNestedRepository, created.Path)
+}
+
+// The commit comes after the last proof at the worktree's own path, and changes
+// nothing that the worktree's own git shows.
+func TestDiscardUncommittedSeesACommitMadeDuringTheRename(t *testing.T) {
+	fx, created := busyFixture(t, "feature/nested-later")
+	dir := repositoryOverFiles(t, created.Path, true)
+	report := reviewOf(t, fx, fx.wtPath("demo"))
+	onTrashRename(t, func(entry string) {
+		wtMustGit(t, filepath.Join(entry, filepath.Base(dir)), "commit", "-q", "--allow-empty", "-m", "late")
+	})
+	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+	assertKept(t, res, keptReasonUncommittedWork, keptCodeChangedSinceReview, created.Path)
+	if res.Report == nil || res.Report.KeptCode != keptCodeNestedRepository {
+		t.Fatalf("the fresh report = %+v, want nested_repository", res.Report)
+	}
 }
 
 func TestDiscardUncommittedOfARepositoryWhoseCommitsAreKept(t *testing.T) {

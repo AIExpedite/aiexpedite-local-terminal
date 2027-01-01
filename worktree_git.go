@@ -398,7 +398,8 @@ func wtFindWorktree(entries []gitWorktreeEntry, want string) (gitWorktreeEntry, 
 //
 //  1. there is a pointer, a regular `.git` file whose `gitdir:` names a
 //     directory (no_git_pointer); a directory there is a repository of its own
-//     (git_is_directory), and so is a link that leads to no registration;
+//     (git_is_directory), and so are a link that leads to no registration and a
+//     folder that is a git directory itself, such as a bare repository;
 //  2. the named directory's common directory is the MAIN repository's, resolved
 //     from mainRepo rather than from the worktree, so a forged `.git` can only
 //     ever name a directory inside the real main repository's bookkeeping
@@ -424,6 +425,9 @@ func wtFindWorktree(entries []gitWorktreeEntry, want string) (gitWorktreeEntry, 
 // the worktree is missing, it said nothing.
 func wtAdminDir(ctx context.Context, mainRepo, path string) (string, error) {
 	refuse := func(code, format string, args ...any) (string, error) {
+		if registrationCodeDiscardable(code) && isGitDirectory(path) {
+			code, format = keptCodeGitIsDirectory, format+", and the folder is a git repository of its own"
+		}
 		return "", &wtRegistrationError{Code: code, Detail: fmt.Sprintf(format, args...)}
 	}
 	// Resolved from the VALIDATED main repository, independently of anything the
