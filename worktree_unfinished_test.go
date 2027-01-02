@@ -189,6 +189,8 @@ const (
 func runWorktreeEnsureHelper() {
 	allowDirectGitCalls()
 	worktreeRemoveAfterTrashRename = func(string) { worktreeMakingStep("moved") }
+	worktreeRestoreBeforeWrite = func(string) { worktreeMakingStep("restoring") }
+	worktreeRestoreBeforeCreate = func(string) { worktreeMakingStep("creating") }
 	worktreeMakingStep = func(step string) {
 		if step == os.Getenv(worktreeHelperStopEnv) {
 			_ = os.WriteFile(os.Getenv(worktreeHelperReachedEnv), nil, 0o644)

@@ -2,7 +2,8 @@
 // -----------------------------------------------------------------------------
 // The rules an ensure refuses by for its worktree's folder, and for the BRANCH it is on
 // (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md §4.4 steps 2 and 3, and "After
-// a stage regeneration resets the remote branch").
+// a stage regeneration resets the remote branch"), and for the snapshot it is
+// asked to restore (§9.2.7).
 //
 // The same words as shared-constants WORKTREE_ENSURE_REFUSAL_RULES, which Go
 // cannot import: terminal-service reads the rule from the start of the answer
@@ -38,4 +39,10 @@ const (
 	ruleResetBlockedNoTarget         = "reset_blocked_no_target"
 	// The reset ran, and the worktree is not clean at its target afterwards.
 	ruleResetIncomplete = "reset_incomplete"
+
+	// The restore stopped (worktree_restore.go), and the worktree is as it was before
+	// it, or taken away again when this ensure was making it. A snapshot that is not
+	// this folder's is refused by ruleSnapshotRefOutsideFeature, before anything is
+	// created.
+	ruleSnapshotRestoreFailed = "snapshot_restore_failed"
 )

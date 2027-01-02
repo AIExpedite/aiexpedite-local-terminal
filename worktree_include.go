@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -408,7 +409,7 @@ func seedPathOf(file string) (string, error) {
 // those the request or the root's `.worktreeinclude` names, when they are not
 // the root checkout's copy. At most maxSeedFiles, each at most
 // maxSeedFileBytes; whatever is past those bounds goes with the folder, as every
-// other ignored file does.
+// other ignored file does. An ignored .gitignore above one of them comes with it.
 //
 // An error means it is not known whether there is such work, so nothing may be
 // removed: a snapshotRefusedError, or a git call that ran out of time.
@@ -422,6 +423,28 @@ func ignoredFilesToSaveIn(ctx context.Context, mainRepo string, here checkoutFil
 	const step = "listing the ignored files to save"
 	var save []string
 	seen := map[string]bool{}
+	// saveRules adds the .gitignore files above rel that git ignores themselves,
+	// such as the `*` a tool writes into a folder of its own. They are in no commit,
+	// and without them a restore would bring rel back as a file git does not ignore.
+	saveRules := func(rel string) error {
+		for dir := path.Dir(rel); ; dir = path.Dir(dir) {
+			name := path.Join(dir, ".gitignore")
+			info, err := os.Lstat(filepath.Join(here.dir, filepath.FromSlash(name)))
+			if err == nil && info.Mode().IsRegular() && info.Size() <= maxSeedFileBytes && !slices.Contains(save, name) {
+				ignored, err := here.ignores(ctx, name)
+				if err != nil {
+					return snapshotFailure(step, err)
+				}
+				if ignored {
+					seen[name] = true
+					save = append(save, name)
+				}
+			}
+			if dir == "." {
+				return nil
+			}
+		}
+	}
 	consider := func(rel string, ignored bool) error {
 		if seen[rel] || len(save) >= maxSeedFiles {
 			return nil
@@ -448,10 +471,11 @@ func ignoredFilesToSaveIn(ctx context.Context, mainRepo string, here checkoutFil
 				return snapshotFailure(step, err)
 			}
 		}
-		if !same {
-			save = append(save, rel)
+		if same {
+			return nil
 		}
-		return nil
+		save = append(save, rel)
+		return saveRules(rel)
 	}
 
 	for _, name := range req.IncludeFiles {

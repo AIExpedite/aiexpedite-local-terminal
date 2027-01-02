@@ -417,6 +417,13 @@ type worktreeEnsureRequest struct {
 	// it only to a computer that reports `capabilities.worktree.branchReset`.
 	// Ignored with Detach.
 	ResetBranchToRemote bool `json:"resetBranchToRemote"`
+	// RestoreSnapshotRef names a snapshot of this folder (worktree_snapshot.go)
+	// whose files and staged state are put back, after any reset and before
+	// seeding (worktree_restore.go). RestoreSnapshotCommit, when sent, is the
+	// commit it must point at. terminal-service sends them only to a computer
+	// that reports `capabilities.worktree.restoreSnapshot`.
+	RestoreSnapshotRef    string `json:"restoreSnapshotRef"`
+	RestoreSnapshotCommit string `json:"restoreSnapshotCommit"`
 }
 
 type worktreeSeedReport struct {
@@ -520,6 +527,9 @@ type worktreeEnsureResult struct {
 	BranchResetTarget string `json:"branchResetTarget,omitempty"`
 	RescueBranch      string `json:"rescueBranch,omitempty"`
 
+	// SnapshotRestore is absent when the request named no snapshot.
+	SnapshotRestore *worktreeSnapshotRestoreResult `json:"snapshotRestore,omitempty"`
+
 	Deps        []worktreeDepsReport      `json:"deps,omitempty"`
 	Submodules  *worktreeSubmoduleResult  `json:"submodules,omitempty"`
 	SeededNow   []string                  `json:"seededNow,omitempty"`
@@ -560,6 +570,9 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	if err != nil {
 		return res, err
 	}
+	if err := checkRestoreRequest(wt, req); err != nil {
+		return res, err
+	}
 	remote := remoteOrDefault(req.Remote)
 	if err := checkGitNames(remote, branch, defaultBranch); err != nil {
 		return res, err
@@ -573,7 +586,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	res.Path, res.Rel = wt.Abs, wt.Rel
 
 	if wt.Exists {
-		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &res)
+		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, req, &res)
 		if cerr != nil {
 			return res, cerr
 		}
@@ -785,6 +798,41 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 			return res, err
 		}
 	}
+	checkOutSubmodules := func() {
+		turn.does("checking out its submodules")
+		_, unpatched := submoduleGitVersion()
+		res.Submodules = initSubmodules(ctx, wt, req.Submodules, unpatched && req.EnforceGitFloor)
+		if res.Submodules.attempted() {
+			noteUnpatchedSubmoduleGit(&res)
+		}
+	}
+	// Before the saved work, when there is some: a restore that is cut off is finished
+	// by the next ensure, and no submodule is half checked out then.
+	restoring := req.RestoreSnapshotRef != ""
+	if restoring && res.Created {
+		checkOutSubmodules()
+	} else if turn.making != nil && !res.Created {
+		// The next ensure, which answers for the whole making.
+		res.Created, res.Submodules = true, submodulesNow(ctx, wt, req)
+	}
+	// Before seeding, which never replaces a file: a saved `.env` wins over the
+	// root checkout's copy.
+	if restoring {
+		if ctx, err = turn.work(ctx, "putting its saved work back"); err != nil {
+			return res, err
+		}
+		restored, detail, rerr := restoreParkedSnapshot(ctx, mainRepo, wt, req, state, turn)
+		if rerr == nil && restored.Outcome == snapshotRestoreRestored {
+			state, rerr = readState(ctx, wt.Abs)
+		}
+		if rerr != nil {
+			return res, rerr
+		}
+		if restored.Reason != "" {
+			res.Notes = append(res.Notes, fmt.Sprintf("%s was not restored (%s): %s", restored.Ref, restored.Reason, detail))
+		}
+		res.SnapshotRestore = restored
+	}
 	res.Branch, res.Head, res.Detached = state.Branch, state.Head, state.Detached
 	res.Dirty, res.DirtyPaths = state.Dirty, state.DirtyPaths
 	res.HasUpstream = state.HasUpstream
@@ -801,8 +849,9 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	}
 
 	// Step 4: seeding — ONCE, at creation only. Every further step of a making
-	// belongs in this block, before its last line: until finishMaking the worktree
-	// counts as unfinished, and an error from here takes it away again. A step that
+	// belongs in this block, or, when seeding must find what it wrote, before it as
+	// the restore does, and always before the block's last line: until finishMaking the
+	// worktree counts as unfinished, and an error takes it away again. A step that
 	// writes files names them first (willPutInto), and says when they are whole
 	// (didPutInto).
 	if res.Created {
@@ -811,11 +860,8 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 			return res, err
 		}
 		worktreeMakingStep("seeded")
-		turn.does("checking out its submodules")
-		_, unpatched := submoduleGitVersion()
-		res.Submodules = initSubmodules(ctx, wt, req.Submodules, unpatched && req.EnforceGitFloor)
-		if res.Submodules.attempted() {
-			noteUnpatchedSubmoduleGit(&res)
+		if !restoring {
+			checkOutSubmodules()
 		}
 		if err := turn.finishMaking(); err != nil {
 			return res, err
@@ -1024,7 +1070,7 @@ func ensureCompanion(
 	// Read again: the turn may have been waited for.
 	_, lerr := os.Lstat(wt.Abs)
 	if wt.Exists = lerr == nil; wt.Exists {
-		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &worktreeEnsureResult{})
+		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, worktreeEnsureRequest{}, &worktreeEnsureResult{})
 		if cerr != nil {
 			out.Error = cerr.Error()
 			out.Reason = worktreePolicyRuleOf(cerr)

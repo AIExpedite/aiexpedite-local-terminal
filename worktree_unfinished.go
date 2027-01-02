@@ -11,7 +11,9 @@
 //   - a making that fails is taken away by the ensure that made it: the folder
 //     through the trash, then git's one record. The branch stays;
 //   - one that was cut off is made again from the start by the next ensure. It is
-//     never completed in place;
+//     completed in place in one case only: it was cut off after git's checkout, while
+//     saved work was being put back (worktreeMark.Restoring). That is never thrown
+//     away, and the ensure that asks for the same saved work goes on with it;
 //   - neither happens while something in the folder is somebody's. That is refused
 //     with incomplete_keeps_work, and a person decides.
 //
@@ -103,6 +105,11 @@ type worktreeMark struct {
 	// before it is written. Digests has the sha256 of each that is copied to its end.
 	Files   []string          `json:"files,omitempty"`
 	Digests map[string]string `json:"digests,omitempty"`
+	// Restoring is the saved commit whose files this app began to put into the new
+	// worktree, until the worktree is finished or every one of them is out again. The
+	// folder then holds somebody's work and no leftover, whatever is in it. A finished
+	// worktree has restorePendingFile for it instead, which ends with the restore.
+	Restoring string `json:"restoring,omitempty"`
 	// Reset is where the git that this mark names was moving the branch.
 	Reset *worktreeResetNote `json:"reset,omitempty"`
 
@@ -137,8 +144,9 @@ func tryWorktreeMark(patience time.Duration, do func() error) error {
 	}
 }
 
-// worktreeMarkLimit is more than a mark with every file that an ensure may copy takes.
-const worktreeMarkLimit = 4 << 20
+// worktreeMarkLimit is more than a mark with every file that an ensure may copy, or put
+// back from a snapshot, takes.
+const worktreeMarkLimit = 64 << 20
 
 // readWorktreeMark returns wt's mark, and whether there is one. Only "not found" says
 // that there is none. After any other error that stays the mark is unreadable, and its
@@ -254,6 +262,8 @@ func (m worktreeMark) endOverdueGit() {
 type worktreeMaking struct {
 	mainRepo string
 	mark     worktreeMark
+	// resumed: an earlier turn began it, and was cut off in its restore.
+	resumed bool
 }
 
 // runWorktreeAdd runs `git worktree add` with options, for the turn whose work runs on
@@ -301,12 +311,67 @@ func (t *worktreeTurn) willPutInto(files []string) error {
 	if t.making == nil || len(files) == 0 {
 		return nil
 	}
+	named := map[string]bool{}
+	for _, file := range t.making.mark.Files {
+		named[file] = true
+	}
 	for _, file := range files {
-		t.making.mark.Files = append(t.making.mark.Files, markedFile(file))
+		if file = markedFile(file); !named[file] {
+			named[file] = true
+			t.making.mark.Files = append(t.making.mark.Files, file)
+		}
 	}
 	if err := writeWorktreeMark(t.wt, makingMarkSuffix, t.making.mark); err != nil {
 		return fmt.Errorf("the files to copy into the new worktree could not be noted: %w", err)
 	}
+	return nil
+}
+
+// willRestore is willPutInto for the files of the saved commit that a restore creates.
+// From here on the folder is not taken away until restoreUndone.
+func (t *worktreeTurn) willRestore(commit string, files []string) error {
+	t.making.mark.Restoring = commit
+	if len(files) > 0 {
+		return t.willPutInto(files)
+	}
+	return writeWorktreeMark(t.wt, makingMarkSuffix, t.making.mark)
+}
+
+// restoreUndone follows a restore that put the new worktree back as it was. What stands
+// at a path of one of its files now is somebody's, so the files are not named any more.
+func (t *worktreeTurn) restoreUndone(files []string) error {
+	mark := &t.making.mark
+	mark.Restoring = ""
+	t.forget(files)
+	return writeWorktreeMark(t.wt, makingMarkSuffix, *mark)
+}
+
+// forget takes files out of the mark, without writing it.
+func (t *worktreeTurn) forget(files []string) {
+	out := map[string]bool{}
+	for _, file := range files {
+		out[markedFile(file)] = true
+		delete(t.making.mark.Digests, markedFile(file))
+	}
+	t.making.mark.Files = slices.DeleteFunc(t.making.mark.Files, func(f string) bool { return out[f] })
+}
+
+// takeOutCopies removes what the seeding that was cut off had copied into the worktree,
+// so that it is copied whole now. It leaves the files of keep (by pathIdentityKey), which
+// the restore put there, and what somebody changed since.
+func (t *worktreeTurn) takeOutCopies(keep map[string]bool) error {
+	u := &unfinishedWorktree{wt: t.wt, mark: &t.making.mark}
+	var out []string
+	for _, file := range t.making.mark.Files {
+		if keep[pathIdentityKey(file)] || !u.isOurs(untrackedEntry+file) {
+			continue
+		}
+		if err := removeOneWithin(t.wt.Root, filepath.Join(t.wt.Abs, filepath.FromSlash(file))); err != nil {
+			return fmt.Errorf("%s, which was perhaps copied in part only, could not be removed: %w", file, err)
+		}
+		out = append(out, file)
+	}
+	t.forget(out)
 	return nil
 }
 
@@ -843,6 +908,12 @@ func (u *unfinishedWorktree) holds(ctx context.Context) (unfinishedFinding, erro
 	}
 	if why := u.pointerFinding(); why != "" {
 		return unfinishedFinding{what: why}, nil
+	}
+	if u.mark != nil && u.mark.Restoring != "" {
+		return unfinishedFinding{
+			what:       fmt.Sprintf("saved work that was being put back into it (commit %s), which an ensure that asks for that work goes on with", shortCommit(u.mark.Restoring)),
+			keptReason: keptReasonUncommittedWork, keptCode: keptCodeOperationInProgress,
+		}, nil
 	}
 	if u.adminDir == "" || u.mark != nil && recordIsGoing(u.adminDir) {
 		return u.holdsWithoutRecord(ctx)
@@ -1454,8 +1525,9 @@ func resolvedUnder(base, p string) string {
 // clearUnfinished looks at the folder that stands at the turn's worktree before an
 // ensure reuses it. cleared is true when it was an unfinished worktree with nothing
 // of anybody's in it: it is in the trash, and the worktree is to be made. git that
-// an earlier run of this app left at work there is waited for, or ended.
-func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, res *worktreeEnsureResult) (cleared bool, err error) {
+// an earlier run of this app left at work there is waited for, or ended. One whose
+// restore of the saved work that req asks for was cut off becomes the turn's own making.
+func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, req worktreeEnsureRequest, res *worktreeEnsureResult) (cleared bool, err error) {
 	if err := t.waitForLeftReset(ctx); err != nil {
 		return false, err
 	}
@@ -1476,11 +1548,44 @@ func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, res
 	if why := u.gitWorks(); why != "" {
 		return false, policyRefusal(ruleStillInProgress, why+"; ensure it again in a moment")
 	}
+	goesOn, err := t.goOnRestoring(ctx, u, req)
+	if err != nil {
+		return false, err
+	}
+	if goesOn {
+		res.Notes = append(res.Notes, "an earlier making of this worktree was cut off while its saved work was being put back, so it was finished")
+		return false, nil
+	}
 	// It may have been taking its failure away when it was ended, so this looks again.
 	if err := takeUnfinishedAway(ctx, mainRepo, t.wt); err != nil {
 		return false, err
 	}
 	res.Notes = append(res.Notes, "an earlier making of this worktree was cut off and nothing in it was anybody's, so it was made again from the start")
+	return true, nil
+}
+
+// goOnRestoring makes the making that u is left of the turn's own, when it was cut off
+// while the saved work that req names was being put back.
+func (t *worktreeTurn) goOnRestoring(ctx context.Context, u *unfinishedWorktree, req worktreeEnsureRequest) (bool, error) {
+	if u.mark == nil || u.mark.Restoring == "" || req.RestoreSnapshotRef == "" || !hasIndex(u.adminDir) || u.pointerFinding() != "" {
+		return false, nil
+	}
+	commit, _, err := readRestoreRef(ctx, u.mainRepo, req.RestoreSnapshotRef)
+	if err != nil {
+		return false, restoreReadFailure(t.wt, "the snapshot could not be read", err)
+	}
+	if commit != u.mark.Restoring || req.RestoreSnapshotCommit != "" && req.RestoreSnapshotCommit != commit {
+		return false, nil
+	}
+	if u.mark.Git != nil || u.mark.GitStarting {
+		// That git was this app's and is gone, and its lock on the index would stay.
+		if err := removeOneWithin(adminRecordBase(u.adminDir), filepath.Join(u.adminDir, "index.lock")); err != nil {
+			return false, fmt.Errorf("the lock that a git which was stopped left on the index of %s could not be removed: %w", t.wt.Abs, err)
+		}
+	}
+	mark := *u.mark
+	mark.Git, mark.GitStarting, mark.GitSince, mark.GitBoot = nil, false, time.Time{}, osBootStamp{}
+	t.making = &worktreeMaking{mainRepo: u.mainRepo, mark: mark, resumed: true}
 	return true, nil
 }
 

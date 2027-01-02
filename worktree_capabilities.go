@@ -131,6 +131,14 @@ type worktreeCapabilities struct {
 	// check.
 	WorktreeInclude bool `json:"worktreeInclude"`
 
+	// RestoreSnapshot (DEVICE_WORKTREE_FEATURES.RESTORE_SNAPSHOT):
+	// `__worktree_ensure__` honours `restoreSnapshotRef` (worktree_restore.go).
+	// Set by the machine-info gather beside GitMeetsFloor and true only with it:
+	// a git that reads back no version cannot be trusted with the write.
+	// terminal-service sends the ref only to a computer that reports it, because
+	// an older build would ignore the field and start the run without its work.
+	RestoreSnapshot bool `json:"restoreSnapshot"`
+
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they
 	// come from a probe, and the flags above do not.

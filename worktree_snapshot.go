@@ -244,6 +244,8 @@ type snapshotGitCall struct {
 	index string
 	env   []string
 	stdin string
+	// timeout replaces wtGitTimeout: for a call that can reach the network.
+	timeout time.Duration
 }
 
 // run runs the call and returns stdout untrimmed. LC_ALL=C, because two of
@@ -256,7 +258,11 @@ func (c snapshotGitCall) run(ctx context.Context, args ...string) (string, error
 	}
 	env = append(env, c.env...)
 	full := slices.Concat(snapshotGitConfig, args)
-	out, errOut, err := snapshotRunGit(ctx, c.dir, wtGitTimeout, env, c.stdin, full...)
+	timeout := wtGitTimeout
+	if c.timeout > 0 {
+		timeout = c.timeout
+	}
+	out, errOut, err := snapshotRunGit(ctx, c.dir, timeout, env, c.stdin, full...)
 	if err == nil && strings.Contains(errOut, "could not open directory") {
 		err = &wtGitError{Args: full, Stderr: errOut, Err: errors.New("git could not read a folder")}
 	}
