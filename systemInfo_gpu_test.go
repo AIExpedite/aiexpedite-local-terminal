@@ -2,14 +2,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGatherGPUTellsNoCardFromNotKnown(t *testing.T) {
@@ -68,9 +71,14 @@ func TestAWindowsQueryThatFailsIsNotAnEmptyAnswer(t *testing.T) {
 	if _, err := exec.LookPath("powershell"); err != nil {
 		t.Skip("no powershell")
 	}
+	// Like runOutputProbe, whose three seconds are too few for the first PowerShell of a
+	// busy computer.
 	ask := func(class string) (string, bool) {
-		return runOutputProbe("powershell", "-NoProfile", "-NonInteractive", "-Command",
-			`$g = Get-CimInstance `+class+` -ErrorAction Stop | Select-Object Name; ConvertTo-Json -InputObject $g -Compress`)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
+			`$g = Get-CimInstance `+class+` -ErrorAction Stop | Select-Object Name; ConvertTo-Json -InputObject $g -Compress`).CombinedOutput()
+		return strings.TrimSpace(string(out)), err == nil
 	}
 	if out, ok := ask("Win32_VideoController -Filter \"Name='no such card'\""); !ok || (out != "" && out != "null") {
 		t.Errorf("no instance: %q, %v, want nothing and success", out, ok)

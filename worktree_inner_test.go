@@ -124,7 +124,7 @@ func TestRemovalTakesAWorktreeWithNothingToLose(t *testing.T) {
 			fx, created, inner := innerFixture(t, "helper")
 			commit := ownCommit(t, inner)
 			// A tool that has ended left this lock.
-			lockWorktree(t, fx, inner, fmt.Sprintf("claude agent helper (pid %d)", endedProcess(t)))
+			lockWorktree(t, fx, inner, fmt.Sprintf("claude agent helper (pid %d)", endedPid))
 			beside := filepath.Join(filepath.Dir(created.Path), filepath.Base(created.Path)+"-2")
 			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "--detach", beside)
 			besideCommit := ownCommit(t, beside)

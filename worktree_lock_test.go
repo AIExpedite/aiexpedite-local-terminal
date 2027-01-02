@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -33,13 +32,9 @@ func runToldCommand(t *testing.T, detail, command, dir string) {
 	wtMustGit(t, dir, args...)
 }
 
-// endedProcess is the number of a process that no longer runs.
-func endedProcess(t *testing.T) int {
-	t.Helper()
-	cmd := exec.Command("git", "version")
-	mustDo(t, cmd.Run())
-	return cmd.Process.Pid
-}
+// endedPid is the number of a process that does not run: no system gives one this high.
+// The number of a process that did end can belong to the next one before the test reads it.
+const endedPid = 99999996
 
 func TestALockIsSomebodysUnlessGitOrAnEndedToolLeftIt(t *testing.T) {
 	fx, created := busyFixture(t, "feature/lock-kinds")
@@ -48,7 +43,6 @@ func TestALockIsSomebodysUnlessGitOrAnEndedToolLeftIt(t *testing.T) {
 	if reason, locked := ownerLock(adminDir); locked {
 		t.Fatalf("a worktree without a lock is locked: %q", reason)
 	}
-	ended := endedProcess(t)
 	for _, tc := range []struct {
 		text, reason string
 		locked       bool
@@ -57,9 +51,9 @@ func TestALockIsSomebodysUnlessGitOrAnEndedToolLeftIt(t *testing.T) {
 		{"keep my database\nand the rest\n", "keep my database and the rest", true},
 		{strings.Repeat("x", 300), strings.Repeat("x", maxLockReason), true},
 		{"initializing", "", false},
-		{fmt.Sprintf("claude agent x (pid %d)", ended), "", false},
+		{fmt.Sprintf("claude agent x (pid %d)", endedPid), "", false},
 		{fmt.Sprintf("claude agent x (pid %d)", os.Getpid()), fmt.Sprintf("claude agent x (pid %d)", os.Getpid()), true},
-		{fmt.Sprintf("pid %d, started by pid %d", ended, os.Getpid()), fmt.Sprintf("pid %d, started by pid %d", ended, os.Getpid()), true},
+		{fmt.Sprintf("pid %d, started by pid %d", endedPid, os.Getpid()), fmt.Sprintf("pid %d, started by pid %d", endedPid, os.Getpid()), true},
 		{"pid of the day", "pid of the day", true},
 	} {
 		mustDo(t, os.WriteFile(lock, []byte(tc.text), 0o644))
