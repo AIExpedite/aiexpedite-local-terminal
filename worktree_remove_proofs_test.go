@@ -89,7 +89,9 @@ func (sw submoduleWorktree) commitInSubmodule(t *testing.T, name string) string 
 	t.Helper()
 	wtWrite(t, filepath.Join(sw.sub, name), "committed only in the submodule\n")
 	wtMustGit(t, sw.sub, "add", "-A")
-	wtMustGit(t, sw.sub, "commit", "-m", "submodule work "+name)
+	// No background maintenance: for a moment that git still runs in the folder, and a
+	// removal then rightly answers busy.
+	wtMustGit(t, sw.sub, "-c", "maintenance.auto=false", "commit", "-m", "submodule work "+name)
 	return wtMustGit(t, sw.sub, "rev-parse", "HEAD")
 }
 
