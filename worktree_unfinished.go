@@ -46,6 +46,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -503,8 +504,8 @@ func (u *unfinishedWorktree) commonDir() string {
 // file, and then the folder. Ended in the middle of it, as it is when its checkout is
 // ended first, it leaves a record that git cannot read. In such a one nothing is
 // anybody's, except an operation that was stopped, a submodule's repository, which git
-// puts into none that it makes, a ref of its own (refsInRest), and what its index has that
-// is not the commit's (stagedInRest).
+// puts into none that it makes, a ref of its own or a commit on no branch (refsInRest), and
+// what its index has that is not the commit's (stagedInRest).
 func recordIsGoing(adminDir string) bool {
 	line := func(name string) string {
 		text, err := readAdminRecordFile(adminDir, name)
@@ -681,8 +682,8 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 		if why := adminRecordSubmoduleReposError(adminDir); why != nil {
 			return why, nil
 		}
-		if why := refsInRest(adminDir); why != nil {
-			return why, nil
+		if why, err := refsInRest(ctx, adminDir, mark.Commit); why != nil || err != nil {
+			return why, err
 		}
 		staged, err := stagedInRest(ctx, adminDir, mark)
 		switch {
@@ -899,7 +900,14 @@ func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinished
 			why = adminRecordSubmoduleReposError(record)
 		}
 		if why == nil {
-			why = refsInRest(record)
+			made := ""
+			if u.mark != nil {
+				made = u.mark.Commit
+			}
+			var err error
+			if why, err = refsInRest(ctx, record, made); err != nil {
+				return unfinishedFinding{}, err
+			}
 		}
 		if why != nil {
 			return unfinishedFinding{what: "in what is left of git's record of it: " + why.Error()}, nil
@@ -925,38 +933,114 @@ func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinished
 	return u.filesNotOf(ctx, common, commit)
 }
 
-// refsInRest is unfinishedRecordRefsError for a record that git cannot read any more. In
-// reftable it has files with the names of its refs as they are, the first of those that
-// begin alike in full.
-func refsInRest(adminDir string) error {
+// refsInRest is unfinishedRecordRefsError, and adminRecordDetachedCommitError, for a record
+// that git cannot read any more. made is the commit that git itself put there. err is a
+// check that ran out of time.
+func refsInRest(ctx context.Context, adminDir, made string) (why, err error) {
 	if why := adminRecordWorktreeRefsError(adminDir); why != nil {
-		return why
+		return why, nil
 	}
-	var entries []strictEntry
 	record, err := openAdminRecord(adminDir)
-	if err == nil {
-		defer record.Close()
-		var tables *strictDir
-		if tables, err = record.dir("reftable"); err == nil {
-			defer tables.Close()
-			entries, err = tables.list()
+	if err != nil {
+		return fmt.Errorf("it cannot be read (%v)", err), nil
+	}
+	defer record.Close()
+	tables, err := refTablesOf(record)
+	if err != nil {
+		return fmt.Errorf("which refs of its own it keeps in reftable cannot be read (%v)", err), nil
+	}
+	for _, table := range tables {
+		for _, name := range setAsideTableRefs {
+			if bytes.Contains(table, []byte(name)) {
+				return fmt.Errorf("it keeps %s, a ref of its own, in reftable, which may name a commit found nowhere else", name), nil
+			}
 		}
-		for _, e := range entries {
-			var table []byte
-			if table, _, err = tables.readRegular(e.name, setAsideLimit); err != nil {
+	}
+	heads, err := headsInRest(record, tables)
+	if err != nil {
+		return fmt.Errorf("whether its HEAD was detached at an unsaved commit cannot be read (%v)", err), nil
+	}
+	common := adminRecordBase(adminDir)
+	for _, head := range heads {
+		if head == made {
+			continue
+		}
+		out, err := wtGitRead(ctx, common, "--git-dir="+common, "rev-list", "--ignore-missing",
+			"--max-count=1", head, "--not", "--branches", "--remotes", "--tags")
+		if wtGitTimedOut(err) {
+			return nil, err
+		}
+		if err != nil {
+			return fmt.Errorf("whether %s, where its HEAD was detached, is saved on any branch cannot be read (%v)", head, err), nil
+		}
+		if out != "" {
+			return fmt.Errorf("its HEAD was detached at %s, a commit no branch, remote or tag holds", head), nil
+		}
+	}
+	return nil, nil
+}
+
+// refTablesOf is what the files of a record's reftable hold, none where its refs are files.
+func refTablesOf(record *strictDir) (held [][]byte, err error) {
+	tables, err := record.dir("reftable")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer tables.Close()
+	entries, err := tables.list()
+	for _, e := range entries {
+		var table []byte
+		if table, _, err = tables.readRegular(e.name, setAsideLimit); err != nil {
+			break
+		}
+		held = append(held, table)
+	}
+	return held, err
+}
+
+// headsInRest are the commits at which the HEAD of a record is, or was, detached. Where the
+// HEAD file is gone, its log has the last one. A table has a ref's name as it is, or, where
+// the one before begins alike, the rest of it: none of a record's does as HEAD.
+func headsInRest(record *strictDir, tables [][]byte) (heads []string, err error) {
+	text := func(name string) string {
+		raw, rerr := record.readFileBelow(name, setAsideLimit)
+		if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			err = cmp.Or(err, rerr)
+		}
+		return strings.TrimSpace(strings.Trim(string(raw), "\x00"))
+	}
+	switch head := text("HEAD"); {
+	case gitShaPattern.MatchString(head):
+		heads = []string{head}
+	case head == "":
+		// Its lines: "<before> <after> <who> ...".
+		for _, line := range slices.Backward(nonEmptyLines(text("logs/HEAD"))) {
+			if fields := strings.Fields(line); len(fields) > 1 && gitShaPattern.MatchString(fields[1]) {
+				heads = []string{fields[1]}
 				break
 			}
-			for _, name := range setAsideTableRefs {
-				if bytes.Contains(table, []byte(name)) {
-					return fmt.Errorf("it keeps %s, a ref of its own, in reftable, which may name a commit found nowhere else", name)
-				}
+		}
+	case !strings.HasPrefix(head, "ref:"):
+		err = cmp.Or(err, errors.New("its HEAD file is damaged"))
+	}
+	for _, table := range tables {
+		size := 20
+		if len(table) > 28 && string(table[24:28]) == "s256" {
+			size = 32
+		}
+		// Before a name stand its length, times 8, and 1 when a commit follows; between the
+		// two is a number, whose bytes but the last are 0x80 or more.
+		for _, after := range bytes.Split(table, []byte("!HEAD"))[1:] {
+			number := slices.IndexFunc(after, func(b byte) bool { return b < 0x80 })
+			if commit := after[number+1:]; number >= 0 && len(commit) >= size {
+				heads = append(heads, hex.EncodeToString(commit[:size]))
 			}
 		}
 	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("which refs of its own it keeps in reftable cannot be read (%v)", err)
-	}
-	return nil
+	return heads, err
 }
 
 // stagedInRest is the finding of an index that is still there when git cannot read its

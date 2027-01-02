@@ -10,6 +10,7 @@
     "TestACPFirstFrameWatchdogWaitsForTheFirstMessage": 3.78,
     "TestACheckoutLongerThanItsCommandIsMadeOnce": 20.69,
     "TestACheckoutWhoseSettingsNameAProgramIsRefused": 10.8,
+    "TestACommitOnNoBranchKeepsAFolderWhoseRecordIsGoing": 16.7,
     "TestACommitThatOnlyItsRecordNamesKeepsAnUnfinishedFolder": 10.38,
     "TestACompanionThatWasCutOffIsMadeAgain": 2.35,
     "TestADiscardRunsNothingOfARepositoryInTheWorktree": 10.52,

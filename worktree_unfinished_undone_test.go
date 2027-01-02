@@ -267,6 +267,60 @@ func emptyFolder(t *testing.T, dir string) (putBack func()) {
 	}
 }
 
+// goingRecords are records that git cannot read any more.
+var goingRecords = []struct {
+	name       string
+	gone       []string
+	folderGone bool
+}{
+	{name: "without the way to the repository", gone: []string{"commondir"}},
+	{name: "without HEAD", gone: []string{"commondir", "gitdir", "HEAD"}},
+	{name: "without the folder", gone: []string{"commondir"}, folderGone: true},
+}
+
+// A commit without changes is in no comparison of files. Made on no branch, it is named by
+// HEAD alone, and by HEAD's log.
+func TestACommitOnNoBranchKeepsAFolderWhoseRecordIsGoing(t *testing.T) {
+	for _, kind := range []string{"files", "tables"} {
+		t.Run(kind, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			cleanTrashLinkSafely(t, fx.Root)
+			newCheckoutGate(t, fx)
+			if kind == "tables" {
+				inRefTables(t, fx)
+			}
+			for i, state := range goingRecords {
+				t.Run(state.name, func(t *testing.T) {
+					letter := string(rune('a' + i))
+					commit := wtMustGit(t, fx.MainRepo, "commit-tree", "-m", "mine "+letter, "HEAD^{tree}")
+					req, wt, record := fx.cutInCheckout(t, "detached-"+letter)
+					wtMustGit(t, wt.Abs, "update-ref", "--no-deref", "HEAD", commit)
+					takeOff(t, record, state.gone...)
+					if state.folderGone {
+						takeOff(t, wt.Abs, ".")
+					}
+					_, err := ensureWorktree(context.Background(), req)
+					if err == nil || !strings.Contains(err.Error(), commit+", a commit no branch") {
+						t.Fatalf("err = %v, want %s named", err, commit)
+					}
+					if !state.folderGone {
+						if res := mustRemove(t, fx.removeReq(wt.Rel)); !res.Kept || res.Removed {
+							t.Fatalf("res = %+v, want the folder kept", res)
+						}
+					}
+
+					wtMustGit(t, fx.MainRepo, "branch", "saved-"+letter, commit)
+					res, err := ensureWorktree(context.Background(), req)
+					if err != nil || !res.Created || res.Dirty {
+						t.Fatalf("res = %+v, err = %v, want it made again", res, err)
+					}
+					assertComplete(t, fx, res.Path)
+				})
+			}
+		})
+	}
+}
+
 // A ref that only the worktree's own record has can name a commit that is nowhere else.
 func TestARefOfItsOwnKeepsAFolderWhoseRecordIsGoing(t *testing.T) {
 	for kind, refs := range map[string]string{"files": "refs", "tables": "reftable"} {
@@ -278,15 +332,7 @@ func TestARefOfItsOwnKeepsAFolderWhoseRecordIsGoing(t *testing.T) {
 				inRefTables(t, fx)
 			}
 			commit := wtMustGit(t, fx.MainRepo, "commit-tree", "-m", "mine", "HEAD^{tree}")
-			for i, state := range []struct {
-				name       string
-				gone       []string
-				folderGone bool
-			}{
-				{name: "without the way to the repository", gone: []string{"commondir"}},
-				{name: "without HEAD", gone: []string{"commondir", "gitdir", "HEAD"}},
-				{name: "without the folder", gone: []string{"commondir"}, folderGone: true},
-			} {
+			for i, state := range goingRecords {
 				t.Run(state.name, func(t *testing.T) {
 					req, wt, record := fx.cutInCheckout(t, "ref-"+string(rune('a'+i)))
 					own, asMade := filepath.Join(record, refs), filepath.Join(t.TempDir(), refs)
