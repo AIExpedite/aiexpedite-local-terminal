@@ -113,3 +113,26 @@ func TestRemoveWorktreeAnswersAProcessInsideAsRenameDenied(t *testing.T) {
 	end()
 	assertRenameDeniedAndIntact(t, fx, created.Path, res, *pauses)
 }
+
+// An entry with names that Windows keeps for itself, or reads another way, used to stay in
+// the trash of every version before this delete: one pass takes the whole of it.
+func TestReapDeletesAnEntryWithNamesWindowsReserves(t *testing.T) {
+	root := tempRootDir(t)
+	entry := filepath.Join(trashDirOf(root), "aabbccddeeff-7b3c91-nul000001")
+	wtWrite(t, filepath.Join(entry, "node_modules", "pkg", "index.js"), "x")
+	mustDo(t, os.MkdirAll(filepath.Join(entry, "dist"), 0o755))
+	for _, folder := range []string{"aux", "dist.", "con "} {
+		mustDo(t, os.Mkdir(`\\?\`+filepath.Join(entry, "node_modules")+`\`+folder, 0o755))
+		mustDo(t, os.WriteFile(`\\?\`+filepath.Join(entry, "node_modules")+`\`+folder+`\nul`, []byte("x"), 0o644))
+	}
+	for _, name := range []string{`nul`, `dist\nul`, `dist\x.`, `dist\y `, `dist\aux.txt`} {
+		mustDo(t, os.WriteFile(`\\?\`+entry+`\`+name, []byte("x"), 0o644))
+	}
+	stats := reapWorktreeTrash(root)
+	if stats.Reaped != 1 || stats.Failed != 0 || stats.Deleted.Files != 9 {
+		t.Fatalf("reap = %+v, want the entry and its 9 files gone", stats)
+	}
+	if _, err := os.Lstat(trashDirOf(root)); !os.IsNotExist(err) {
+		t.Fatalf("the trash is still there: %v", err)
+	}
+}

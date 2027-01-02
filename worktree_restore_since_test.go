@@ -61,6 +61,28 @@ func unheard(t *testing.T) (fx wtFixture, path string, saved worktreeRemoveResul
 	return fx, path, saved, since
 }
 
+// withRunsWork is a worktree with a run's uncommitted work in it, in a repository that
+// keeps its refs in files or in tables.
+func withRunsWork(t *testing.T, tables bool) (fx wtFixture, path string) {
+	t.Helper()
+	if !tables {
+		fx, path = snapshotFixture(t, restoreTestBranch, runsWorkFiles, map[string]string{"core.autocrlf": "false"})
+		runsWork(t, path)
+		return fx, path
+	}
+	fx = newWorktreeFixture(t)
+	wtMustGit(t, fx.MainRepo, "config", "core.autocrlf", "false")
+	inRefTables(t, fx)
+	path = mustEnsure(t, fx.ensureReq(restoreTestBranch)).Path
+	for name, body := range runsWorkFiles {
+		wtWrite(t, filepath.Join(path, name), body)
+	}
+	wtMustGit(t, path, "add", "-A")
+	wtMustGit(t, path, "commit", "-q", "-m", "files")
+	runsWork(t, path)
+	return fx, path
+}
+
 // stamped gives the saved copy the name it has when it was saved at at.
 func (fx wtFixture) stamped(t *testing.T, saved worktreeRemoveResult, at time.Time) worktreeRemoveResult {
 	t.Helper()
@@ -102,25 +124,9 @@ func TestEnsureFindsTheWorkOfARemovalNobodyHeardOf(t *testing.T) {
 	for _, tables := range []bool{false, true} {
 		t.Run(map[bool]string{false: "refs in files", true: "refs in tables"}[tables], func(t *testing.T) {
 			since := time.Now()
-			var fx wtFixture
-			var path string
-			var saved worktreeRemoveResult
-			if tables {
-				fx = newWorktreeFixture(t)
-				wtMustGit(t, fx.MainRepo, "config", "core.autocrlf", "false")
-				inRefTables(t, fx)
-				path = mustEnsure(t, fx.ensureReq(restoreTestBranch)).Path
-				for name, body := range runsWorkFiles {
-					wtWrite(t, filepath.Join(path, name), body)
-				}
-				wtMustGit(t, path, "add", "-A")
-				wtMustGit(t, path, "commit", "-q", "-m", "files")
-				runsWork(t, path)
-				saved = mustRemove(t, fx.snapshotReq())
-				assertSnapshotted(t, fx, saved, path)
-			} else {
-				fx, path, saved, since = unheard(t)
-			}
+			fx, path := withRunsWork(t, tables)
+			saved := mustRemove(t, fx.snapshotReq())
+			assertSnapshotted(t, fx, saved, path)
 			refs := snapshotRefsOf(t, fx)
 
 			res := mustEnsure(t, fx.sinceReq(since))
@@ -156,23 +162,31 @@ func TestEnsureFindsTheWorkOfARemovalNobodyHeardOf(t *testing.T) {
 // staged is in that record too, and the copy has it. Where the copy has not, the record stays.
 func TestEnsureFindsTheWorkOfARemovalThatWasCutOff(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		seam  *func(string)
-		stays func(t *testing.T, fx wtFixture, adminDir string) // why the record is not to go
+		name   string
+		seam   *func(string)
+		tables bool
+		then   func(t *testing.T, fx wtFixture, adminDir string)
+		stays  bool // the record does, with what then put into it
 	}{
-		{"after the move", &worktreeRemoveAfterTrashRename, nil},
-		{"before the record went", &worktreeRemoveBeforeRecordRemoval, nil},
-		{"and the record holds more", &worktreeRemoveBeforeRecordRemoval, func(t *testing.T, fx wtFixture, adminDir string) {
+		{name: "after the move", seam: &worktreeRemoveAfterTrashRename},
+		{name: "before the record went", seam: &worktreeRemoveBeforeRecordRemoval},
+		{name: "before the record went, with refs in tables", seam: &worktreeRemoveBeforeRecordRemoval, tables: true},
+		{name: "and the record has the lock of a program that has ended", seam: &worktreeRemoveBeforeRecordRemoval, then: func(t *testing.T, _ wtFixture, adminDir string) {
+			wtWrite(t, filepath.Join(adminDir, "locked"), "a tool (pid 4194303)\n")
+		}},
+		{name: "and the record holds more", seam: &worktreeRemoveBeforeRecordRemoval, then: func(t *testing.T, fx wtFixture, adminDir string) {
 			wtMustGit(t, fx.MainRepo, "--git-dir="+adminDir, "update-index", "--force-remove", "a.txt")
-		}},
-		{"and somebody locked the record", &worktreeRemoveBeforeRecordRemoval, func(t *testing.T, _ wtFixture, adminDir string) {
+		}, stays: true},
+		{name: "and the record holds more, with refs in tables", seam: &worktreeRemoveBeforeRecordRemoval, tables: true, then: func(t *testing.T, fx wtFixture, adminDir string) {
+			wtMustGit(t, fx.MainRepo, "--git-dir="+adminDir, "update-ref", "refs/worktree/mine", "HEAD")
+		}, stays: true},
+		{name: "and somebody locked the record", seam: &worktreeRemoveBeforeRecordRemoval, then: func(t *testing.T, _ wtFixture, adminDir string) {
 			wtWrite(t, filepath.Join(adminDir, "locked"), "mine\n")
-		}},
+		}, stays: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			since := time.Now()
-			fx, path := snapshotFixture(t, restoreTestBranch, runsWorkFiles, map[string]string{"core.autocrlf": "false"})
-			runsWork(t, path)
+			fx, path := withRunsWork(t, tc.tables)
 			adminDir := adminDirOf(t, fx, path)
 			prev := *tc.seam
 			*tc.seam = func(string) { panic("the app stops here") }
@@ -187,8 +201,10 @@ func TestEnsureFindsTheWorkOfARemovalThatWasCutOff(t *testing.T) {
 			}()
 			name, commit, _ := strings.Cut(snapshotRefsOf(t, fx)[0], " ")
 			saved := worktreeRemoveResult{SnapshotRef: name, SnapshotCommit: commit}
-			if tc.stays != nil {
-				tc.stays(t, fx, adminDir)
+			if tc.then != nil {
+				tc.then(t, fx, adminDir)
+			}
+			if tc.stays {
 				_, err := ensureWorktree(context.Background(), fx.sinceReq(since))
 				assertEnsureRule(t, err, ruleStaleRecordKeepsWork)
 				if _, err := os.Stat(filepath.Join(adminDir, "index")); err != nil {

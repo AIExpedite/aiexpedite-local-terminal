@@ -190,7 +190,7 @@ func TestEveryComputedLaunchIsGuarded(t *testing.T) {
 		"runSetupProbe":                   fixed,
 		"probeVersionArgsWithEnvOutcome":  fixed,
 		"probeCodexRateLimitsLive":        fixed,
-		"probeOutputArgs":                 fixed,
+		"runOutputProbe":                  fixed,
 		"runProcessScanCommand":           fixed,
 		"newOpenCodeCmd":                  "a batch file takes openCodeShimCommand",
 		"startSelfReplaceProcess":         "this app",

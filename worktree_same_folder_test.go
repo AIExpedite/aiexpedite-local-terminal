@@ -202,6 +202,23 @@ func TestLinkedRootRemovesAWorktreeWithSubmodules(t *testing.T) {
 	}
 }
 
+// git's record of it has the real path, and the removal names the folder by the link.
+func TestLinkedRootFindsAWorktreeInside(t *testing.T) {
+	isolateTrashRecords(t)
+	fx, real, created := linkedWorktree(t, "feature/linked-inner")
+	cleanTrashLinkSafely(t, real.Root)
+	ignoredPlace(t, real)
+	inner := addInnerWorktree(t, real, filepath.Join(real.Root, fx.wtPath("demo")), "helper", "helper")
+	wtWrite(t, filepath.Join(inner, "mine.txt"), "mine\n")
+	res := mustRemove(t, fx.removeReq(fx.wtPath("demo")))
+	assertKept(t, res, keptReasonUncommittedWork, keptCodeNestedRepository, created.Path)
+	mustDo(t, os.Remove(filepath.Join(inner, "mine.txt")))
+	assertRemoved(t, mustRemove(t, fx.removeReq(fx.wtPath("demo"))), created.Path)
+	if n := worktreesLeft(t, real); n != 0 {
+		t.Errorf("%d records are left:\n%s", n, wtMustGit(t, real.MainRepo, "worktree", "list"))
+	}
+}
+
 func TestLinkedRootIsBusyForASessionNamedByItsRealPath(t *testing.T) {
 	fx, real, created := linkedWorktree(t, "feature/linked")
 	mustDo(t, registerLiveWorkDir("session-in-real", filepath.Join(real.Root, fx.wtPath("demo"))))

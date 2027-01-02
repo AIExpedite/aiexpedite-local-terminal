@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -111,9 +112,12 @@ func roundPct(v float64) float64 {
    -------------------------------------------------------------------------- */
 
 // gatherGPU dispatches to the platform-conventional GPU enumeration
-// command. Returns nil/empty on failure. Each entry is best-effort:
+// command. Each entry is best-effort:
 // VRAM may be zero on Apple Silicon (unified memory) or on Linux
 // without nvidia-smi available.
+//
+// An empty list means that the probe worked and this computer has no card; nil
+// means that nothing is known.
 func gatherGPU() []gpuInfo {
 	switch runtime.GOOS {
 	case "darwin":
@@ -134,12 +138,9 @@ func gatherGPU() []gpuInfo {
 // Apple Silicon entries don't carry a `spdisplays_vram` (unified memory),
 // so MemoryGB is left as zero — Vendor=="apple" is the cue downstream.
 func gatherGPUDarwin() []gpuInfo {
-	out := probeOutputArgs("system_profiler", "SPDisplaysDataType", "-json")
-	if out == "" {
-		return nil
-	}
+	out, _ := probeOutputOf("system_profiler", "SPDisplaysDataType", "-json")
 	var resp struct {
-		SPDisplaysDataType []struct {
+		SPDisplaysDataType *[]struct {
 			Model       string `json:"sppci_model"`
 			Vendor      string `json:"spdisplays_vendor"`
 			VRAM        string `json:"spdisplays_vram"`
@@ -147,11 +148,12 @@ func gatherGPUDarwin() []gpuInfo {
 			MetalFamily string `json:"spdisplays_metalfamily"`
 		} `json:"SPDisplaysDataType"`
 	}
-	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+	if err := json.Unmarshal([]byte(out), &resp); err != nil || resp.SPDisplaysDataType == nil {
 		return nil
 	}
-	gpus := make([]gpuInfo, 0, len(resp.SPDisplaysDataType))
-	for _, d := range resp.SPDisplaysDataType {
+	cards := *resp.SPDisplaysDataType
+	gpus := make([]gpuInfo, 0, len(cards))
+	for _, d := range cards {
 		if d.Model == "" {
 			continue
 		}
@@ -168,6 +170,14 @@ func gatherGPUDarwin() []gpuInfo {
 			entry.MemoryGB = v
 		}
 		gpus = append(gpus, entry)
+	}
+	return gpusOrUnknown(gpus, len(cards) == 0)
+}
+
+// gpusOrUnknown answers nil for a computer whose cards were seen but not read.
+func gpusOrUnknown(gpus []gpuInfo, none bool) []gpuInfo {
+	if len(gpus) == 0 && !none {
+		return nil
 	}
 	return gpus
 }
@@ -222,10 +232,15 @@ func parseAppleVRAM(s string) float64 {
 // consumers don't trust the field for high-VRAM filtering. nvidia-smi
 // would be more accurate but isn't always installed.
 func gatherGPUWindows() []gpuInfo {
-	ps := `$g = Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,DriverVersion; ConvertTo-Json -InputObject $g -Compress`
-	out := probeOutputArgs("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
-	if out == "" {
+	// A query that fails must end the script with an error: without Stop it prints
+	// nothing and succeeds, as a computer without a card does.
+	ps := `$g = Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object Name,AdapterRAM,DriverVersion; ConvertTo-Json -InputObject $g -Compress`
+	out, ran := probeOutputOf("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+	if !ran {
 		return nil
+	}
+	if out == "" || out == "null" {
+		return []gpuInfo{}
 	}
 	// Try array first (multi-GPU), fall back to single object (most laptops/desktops with one card).
 	var arr []struct {
@@ -256,7 +271,7 @@ func gatherGPUWindows() []gpuInfo {
 			Driver:   g.DriverVersion,
 		})
 	}
-	return gpus
+	return gpusOrUnknown(gpus, len(arr) == 0)
 }
 
 // Linux: gather both `nvidia-smi` (high-fidelity NVIDIA entries with
@@ -274,15 +289,20 @@ func gatherGPUWindows() []gpuInfo {
 // adapter at lower fidelity and would confuse the multi-adapter count.
 // Non-nvidia lspci entries always pass through.
 func gatherGPULinux() []gpuInfo {
-	fromNvidia := parseNvidiaSmiGPUs(probeOutputArgs("nvidia-smi",
+	nvidia, _ := probeOutputOf("nvidia-smi",
 		"--query-gpu=name,memory.total,driver_version",
-		"--format=csv,noheader,nounits"))
-	fromLspci := parseLspciGPUs(probeOutputArgs("lspci", "-mm"))
-	merged := mergeLinuxGPUs(fromNvidia, fromLspci)
-	if len(merged) == 0 {
-		return nil
-	}
-	return merged
+		"--format=csv,noheader,nounits")
+	pci, ran := probeOutputOf("lspci", "-mm")
+	merged := mergeLinuxGPUs(parseNvidiaSmiGPUs(nvidia), parseLspciGPUs(pci))
+	return gpusOrUnknown(merged, ran && !slices.ContainsFunc(strings.Split(pci, "\n"), isLspciDisplay))
+}
+
+// isLspciDisplay reports whether a line of `lspci -mm` is a graphics card's.
+func isLspciDisplay(line string) bool {
+	lower := strings.ToLower(line)
+	return strings.Contains(lower, `"vga compatible controller"`) ||
+		strings.Contains(lower, `"3d controller"`) ||
+		strings.Contains(lower, `"display controller"`)
 }
 
 // parseNvidiaSmiGPUs parses the CSV output of
@@ -328,10 +348,7 @@ func parseLspciGPUs(out string) []gpuInfo {
 	}
 	var gpus []gpuInfo
 	for _, line := range strings.Split(out, "\n") {
-		lower := strings.ToLower(line)
-		if !strings.Contains(lower, `"vga compatible controller"`) &&
-			!strings.Contains(lower, `"3d controller"`) &&
-			!strings.Contains(lower, `"display controller"`) {
+		if !isLspciDisplay(line) {
 			continue
 		}
 		// lspci -mm format (with bus ID stripped — splitQuoted only
@@ -850,8 +867,18 @@ func parseFloatField(s string) (float64, bool) {
 // pick the first line — gpu/battery probes need the full multi-line
 // output for parsing.
 func probeOutputArgs(cmd string, args ...string) string {
+	out, _ := probeOutputOf(cmd, args...)
+	return out
+}
+
+// probeOutputOf is a var so that a test can answer in place of the command.
+var probeOutputOf = runOutputProbe
+
+// runOutputProbe is probeOutputArgs that also says whether the command succeeded,
+// for a probe whose empty output means something.
+func runOutputProbe(cmd string, args ...string) (string, bool) {
 	if _, err := exec.LookPath(cmd); err != nil {
-		return ""
+		return "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), machineInfoProbeTimeout)
 	defer cancel()
@@ -859,9 +886,9 @@ func probeOutputArgs(cmd string, args ...string) string {
 	hideWindow(c)
 	out, err := c.CombinedOutput()
 	if err != nil {
-		return ""
+		return "", false
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), true
 }
 
 // readDir is os.ReadDir reduced to a name slice; lives here so the linux

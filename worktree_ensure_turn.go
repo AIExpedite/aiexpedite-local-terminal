@@ -98,6 +98,7 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	if err != nil {
 		return worktreeEnsureResult{}, err
 	}
+	lastWorktreeRoot.Store(&wt.Root)
 	ctx, grace, cancel := contextToAnswerIn(ctx)
 	defer cancel()
 	turn, err := takeWorktreeTurn(ctx, wt, nil)

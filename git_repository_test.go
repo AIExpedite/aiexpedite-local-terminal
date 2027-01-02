@@ -76,8 +76,15 @@ func personsGit(dir string, args ...string) (string, error) {
 // own (sandboxTestConfigDir).
 func personsGitSetting(t *testing.T, key, value string) {
 	t.Helper()
+	before, err := personsGit(os.TempDir(), "config", "--global", "--get", key)
 	wtMustGit(t, t.TempDir(), "config", "--global", key, value)
-	t.Cleanup(func() { _, _ = personsGit(os.TempDir(), "config", "--global", "--unset-all", key) })
+	t.Cleanup(func() {
+		if err != nil { // it was not set
+			_, _ = personsGit(os.TempDir(), "config", "--global", "--unset-all", key)
+			return
+		}
+		_, _ = personsGit(os.TempDir(), "config", "--global", key, strings.TrimSpace(before))
+	})
 }
 
 // inRepository is a context whose git calls work on the repository at checkout, as a

@@ -94,6 +94,17 @@ func TestOnceGitHadFinishedEveryDifferenceIsSomebodys(t *testing.T) {
 			wtMustGit(t, wt.Abs, "reset", "--hard")
 		})
 	}
+	t.Run("files behind a link", func(t *testing.T) {
+		mine := filepath.Join(fx.Base, "mine")
+		wtWrite(t, filepath.Join(mine, "one.txt"), "one\n")
+		wtWrite(t, filepath.Join(mine, "two.txt"), "two\n")
+		makeAbsDirLink(t, at("documents"), mine)
+		assertSomebodys(t, fx, req, wt, "documents")
+		if review := unfinishedReview(t, fx, wt); !slices.Equal(review.Report.DirtySample, []string{"?? documents"}) {
+			t.Errorf("the review lists %q, want the link alone", review.Report.DirtySample)
+		}
+		mustDo(t, os.Remove(at("documents")))
+	})
 	// A removal asks nothing about a file that git ignores, in no worktree.
 	t.Run("a copied file", func(t *testing.T) {
 		wtWrite(t, at(".env.local"), "SECRET=mine\n")

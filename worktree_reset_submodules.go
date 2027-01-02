@@ -1162,7 +1162,7 @@ func finishEarlierReset(ctx context.Context, mainRepo string, wt resolvedWorktre
 	}
 	res.Notes = append(res.Notes, "finished the submodules an earlier branch reset left behind: "+plan.labels())
 	plan.noteGit(res)
-	return wtReadStateStrict(moving, wt.Abs)
+	return readBranchState(moving, wt.Abs)
 }
 
 // labels names the submodules the plan brought to the target.

@@ -1215,11 +1215,6 @@ func TestDiscardUncommittedKeepsARepositoryWithACommitOfItsOwn(t *testing.T) {
 			since := wtMustGit(t, dir, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "since")
 			wtMustGit(t, dir, "update-ref", "HEAD", since)
 		},
-		"a worktree with a detached HEAD": func(t *testing.T, fx wtFixture, path string) {
-			dir := filepath.Join(path, "side")
-			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "--detach", dir)
-			commit(t, dir)
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Cleanup(func() { emptyOfRepositories(t, created.Path, start) })
@@ -1708,12 +1703,14 @@ func TestRemovalSavesTheCommitsOnlyTheGitDirectoryNames(t *testing.T) {
 		"a bisect of them":                {"bisect start LAST origin/main", "", discard, 2},
 		"a merge of a branch":             {"merge LAST", "branch the-persons LAST", discard, 0},
 		"a revert of a commit below HEAD": {"revert --no-edit FIRST", "checkout -q --detach LAST", discard, 1},
+		// What is staged has no commit to be a change of then, so it gets a branch of its own.
 		"a merge in a folder that is gone, with a record git cannot read": {"merge LAST", "", func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest {
+			wtMustGit(t, path, "add", "README.md")
 			wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "HEAD"), "")
 			_, err := linkSafeRemoveAll(path)
 			mustDo(t, err)
 			return fx.removeReq(fx.wtPath("demo"))
-		}, 1},
+		}, 2},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2011,9 +2008,9 @@ func TestSnapshotUncommittedWinsOverADiscard(t *testing.T) {
 // literals ARE the assertion.
 func TestDiscardVocabularyIsTheServers(t *testing.T) {
 	codes := []string{keptCodeNoGitPointer, keptCodeGitIsDirectory, keptCodePointerOutsideMainRepository,
-		keptCodeOtherRepository, keptCodeBackPointerMismatch, keptCodeNotListed, keptCodeChangedSinceReview}
+		keptCodeOtherRepository, keptCodeBackPointerMismatch, keptCodeNotListed, keptCodeChangedSinceReview, keptCodeWorktreeLocked}
 	want := []string{"no_git_pointer", "git_is_directory", "pointer_outside_main_repository",
-		"other_repository", "back_pointer_mismatch", "not_listed", "changed_since_review"}
+		"other_repository", "back_pointer_mismatch", "not_listed", "changed_since_review", "worktree_locked"}
 	if !slices.Equal(codes, want) {
 		t.Fatalf("codes = %v, want %v", codes, want)
 	}

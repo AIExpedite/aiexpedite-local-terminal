@@ -39,6 +39,9 @@ const (
 	ruleResetBlockedNoTarget         = "reset_blocked_no_target"
 	// The reset ran, and the worktree is not clean at its target afterwards.
 	ruleResetIncomplete = "reset_incomplete"
+	// The commit that the branch is at could not be given a name of its own, so the
+	// branch did not move. The next ensure tries again.
+	ruleResetOldTipNotSaved = "reset_old_tip_not_saved"
 
 	// The restore stopped (worktree_restore.go), and the worktree is as it was before
 	// it, or taken away again when this ensure was making it. A snapshot that is not

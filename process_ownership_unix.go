@@ -217,6 +217,25 @@ func endRecordedProcess(rec ledgerProcess, wait time.Duration) processProbeResul
 	}
 }
 
+// probeRecordedGit is probeRecordedProcess for a process recorded as a git. One that runs
+// another program is not ours (git_process.go). The name is read first: a process that is
+// still the recorded one afterwards was it then, too.
+func probeRecordedGit(rec ledgerProcess) processProbeResult {
+	name, err := processProgram(rec.PID)
+	if res := probeRecordedProcess(rec); res != processOurs {
+		return res
+	}
+	return gitProbe(name, err)
+}
+
+// endRecordedGit is endRecordedProcess for a process recorded as a git.
+func endRecordedGit(rec ledgerProcess, wait time.Duration) processProbeResult {
+	if res := probeRecordedGit(rec); res != processOurs {
+		return res
+	}
+	return endRecordedProcess(rec, wait)
+}
+
 // sessionAncestryMaxDepth bounds the walk from a caller up to its session
 // process: a CLI, its shell, the launcher script and the command are four.
 const sessionAncestryMaxDepth = 64

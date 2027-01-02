@@ -394,12 +394,15 @@ func TestRestoreBesideAFileGitAlwaysCallsModified(t *testing.T) {
 	if got := rawStatus(t, path); got != " M always.txt\x00" {
 		t.Fatalf("status = %q, so this test proves nothing", got)
 	}
-	wtWrite(t, filepath.Join(path, "a.txt"), "b\n")
+	// Of another length than the file had: with the index ahead, git goes by that alone
+	// for a file that changed in the second of its checkout.
+	const work = "the work\n"
+	wtWrite(t, filepath.Join(path, "a.txt"), work)
 	saved := mustRemove(t, fx.snapshotReq())
 	assertSnapshotted(t, fx, saved, path)
 
 	assertRestored(t, mustEnsure(t, fx.restoreSnapshotReq(saved)), saved, false)
-	assertBody(t, filepath.Join(path, "a.txt"), "b\n")
+	assertBody(t, filepath.Join(path, "a.txt"), work)
 	assertBody(t, filepath.Join(path, "always.txt"), "one\r\ntwo\r\n")
 	// As long as the index is newer than the file, git takes its word that the file
 	// is as checked out; after that it calls it modified. The answer is the same.
@@ -414,7 +417,7 @@ func TestRestoreBesideAFileGitAlwaysCallsModified(t *testing.T) {
 	wtMustGit(t, path, "checkout", "--", "a.txt")
 	touchLater()
 	assertRestored(t, mustEnsure(t, fx.restoreSnapshotReq(saved)), saved, false)
-	assertBody(t, filepath.Join(path, "a.txt"), "b\n")
+	assertBody(t, filepath.Join(path, "a.txt"), work)
 
 	wtMustGit(t, path, "checkout", "--", "a.txt")
 	wtWrite(t, filepath.Join(path, "always.txt"), "one\r\nsomebody's\r\n")

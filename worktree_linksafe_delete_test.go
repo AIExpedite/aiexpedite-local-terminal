@@ -1,8 +1,14 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -253,5 +259,116 @@ func TestScanRelocatableAcceptsASelfContainedTree(t *testing.T) {
 	}
 	if !scan.Relocatable {
 		t.Fatalf("scan = %+v, want relocatable", scan)
+	}
+}
+
+// undeletable makes the file at path one that nothing can delete until release runs: on
+// Windows it is open, elsewhere it is in a folder that nobody may open.
+func undeletable(t *testing.T, path string) (release func()) {
+	t.Helper()
+	wtWrite(t, path, "held\n")
+	if runtime.GOOS == "windows" {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release = sync.OnceFunc(func() { _ = f.Close() })
+	} else {
+		if os.Geteuid() == 0 {
+			t.Skip("root deletes everything")
+		}
+		mustDo(t, os.Chmod(filepath.Dir(path), 0))
+		release = sync.OnceFunc(func() { _ = os.Chmod(filepath.Dir(path), 0o755) })
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// filesIn is every file below dir, by its path in it.
+func filesIn(t *testing.T, dir string) []string {
+	t.Helper()
+	var files []string
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			rel, _ := filepath.Rel(dir, path)
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	return files
+}
+
+// One file that cannot be deleted used to leave everything after it on the disk. The
+// reaper deletes what it can, says what stayed, and finishes once that is free.
+func TestReapDeletesEverythingButWhatCannotBeDeleted(t *testing.T) {
+	root := tempRootDir(t)
+	entry := filepath.Join(trashDirOf(root), "aabbccddeeff-7b3c91-stuck0001")
+	first := undeletable(t, filepath.Join(entry, "a", "held", "one.txt"))
+	second := undeletable(t, filepath.Join(entry, "node_modules", "pkg", "held", "two.txt"))
+	for _, name := range []string{"a/b.txt", "node_modules/pkg/index.js", "node_modules/z/index.js", "z.txt"} {
+		wtWrite(t, filepath.Join(entry, filepath.FromSlash(name)), "x")
+	}
+	log := captureLocalLog(t)
+	stats := reapWorktreeTrash(root)
+	if stats.Reaped != 0 || stats.Failed != 1 || stats.Deleted.Files != 4 {
+		t.Fatalf("reap = %+v, want one entry failed and the four other files gone", stats)
+	}
+	where := filepath.Join(entry, "a", "held")
+	if text := log(); !strings.Contains(text, where) || !strings.Contains(text, ", and 1 more could not be deleted") ||
+		strings.Contains(text, filepath.Join("pkg", "held")) {
+		t.Errorf("the log does not name %s and count the other:\n%s", where, text)
+	}
+	first()
+	second()
+	if got := filesIn(t, entry); !slices.Equal(got, []string{"a/held/one.txt", "node_modules/pkg/held/two.txt"}) {
+		t.Fatalf("%q are left, want the two that could not be deleted", got)
+	}
+	if stats = reapWorktreeTrash(root); stats.Reaped != 1 || stats.Failed != 0 {
+		t.Fatalf("the next reap = %+v, want the entry gone", stats)
+	}
+}
+
+// What ends every delete: a folder that became a link, and a layout without an end. And
+// the delete of a git record ends at the first thing that stays.
+func TestWhatEndsADelete(t *testing.T) {
+	for _, remove := range []func(base, path string, pace func()) (linkSafeDeleteStats, error){linkSafeRemoveWithin, linkSafeRemoveWhatGoes} {
+		base := tempRootDir(t)
+		tree, outside := filepath.Join(base, "tree"), filepath.Join(base, "outside")
+		writeTree(t, base, map[string]string{"tree/b/inside.txt": "x", "tree/z.txt": "x", "outside/precious.txt": "p"})
+		setForTest(t, &linkSafeBeforeOpen, func(path string) {
+			if filepath.Base(path) == "b" {
+				mustDo(t, os.Rename(path, filepath.Join(base, "moved")))
+				makeAbsDirLink(t, path, outside)
+			}
+		})
+		_, err := remove(base, tree, nil)
+		if !errors.Is(err, errStrictLink) {
+			t.Errorf("err = %v, want the link that took the folder's place", err)
+		}
+		if _, err := os.Stat(filepath.Join(tree, "z.txt")); err != nil {
+			t.Errorf("the delete went on after a folder was swapped: %v", err)
+		}
+		linkSafeBeforeOpen = func(string) {}
+		wantTree(t, base, map[string]string{"outside/precious.txt": "p", "moved/inside.txt": "x"})
+
+		deep := filepath.Join(base, "deep")
+		mustDo(t, os.MkdirAll(filepath.Join(deep, strings.Repeat("d"+string(filepath.Separator), linkSafeDeleteMaxDepth+1)), 0o755))
+		wtWrite(t, filepath.Join(deep, "z.txt"), "x")
+		if _, err := remove(base, deep, nil); !errors.Is(err, errLinkSafeTooDeep) {
+			t.Errorf("err = %v, want the depth limit", err)
+		}
+		if _, err := os.Stat(filepath.Join(deep, "z.txt")); err != nil {
+			t.Errorf("the delete went on below its limit: %v", err)
+		}
+	}
+
+	record := filepath.Join(tempRootDir(t), "worktrees", "demo")
+	undeletable(t, filepath.Join(record, "a", "index.lock"))
+	wtWrite(t, filepath.Join(record, "gitdir"), "x")
+	if err := removeAdminRecord(record); err == nil {
+		t.Error("the record was deleted, and something in it cannot be")
+	}
+	if _, err := os.Stat(filepath.Join(record, "gitdir")); err != nil {
+		t.Errorf("half of the record is gone: %v", err)
 	}
 }

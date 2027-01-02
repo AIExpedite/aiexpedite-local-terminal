@@ -98,8 +98,9 @@ const (
 	ruleBranchHeldByWorktree = "branch_held_by_worktree"
 	// An ensure recreating a worktree whose folder is gone, while that path's
 	// own stale admin record keeps work found nowhere else: submodule
-	// repositories, a stopped operation's state, or staged changes
-	// (adminRecordKeepsWorkError). The record is left for a person.
+	// repositories, a stopped operation's state, a ref of its own, staged
+	// changes or a commit on no branch (adminRecordKeepsWorkError). The record
+	// is left for a person.
 	ruleStaleRecordKeepsWork = "stale_record_keeps_work"
 	// An ensure that would CREATE a worktree this checkout's remote cannot give a
 	// base (worktree_origin_check.go). The same words as shared-constants

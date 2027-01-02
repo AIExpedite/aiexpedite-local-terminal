@@ -935,12 +935,12 @@ func timeOutReadStateCall(t *testing.T, sub string) {
 	t.Cleanup(func() { wtReadStateGit = prev })
 }
 
-// The state read that ensure, a companion's update, the inventory and the
-// root restore make reports what it could read: a HEAD, branch or count read
-// that ran out of time leaves Head empty, Detached set or no counts, as any
-// other failure of those reads always has. Only a removal's read fails on a
-// HEAD or branch read that ran out of time (wtReadStateStrict), because a
-// removal decides from them; the count is no evidence there either.
+// The state read that a companion's update, the inventory and the root restore
+// make reports what it could read: a HEAD, branch or count read that ran out of
+// time leaves Head empty, Detached set or no counts, as any other failure of
+// those reads always has. A removal's read fails on a HEAD or branch read that
+// ran out of time (wtReadStateStrict), because a removal decides from them; the
+// count is no evidence there either.
 func TestWtReadStateReportsWhatItReadAndOnlyTheRemovalsReadFailsOnATimeout(t *testing.T) {
 	_, created := busyFixture(t, "feature/state-timeouts")
 	ctx := context.Background()
@@ -1109,10 +1109,10 @@ func TestWtReadersReturnATimeoutRatherThanAnAnswer(t *testing.T) {
 		t.Fatalf("is-ancestor = %v, %v, want the timeout", ok, err)
 	}
 	// An ordinary miss is still an answer.
-	missing := func(context.Context, string, ...string) (string, error) {
-		return "", &wtGitError{Args: []string{"rev-parse"}, Err: errors.New("exit status 1")}
-	}
-	if sha, err := wtRevParseWith(context.Background(), missing, "repo", "HEAD"); err != nil || sha != "" {
+	repo := tempRootDir(t)
+	wtMustGit(t, repo, "init", "-q")
+	git := func(_ context.Context, dir string, args ...string) (string, error) { return personsGit(dir, args...) }
+	if sha, err := wtRevParseWith(context.Background(), git, repo, "HEAD"); err != nil || sha != "" {
 		t.Fatalf("rev-parse of a missing ref = %q, %v, want not found", sha, err)
 	}
 }

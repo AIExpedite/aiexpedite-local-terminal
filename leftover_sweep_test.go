@@ -391,7 +391,7 @@ func TestLeftoverSweepHasNoWayToEndAProcess(t *testing.T) {
 		"Kill": true, "KillProcessTree": true, "killProcessGroup": true, "Signal": true, "SendSignal": true,
 		"SIGKILL": true, "SIGTERM": true, "SIGSTOP": true, "Terminate": true, "TerminateProcess": true,
 		"TerminateJobObject": true, "Suspend": true, "signalRecordedGroup": true, "end": true,
-		"endLeftovers": true, "endLeftoversOf": true, "endLeftoverProcessTree": true, "endRecordedProcess": true,
+		"endLeftovers": true, "endLeftoversOf": true, "endLeftoverProcessTree": true, "endRecordedProcess": true, "endRecordedGit": true,
 		"EndTurnLeftovers": true, "RunBootReap": true, "ReleaseSession": true, "UntrackProcess": true,
 		"releaseLedgerSession": true, "releaseJob": true, "releaseJobLocked": true, "releaseSessionJob": true,
 		"Command": true, "CommandContext": true, "StartProcess": true, "FindProcess": true,

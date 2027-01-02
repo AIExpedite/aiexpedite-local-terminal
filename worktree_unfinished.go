@@ -215,11 +215,12 @@ func forgetRemovedWorktree(wt resolvedWorktreePath) {
 	_, _ = takeUntoldOutcome(wt)
 }
 
-// gitRuns is what is known of the git a mark names.
+// gitRuns is what is known of the git a mark names. A process that runs another program is
+// not that git: it is never waited for, and never ended.
 func (m worktreeMark) gitRuns() processProbeResult {
 	switch {
 	case m.Git != nil:
-		return probeRecordedProcess(*m.Git)
+		return probeRecordedGit(*m.Git)
 	case m.GitStarting:
 		return processUnknown
 	}
@@ -252,7 +253,7 @@ func (m worktreeMark) gitMayRun() bool {
 // take: this app was restarted since, and nothing else would.
 func (m worktreeMark) endOverdueGit() {
 	if m.Git != nil && time.Since(m.Since) > worktreeWorkLimit {
-		endRecordedProcess(*m.Git, wtGitWaitDelay*5)
+		endRecordedGit(*m.Git, wtGitWaitDelay*5)
 	}
 }
 
@@ -719,18 +720,14 @@ func leftoverAddLock(adminDir string) bool {
 	if text == "initializing" {
 		return true
 	}
-	if hasIndex(adminDir) {
-		return false
-	}
-	locked, lerr := os.Lstat(filepath.Join(adminDir, "locked"))
-	named, nerr := os.Lstat(filepath.Join(adminDir, "gitdir"))
-	return lerr == nil && nerr == nil && !locked.ModTime().After(named.ModTime())
+	return !hasIndex(adminDir) && lockedBeforeNamed(adminDir)
 }
 
 // staleRecordKeepsWorkError is adminRecordKeepsWorkError for the record of the
 // worktree at path, whose folder is gone. What the record of an unfinished one keeps of
 // its submodules is git's own work, except for what somebody added: a change staged in
-// an index, or a commit that no remote has. err is a mark that cannot be read now.
+// an index, or a commit that no remote has. err is a mark that cannot be read now, or a
+// read that ran out of time.
 func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why, err error) {
 	var mark worktreeMark
 	wt, ok := worktreePathOfRecord(path)
@@ -740,7 +737,7 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 		}
 	}
 	if !ok {
-		return adminRecordKeepsWorkError(ctx, adminDir), nil
+		return adminRecordKeepsWorkError(ctx, adminDir)
 	}
 	if why := adminRecordOperationStateError(adminDir); why != nil {
 		return why, nil
@@ -763,7 +760,7 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 		}
 		return nil, nil
 	}
-	if why, err := unfinishedRecordRefsError(ctx, adminDir); why != nil || err != nil {
+	if why, err := recordOwnRefsError(ctx, adminDir); why != nil || err != nil {
 		return why, err
 	}
 	if hasIndex(adminDir) {
@@ -772,29 +769,6 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 		}
 	}
 	return adminRecordDetachedCommitError(ctx, adminDir), nil
-}
-
-// unfinishedRecordRefsError is adminRecordWorktreeRefsError for the record of an
-// unfinished worktree. Where refs are kept in reftable, git makes the tables with every
-// worktree, and a file where the folder refs/heads would be. Neither is anybody's: what
-// counts is a ref in the tables, other than HEAD. err is a read that ran out of time.
-func unfinishedRecordRefsError(ctx context.Context, adminDir string) (why, err error) {
-	if adminRecordRefTableError(adminDir) == nil {
-		return adminRecordWorktreeRefsError(adminDir), nil
-	}
-	refs, err := refTableRefs(ctx, adminDir, setAsideTableRefs...)
-	if wtGitTimedOut(err) {
-		return nil, err
-	}
-	if err != nil {
-		return fmt.Errorf("which refs of its own it keeps in reftable cannot be read (%v)", err), nil
-	}
-	for _, ref := range refs {
-		if ref.name != "HEAD" {
-			return fmt.Errorf("it keeps %s, a ref of its own, in reftable, which may name a commit found nowhere else", ref.name), nil
-		}
-	}
-	return nil, nil
 }
 
 // recordSubmoduleWorkError says what the record of an unfinished worktree, whose folder
@@ -870,8 +844,12 @@ func (u *unfinishedWorktree) lastWrite() time.Time {
 	return last
 }
 
-// untrackedEntry is how `git status` starts the entry of a file it does not track.
-const untrackedEntry = "?? "
+// untrackedEntry is how `git status` starts the entry of a file it does not track, and
+// ignoredEntry that of one it ignores.
+const (
+	untrackedEntry = "?? "
+	ignoredEntry   = "!! "
+)
 
 // unfinishedFinding is what in an unfinished folder is somebody's.
 type unfinishedFinding struct {
@@ -921,8 +899,14 @@ func (u *unfinishedWorktree) holds(ctx context.Context) (unfinishedFinding, erro
 			keptReason: keptReasonUncommittedWork, keptCode: keptCodeOperationInProgress,
 		}, nil
 	}
+	if reason, locked := ownerLock(u.adminDir); locked {
+		return unfinishedFinding{what: "a lock that somebody put on it with " + lockedBy(reason)}, nil
+	}
 	if u.adminDir == "" || u.mark != nil && recordIsGoing(u.adminDir) {
 		return u.holdsWithoutRecord(ctx)
+	}
+	if what, err := u.innerFinding(); what != "" || err != nil {
+		return unfinishedFinding{what: what}, err
 	}
 	why := adminRecordOperationStateError(u.adminDir)
 	if why == nil && u.mark == nil {
@@ -930,7 +914,7 @@ func (u *unfinishedWorktree) holds(ctx context.Context) (unfinishedFinding, erro
 	}
 	if why == nil {
 		var err error
-		if why, err = unfinishedRecordRefsError(ctx, u.adminDir); err != nil {
+		if why, err = recordOwnRefsError(ctx, u.adminDir); err != nil {
 			return unfinishedFinding{}, err
 		}
 	}
@@ -1010,7 +994,7 @@ func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinished
 	return u.filesNotOf(ctx, common, commit)
 }
 
-// refsInRest is unfinishedRecordRefsError, and adminRecordDetachedCommitError, for a record
+// refsInRest is recordOwnRefsError, and adminRecordDetachedCommitError, for a record
 // that git cannot read any more. made is the commit that git itself put there. err is a
 // check that ran out of time.
 func refsInRest(ctx context.Context, adminDir, made string) (why, err error) {
@@ -1164,12 +1148,12 @@ func (u *unfinishedWorktree) filesNotOf(ctx context.Context, gitDir, commit stri
 	}
 	entries, err := look.foreign(ctx, gitDir, u.wt.Abs, commit, "", 0)
 	if unopened := (*unopenedFolderError)(nil); errors.As(err, &unopened) {
-		return unfinishedFinding{what: unopened.Error(), keptReason: keptReasonStateUnreadable}, nil
+		return unfinishedFinding{what: "a folder that git cannot open, so what is in it is not known: " + unopened.folder, keptReason: keptReasonStateUnreadable}, nil
 	}
 	if err != nil {
 		return unfinishedFinding{}, err
 	}
-	entries = slices.DeleteFunc(entries, u.isOurs)
+	entries = newLinksIn(u.wt.Abs).foldLines(slices.DeleteFunc(entries, u.isOurs))
 	if len(entries) > 0 {
 		what := "files that neither git nor this app put there"
 		if u.mark == nil {
@@ -1328,7 +1312,7 @@ func commitOf(ctx context.Context, gitDir, workTree, rev string) (string, error)
 // firstReflogCommit is the commit a worktree was made at: the first its HEAD had. "" when
 // that is not known. An error is a read that ran out of time.
 func firstReflogCommit(ctx context.Context, adminDir string) (string, error) {
-	if adminRecordRefTableError(adminDir) != nil {
+	if hasRefTables(adminDir) {
 		// The log is in the tables too. git lists its last entry first.
 		out, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "rev-list", "--walk-reflogs", "HEAD", "--")
 		if log := nonEmptyLines(out); err == nil && len(log) > 0 {
@@ -1366,22 +1350,14 @@ func firstReflogLine(adminDir string) string {
 	return line
 }
 
-// unopenedFolderError is a folder that git could not open. git leaves it out with a
-// warning and exits 0, so what is in there is not known.
-type unopenedFolderError struct{ folder string }
-
-func (e *unopenedFolderError) Error() string {
-	return fmt.Sprintf("a folder that git cannot open, so what is in it is not known: %s", e.folder)
-}
-
 // lookGit runs a git that reads the repository at gitDir with its files at workTree, and
-// splits what it prints at each NUL. LC_ALL=C, because one of its warnings is read.
+// splits what it prints at each NUL. A folder that git ignores counts here when it cannot be
+// opened: nothing in an unfinished folder is known to be derived.
 func lookGit(ctx context.Context, gitDir, workTree string, env []string, args ...string) ([]string, error) {
-	out, errOut, err := wtRunGitFull(ctx, workTree, worktreeWorkLimit, slices.Concat(wtReadOnlyGitEnv, []string{"LC_ALL=C"}, env), "",
+	out, errOut, err := wtRunGitFull(ctx, workTree, worktreeWorkLimit, slices.Concat(wtReadOnlyGitEnv, []string{gitWarnsOfUnopened}, env), "",
 		append([]string{"--git-dir=" + gitDir, "--work-tree=" + workTree}, args...)...)
-	if _, warned, found := strings.Cut(errOut, "could not open directory '"); err == nil && found {
-		folder, _, _ := strings.Cut(warned, "':")
-		err = &unopenedFolderError{folder}
+	if folders := unopenedFoldersIn(errOut); err == nil && len(folders) > 0 {
+		err = &unopenedFolderError{folder: folders[0]}
 	}
 	return splitNul(out), err
 }
@@ -1557,7 +1533,7 @@ func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, req
 		return false, err
 	}
 	if u.mark != nil && u.mark.Git != nil && u.mark.gitMayRun() {
-		endRecordedProcess(*u.mark.Git, wtGitWaitDelay*5)
+		endRecordedGit(*u.mark.Git, wtGitWaitDelay*5)
 	}
 	if why := u.gitWorks(); why != "" {
 		return false, policyRefusal(ruleStillInProgress, why+"; ensure it again in a moment")
@@ -1654,7 +1630,7 @@ func (t *worktreeTurn) cutOffResetError(ctx context.Context, reset *worktreeRese
 	if reset == nil {
 		return nil
 	}
-	out, err := wtGitReadRaw(ctx, t.wt.Abs, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=all")
+	out, err := wtGitStatus(ctx, t.wt.Abs, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=all")
 	if err != nil {
 		return fmt.Errorf("a reset of this worktree's branch was cut off, and what it left could not be read: %w", err)
 	}
@@ -1662,8 +1638,12 @@ func (t *worktreeTurn) cutOffResetError(ctx context.Context, reset *worktreeRese
 	if len(entries) == 0 {
 		return nil
 	}
-	files := unfinishedFinding{what: "these files differ", entries: entries}
+	links := newLinksIn(t.wt.Abs)
+	files := unfinishedFinding{what: "these files differ", entries: links.foldLines(entries)}
 	remedy := "run git reset --hard in the folder, and delete the new files that are left"
+	if len(links.links) > 0 {
+		remedy += " (of a link, only the link and not the folder that it leads to)"
+	}
 	if adminDir, _, ok := resolveGitDirs(t.wt.Abs); ok {
 		if _, err := os.Lstat(filepath.Join(adminDir, "index.lock")); err == nil {
 			remedy = fmt.Sprintf("delete %s, which that git left, then %s", filepath.Join(adminDir, "index.lock"), remedy)
@@ -1725,7 +1705,7 @@ func (u *unfinishedWorktree) makeRoom(ctx context.Context) error {
 // The mark stays: it is the creation's, or the removal's, to remove.
 func (u *unfinishedWorktree) putAway(ctx context.Context, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	if u.adminDir != "" {
-		return removeThroughTrash(ctx, u.wt, u.proved, u.adminDir, false, nil, nil, nil, u, res)
+		return removeThroughTrash(ctx, u.wt, u.proved, u.adminDir, false, nil, nil, nil, u, nil, res)
 	}
 	files, err := filesOtherThanGit(u.wt.Root, u.wt.Abs)
 	if err != nil {
@@ -1777,7 +1757,7 @@ func (u *unfinishedWorktree) removeEmptyFolder() error {
 // the trash nothing would say that it is still to be looked at, so until it was, the
 // reaper must keep it, also after a restart of the app.
 func (u *unfinishedWorktree) putAwayWithoutRecord(ctx context.Context, res worktreeRemoveResult) (worktreeRemoveResult, error) {
-	entry, busyErr, err := renameWorktreeIntoTrash(u.wt)
+	entry, busyErr, err := renameWorktreeIntoTrash(u.wt, nil)
 	if err != nil {
 		return res, err
 	}

@@ -459,9 +459,12 @@ func (r *snapshotRestore) compare(ctx context.Context) (restoreFinding, error) {
 	if err := r.forgetStats(ctx, index, onDisk); err != nil {
 		return none, err
 	}
-	nowTree, err := worktreeTreeInto(ctx, r.wt.Abs, index, ignored)
+	nowTree, renamed, err := worktreeTreeInto(ctx, r.wt.Abs, index, ignored, nil, maxSnapshotBytes)
 	if err != nil {
 		return none, err
+	}
+	if len(renamed) > 0 { // git cannot take it under its own name, so no snapshot holds it there
+		return otherChange("%s is not in the snapshot", renamed[0].path)
 	}
 	now, err := r.changesFromHead(ctx, nowTree)
 	if err != nil {

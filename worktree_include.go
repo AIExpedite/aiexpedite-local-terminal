@@ -465,7 +465,7 @@ func ignoredFilesToSave(ctx context.Context, mainRepo string, wt resolvedWorktre
 // ignoredFilesToSaveIn is ignoredFilesToSave of the worktree wt whose files are at
 // here: where it was, or where the rename to trash has moved them.
 func ignoredFilesToSaveIn(ctx context.Context, mainRepo string, here checkoutFiles, wt resolvedWorktreePath, req worktreeRemoveRequest) ([]string, error) {
-	save, err := declaredFilesToSave(ctx, mainRepo, here, wt, req)
+	save, err := declaredFilesToSave(ctx, mainRepo, here, wt, req, false)
 	if err == nil {
 		err = here.rulesComeBack(ctx, save)
 	}
@@ -548,8 +548,9 @@ func (c checkoutFiles) goesWithFolder(ctx context.Context, rel string) (code, wh
 	return keptCodeSnapshotFailed, why, nil
 }
 
-// declaredFilesToSave is ignoredFilesToSaveIn without the check of their rules.
-func declaredFilesToSave(ctx context.Context, mainRepo string, here checkoutFiles, wt resolvedWorktreePath, req worktreeRemoveRequest) ([]string, error) {
+// declaredFilesToSave is ignoredFilesToSaveIn without the check of their rules, and with
+// alone also without the files that hold these.
+func declaredFilesToSave(ctx context.Context, mainRepo string, here checkoutFiles, wt resolvedWorktreePath, req worktreeRemoveRequest, alone bool) ([]string, error) {
 	const step = savingIgnoredStep
 	var save []string
 	seen := map[string]bool{}
@@ -606,11 +607,20 @@ func declaredFilesToSave(ctx context.Context, mainRepo string, here checkoutFile
 			return nil
 		}
 		seen[rel] = true
-		info, err := os.Lstat(filepath.Join(here.dir, filepath.FromSlash(rel)))
-		if err != nil || !info.Mode().IsRegular() || info.Size() > maxSeedFileBytes || refuseLinkedComponents(here.dir, rel) != nil {
+		if windowsReservesPath(rel) {
+			// By such a name Windows itself finds a device, or nothing.
+			_, _, err := here.read(rel, maxSeedFileBytes)
+			var larger *strictTooLargeError
+			var noFile *strictRefusal
+			if errors.Is(err, fs.ErrNotExist) || errors.As(err, &larger) || errors.As(err, &noFile) {
+				return nil
+			}
+		} else if info, err := os.Lstat(filepath.Join(here.dir, filepath.FromSlash(rel))); err != nil ||
+			!info.Mode().IsRegular() || info.Size() > maxSeedFileBytes || refuseLinkedComponents(here.dir, rel) != nil {
 			return nil
 		}
 		if !ignored {
+			var err error
 			ignored, err = here.ignores(ctx, rel)
 			if err != nil && !saysPathIsInSubmodule(err) {
 				return snapshotFailure(step, err)
@@ -631,6 +641,9 @@ func declaredFilesToSave(ctx context.Context, mainRepo string, here checkoutFile
 			return nil
 		}
 		save = append(save, rel)
+		if alone {
+			return nil
+		}
 		return saveRules(rel)
 	}
 
@@ -678,6 +691,30 @@ func declaredFilesToSave(ctx context.Context, mainRepo string, here checkoutFile
 		}
 	}
 	return save, nil
+}
+
+// declaredLook lists the declared files of the worktree at dir that nothing else has.
+type declaredLook func(ctx context.Context, dir string) ([]string, error)
+
+// declaredIn looks for the ignored files that the request declares and that are work: not
+// the root checkout's copy and, in a worktree inside wt, not wt's own either. nil when it
+// declares none.
+func (req worktreeRemoveRequest) declaredIn(mainRepo string, wt resolvedWorktreePath) declaredLook {
+	if len(req.IncludeFiles) == 0 && !req.UseWorktreeInclude {
+		return nil
+	}
+	return func(ctx context.Context, dir string) ([]string, error) {
+		there := checkoutFiles{base: wt.Root, dir: dir}
+		files, err := declaredFilesToSave(ctx, mainRepo, there, wt, req, true)
+		if err != nil || dir == wt.Abs {
+			return files, err
+		}
+		return slices.DeleteFunc(files, func(rel string) bool {
+			have, _, herr := there.read(rel, maxSeedFileBytes)
+			outer, _, oerr := filesOf(wt).read(rel, maxSeedFileBytes)
+			return herr == nil && oerr == nil && bytes.Equal(have, outer)
+		}), nil
+	}
 }
 
 // saysPathIsInSubmodule reports whether err, of a git call under LC_ALL=C, is

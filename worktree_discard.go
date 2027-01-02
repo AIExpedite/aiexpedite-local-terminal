@@ -159,6 +159,11 @@ type worktreeRemoveReport struct {
 	// nothing in it was read.
 	KeptReason string `json:"keptReason,omitempty"`
 	KeptCode   string `json:"keptCode,omitempty"`
+	// notes are what the answer's detail says beside it: an edit that git was told to
+	// hide, and the worktrees inside the folder.
+	notes []string
+	// links are those that git lists files behind (linksIn).
+	links []string
 }
 
 // worktreeReview is what a review of a worktree covers.
@@ -168,12 +173,27 @@ type worktreeReview struct {
 	statusErr error
 	foreign   []string // the folders in it that are another repository's
 	aside     setAside
-	mark      string // workMark
+	mark      string       // workMark
+	hidden    []hiddenEdit // what the status leaves out
+	// declared are the ignored files that count as work (declaredIn), which no status
+	// shows either. declaredErr is why they are not known.
+	declared    []string
+	declaredErr error
+	inner       []innerReview
 }
 
-// readWorktreeReview reads the worktree at path. An error is a read that ran out
-// of time, and nothing else.
-func readWorktreeReview(ctx context.Context, path string) (worktreeReview, error) {
+// readWorktreeReview reads the worktree at path, and those inside it. An error is a read
+// that ran out of time, and nothing else.
+func readWorktreeReview(ctx context.Context, path string, declared declaredLook) (worktreeReview, error) {
+	r, err := readOneReview(ctx, path, declared)
+	if err == nil {
+		err = r.readInner(ctx, path, declared)
+	}
+	return r, err
+}
+
+// readOneReview is readWorktreeReview without the worktrees inside it.
+func readOneReview(ctx context.Context, path string, declared declaredLook) (worktreeReview, error) {
 	var r worktreeReview
 	head, err := wtGitRead(ctx, path, "rev-parse", "--verify", "-q", "HEAD")
 	if err == nil {
@@ -182,8 +202,17 @@ func readWorktreeReview(ctx context.Context, path string) (worktreeReview, error
 		return r, err
 	}
 	r.status, r.foreign, r.statusErr = worktreeStatusZ(ctx, path)
+	if gitDir, _, ok := resolveGitDirs(path); ok && r.statusErr == nil {
+		r.hidden, _, r.statusErr = lookBehindStatus(ctx, worktreePathAt(path), path, gitDir)
+	}
 	if err = wtTimeoutOnly(r.statusErr); err != nil {
 		return r, err
+	}
+	if declared != nil && r.statusErr == nil {
+		r.declared, r.declaredErr = declared(ctx, path)
+		if err = wtTimeoutOnly(r.declaredErr); err != nil {
+			return r, err
+		}
 	}
 	r.mark, r.aside, err = workMark(ctx, path, r.contentPaths())
 	return r, err
@@ -195,20 +224,50 @@ func (r worktreeReview) digest() string {
 	if r.statusErr != nil {
 		status = "status_unreadable\n"
 	}
-	sum := sha256.Sum256([]byte(r.head + "\n" + status + "\n" + r.mark))
+	all := r.head + "\n" + status + "\n" + r.mark
+	for _, e := range r.hidden {
+		all += "\nhidden\x00" + e.path
+	}
+	for _, rel := range r.declared {
+		all += "\ndeclared\x00" + rel
+	}
+	if r.declaredErr != nil {
+		all += "\ndeclared_unreadable"
+	}
+	for _, in := range r.inner {
+		all += "\nworktree\x00" + filepath.ToSlash(in.rel) + "\x00" + in.digest()
+	}
+	sum := sha256.Sum256([]byte(all))
 	return hex.EncodeToString(sum[:])
 }
 
-// entries is the status' entries, without the old path of a rename or a copy.
+// entries is the status' entries, without the old path of a rename or a copy, and what
+// it leaves out. The ignored files go first: a long list is cut, and nobody expects them.
 func (r worktreeReview) entries() []string {
+	return linesOf(r.statusEntries())
+}
+
+func (r worktreeReview) statusEntries() []statusEntry {
 	if r.statusErr != nil {
 		return nil
 	}
-	var entries []string
-	for _, e := range splitStatusZ(r.status) {
-		entries = append(entries, e.line)
+	var entries []statusEntry
+	for _, rel := range r.declared {
+		entries = append(entries, statusEntry{line: ignoredEntry + rel, path: rel})
+	}
+	entries = append(entries, splitStatusZ(r.status)...)
+	for _, e := range r.hidden {
+		entries = append(entries, statusEntry{line: e.line(), path: e.path})
 	}
 	return entries
+}
+
+// shown is entries for a person, of the worktree at root: a link in place of the files
+// behind it, and the links. The digest and the mark go by entries, so that they say the
+// same as before of a folder that did not change.
+func (r worktreeReview) shown(root string) (entries []string, links *linksIn) {
+	links = newLinksIn(root)
+	return linesOf(links.foldEntries(r.statusEntries())), links
 }
 
 // contentPaths is where the review's mark looks: each listed path relative to the
@@ -230,7 +289,8 @@ func (r worktreeReview) contentPaths() []string {
 // workMark is a hash of the work in the worktree at root that git's status reads
 // the same when it changes: what a stopped operation set aside, the staged version
 // of every file, and each listed file, however many there are (markFiles). It also
-// returns what was set aside. After a move gitDir is the worktree's `--git-dir`.
+// returns what was set aside. A lock that somebody put on the worktree is in it too,
+// when there is one. After a move gitDir is the worktree's `--git-dir`.
 // An error is a read that ran out of time.
 func workMark(ctx context.Context, root string, listed []string, gitDir ...string) (mark string, aside setAside, err error) {
 	if aside, err = wtSetAside(ctx, root, gitDir...); err != nil {
@@ -245,6 +305,13 @@ func workMark(ctx context.Context, root string, listed []string, gitDir ...strin
 	}
 	h := sha256.New()
 	fmt.Fprintf(h, "%v\x00%d\x00%s", aside, len(staged), staged)
+	record, _, _ := resolveGitDirs(root)
+	if len(gitDir) > 0 {
+		record = strings.TrimPrefix(gitDir[0], "--git-dir=")
+	}
+	if reason, locked := ownerLock(record); locked {
+		fmt.Fprintf(h, "\x00locked\x00%s", reason)
+	}
 	if err := markFiles(ctx, h, root, listed); err != nil {
 		return "", aside, err
 	}
@@ -386,19 +453,26 @@ func reportWorktreeOnly(ctx context.Context, mainRepo string, mainErr error, wt 
 	}
 	res.AdminDir = adminDir
 	res.ChecksPassed = append(res.ChecksPassed, "registered_admin_dir")
-	report, err := reportWorktree(ctx, wt, adminDir, submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch})
+	report, err := reportWorktree(ctx, wt, adminDir, submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch},
+		req.declaredIn(mainRepo, wt))
 	if err != nil {
 		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 		return res
 	}
 	res.Report, res.Detail = report, unfinishedForReview(ctx, mainRepo, wt, report)
+	for _, note := range report.notes {
+		res.addDetail(note)
+	}
+	if reason, locked := ownerLock(adminDir); locked && !strings.Contains(res.Detail, lockedBy(reason)) {
+		res.addDetail("somebody locked this folder with " + lockedBy(reason) + "; a discard removes it all the same")
+	}
 	return res
 }
 
 // reportWorktree reads what is in the registered worktree wt now. pins needs no
 // Head. An error is a read that ran out of time.
-func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir string, pins submodulePinSource) (*worktreeRemoveReport, error) {
-	review, err := readWorktreeReview(ctx, wt.Abs)
+func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir string, pins submodulePinSource, declared declaredLook) (*worktreeRemoveReport, error) {
+	review, err := readWorktreeReview(ctx, wt.Abs, declared)
 	if err != nil {
 		return nil, err
 	}
@@ -438,13 +512,15 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		}
 		keep(work.KeptReason, keptCodeSubmoduleWork)
 	}
+	var linkNotes []string
 	if review.statusErr != nil {
 		report.StatusError = boundedUTF16(review.statusErr.Error(), maxReportSampleLength)
 		keep(keptReasonStateUnreadable, "")
 	} else {
-		entries := review.entries()
+		entries, links := review.shown(wt.Abs)
 		n := len(entries)
-		report.DirtyCount = &n
+		report.DirtyCount, report.links = &n, links.links
+		linkNotes = links.notes()
 		for _, e := range entries[:min(n, maxReportSample)] {
 			report.DirtySample = append(report.DirtySample, boundedUTF16(e, maxReportSampleLength))
 		}
@@ -463,6 +539,22 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	}
 	if err != nil || unmerged {
 		keep(keptReasonUncommittedWork, keptCodeOperationInProgress)
+	}
+	if len(review.inner) > 0 {
+		if err := report.addInner(ctx, wt, adminDir, pins, review.inner, keep); err != nil {
+			return nil, err
+		}
+	}
+	if note := hiddenEditsNote(review.hidden); note != "" {
+		report.notes = append(report.notes, note)
+	}
+	report.notes = append(report.notes, linkNotes...)
+	if _, locked := ownerLock(adminDir); locked {
+		keep(keptReasonUncommittedWork, keptCodeWorktreeLocked)
+	}
+	if refused := (*snapshotRefusedError)(nil); errors.As(review.declaredErr, &refused) {
+		keep(keptReasonUncommittedWork, refused.code)
+		report.notes = append(report.notes, "whether a file such as .env, which git ignores, was changed is not known: "+refused.detail)
 	}
 	if report.DirtyCount != nil && *report.DirtyCount > 0 {
 		keep(keptReasonUncommittedWork, "")
@@ -622,7 +714,7 @@ type tableRef struct{ name, commit, target string }
 // A branch without a commit is left out. The list is empty for a repository that
 // keeps its refs as files: git is not asked about one.
 func refTableRefs(ctx context.Context, gitDir string, names ...string) (refs []tableRef, err error) {
-	if adminRecordRefTableError(gitDir) == nil {
+	if !hasRefTables(gitDir) {
 		return nil, nil
 	}
 	out, err := wtGitRead(ctx, gitDir, append([]string{"--git-dir=" + gitDir, "for-each-ref",
@@ -660,6 +752,9 @@ func boundedUTF16(s string, n int) string {
 type reviewedDiscard struct {
 	digest, head string
 	pins         submodulePinSource
+	// declared is the review's look for ignored files. After the rename nothing looks for
+	// more of them: one that was still the root's copy until then goes with the folder.
+	declared declaredLook
 	// seen is the last review read at the worktree's own path, and before the
 	// status the check after the rename compares with: the same command, run there.
 	seen      worktreeReview
@@ -682,7 +777,7 @@ func (d *reviewedDiscard) bind(ctx context.Context, path string) (why string, er
 }
 
 func (d *reviewedDiscard) difference(ctx context.Context, path string) (why string, err error) {
-	if d.seen, err = readWorktreeReview(ctx, path); err != nil {
+	if d.seen, err = readWorktreeReview(ctx, path, d.declared); err != nil {
 		return "", err
 	}
 	if d.seen.head != d.head {
@@ -766,7 +861,7 @@ func (d *reviewedDiscard) unchangedInTrash(ctx context.Context, wt resolvedWorkt
 // keepChanged turns res into the answer for a folder that is not what the review
 // saw: the reason it is kept for anyway, and a fresh review.
 func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePath, adminDir, why string, res worktreeRemoveResult) worktreeRemoveResult {
-	report, err := reportWorktree(ctx, wt, adminDir, d.pins)
+	report, err := reportWorktree(ctx, wt, adminDir, d.pins, d.declared)
 	if err != nil {
 		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 		return res
@@ -776,8 +871,17 @@ func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePa
 	if report.StatusError != "" {
 		res.KeptReason = keptReasonStateUnreadable
 	}
-	res.DirtyPaths = report.DirtySample[:min(len(report.DirtySample), wtMaxDirtySample)]
+	res.DirtyPaths, res.DirtyCount = report.DirtySample[:min(len(report.DirtySample), wtMaxDirtySample)], report.DirtyCount
+	if report.Head != nil {
+		res.Head = *report.Head
+	}
 	res.Detail = "changed since it was reviewed, so nothing was removed: " + why
+	for _, note := range report.notes {
+		res.addDetail(note)
+	}
+	if len(report.links) > 0 {
+		res.addDetail("a file behind a link that changed counts as a change too. If that keeps happening, delete the link, not the folder that it leads to, then choose Check again")
+	}
 	res.Report = report
 	return res
 }
@@ -800,8 +904,14 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 		return res, err
 	}
 	res.AdminDir = record
+	if found := innerOfUnregistered(mainRepo, wt); found != nil {
+		found.keep(&res)
+		return res, nil
+	}
+	var staged *worktreeSnapshot
 	if record != "" {
-		if kept := saveRecordOfUnregistered(ctx, wt, mainRepo, record, req, &res); kept {
+		var kept bool
+		if staged, kept = saveRecordOfUnregistered(ctx, wt, mainRepo, record, req, &res); kept {
 			return res, nil
 		}
 	}
@@ -836,7 +946,7 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 		return res, nil
 	}
 
-	entry, busyErr, err := renameWorktreeIntoTrash(wt)
+	entry, busyErr, err := renameWorktreeIntoTrash(wt, nil)
 	if err != nil {
 		return res, err
 	}
@@ -864,6 +974,7 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 	// record it names: that record can be another worktree's, so only this
 	// path's own is marked.
 	res.Removed, res.ChangesDiscarded = true, true
+	res.reportStagedOfRecord(staged)
 	if named, ok := entryPointerRecord(entry); ok && record != "" && sameFolder(named, record) {
 		markTrashEntrySettled(entry, record)
 	} else {
@@ -899,16 +1010,18 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 }
 
 // saveRecordOfUnregistered makes sure nothing is lost with record, or turns res
-// into the answer that says why the folder stays.
-func saveRecordOfUnregistered(ctx context.Context, wt resolvedWorktreePath, mainRepo, record string, req worktreeRemoveRequest, res *worktreeRemoveResult) (kept bool) {
+// into the answer that says why the folder stays. What is staged in it is saved when it can
+// be (saveStaged), and that copy returned: the owner gave up the files, and no check had
+// said what is staged.
+func saveRecordOfUnregistered(ctx context.Context, wt resolvedWorktreePath, mainRepo, record string, req worktreeRemoveRequest, res *worktreeRemoveResult) (staged *worktreeSnapshot, kept bool) {
 	pins := submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch}
 	if work := wtSubmoduleWork(ctx, wt.Abs, record, pins, false); work != nil {
 		if work.TimedOut {
 			res.setBusy(worktreeBusyStatusTimeout, 0, work.Detail)
-			return true
+			return nil, true
 		}
 		res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
-		return true
+		return nil, true
 	}
 	head, detached, err := recordHead(ctx, mainRepo, record, false)
 	rescued := ""
@@ -919,16 +1032,30 @@ func saveRecordOfUnregistered(ctx context.Context, wt resolvedWorktreePath, main
 		detail := fmt.Sprintf("the commits of its admin record %s could not be saved: %v", record, err)
 		if wtGitTimedOut(err) {
 			res.setBusy(worktreeBusyStatusTimeout, 0, detail)
-			return true
+			return nil, true
 		}
 		res.Kept, res.KeptReason, res.Detail = true, keptReasonRescueFailed, detail
-		return true
+		return nil, true
+	}
+	if head == "" {
+		head, _, err = recordHead(ctx, mainRepo, record, true)
+	}
+	if err == nil {
+		staged, err = recordWork{mainRepo: mainRepo, adminDir: record, wt: wt, head: head}.saveStaged(ctx, res.RescueBranch)
+	}
+	if wtGitTimedOut(err) {
+		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
+		return nil, true
+	}
+	if err != nil {
+		logLocalOnly("[worktree-snapshot] what is staged in the record %s of %s, which its owner discards, is not saved: %v", record, wt.Abs, err)
+		staged = nil
 	}
 	if rescued != "" {
 		res.RescueBranch, res.RescueOutcome = rescued, rescueOutcomeBranchCreated
 		res.ChecksPassed = append(res.ChecksPassed, "rescue_branch_created")
 	}
-	return false
+	return staged, false
 }
 
 // unlinkUnregisteredSubmodulePointers unlinks the submodules' pointers in entry,

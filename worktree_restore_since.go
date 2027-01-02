@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -108,15 +107,19 @@ func clearRecordOfSavedWork(ctx context.Context, mainRepo string, wt resolvedWor
 	if _, marked := readWorktreeMark(wt, makingMarkSuffix); marked {
 		return false, nil
 	}
-	if _, err := os.Lstat(filepath.Join(adminDir, "locked")); !errors.Is(err, fs.ErrNotExist) {
-		return false, nil // somebody asked git to keep it
+	if _, locked := ownerLock(adminDir); locked {
+		return false, nil
 	}
 	if _, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "--work-tree="+adminDir, "diff-index", "--cached", "--quiet", found.commit+"^2", "--"); err != nil {
 		return false, wtTimeoutOnly(err)
 	}
+	ownRefs, err := recordOwnRefsError(ctx, adminDir)
+	if err != nil {
+		return false, err
+	}
 	// Every other check of adminRecordKeepsWorkError.
-	for _, why := range []error{adminRecordSubmoduleReposError(adminDir), adminRecordOperationStateError(adminDir), adminRecordRefTableError(adminDir),
-		adminRecordWorktreeRefsError(adminDir), adminRecordDetachedCommitError(ctx, adminDir), adminRecordNotOursError(adminDir, wt.Abs)} {
+	for _, why := range []error{adminRecordSubmoduleReposError(adminDir), adminRecordOperationStateError(adminDir), ownRefs,
+		adminRecordDetachedCommitError(ctx, adminDir), adminRecordNotOursError(adminDir, wt.Abs)} {
 		if why != nil {
 			return false, nil
 		}
@@ -188,7 +191,7 @@ func checkSnapshotsReadable(ctx context.Context, mainRepo string, wt resolvedWor
 // the first commit its HEAD had. Zero when that is not known. An error is a read that
 // ran out of time.
 func firstReflogTime(ctx context.Context, adminDir string) (time.Time, error) {
-	if adminRecordRefTableError(adminDir) != nil {
+	if hasRefTables(adminDir) {
 		// Its last entry first, each as `HEAD@{<time>}`. rev-list leaves that empty.
 		out, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "log", "--no-show-signature", "--walk-reflogs", "--date=unix", "--format=%gd", "HEAD", "--")
 		log := nonEmptyLines(out)

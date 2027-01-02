@@ -59,6 +59,20 @@ func parseProcStat(raw []byte) (state byte, starttime string, err error) {
 	return fields[0][0], fields[19], nil
 }
 
+// processProgram is the name of the program that pid runs, field 2 of its stat line.
+func processProgram(pid int) (string, error) {
+	raw, err := readProcStat(pid)
+	if err != nil {
+		return "", err
+	}
+	_, name, opened := strings.Cut(string(raw), "(")
+	end := strings.LastIndexByte(name, ')')
+	if !opened || end < 0 {
+		return "", errors.New("malformed stat")
+	}
+	return name[:end], nil
+}
+
 // processStartToken returns the opaque start-time identity of a live PID.
 func processStartToken(pid int) (string, error) {
 	if pid <= 0 {

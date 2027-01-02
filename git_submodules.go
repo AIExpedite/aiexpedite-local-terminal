@@ -37,7 +37,7 @@ import (
 type statusEntry struct {
 	line string // as git writes it: two columns, a space, the path
 	path string // the path, a rename's new one; "" when it did not parse
-	from string // a rename's old path, where git writes it apart (splitStatusZ)
+	from string // a rename's or a copy's old path
 	// foreign: git shows nothing there, and it is a repository the main one does not know.
 	foreign bool
 }
@@ -51,31 +51,43 @@ func (e statusEntry) unmerged() bool {
 
 // worktreeStatus is `git status --porcelain` of the checkout at dir, with what changed in
 // its submodules. untracked: new files count, in all of them. asConfigured: what the
-// settings leave out of a submodule is left out.
+// settings leave out of a submodule is left out. An unopenedFolderError comes with the
+// entries of the rest (git_unopened.go).
 func worktreeStatus(ctx context.Context, dir string, untracked, asConfigured bool) ([]statusEntry, error) {
 	files := "--untracked-files=no"
 	if untracked {
 		files = "--untracked-files=all"
 	}
-	out, err := wtGitReadRaw(ctx, dir, "status", "--porcelain", files, "--ignore-submodules=dirty")
-	if err != nil {
+	out, err := wtGitStatus(ctx, dir, "status", "--porcelain", files, "--ignore-submodules=dirty")
+	unopened := unopenedFolderOf(err)
+	if err != nil && unopened == nil {
 		return nil, err
 	}
 	var entries []statusEntry
 	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
 		if strings.TrimSpace(line) != "" {
-			path, _ := parsePorcelainStatusPath(line)
-			entries = append(entries, statusEntry{line: line, path: path})
+			e := statusEntry{line: line}
+			if path, ok := parsePorcelainStatusPath(line); ok {
+				e.path = path
+				if first, _, _ := splitPorcelainPathToken(line[3:]); first != path {
+					e.from = first
+				}
+			}
+			entries = append(entries, e)
 		}
 	}
-	return withSubmoduleChanges(ctx, dir, entries, untracked, asConfigured)
+	entries, err = withSubmoduleChanges(ctx, dir, entries, untracked, asConfigured)
+	if unopened != nil && (err == nil || unopenedFolderOf(err) != nil) {
+		err = unopened
+	}
+	return entries, err
 }
 
 // worktreeStatusZ is `git status --porcelain=v1 -z --untracked-files=all` of the checkout at
 // dir as git prints it, with what the settings have it show of its submodules in front.
 // foreign is the folders recorded as submodules where another repository stands.
 func worktreeStatusZ(ctx context.Context, dir string) (status string, foreign []string, err error) {
-	status, err = wtGitReadRaw(ctx, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty")
+	status, err = wtGitStatus(ctx, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty")
 	if err != nil {
 		return "", nil, err
 	}
@@ -115,9 +127,11 @@ func splitStatusZ(status string) []statusEntry {
 }
 
 // withSubmoduleChanges is entries, what git shows of the checkout at dir when it stays out
-// of the submodules, with what changed in those.
+// of the submodules, with what changed in those. An unopenedFolderError is one in a
+// submodule, and comes with the entries too.
 func withSubmoduleChanges(ctx context.Context, dir string, entries []statusEntry, untracked, asConfigured bool) ([]statusEntry, error) {
 	var inside []statusEntry
+	var unopened error
 	submodules, err := recordedSubmodules(ctx, dir, "")
 	if err != nil {
 		return nil, err
@@ -131,6 +145,9 @@ func withSubmoduleChanges(ctx context.Context, dir string, entries []statusEntry
 		if err != nil {
 			return nil, err
 		}
+		if look.unopened != nil && unopened == nil {
+			unopened = look.unopened.in(sub)
+		}
 		switch {
 		case i < 0 && (look.changed || look.foreign):
 			inside = append(inside, statusEntry{line: " M " + sub, path: sub, foreign: look.foreign})
@@ -143,7 +160,7 @@ func withSubmoduleChanges(ctx context.Context, dir string, entries []statusEntry
 	}
 	// An entry with nothing left in either column is none.
 	entries = slices.DeleteFunc(entries, func(e statusEntry) bool { return strings.HasPrefix(e.line, "  ") })
-	return append(inside, entries...), nil
+	return append(inside, entries...), unopened
 }
 
 // submoduleLook is what is said of one submodule, beside the commit it is at.
@@ -154,6 +171,8 @@ type submoduleLook struct {
 	foreign bool
 	// hidden: the settings leave it out whole, at whatever commit it is.
 	hidden bool
+	// unopened: a folder in it that git could not open, which counts as a change.
+	unopened *unopenedFolderError
 }
 
 // lookAtSubmodule looks at the submodule that the checkout at dir has at path. shown says
@@ -172,10 +191,10 @@ func lookAtSubmodule(ctx context.Context, dir, path string, untracked, asConfigu
 			// A clone that was stopped leaves the `.git` alone: no files, and nobody's
 			// repository here.
 			look.foreign = !onlyGitFile(files)
-		} else if err != nil {
+		} else if look.unopened = unopenedFolderOf(err); err != nil && look.unopened == nil {
 			return look, fmt.Errorf("submodule %s: %w", path, err)
 		} else {
-			look.changed = len(inside) > 0
+			look.changed = len(inside) > 0 || look.unopened != nil
 		}
 	}
 	if !asConfigured || look.foreign || (!look.changed && !shown) {
@@ -188,7 +207,7 @@ func lookAtSubmodule(ctx context.Context, dir, path string, untracked, asConfigu
 	case ignored == "all":
 		return submoduleLook{hidden: true}, nil
 	case ignored == "dirty":
-		look.changed = false
+		look.changed, look.unopened = false, nil
 	case ignored == "untracked" && look.changed && untracked:
 		return lookAtSubmodule(ctx, dir, path, false, asConfigured, shown)
 	}

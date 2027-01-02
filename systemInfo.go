@@ -1118,12 +1118,10 @@ func gatherMachineInfoBounded(usageBudget time.Duration) *MachineInfo {
 
 	// GPU — multi-adapter support; per-platform shell-out (system_profiler
 	// on macOS, WMI on Windows, nvidia-smi/lspci on Linux). Best-effort:
-	// returns nil on probe failure or no detectable GPU. Without this,
+	// nil on probe failure, an empty list when there is no card. Without this,
 	// task routers can't distinguish "Apple Silicon agent for Metal jobs"
 	// from "NVIDIA agent for CUDA jobs" from "no GPU at all".
-	if gpus := gatherGPU(); len(gpus) > 0 {
-		info.GPU = gpus
-	}
+	info.GPU = gatherGPU()
 
 	// Battery — laptops only; desktops return nil. Lets the task router
 	// avoid scheduling a 6h training job onto a laptop running on battery

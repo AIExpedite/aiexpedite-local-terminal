@@ -79,12 +79,15 @@ func linkSafeRemoveAll(path string) (linkSafeDeleteStats, error) {
 // linkSafeRemoveBelow removes rel and everything beneath it. rel is reached from
 // the trusted folder base through no link. pace is called after every unlink, so a
 // long delete can give way to other work: the trash reaper sleeps in it while
-// sessions run (worktree_trash.go). A nil pace is no pace.
+// sessions run (worktree_trash.go). A nil pace is no pace. It ends at the first thing
+// that cannot be deleted.
 func linkSafeRemoveBelow(base, rel string, pace func()) (linkSafeDeleteStats, error) {
-	if pace == nil {
-		pace = func() {}
-	}
 	w := linkSafeWalk{pace: pace}
+	return w.removeBelow(base, rel)
+}
+
+// removeBelow is the whole delete, of rel below base.
+func (w *linkSafeWalk) removeBelow(base, rel string) (linkSafeDeleteStats, error) {
 	parent, name, err := openStrictParent(base, rel)
 	if err == nil {
 		defer parent.Close()
@@ -95,6 +98,9 @@ func linkSafeRemoveBelow(base, rel string, pace func()) (linkSafeDeleteStats, er
 	}
 	if errors.Is(err, fs.ErrNotExist) {
 		err = nil
+	}
+	if err == nil && w.left != nil {
+		err = w.left
 	}
 	return w.stats, err
 }
@@ -108,10 +114,67 @@ func linkSafeRemoveWithin(base, path string, pace func()) (linkSafeDeleteStats, 
 	return linkSafeRemoveBelow(base, rel, pace)
 }
 
+// linkSafeRemoveWhatGoes is linkSafeRemoveWithin for what nobody needs any more: a thing
+// that cannot be deleted stays, with the folders it is in, and everything else goes. What
+// stayed is a linkSafeLeftError. A folder that something replaced during the delete, and
+// one that is too deep, still end it at once.
+func linkSafeRemoveWhatGoes(base, path string, pace func()) (linkSafeDeleteStats, error) {
+	rel, err := filepath.Rel(base, path)
+	if err != nil {
+		return linkSafeDeleteStats{}, err
+	}
+	w := linkSafeWalk{pace: pace, goesOn: true}
+	return w.removeBelow(base, rel)
+}
+
+// linkSafeLeftError is what a delete that goes on could not delete.
+type linkSafeLeftError struct {
+	first error // about the first thing that stayed, with its path
+	more  int   // how many stayed beside it
+}
+
+func (e *linkSafeLeftError) Error() string {
+	if e.more == 0 {
+		return e.first.Error()
+	}
+	return fmt.Sprintf("%v, and %d more could not be deleted", e.first, e.more)
+}
+
+func (e *linkSafeLeftError) Unwrap() error { return e.first }
+
+// errLinkSafeTooDeep ends every delete.
+var errLinkSafeTooDeep = errors.New("the layout is cyclic or pathological")
+
 // linkSafeWalk is one delete.
 type linkSafeWalk struct {
 	stats linkSafeDeleteStats
 	pace  func()
+	// goesOn: what cannot be deleted is counted in left, and the delete goes on.
+	goesOn bool
+	left   *linkSafeLeftError
+}
+
+// passOver is err, which kept something from being deleted, or nil when the delete goes on
+// without that.
+func (w *linkSafeWalk) passOver(err error) error {
+	if err == nil || !w.goesOn || errors.Is(err, errLinkSafeTooDeep) ||
+		errors.Is(err, errStrictLink) || errors.Is(err, errStrictNotFolder) {
+		return err
+	}
+	if w.left == nil {
+		w.left = &linkSafeLeftError{first: err}
+	} else {
+		w.left.more++
+	}
+	return nil
+}
+
+// leftSoFar is how many things stayed until now.
+func (w *linkSafeWalk) leftSoFar() int {
+	if w.left == nil {
+		return 0
+	}
+	return 1 + w.left.more
 }
 
 // linkSafeBeforeOpen runs once a folder was seen to be one, before it is opened. A
@@ -122,7 +185,7 @@ var linkSafeBeforeOpen = func(path string) {}
 // reached is nothing to remove.
 func (w *linkSafeWalk) remove(parent *strictDir, e strictEntry, depth int) error {
 	if depth > linkSafeDeleteMaxDepth {
-		return fmt.Errorf("refusing to delete below %d levels at %s: the layout is cyclic or pathological", linkSafeDeleteMaxDepth, parent.at(e.name))
+		return fmt.Errorf("refusing to delete below %d levels at %s: %w", linkSafeDeleteMaxDepth, parent.at(e.name), errLinkSafeTooDeep)
 	}
 	if e.kind == strictFolder {
 		linkSafeBeforeOpen(parent.at(e.name))
@@ -135,11 +198,12 @@ func (w *linkSafeWalk) remove(parent *strictDir, e strictEntry, depth int) error
 		case err != nil:
 			return err
 		}
+		before := w.leftSoFar()
 		err = w.empty(dir, depth)
 		// Closed before the folder goes: an open handle keeps its name on older
 		// Windows file systems.
 		dir.Close()
-		if err != nil {
+		if err != nil || w.leftSoFar() > before {
 			return err
 		}
 	}
@@ -159,7 +223,9 @@ func (w *linkSafeWalk) remove(parent *strictDir, e strictEntry, depth int) error
 		w.stats.Files++
 		w.stats.Bytes += max(e.size, 0)
 	}
-	w.pace()
+	if w.pace != nil {
+		w.pace()
+	}
 	return nil
 }
 
@@ -177,7 +243,7 @@ func (w *linkSafeWalk) empty(dir *strictDir, depth int) error {
 		return fmt.Errorf("reading %s: %w", dir.path, err)
 	}
 	for _, e := range entries {
-		if err := w.remove(dir, e, depth+1); err != nil {
+		if err := w.passOver(w.remove(dir, e, depth+1)); err != nil {
 			return err
 		}
 	}

@@ -398,11 +398,10 @@ type worktreeEnsureRequest struct {
 	// companion, while its git is below worktreeMinGitVersion: rule
 	// git_too_old, with nothing created (worktreeGitFloorGate). Without it such
 	// a worktree is created as before, with a git_too_old note. terminal-service
-	// is to send it only under TERMINAL_WORKTREE_GIT_FLOOR=enforce, and only to
-	// a computer that reports `capabilities.worktree.gitVersion` (Not built
-	// (T1.14)); nothing sends it yet. An older desktop app ignores it and
-	// creates the worktree, which is today's behaviour. The reuse of an
-	// existing worktree is never refused.
+	// sends it only under TERMINAL_WORKTREE_GIT_FLOOR=enforce, and only to a
+	// computer that reports `capabilities.worktree.gitVersion`. An older desktop
+	// app ignores it and creates the worktree. The reuse of an existing worktree
+	// is never refused.
 	//
 	// It also decides the submodules of a new worktree on a git that lacks a
 	// submodule security fix (gitSubmoduleSafe): with it they are left out,
@@ -797,14 +796,10 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		}
 	}
 
-	// Step 3 / 5: report state. Read strictly when the branch decides anything:
-	// a branch read that ran out of time is not a detached HEAD.
+	// Step 3 / 5: report state. Read strictly: a branch read that ran out of time is
+	// not a detached HEAD.
 	branchDecides := onBranch && (req.RefuseOtherBranch || resetting)
-	readState := wtReadState
-	if branchDecides {
-		readState = wtReadStateStrict
-	}
-	state, serr := readState(ctx, wt.Abs)
+	state, serr := readBranchState(ctx, wt.Abs)
 	if serr != nil {
 		return res, serr
 	}
@@ -854,7 +849,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		}
 		restored, detail, rerr := restoreParkedSnapshot(ctx, mainRepo, wt, req, state, turn)
 		if rerr == nil && restored.Outcome == snapshotRestoreRestored {
-			state, rerr = readState(ctx, wt.Abs)
+			state, rerr = readBranchState(ctx, wt.Abs)
 		}
 		if rerr != nil {
 			return res, rerr
@@ -866,6 +861,9 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	}
 	res.Branch, res.Head, res.Detached = state.Branch, state.Head, state.Detached
 	res.Dirty, res.DirtyPaths = state.Dirty, state.DirtyPaths
+	if state.unopened != nil {
+		res.Notes = append(res.Notes, state.unopened.Error()+"; it counts as uncommitted work")
+	}
 	res.HasUpstream = state.HasUpstream
 	if state.Branch != "" {
 		res.Ahead, res.Behind, res.AheadBehindAgainst = wtAheadBehind(ctx, wt.Abs, remote, state.Branch, defaultBranch)

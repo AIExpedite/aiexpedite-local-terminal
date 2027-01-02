@@ -2,7 +2,7 @@
 // -----------------------------------------------------------------------------
 // The free space of each of this computer's volumes, for the load report's
 // extension (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md §9.5). Every
-// volume is reported: which one holds the worktrees is server state.
+// volume is read; load_report_volume_order.go says which ones are sent first.
 //
 // A dead network mount can block both calls this makes, for ever: the list
 // (GetVolumeInformationW on Windows, getfsstat on macOS) and the reading of one
@@ -40,6 +40,8 @@ type volumeSampler struct {
 	partitions func() ([]disk.PartitionStat, error)
 	usage      func(path string) (*disk.UsageStat, error)
 	limit      time.Duration
+	// folders are the ones whose volumes come first.
+	folders func() []string
 
 	mu       sync.Mutex
 	mounts   []disk.PartitionStat
@@ -55,14 +57,15 @@ func newVolumeSampler() *volumeSampler {
 		partitions: func() ([]disk.PartitionStat, error) { return disk.Partitions(false) },
 		usage:      disk.Usage,
 		limit:      loadVolumeProbeTimeout,
+		folders:    workFolders,
 		probing:    map[string]bool{},
 	}
 }
 
-// sample reads every listed volume, in the order the system lists them. A
-// volume that cannot be read, or has not answered in time, is left out.
+// sample reads every listed volume, in the order of orderVolumes. A volume that
+// cannot be read, or has not answered in time, is left out.
 func (s *volumeSampler) sample(now time.Time) []loadVolume {
-	mounts := s.currentMounts(now)
+	mounts := orderVolumes(s.currentMounts(now), s.folders())
 	type reading struct {
 		index  int
 		volume loadVolume

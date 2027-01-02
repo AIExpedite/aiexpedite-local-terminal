@@ -110,6 +110,32 @@ func TestEnsureResetsARegeneratedBranchAndSavesItsOldTip(t *testing.T) {
 	}
 }
 
+// A branch called aix leaves git no room for aix/rescue/..., and the old tip is then on
+// no other branch: it must not be given up.
+func TestEnsureResetWithoutASavedOldTipIsRefused(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	path, oldTip, _ := fx.regenerated(t)
+	wtMustGit(t, fx.MainRepo, "branch", "aix", "main")
+
+	res, err := ensureWorktree(context.Background(), fx.resetReq())
+	assertEnsureRule(t, err, ruleResetOldTipNotSaved)
+	assertNotReset(t, fx, res, oldTip)
+	if _, serr := os.Stat(filepath.Join(path, "discarded.txt")); serr != nil {
+		t.Errorf("the worktree was changed: %v", serr)
+	}
+	for _, want := range []string{resetTestBranch, oldTip[:7], "refs/heads/aix' exists", "no branch called aix"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal = %q, want it to name %q", err, want)
+		}
+	}
+
+	// Once the way is free, the same ensure goes through.
+	wtMustGit(t, fx.MainRepo, "branch", "-D", "aix")
+	if res, err := ensureWorktree(context.Background(), fx.resetReq()); err != nil || !res.BranchReset || res.RescueBranch != fx.rescueRef() {
+		t.Errorf("after the branch was gone: %+v, %v", res, err)
+	}
+}
+
 // A removal keeps the local branch, so a worktree created again is attached to
 // the discarded commits before the reset moves it.
 func TestEnsureResetsTheOldLocalBranchOfANewWorktree(t *testing.T) {

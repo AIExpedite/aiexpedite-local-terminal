@@ -35,6 +35,7 @@ func fixedUsage(string) (*disk.UsageStat, error) {
 func newTestVolumeSampler(parts func() ([]disk.PartitionStat, error), usage func(string) (*disk.UsageStat, error)) *volumeSampler {
 	s := newVolumeSampler()
 	s.partitions, s.usage = parts, usage
+	s.folders = func() []string { return nil }
 	return s
 }
 

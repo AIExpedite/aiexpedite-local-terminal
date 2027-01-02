@@ -167,7 +167,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	// From here on past the network, so that little can change after these looks.
 	// Fetching a submodule can have taken minutes, and a person may have worked in
 	// the worktree meanwhile.
-	now, err := wtReadStateStrict(ctx, wt.Abs)
+	now, err := readBranchState(ctx, wt.Abs)
 	if err == nil {
 		err = movedSince(state, now)
 	}
@@ -222,7 +222,9 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 			ref, rerr = createLocalRescueBranch(ctx, mainRepo, ref, state.Head)
 		}
 		if rerr != nil {
-			return state, fmt.Errorf("the branch was not reset, because its old tip could not be saved: %w", rerr)
+			return state, policyRefusal(ruleResetOldTipNotSaved, fmt.Sprintf(
+				"the branch %s was not moved to %s, because the commit it is at, %s, is on no remote branch and could not be saved on a branch of its own: %s. Nothing was changed. See that the disk has free space, that the repository can be written to and that it has no branch called aix or aix/rescue, then start again",
+				state.Branch, target.Ref, shortCommit(state.Head), worktreeGitDetail(mainRepo, rerr)))
 		}
 		res.RescueBranch = ref
 		oldTip = "that commit is saved on " + ref
@@ -270,7 +272,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	}
 	// What the worktree holds now decides, not git's exit code: on Windows a
 	// reset can stop part-way on a file another process holds open.
-	after, readErr := wtReadStateStrict(moving, wt.Abs)
+	after, readErr := readBranchState(moving, wt.Abs)
 	if readErr != nil || after.Head != target.Sha || after.Branch != state.Branch || after.Dirty || len(left) > 0 {
 		found := left
 		if resetErr != nil {
@@ -305,6 +307,9 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 // of state, an earlier read of it.
 func stillWhereRead(ctx context.Context, path string, state wtWorktreeState) error {
 	now, err := readWorktreeHead(ctx, path, true)
+	if err == nil {
+		err = now.headUnread()
+	}
 	if err != nil {
 		return err
 	}
