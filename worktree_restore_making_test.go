@@ -290,6 +290,109 @@ func TestRestoreIntoANewWorktreeWithASubmodule(t *testing.T) {
 	}
 }
 
+// A submodule that cannot be checked out is reported as that, and is no reason to leave
+// the saved work out.
+func TestRestoreBesideASubmoduleThatCannotBeCheckedOut(t *testing.T) {
+	patientRenames(t)
+	sw := newSubmoduleWorktree(t, restoreTestBranch)
+	before := wtMustGit(t, sw.sub, "rev-parse", "HEAD")
+	sw.commitInSubmodule(t, "later.txt")
+	wtMustGit(t, sw.sub, "push", "origin", "HEAD:main")
+	wtMustGit(t, sw.path, "add", "sub")
+	wtMustGit(t, sw.path, "commit", "-m", "pin the submodule")
+	wtWrite(t, filepath.Join(sw.path, "new.txt"), "new\n")
+	saved := mustRemove(t, sw.fx.snapshotReq())
+	assertSnapshotted(t, sw.fx, saved, sw.path)
+	// The remote lost the commit: what is checked out is another one.
+	wtMustGit(t, sw.subRemote, "update-ref", "refs/heads/main", before)
+	wtMustGit(t, sw.subRemote, "gc", "-q", "--prune=now")
+	req := sw.fx.restoreSnapshotReq(saved)
+	for _, killed := range []bool{false, true} {
+		sw.fx.takeWorktreeAway(t, resolvedReq(t, req))
+		if killed {
+			cutRestore(t, req, "creating")
+		}
+		res := mustEnsure(t, req)
+		assertRestored(t, res, saved, false)
+		if !res.Created || res.Submodules == nil || res.Submodules.Initialised {
+			t.Fatalf("killed %v: created %v, submodules %+v", killed, res.Created, res.Submodules)
+		}
+		if got := rawStatus(t, sw.path); got != " M sub\x00?? new.txt\x00" {
+			t.Fatalf("killed %v: status = %q, want the saved file and the submodule", killed, got)
+		}
+	}
+}
+
+// The snapshot is deleted just when the next ensure is about to go on with it.
+func TestRestoreThatCannotGoOnIsNotCalledFinished(t *testing.T) {
+	patientRenames(t)
+	fx, path, saved := parked(t, map[string]string{"a.txt": "a\n"}, nil, func(worktree string) {
+		wtWrite(t, filepath.Join(worktree, "a.txt"), "edited\n")
+		wtWrite(t, filepath.Join(worktree, "new.txt"), "new\n")
+	})
+	req := fx.restoreSnapshotReq(saved)
+	cutRestore(t, req, "creating")
+	files, reads := treeOnDisk(t, path), 0
+	stubSnapshotGit(t, func(args []string, run func() (string, string, error)) (string, string, error) {
+		if slices.Contains(args, "for-each-ref") {
+			if reads++; reads == 2 {
+				wtMustGit(t, fx.MainRepo, "update-ref", "-d", saved.SnapshotRef)
+			}
+		}
+		return run()
+	})
+	_, err := ensureWorktree(context.Background(), req)
+	assertEnsureRule(t, err, ruleIncompleteKeepsWork)
+	assertRestoreMarked(t, resolvedReq(t, req), saved.SnapshotCommit)
+	if !sameFiles(files, treeOnDisk(t, path)) {
+		t.Fatal("the folder changed")
+	}
+}
+
+// A git that was stopped while it staged leaves its lock on the index.
+func TestRestoreGoesOnPastTheLockOfAGitThatWasStopped(t *testing.T) {
+	patientRenames(t)
+	fx, path, saved := parked(t, map[string]string{"a.txt": "a\n"}, nil, func(worktree string) {
+		wtWrite(t, filepath.Join(worktree, "a.txt"), "staged\n")
+		wtMustGit(t, worktree, "add", "a.txt")
+	})
+	req := fx.restoreSnapshotReq(saved)
+	cutRestore(t, req, "creating")
+	wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "index.lock"), "")
+	_, err := ensureWorktree(context.Background(), req)
+	assertEnsureRule(t, err, ruleSnapshotRestoreFailed) // whose lock it is, nothing says
+
+	wt := resolvedReq(t, req)
+	mark := assertRestoreMarked(t, wt, saved.SnapshotCommit)
+	mark.Git = &ledgerProcess{PID: 1 << 22, StartTime: "1"} // one that runs no more
+	if err := writeWorktreeMark(wt, makingMarkSuffix, mark); err != nil {
+		t.Fatal(err)
+	}
+	assertRestored(t, mustEnsure(t, req), saved, false)
+	if got := rawStatus(t, path); got != "M  a.txt\x00" {
+		t.Fatalf("status = %q", got)
+	}
+}
+
+// The owner's Discard is the way out of a worktree that nobody asks the saved work for.
+func TestRestoreThatWasKilledCanBeDiscarded(t *testing.T) {
+	patientRenames(t)
+	fx, path, saved := parked(t, map[string]string{"a.txt": "a\n"}, nil, func(worktree string) {
+		wtWrite(t, filepath.Join(worktree, "a.txt"), "edited\n")
+	})
+	req := fx.restoreSnapshotReq(saved)
+	wt := resolvedReq(t, req)
+	cutRestore(t, req, "creating")
+	if res := mustRemove(t, fx.discardReq(wt.Rel, reviewOf(t, fx, wt.Rel))); !res.Removed {
+		t.Fatalf("the discard answered %+v", res)
+	}
+	assertAbsent(t, path)
+	if _, marked := readWorktreeMark(wt, makingMarkSuffix); marked {
+		t.Fatal("the mark of a folder that is gone is still there")
+	}
+	assertRestored(t, mustEnsure(t, req), saved, false)
+}
+
 func TestTellEarlierCarriesARestore(t *testing.T) {
 	restored := &worktreeSnapshotRestoreResult{Outcome: snapshotRestoreRestored, Ref: "r", Commit: "c"}
 	already := &worktreeSnapshotRestoreResult{Outcome: snapshotRestoreRestored, Ref: "r", Commit: "c", AlreadyRestored: true}

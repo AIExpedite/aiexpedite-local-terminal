@@ -151,6 +151,10 @@ func restoreParkedSnapshot(ctx context.Context, mainRepo string, wt resolvedWork
 	state wtWorktreeState, turn *worktreeTurn) (res *worktreeSnapshotRestoreResult, detail string, err error) {
 	res = &worktreeSnapshotRestoreResult{Outcome: snapshotRestoreNotApplied, Ref: req.RestoreSnapshotRef}
 	notApplied := func(reason, why string) (*worktreeSnapshotRestoreResult, string, error) {
+		if turn.making != nil && turn.making.resumed {
+			// Answered like this, half of the work would become a finished worktree.
+			return nil, "", halfRestoredError(turn.making.mark.Restoring, why)
+		}
 		res.Reason = reason
 		return res, why, nil
 	}
@@ -169,9 +173,6 @@ func restoreParkedSnapshot(ctx context.Context, mainRepo string, wt resolvedWork
 		return nil, "", policyRefusal(ruleSnapshotRestoreFailed, "the HEAD of the worktree could not be read")
 	}
 	if len(parents) == 0 || parents[0] != state.Head {
-		if turn.making != nil && turn.making.resumed {
-			return nil, "", halfRestoredError(commit, "it is at "+state.Head+" now")
-		}
 		return notApplied(snapshotRestoreBranchMoved, "the worktree is at "+state.Head+", and the snapshot was taken at another commit")
 	}
 
@@ -189,10 +190,7 @@ func restoreParkedSnapshot(ctx context.Context, mainRepo string, wt resolvedWork
 		return nil, "", restoreReadFailure(wt, "the worktree could not be compared with the snapshot", err)
 	}
 	if found.other != "" {
-		if r.resuming && turn.making != nil {
-			return nil, "", halfRestoredError(commit, found.other)
-		}
-		if r.resuming {
+		if r.resuming && turn.making == nil {
 			found.other += "; an earlier restore of it was stopped half way"
 		}
 		return notApplied(snapshotRestoreNotClean, found.other)
@@ -210,7 +208,7 @@ func restoreParkedSnapshot(ctx context.Context, mainRepo string, wt resolvedWork
 }
 
 // halfRestoredError is the refusal of a worktree whose making was cut off in its
-// restore, and that somebody changed since.
+// restore, and that cannot be finished: somebody changed it since, or the snapshot is gone.
 func halfRestoredError(commit, why string) error {
 	return policyRefusal(ruleIncompleteKeepsWork, fmt.Sprintf(
 		"this worktree was never finished: its saved work (commit %s) was only partly put back, and %s. Nothing was changed: save what is wanted, remove the folder, and ensure it again",
@@ -385,7 +383,10 @@ func (r *snapshotRestore) compare(ctx context.Context) (restoreFinding, error) {
 	if err != nil {
 		return none, err
 	}
-	if r.turn.making == nil { // those of a new worktree are as git checked them out
+	// Those of a new worktree are as this app's git left them, which is at another commit
+	// when it could not check one out. That is reported, and is nobody's change.
+	newWorktree := r.turn.making != nil
+	if !newWorktree {
 		sub, _, err := changedSubmodule(ctx, r.wt.Abs, index)
 		if err != nil {
 			return none, err
@@ -401,6 +402,9 @@ func (r *snapshotRestore) compare(ctx context.Context) (restoreFinding, error) {
 			return otherChange("a file is in conflict")
 		}
 		if fields[3] == gitlinkMode || fields[4] == gitlinkMode {
+			if newWorktree && fields[1][0] == '.' {
+				continue
+			}
 			return otherChange("the submodule %s holds changes", fields[8])
 		}
 		stagedSomething = stagedSomething || fields[1][0] != '.'
