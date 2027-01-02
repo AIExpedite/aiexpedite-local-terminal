@@ -283,6 +283,51 @@ func TestEnsureSeedsTheOwnersFilesFirstAndOnly32(t *testing.T) {
 	}
 }
 
+// A copied .gitignore counts for the files below it and for itself. No copy is in the open
+// afterwards, where a coding agent's `git add -A` would commit it.
+func TestASeededGitignoreLeavesNoCopyInTheOpen(t *testing.T) {
+	const upper, lower, secret, other = "config/.gitignore", "config/sub/.gitignore", "config/secret.env", "config/local.json"
+	for _, tc := range []struct {
+		name            string
+		files           map[string]string // in the root checkout, beside secret and other
+		owners          []string
+		include         string
+		seeded, skipped []string
+	}{
+		{"its rule is about a file named before it", map[string]string{upper: "!secret.env\n"}, []string{secret, other}, upper + "\n",
+			[]string{upper, other}, []string{secret + ": not_ignored_in_worktree"}},
+		{"its rule is about itself", map[string]string{upper: "*\n!.gitignore\n"}, []string{secret, upper, other}, "",
+			[]string{secret, other}, []string{upper + ": not_ignored_in_worktree"}},
+		{"its rule is about one further down", map[string]string{upper: "!sub/\n", lower: "*.log\n", "config/sub/secret.env": "x\n"},
+			[]string{lower, "config/sub/secret.env", upper, secret}, "",
+			[]string{upper, secret}, []string{lower + ": not_ignored_in_worktree", "config/sub/secret.env: not_ignored_in_worktree"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := map[string]string{secret: "TOKEN=" + includeTestSecret + "\n", other: "{}\n", worktreeIncludeFile: tc.include}
+			maps.Copy(root, tc.files)
+			fx := includeFixture(t, "config/*\n", "config/*\n", root)
+			req := includeReq(fx, "feature/rules")
+			req.CopyUntracked = tc.owners
+
+			res := mustEnsure(t, req)
+
+			if out := wtMustGit(t, res.Path, "status", "--porcelain", "--untracked-files=all"); out != "" {
+				t.Errorf("git add -A would commit:\n%s", out)
+			}
+			if !slices.Equal(res.SeededNow, tc.seeded) || !slices.Equal(skipsOf(res), tc.skipped) {
+				t.Errorf("seededNow = %q, want %q; seedSkipped = %q, want %q; notes %q", res.SeededNow, tc.seeded, skipsOf(res), tc.skipped, res.Notes)
+			}
+			for _, name := range tc.seeded {
+				assertBody(t, filepath.Join(res.Path, filepath.FromSlash(name)), root[name])
+			}
+			for _, skip := range tc.skipped {
+				name, _, _ := strings.Cut(skip, ": ")
+				assertAbsent(t, filepath.Join(res.Path, filepath.FromSlash(name)))
+			}
+		})
+	}
+}
+
 // Why an entry is not copied, one reason each. None of them fails the ensure.
 func TestEnsureSaysWhyAFileWasNotSeeded(t *testing.T) {
 	fx := includeFixture(t, "*.local\nsub/\n", "*.local\n", map[string]string{

@@ -33,6 +33,7 @@
     "TestARescuePushRunsNoHookOfAFolder": 3.18,
     "TestAResetCutOffWithTheAppIsNamedUntilTheFolderIsClean": 5.45,
     "TestARootCheckoutWithANestedRepositoryStays": 1.37,
+    "TestASeededGitignoreLeavesNoCopyInTheOpen": 5.51,
     "TestASubmoduleIsOnlyTheOneTheWorktreeHas": 17.83,
     "TestASubmoduleThatWasCutOffIsNotReportedAsCheckedOut": 5.94,
     "TestAdminRecordKeepsWorkRefusesAReftableRecord": 0.58,

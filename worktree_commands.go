@@ -34,10 +34,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1186,6 +1188,12 @@ func ensureCompanion(
 // has a `.gitignore` of its own: one it does not ignore is an ordinary untracked
 // file there, which a coding agent's `git add -A` commits and pushes.
 func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreePath, files []worktreeSeedFile, res *worktreeEnsureResult) {
+	// A .gitignore that is copied counts for what is below it. So those go first, and the one
+	// of a folder before those further down: each file is checked against the rules that it
+	// will have here. core.excludesFile needs no such place, because every other rule goes
+	// before what it says: it takes nothing out of what is ignored.
+	files = slices.Clone(files)
+	slices.SortStableFunc(files, func(a, b worktreeSeedFile) int { return cmp.Compare(seedRank(a.File), seedRank(b.File)) })
 	for _, f := range files {
 		rel, err := seedPathOf(f.File)
 		if err != nil {
@@ -1202,6 +1210,14 @@ func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorkt
 		}
 		res.SeedSources[rel] = f.Source
 	}
+}
+
+// seedRank is a file's place in the order in which files are copied.
+func seedRank(file string) int {
+	if isGitignore(filepath.ToSlash(file)) {
+		return strings.Count(filepath.ToSlash(file), "/")
+	}
+	return math.MaxInt
 }
 
 // copySeedFile copies the file at rel from the root checkout to the same path in
@@ -1239,12 +1255,18 @@ func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
 	if there, err := isOnDisk(wt.Abs, rel); err == nil && there {
 		return seedSkipAlreadyExists, seedFileError(rel, inWorktree, fs.ErrExist)
 	}
-	ignored, err := wtPathIsIgnored(ctx, wt.Abs, rel)
-	if err != nil {
-		return seedSkipIgnoreCheckFailed, fmt.Errorf("whether git ignores %s in the worktree could not be read: %s", rel, worktreeGitDetail(mainRepo, err))
+	mustBeIgnored := func() (reason string, err error) {
+		ignored, err := wtPathIsIgnored(ctx, wt.Abs, rel)
+		if err != nil {
+			return seedSkipIgnoreCheckFailed, fmt.Errorf("whether git ignores %s in the worktree could not be read: %s", rel, worktreeGitDetail(mainRepo, err))
+		}
+		if !ignored {
+			return seedSkipNotIgnored, fmt.Errorf("git does not ignore %s in the worktree", rel)
+		}
+		return "", nil
 	}
-	if !ignored {
-		return seedSkipNotIgnored, fmt.Errorf("git does not ignore %s in the worktree", rel)
+	if reason, err := mustBeIgnored(); err != nil {
+		return reason, err
 	}
 	dst := filepath.Join(wt.Abs, filepath.FromSlash(rel))
 	if err := writeFileBelow(wt.Root, dst, raw, info.Mode()); err != nil {
@@ -1257,7 +1279,17 @@ func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
 		}
 		return reason, seedFileError(rel, inWorktree, err)
 	}
-	return "", nil
+	if !isGitignore(rel) {
+		return "", nil
+	}
+	// Its rules count now, for itself too: `*` and then `!.gitignore` leaves it in the open.
+	reason, err = mustBeIgnored()
+	if err != nil {
+		if left := tryWorktreeMark(worktreeMarkPatience, func() error { return removeOneWithin(wt.Root, dst) }); left != nil {
+			err = fmt.Errorf("%w, and it could not be taken out again: %s", err, withoutPaths(left))
+		}
+	}
+	return reason, err
 }
 
 // seedFileError says why the file at rel was not copied, without the paths of this
