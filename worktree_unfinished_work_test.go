@@ -284,6 +284,91 @@ func TestTheRecordOfAnUnfinishedFolderThatIsGoneKeepsItsWork(t *testing.T) {
 	}
 }
 
+// git makes the tables of a repository that keeps its refs in reftable with every
+// worktree, with HEAD and its log in them. An unfinished one is made again all the same,
+// on a branch with a commit that no remote has too, and a removal takes it away.
+func TestAnUnfinishedFolderWithRefTablesIsMadeAgain(t *testing.T) {
+	patientRenames(t)
+	fx := newWorktreeFixture(t)
+	cleanTrashLinkSafely(t, fx.Root)
+	gate := newCheckoutGate(t, fx)
+	inRefTables(t, fx)
+	unpushed := wtMustGit(t, fx.MainRepo, "commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "unpushed")
+	cut := func(t *testing.T, folder, branch, step string) (worktreeEnsureRequest, resolvedWorktreePath) {
+		wtMustGit(t, fx.MainRepo, "branch", branch, unpushed)
+		req := fx.featureReq(folder, branch)
+		wt := resolvedReq(t, req)
+		if step != "checkout" {
+			killAppAt(t, req, step, nil)
+			return req, wt
+		}
+		gate.close()
+		defer gate.open()
+		killAppAt(t, req, "", gate.waitReached)
+		endRecordedProcess(gitLeftAtWork(t, wt, makingMarkSuffix), time.Minute)
+		return req, wt
+	}
+	for _, step := range []string{"checkout", "added"} {
+		t.Run(step, func(t *testing.T) {
+			req, _ := cut(t, step+"-a1b2c3d4e5f6", "feature/made-"+step, step)
+			res, err := ensureWorktree(context.Background(), req)
+			if err != nil || !res.Created {
+				t.Fatalf("res = %+v, err = %v, want it made again", res, err)
+			}
+			assertComplete(t, fx, res.Path)
+			if head := wtMustGit(t, res.Path, "rev-parse", "HEAD"); head != unpushed {
+				t.Fatalf("it is at %s, want the branch's %s", head, unpushed)
+			}
+			_, wt := cut(t, step+"-b1b2c3d4e5f6", "feature/gone-"+step, step)
+			assertRemoved(t, mustRemove(t, fx.removeReq(wt.Rel)), wt.Abs)
+			assertNothingLeft(t, fx, wt)
+		})
+	}
+}
+
+// What only the record of an unfinished worktree names keeps it, wherever git stores
+// refs, with its folder there and with the folder gone.
+func TestACommitThatOnlyItsRecordNamesKeepsAnUnfinishedFolder(t *testing.T) {
+	for store, before := range map[string]func(*testing.T, wtFixture){
+		"files": func(*testing.T, wtFixture) {}, "reftable": inRefTables,
+	} {
+		for _, tc := range []struct {
+			name string
+			hold func(t *testing.T, path, commit string)
+			// there and gone are what the refusals name.
+			there, gone string
+		}{
+			{"a ref of its own", func(t *testing.T, path, commit string) {
+				wtMustGit(t, path, "update-ref", "refs/worktree/keep", commit)
+				wtMustGit(t, path, "switch", "-q", "feature/held")
+			}, "of its own", "of its own"},
+			{"its detached HEAD", func(*testing.T, string, string) {}, "a commit that was made in it", "its HEAD is detached"},
+		} {
+			t.Run(tc.name+" in "+store, func(t *testing.T) {
+				fx := newWorktreeFixture(t)
+				before(t, fx)
+				req := fx.ensureReq("feature/held")
+				made, err := ensureWorktree(context.Background(), req)
+				mustDo(t, err)
+				wt := resolvedReq(t, req)
+				leaveMark(t, fx, wt)
+				wtMustGit(t, made.Path, "checkout", "-q", "--detach")
+				commit := commitIn(t, made.Path, "work.txt")
+				tc.hold(t, made.Path, commit)
+				assertNamed(t, fx, req, wt, tc.there)
+
+				adminDir := unfinishedRecord(t, fx, wt)
+				mustDo(t, os.Rename(wt.Abs, filepath.Join(fx.Base, "moved-by-hand")))
+				_, err = ensureWorktree(context.Background(), req)
+				assertStaleRecordKeepsWorkRefusal(t, err, adminDir)
+				if !strings.Contains(err.Error(), tc.gone) {
+					t.Fatalf("the refusal does not say what the record keeps (%s): %v", tc.gone, err)
+				}
+			})
+		}
+	}
+}
+
 func cmpOr(a, b string) string {
 	if a != "" {
 		return a

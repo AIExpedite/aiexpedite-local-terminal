@@ -1302,10 +1302,11 @@ func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
 // a repository that stores its refs in reftable: git keeps that worktree's own
 // refs (its HEAD, refs/worktree/*, a bisect's refs/bisect/*) in tables under
 // `<adminDir>/reftable/`, not as files under `<adminDir>/refs/` or `HEAD`, so
-// adminRecordWorktreeRefsError and adminRecordDetachedCommitError cannot see a
-// commit only those tables name. Such a record is never cleared here; a person
-// runs git worktree prune. nil when the record has no `reftable/`; one that
-// cannot be read counts as keeping refs.
+// adminRecordWorktreeRefsError cannot see a commit only those tables name. Such
+// a record is never cleared here, except for the one of an unfinished worktree,
+// whose tables are read (unfinishedRecordRefsError); a person runs git worktree
+// prune. nil when the record has no `reftable/`; one that cannot be read counts
+// as keeping refs.
 func adminRecordRefTableError(adminDir string) error {
 	tables := filepath.Join(adminDir, "reftable")
 	if _, err := os.Lstat(tables); errors.Is(err, fs.ErrNotExist) {
@@ -1347,9 +1348,9 @@ func adminRecordWorktreeRefsError(adminDir string) error {
 }
 
 // adminRecordDetachedCommitError says why adminDir is not just stale
-// bookkeeping: its HEAD (`<adminDir>/HEAD`) is detached at a commit that no
-// branch, remote-tracking branch or tag reaches, so the commits made there are
-// reachable only through this record:
+// bookkeeping: its HEAD (`<adminDir>/HEAD`, or the one in its reftable) is
+// detached at a commit that no branch, remote-tracking branch or tag reaches, so
+// the commits made there are reachable only through this record:
 //
 //	git --git-dir=<adminDir> rev-list --ignore-missing --max-count=1 <HEAD> --not --branches --remotes --tags
 //
@@ -1364,6 +1365,9 @@ func adminRecordDetachedCommitError(ctx context.Context, adminDir string) error 
 	head, err := readAdminRecordFile(adminDir, "HEAD")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	if err == nil && adminRecordRefTableError(adminDir) != nil {
+		head, _, err = refTableHead(ctx, adminDir, false)
 	}
 	if err != nil {
 		return fmt.Errorf("whether its HEAD is detached at an unsaved commit cannot be read (%v)", err)
