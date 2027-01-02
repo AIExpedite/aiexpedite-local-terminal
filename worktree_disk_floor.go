@@ -73,13 +73,15 @@ func readFreeMB(root string, usage func(path string) (*disk.UsageStat, error), l
 //
 // The detail names no path, because the refusal travels to the server.
 func checkWorktreeCreateDiskFloor(root string) error {
+	// Before the reading: the trash can be emptied between the two.
+	emptying := trashStillEmptying(root)
 	free, known := worktreeRootFreeMB(root)
 	if !known {
 		logLocalOnly("[worktree] the free space of %s could not be read; creating the worktree without the disk floor", root)
 		return nil
 	}
 	if free < worktreeCreateMinFreeMB {
-		if trashStillEmptying(root) {
+		if emptying {
 			enqueueTrashReap(root)
 			return policyRefusal(ruleStillInProgress, fmt.Sprintf(
 				"%d MB free; creating a worktree needs at least %d MB, and this app is still emptying its trash of removed worktrees on that disk; ensure it again in a moment",

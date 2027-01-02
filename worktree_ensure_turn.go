@@ -415,7 +415,7 @@ func untoldFailure(wt resolvedWorktreePath) error {
 func (res *worktreeEnsureResult) tellEarlier(earlier worktreeEnsureResult) {
 	if earlier.Created && !res.Created {
 		res.Created, res.SeededNow = true, earlier.SeededNow
-		if now := res.Submodules; now != nil && !now.Initialised && earlier.Submodules != nil {
+		if now, then := res.Submodules, earlier.Submodules; now != nil && !now.Initialised && then != nil && !then.Initialised {
 			res.Submodules = earlier.Submodules
 		}
 	}

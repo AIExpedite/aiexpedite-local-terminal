@@ -390,10 +390,11 @@ func copyIndexKeepingTime(src, dst string) error {
 // skip-worktree), so an edit behind one is saved too. A skip-worktree file that
 // is not on disk keeps its mark: a sparse checkout left it out, nobody deleted
 // it. Those are returned, because git would go on saying nothing of one that
-// appears later.
-func showHiddenEdits(ctx context.Context, worktree, index string) (leftOut []string, err error) {
+// appears later. env is added to git's own, for a repository that the worktree's `.git`
+// does not lead to.
+func showHiddenEdits(ctx context.Context, worktree, index string, env ...string) (leftOut []string, err error) {
 	const step = "reading the index"
-	call := snapshotGitCall{dir: worktree, index: index}
+	call := snapshotGitCall{dir: worktree, index: index, env: env}
 	out, err := call.run(ctx, "ls-files", "-v", "-z")
 	if err != nil {
 		return nil, snapshotFailure(step, err)

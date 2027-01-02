@@ -99,6 +99,16 @@ func TestOnceGitHadFinishedEveryDifferenceIsSomebodys(t *testing.T) {
 		assertNamed(t, fx, req, wt, ".env.local")
 		wtWrite(t, at(".env.local"), "SECRET=1\n")
 	})
+	// Nor about an edit that git was told to overlook.
+	for _, flag := range []string{"skip-worktree", "assume-unchanged"} {
+		t.Run(flag, func(t *testing.T) {
+			wtMustGit(t, wt.Abs, "update-index", "--"+flag, "before.txt")
+			wtWrite(t, at("before.txt"), "mine\n")
+			assertNamed(t, fx, req, wt, "before.txt")
+			wtMustGit(t, wt.Abs, "update-index", "--no-"+flag, "before.txt")
+			wtMustGit(t, wt.Abs, "reset", "--hard")
+		})
+	}
 
 	t.Run("a removal that saves", func(t *testing.T) {
 		wtWrite(t, at("zlast.txt"), "an hour of work\n")
@@ -113,6 +123,41 @@ func TestOnceGitHadFinishedEveryDifferenceIsSomebodys(t *testing.T) {
 		}
 		assertNothingLeft(t, fx, wt)
 	})
+}
+
+// Copying a file failed in the middle of it, as on a full disk, and then the making was
+// cut off: the half of it is this app's. A name that was not copied at all is not.
+func TestAFileThatWasCopiedInPartIsThisApps(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	cleanTrashLinkSafely(t, fx.Root)
+	newCheckoutGate(t, fx)
+	req := fx.ensureReq("feature/x")
+	if _, err := ensureWorktree(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	wt := resolvedReq(t, req)
+	files := []string{".env.local", "config/local.env"}
+	turn := &worktreeTurn{wt: wt}
+	if err := errors.Join(turn.startMaking(fx.MainRepo, "origin/main"), turn.willPutInto(files)); err != nil {
+		t.Fatal(err)
+	}
+	wtWrite(t, filepath.Join(wt.Abs, ".env.local"), "SEC")
+	if err := turn.didPutInto(files, nil); err != nil {
+		t.Fatal(err)
+	}
+	later := filepath.Join(wt.Abs, "config", "local.env")
+	wtWrite(t, later, "mine\n")
+	_, err := ensureWorktree(context.Background(), req)
+	assertEnsureRule(t, err, ruleIncompleteKeepsWork)
+	if !strings.Contains(err.Error(), "config/local.env") || strings.Contains(err.Error(), ".env.local") {
+		t.Fatalf("the refusal does not name what is somebody's, and only that: %v", err)
+	}
+	if err := os.Remove(later); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := ensureWorktree(context.Background(), req); err != nil || !res.Created {
+		t.Fatalf("res = %+v, err = %v, want it made again", res, err)
+	}
 }
 
 // The same one level down: what a submodule holds that no remote of it has.
@@ -166,6 +211,25 @@ func TestWorkInASubmoduleKeepsAnUnfinishedFolder(t *testing.T) {
 			_, _ = wtGit(context.Background(), sw.sub, "branch", "-D", "mine")
 		})
 	}
+	t.Run("an edit that git was told to overlook", func(t *testing.T) {
+		wtMustGit(t, sw.sub, "update-index", "--skip-worktree", "sub.txt")
+		wtWrite(t, file, "work\n")
+		assertNamed(t, fx, req, wt, "sub/sub.txt")
+		wtMustGit(t, sw.sub, "update-index", "--no-skip-worktree", "sub.txt")
+		wtMustGit(t, sw.sub, "reset", "-q", "--hard")
+		// The same once more where the move into the trash put it.
+		setForTest(t, &worktreeRemoveAfterTrashRename, func(entry string) {
+			files := filepath.Join(entry, "sub")
+			_, _ = wtGit(context.Background(), files, "--git-dir="+filepath.Join(unfinishedRecordAt(t, fx, wt), "modules", "sub"),
+				"--work-tree="+files, "update-index", "--skip-worktree", "sub.txt")
+			wtWrite(t, filepath.Join(files, "sub.txt"), "work\n")
+		})
+		if _, err := ensureWorktree(context.Background(), req); err == nil || !strings.Contains(err.Error(), "sub/sub.txt") {
+			t.Fatalf("err = %v, want it to name the file", err)
+		}
+		wtMustGit(t, sw.sub, "update-index", "--no-skip-worktree", "sub.txt")
+		wtMustGit(t, sw.sub, "reset", "-q", "--hard")
+	})
 	res, err := ensureWorktree(context.Background(), req)
 	if err != nil || !res.Created || res.Submodules == nil || !res.Submodules.Initialised {
 		t.Fatalf("with nothing of anybody's in it: res = %+v, err = %v", res, err)
@@ -443,6 +507,19 @@ func TestAMarkThatCannotBeReadChangesNothing(t *testing.T) {
 			if row := listedRow(t, fx, wt); suffix == makingMarkSuffix && (row.Unfinished || !strings.Contains(row.Error, "cannot be read now")) {
 				t.Fatalf("row = %+v, want it to say that this cannot be read", row)
 			}
+			if suffix == makingMarkSuffix {
+				// Nor does a making that fails then take for git's own what it finds.
+				index := filepath.Join(unfinishedRecord(t, fx, wt), "index")
+				if err := os.Rename(index, index+".away"); err != nil {
+					t.Fatal(err)
+				}
+				if err := takeUnfinishedAway(context.Background(), fx.MainRepo, wt); err == nil || !strings.Contains(err.Error(), "cannot be read now") {
+					t.Fatalf("err = %v", err)
+				}
+				if err := os.Rename(index+".away", index); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := os.Remove(worktreeMarkPath(wt, suffix)); err != nil {
 				t.Fatal(err)
 			}
@@ -642,9 +719,18 @@ func TestSpaceThatTheTrashStillHoldsIsNoFinalRefusal(t *testing.T) {
 	if !strings.Contains(err.Error(), fmt.Sprintf("%d MB free", worktreeCreateMinFreeMB-1)) || !strings.Contains(err.Error(), "trash") {
 		t.Fatalf("err = %v", err)
 	}
-	// An entry that is kept for its owner frees nothing.
-	wtWrite(t, filepath.Join(trashDirOf(fx.Root), trashEntryNames(t, fx.Root)[0]+".held", "work.txt"), "work\n")
+	entry := filepath.Join(trashDirOf(fx.Root), trashEntryNames(t, fx.Root)[0])
 	reapWorktreeTrash(fx.Root)
+	// It is emptied right after the space was read.
+	wtWrite(t, filepath.Join(entry, "file.txt"), "nobody's\n")
+	worktreeRootFreeMB = func(string) (int64, bool) {
+		reapWorktreeTrash(fx.Root)
+		return worktreeCreateMinFreeMB - 1, true
+	}
+	_, err = ensureWorktree(context.Background(), req)
+	assertEnsureRule(t, err, ruleStillInProgress)
+	// An entry that is kept for its owner frees nothing.
+	wtWrite(t, filepath.Join(entry+".held", "work.txt"), "work\n")
 	_, err = ensureWorktree(context.Background(), req)
 	assertEnsureRule(t, err, ruleDiskLow)
 }
@@ -680,8 +766,10 @@ func TestOnlyAnEarlierEnsureThatSucceededIsToldOf(t *testing.T) {
 	missing.tellEarlier(worktreeEnsureResult{Created: true, Submodules: timedOut})
 	there := worktreeEnsureResult{Submodules: &worktreeSubmoduleResult{Present: true, Initialised: true}}
 	there.tellEarlier(worktreeEnsureResult{Created: true, Submodules: timedOut})
-	if missing.Submodules != timedOut || !there.Submodules.Initialised {
-		t.Fatalf("submodules = %+v and %+v", missing.Submodules, there.Submodules)
+	gone := worktreeEnsureResult{Submodules: &worktreeSubmoduleResult{Present: true, Reason: "failed"}}
+	gone.tellEarlier(worktreeEnsureResult{Created: true, Submodules: &worktreeSubmoduleResult{Present: true, Initialised: true}})
+	if missing.Submodules != timedOut || !there.Submodules.Initialised || gone.Submodules.Initialised {
+		t.Fatalf("submodules = %+v, %+v and %+v", missing.Submodules, there.Submodules, gone.Submodules)
 	}
 }
 

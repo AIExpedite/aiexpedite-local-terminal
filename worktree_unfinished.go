@@ -287,8 +287,9 @@ func sumInWorktree(wt resolvedWorktreePath, file string) string {
 }
 
 // didPutInto follows willPutInto once that step has written its files. Each one in
-// written is noted with what it holds, so that a later change of it is somebody's. The
-// others that files names were not written, and are no longer named.
+// written is noted with what it holds, so that a later change of it is somebody's. Of
+// the others, one that stands there was copied in part, and is ours without a digest. One
+// that does not is no longer named.
 func (t *worktreeTurn) didPutInto(files, written []string) error {
 	if t.making == nil || len(files) == 0 {
 		return nil
@@ -301,8 +302,8 @@ func (t *worktreeTurn) didPutInto(files, written []string) error {
 		mark.Digests[markedFile(file)] = sumInWorktree(t.wt, file)
 	}
 	for _, file := range files {
-		if name := markedFile(file); mark.Digests[name] == "" {
-			mark.Files = slices.DeleteFunc(mark.Files, func(f string) bool { return f == name })
+		if there, err := isOnDisk(t.wt.Abs, file); err == nil && !there {
+			mark.Files = slices.DeleteFunc(mark.Files, func(f string) bool { return f == markedFile(file) })
 		}
 	}
 	if err := writeWorktreeMark(t.wt, makingMarkSuffix, *mark); err != nil {
@@ -959,13 +960,16 @@ func (l *unfinishedLook) foreign(ctx context.Context, gitDir, workTree, commit, 
 		found = append(found, untrackedEntry+at+p)
 	}
 	// git looks into no folder that the commit has for a submodule.
-	tracked, err := git("ls-files", "-z", "--stage")
+	tracked, err := git("ls-files", "-z", "--stage", "-v")
 	if err != nil {
 		return nil, err
 	}
-	notCheckedOut := map[string]bool{}
+	notCheckedOut, hidden := map[string]bool{}, false
 	for _, e := range tracked {
-		mode, rest, _ := strings.Cut(e, " ")
+		tag, rest, _ := strings.Cut(e, " ")
+		mode, rest, _ := strings.Cut(rest, " ")
+		// Somebody told git to overlook changes of it.
+		hidden = hidden || tag == "S" || tag != strings.ToUpper(tag)
 		pin, _, _ := strings.Cut(rest, " ")
 		_, path, _ := strings.Cut(rest, "\t")
 		if mode != "160000" {
@@ -983,6 +987,18 @@ func (l *unfinishedLook) foreign(ctx context.Context, gitDir, workTree, commit, 
 	}
 	if !ended && !l.exact {
 		return found, nil
+	}
+	if ended && hidden {
+		l.n++
+		index := filepath.Join(l.scratch, fmt.Sprintf("index-%d", l.n))
+		err := copyIndexKeepingTime(filepath.Join(gitDir, "index"), index)
+		if err == nil {
+			_, err = showHiddenEdits(ctx, workTree, index, "GIT_DIR="+gitDir, "GIT_WORK_TREE="+workTree)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("looking at the files whose changes git was told to overlook: %w", err)
+		}
+		env = []string{"GIT_INDEX_FILE=" + index}
 	}
 	// `dirty`: a submodule's own files are looked at above, and at another commit it is
 	// listed here. Until its checkout ended, that is git's own doing.
@@ -1139,6 +1155,9 @@ func (t *worktreeTurn) cutOffResetError(ctx context.Context, reset *worktreeRese
 // which is refused with incomplete_keeps_work, or something is using it. The caller
 // has the folder's turn, and holds its feature folder.
 func (u *unfinishedWorktree) makeRoom(ctx context.Context) error {
+	if u.mark != nil && u.mark.unreadable != nil {
+		return fmt.Errorf("the worktree %s was left as it is: %s", u.wt.Abs, u.gitWorks())
+	}
 	var err error
 	if u.proved, err = worktreeIdentity(u.wt); err != nil {
 		return fmt.Errorf("the worktree %s was never finished, and its folder could not be opened: %w", u.wt.Abs, err)
