@@ -1170,7 +1170,7 @@ func (u *unfinishedWorktree) filesNotOf(ctx context.Context, gitDir, commit stri
 	if err != nil {
 		return unfinishedFinding{}, err
 	}
-	entries = slices.DeleteFunc(entries, u.isOurs)
+	entries = newLinksIn(u.wt.Abs).foldLines(slices.DeleteFunc(entries, u.isOurs))
 	if len(entries) > 0 {
 		what := "files that neither git nor this app put there"
 		if u.mark == nil {

@@ -102,14 +102,14 @@ func (c snapshotGitCall) addAllItCan(ctx context.Context, addErr error, leaveOut
 
 // saveUnderOtherNames puts the files that `git add` left out of the index copy into it,
 // each beside its place. room is how many bytes they may have together. It answers addErr
-// when anything else was left out: then the snapshot is not whole.
-func (c snapshotGitCall) saveUnderOtherNames(ctx context.Context, addErr error, room int64) ([]savedFile, error) {
+// when anything else was left out, except behind links: then the snapshot is not whole.
+func (c snapshotGitCall) saveUnderOtherNames(ctx context.Context, addErr error, links []string, room int64) ([]savedFile, error) {
 	out, err := c.run(ctx, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty")
 	if err != nil {
 		return nil, err
 	}
 	var left []string
-	for _, rec := range splitNul(unsavedStatusEntries(out)) {
+	for _, rec := range splitNul(withoutBehind(c.dir, links, unsavedStatusEntries(out))) {
 		p, untracked := strings.CutPrefix(rec, "?? ")
 		if !untracked || !windowsReservesName(path.Base(p)) {
 			return nil, addErr

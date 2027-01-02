@@ -86,6 +86,10 @@ const (
 	maxSnapshotPathLength = 512
 	maxIgnoredDropped     = 100_000
 
+	// maxSnapshotLinks is how many links a snapshot leaves out: each is an argument of a
+	// git call.
+	maxSnapshotLinks = 100
+
 	// snapshotTimeGrain is more than the grain of any file system's times (FAT
 	// keeps 2 seconds), and of the gap between them and this process's clock.
 	snapshotTimeGrain = 3 * time.Second
@@ -139,6 +143,8 @@ type worktreeSnapshot struct {
 	leftOut []string
 	// The files that W holds under another name (worktree_snapshot_names.go).
 	renamed []savedFile
+	// The links that git lists files behind, which W does not hold (worktree_behind_link.go).
+	links []string
 
 	paths          []string
 	pathCount      int
@@ -344,7 +350,7 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 	if s.leftOut, err = showHiddenEdits(ctx, wt.Abs, s.index); err != nil {
 		return nil, err
 	}
-	if s.bytes, err = measureUncommittedWork(ctx, wt.Abs, s.index, ignored); err != nil {
+	if s.bytes, s.links, err = measureUncommittedWork(ctx, wt.Abs, s.index, ignored); err != nil {
 		return nil, err
 	}
 
@@ -365,7 +371,7 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 		parents, s.staged = append(parents, staged), true
 	}
 
-	tree, renamed, err := worktreeTreeInto(ctx, wt.Abs, s.index, ignored, maxSnapshotBytes-s.bytes)
+	tree, renamed, err := worktreeTreeInto(ctx, wt.Abs, s.index, ignored, s.links, maxSnapshotBytes-s.bytes)
 	if err != nil {
 		for _, rel := range ignored {
 			if info, lerr := os.Lstat(filepath.Join(wt.Abs, filepath.FromSlash(rel))); lerr != nil || !info.Mode().IsRegular() {
@@ -533,44 +539,49 @@ func isOnDisk(root, rel string) (bool, error) {
 }
 
 // measureUncommittedWork refuses what a snapshot cannot hold, and returns the
-// size of the untracked and modified files and those of ignored together.
-func measureUncommittedWork(ctx context.Context, worktree, index string, ignored []string) (int64, error) {
+// size of the untracked and modified files and those of ignored together, and the links
+// that git lists files behind: those are not the worktree's, and do not count.
+func measureUncommittedWork(ctx context.Context, worktree, index string, ignored []string) (total int64, links []string, err error) {
 	const step = "listing it"
 	call := snapshotGitCall{dir: worktree, index: index}
 	out, err := call.run(ctx, "ls-files", "-z", "--others", "--exclude-standard")
 	if err != nil {
-		return 0, snapshotFailure(step, err)
+		return 0, nil, snapshotFailure(step, err)
 	}
-	files := splitNul(out)
+	behind := newLinksIn(worktree)
+	files := behind.without(splitNul(out))
 	for _, p := range files {
 		if strings.HasSuffix(p, "/") {
-			return 0, nestedRepositoryError(worktree, p)
+			return 0, nil, nestedRepositoryError(worktree, p)
 		}
 	}
 	if len(files) > maxSnapshotUntracked {
-		return 0, &snapshotRefusedError{code: keptCodeSnapshotTooLarge,
+		return 0, nil, &snapshotRefusedError{code: keptCodeSnapshotTooLarge,
 			detail: fmt.Sprintf("%s holds %d untracked files, more than the %d a snapshot takes", worktree, len(files), maxSnapshotUntracked)}
 	}
 
 	sub, _, err := changedSubmodule(ctx, worktree, index)
 	if err != nil {
-		return 0, snapshotFailure(step, err)
+		return 0, nil, snapshotFailure(step, err)
 	}
 	if sub != "" {
-		return 0, nestedRepositoryError(worktree, sub)
+		return 0, nil, nestedRepositoryError(worktree, sub)
 	}
 	changed, err := changedTrackedFiles(ctx, call)
 	if err != nil {
-		return 0, snapshotFailure(step, err)
+		return 0, nil, snapshotFailure(step, err)
 	}
 	named := append([]string(nil), files...)
 	for _, rec := range changed {
 		fields := strings.SplitN(rec, " ", 9) // 1 XY sub mH mI mW hH hI path
 		if len(fields) != 9 || fields[0] != "1" {
-			return 0, snapshotFailure(step, fmt.Errorf("git status answered %q", rec))
+			return 0, nil, snapshotFailure(step, fmt.Errorf("git status answered %q", rec))
 		}
 		if fields[3] == gitlinkMode || fields[4] == gitlinkMode {
-			return 0, nestedRepositoryError(worktree, fields[8])
+			return 0, nil, nestedRepositoryError(worktree, fields[8])
+		}
+		if behind.to(fields[8]) != "" {
+			continue // a folder of the commit, where a link stands now
 		}
 		named = append(named, fields[8])
 		if fields[5] != absentMode {
@@ -579,28 +590,31 @@ func measureUncommittedWork(ctx context.Context, worktree, index string, ignored
 	}
 	nested, err := folderWithItsOwnGit(worktree, foldersOf(named))
 	if err != nil {
-		return 0, snapshotFailure(step, err)
+		return 0, nil, snapshotFailure(step, err)
 	}
 	if nested != "" {
-		return 0, nestedRepositoryError(worktree, nested)
+		return 0, nil, nestedRepositoryError(worktree, nested)
 	}
 
-	var total int64
 	for _, p := range append(files, ignored...) {
 		info, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(p)))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // gone since git listed it; the check after the add decides
 		}
 		if err != nil {
-			return 0, snapshotFailure(step, err)
+			return 0, nil, snapshotFailure(step, err)
 		}
 		total += info.Size()
 		if total > maxSnapshotBytes {
-			return 0, &snapshotRefusedError{code: keptCodeSnapshotTooLarge,
+			return 0, nil, &snapshotRefusedError{code: keptCodeSnapshotTooLarge,
 				detail: fmt.Sprintf("the untracked and modified files in %s are more than the %d MB a snapshot takes", worktree, maxSnapshotBytes>>20)}
 		}
 	}
-	return total, nil
+	if n := len(behind.links); n > maxSnapshotLinks {
+		return 0, nil, &snapshotRefusedError{code: keptCodeSnapshotTooLarge,
+			detail: fmt.Sprintf("%s holds %d links to folders somewhere else that git does not ignore, more than the %d a snapshot leaves out", worktree, n, maxSnapshotLinks)}
+	}
+	return total, behind.links, nil
 }
 
 // changedTrackedFiles is the entries of `git status` for the tracked files that
@@ -721,8 +735,9 @@ func snapshotCommit(ctx context.Context, mainRepo, tree string, parents []string
 }
 
 // worktreeTreeInto stages everything in worktree, and the files of ignored, into
-// index, a COPY of its index and never the real one, and returns that tree. A file that
-// git cannot take is in it under another name; room is how many bytes those may have.
+// index, a COPY of its index and never the real one, and returns that tree. What is behind
+// links stays out. A file that git cannot take is in it under another name; room is how
+// many bytes those may have.
 //
 // Each of ignored goes in with `update-index --add`, not `add -f`: that reads a
 // name as the name of a file, and fails on one in a nested repository, where `add -f`
@@ -733,7 +748,7 @@ func snapshotCommit(ctx context.Context, mainRepo, tree string, parents []string
 // size and time (to the second) of a file older than the index, so a file
 // rewritten at the same size in the second the add read it would pass every
 // check that follows; of a file as new as the index, git compares the content.
-func worktreeTreeInto(ctx context.Context, worktree, index string, ignored []string, room int64) (string, []savedFile, error) {
+func worktreeTreeInto(ctx context.Context, worktree, index string, ignored, links []string, room int64) (string, []savedFile, error) {
 	call := snapshotGitCall{dir: worktree, index: index}
 	before := time.Now().Add(-snapshotTimeGrain)
 	// `git add` goes into every checked-out submodule that it is not told to leave out.
@@ -752,6 +767,9 @@ func worktreeTreeInto(ctx context.Context, worktree, index string, ignored []str
 			checkedOut, leaveOut = append(checkedOut, sub), append(leaveOut, ":(exclude,literal)"+sub)
 		}
 	}
+	for _, link := range links {
+		leaveOut = append(leaveOut, ":(exclude,literal)"+link)
+	}
 	_, addErr := call.run(ctx, append([]string{"add", "-A", "--", "."}, leaveOut...)...)
 	if addErr != nil {
 		if err := call.addAllItCan(ctx, addErr, leaveOut); err != nil {
@@ -763,7 +781,7 @@ func worktreeTreeInto(ctx context.Context, worktree, index string, ignored []str
 	}
 	var renamed []savedFile
 	if addErr != nil {
-		if renamed, err = call.saveUnderOtherNames(ctx, addErr, room); err != nil {
+		if renamed, err = call.saveUnderOtherNames(ctx, addErr, links, room); err != nil {
 			return "", nil, err
 		}
 	}
@@ -816,7 +834,7 @@ func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 	if err != nil {
 		return snapshotFailure(step, err)
 	}
-	first, _, _ := strings.Cut(unsavedStatusEntries(out, s.renamed...), "\x00")
+	first, _, _ := strings.Cut(s.unsaved(worktree, out), "\x00")
 	if first == "" {
 		sub, foreign, err := changedSubmodule(ctx, worktree, s.index)
 		if err != nil {
@@ -849,7 +867,8 @@ func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 	}
 	// Not the folders only an ignored file is in: a repository in there is ignored
 	// itself, and goes with the folder like everything else git ignores.
-	s.folders = foldersOf(slices.DeleteFunc(splitNul(out), func(name string) bool { return slices.Contains(s.ignored, name) }))
+	tracked := newLinksIn(worktree).without(splitNul(out))
+	s.folders = foldersOf(slices.DeleteFunc(tracked, func(name string) bool { return slices.Contains(s.ignored, name) }))
 	if err := s.checkUnseen(worktree, worktree); err != nil {
 		return err
 	}
@@ -957,8 +976,31 @@ func snapshotStatusRunner(s *worktreeSnapshot) wtGitRunner {
 		if err != nil {
 			return "", err
 		}
-		return unsavedStatusEntries(out, s.renamed...), nil
+		return s.unsaved(dir, out), nil
 	}
+}
+
+// unsaved is unsavedStatusEntries of a status of the worktree's files at dir, without what
+// is behind the links that the snapshot leaves out.
+func (s *worktreeSnapshot) unsaved(dir, out string) string {
+	return withoutBehind(dir, s.links, unsavedStatusEntries(out, s.renamed...))
+}
+
+// withoutBehind is entries, one record each of a status of the files at dir, without those
+// behind one of links. What is behind any other link stays: nobody was told of that one.
+func withoutBehind(dir string, links []string, entries string) string {
+	if len(links) == 0 {
+		return entries
+	}
+	behind := newLinksIn(dir)
+	var left strings.Builder
+	for _, rec := range splitNul(entries) {
+		if len(rec) > len(untrackedEntry) && slices.Contains(links, behind.to(rec[len(untrackedEntry):])) {
+			continue
+		}
+		left.WriteString(rec + "\x00")
+	}
+	return left.String()
 }
 
 // describe reads what the answer says about W: the paths that differ from HEAD,

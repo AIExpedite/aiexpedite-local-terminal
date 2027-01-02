@@ -59,6 +59,7 @@ type expectedSnapshot struct {
 	StagedTree string   `json:"stagedTree"`
 	Folders    [][]byte `json:"folders,omitempty"`
 	LeftOut    [][]byte `json:"leftOut,omitempty"`
+	Links      [][]byte `json:"links,omitempty"`
 	// Renamed are worktreeSnapshot's, without their new names.
 	Renamed []expectedSaved `json:"renamed,omitempty"`
 	// IndexTime is the modification time of the index, which git goes by
@@ -130,7 +131,7 @@ func expectationOf(snap *worktreeSnapshot, unseen *unseenWork) *trashExpectation
 	x := &trashExpectation{HeadText: unseen.head, State: stateToExpect(unseen.state)}
 	if snap != nil {
 		x.Snapshot = &expectedSnapshot{Ref: snap.ref, Commit: snap.commit, Head: snap.head, StagedTree: snap.stagedTree,
-			Folders: bytesOf(snap.folders), LeftOut: bytesOf(snap.leftOut)}
+			Folders: bytesOf(snap.folders), LeftOut: bytesOf(snap.leftOut), Links: bytesOf(snap.links)}
 		for _, f := range snap.renamed {
 			x.Snapshot.Renamed = append(x.Snapshot.Renamed, expectedSaved{Path: []byte(f.path), Size: f.size, Sum: f.sum})
 		}
@@ -320,7 +321,7 @@ func (x *trashExpectation) changedSinceSnapshot(ctx context.Context, oldAbs, adm
 		return fmt.Sprintf("%s was not deleted: the saved copy of its work, %s, is not there any more", entry, s.Ref), nil
 	}
 	snap := &worktreeSnapshot{mainRepo: entry, adminDir: adminDir, commit: s.Commit, head: s.Head, stagedTree: s.StagedTree,
-		folders: stringsOf(s.Folders), leftOut: stringsOf(s.LeftOut), index: x.index(), tempDir: x.tempDir}
+		folders: stringsOf(s.Folders), leftOut: stringsOf(s.LeftOut), links: stringsOf(s.Links), index: x.index(), tempDir: x.tempDir}
 	for _, f := range s.Renamed {
 		snap.renamed = append(snap.renamed, savedFile{path: string(f.Path), size: f.Size, sum: f.Sum})
 	}

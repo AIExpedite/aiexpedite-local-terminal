@@ -702,6 +702,7 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 		res.Reclaim, res.TrashEntry, res.TrashPointerLeft = trashReclaimDeferred, name, true
 		res.Detail = fmt.Sprintf("moved into the trash, but its git pointer could not be unlinked (%v), so its admin record %s is kept; the trash reaper unlinks it, then removes the record",
 			perr, adminDir)
+		res.nameLinksNotSaved(snap)
 		releaseTrashEntryActive(entry)
 		kickTrashReaper(wt.Root)
 		return res, nil
@@ -712,7 +713,11 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 	// claim, for which this snapshot is too old to be reported
 	// (findSavedSnapshot); and an owner's Discard has been done. So neither
 	// answers one from here on.
-	return freeRecordOfTrashed(wt, adminDir, entry, snap != nil || reviewed != nil, res)
+	res, err = freeRecordOfTrashed(wt, adminDir, entry, snap != nil || reviewed != nil, res)
+	if err == nil {
+		res.nameLinksNotSaved(snap)
+	}
+	return res, err
 }
 
 // freeRecordOfTrashed is step 12 of a removal, and its answer: adminDir, the one

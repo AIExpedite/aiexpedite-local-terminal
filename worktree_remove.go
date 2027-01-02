@@ -916,6 +916,15 @@ func (res *worktreeRemoveResult) reportSnapshot(s *worktreeSnapshot) {
 	res.SnapshotBytes, res.IgnoredDropped = &s.bytes, &s.ignoredDropped
 }
 
+// nameLinksNotSaved names, in the answer of a removal, the links that its snapshot s left
+// out.
+func (res *worktreeRemoveResult) nameLinksNotSaved(s *worktreeSnapshot) {
+	if s == nil || len(s.links) == 0 {
+		return
+	}
+	res.addDetail("not in the saved copy: " + linksNote(s.links))
+}
+
 // reportLostSnapshot puts what lostSnapshotOf found on the answer.
 func (res *worktreeRemoveResult) reportLostSnapshot(req worktreeRemoveRequest, saved *savedSnapshot) {
 	if !req.SnapshotUncommitted {

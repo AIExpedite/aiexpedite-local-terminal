@@ -162,6 +162,8 @@ type worktreeRemoveReport struct {
 	// notes are what the answer's detail says beside it: an edit that git was told to
 	// hide, and the worktrees inside the folder.
 	notes []string
+	// links are those that git lists files behind (linksIn).
+	links []string
 }
 
 // worktreeReview is what a review of a worktree covers.
@@ -234,6 +236,14 @@ func (r worktreeReview) entries() []string {
 		entries = append(entries, e.line)
 	}
 	return append(entries, hiddenLines(r.hidden)...)
+}
+
+// shown is entries for a person, of the worktree at root: a link in place of the files
+// behind it, and the links. The digest and the mark go by entries, so that they say the
+// same as before of a folder that did not change.
+func (r worktreeReview) shown(root string) (entries, links []string) {
+	in := newLinksIn(root)
+	return in.foldLines(r.entries()), in.links
 }
 
 // contentPaths is where the review's mark looks: each listed path relative to the
@@ -481,9 +491,9 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		report.StatusError = boundedUTF16(review.statusErr.Error(), maxReportSampleLength)
 		keep(keptReasonStateUnreadable, "")
 	} else {
-		entries := review.entries()
+		entries, links := review.shown(wt.Abs)
 		n := len(entries)
-		report.DirtyCount = &n
+		report.DirtyCount, report.links = &n, links
 		for _, e := range entries[:min(n, maxReportSample)] {
 			report.DirtySample = append(report.DirtySample, boundedUTF16(e, maxReportSampleLength))
 		}
@@ -509,6 +519,9 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		}
 	}
 	if note := hiddenEditsNote(review.hidden); note != "" {
+		report.notes = append(report.notes, note)
+	}
+	if note := linksNote(report.links); note != "" {
 		report.notes = append(report.notes, note)
 	}
 	if _, locked := ownerLock(adminDir); locked {
@@ -833,6 +846,9 @@ func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePa
 	res.Detail = "changed since it was reviewed, so nothing was removed: " + why
 	for _, note := range report.notes {
 		res.addDetail(note)
+	}
+	if len(report.links) > 0 {
+		res.addDetail("a file behind a link that changed counts as a change too. If that keeps happening, delete the link, not the folder that it leads to, then choose Check again")
 	}
 	res.Report = report
 	return res

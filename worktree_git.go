@@ -706,7 +706,7 @@ func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wt
 	} else if err != nil {
 		return st, err
 	}
-	for _, e := range entries {
+	for _, e := range newLinksIn(path).foldEntries(entries) {
 		if e.foreign {
 			st.foreign = append(st.foreign, e.path)
 			st.dirtyCount++ // as the review of this folder counts it

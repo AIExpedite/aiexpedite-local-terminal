@@ -552,7 +552,8 @@ func nestedRepositories(ctx context.Context, dir, gitDir string, read gitReader)
 	if err != nil {
 		return nil, nil, err
 	}
-	files := splitNul(out)
+	// A repository behind a link stays where it is, whatever becomes of the folder.
+	files := newLinksIn(dir).without(splitNul(out))
 	for _, folder := range foldersOf(files) {
 		there, err := isOnDisk(dir, folder+"/.git")
 		if err != nil {

@@ -276,7 +276,7 @@ func (u *unseenWork) judgeInner(ctx context.Context, in *innerWorktree) *foundWo
 // innerFileCount is how many files of in git lists as changed or new, and hides.
 func innerFileCount(ctx context.Context, in *innerWorktree) (int, error) {
 	entries, err := worktreeStatus(ctx, in.path, true, true)
-	return len(entries) + len(in.state.hidden), err
+	return len(newLinksIn(in.path).foldEntries(entries)) + len(in.state.hidden), err
 }
 
 // rescueInner saves the commit that in's detached HEAD is at when nothing else names it.
