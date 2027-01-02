@@ -1508,17 +1508,18 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 	checked := false
 	if !held && !settled {
 		why, changed := "", false
+		// The note first: a worktree that was never finished can be saved or given up too.
+		var expect *trashExpectation
 		var unfinished *unfinishedWorktree
 		if foreign == nil {
+			expect = readTrashExpectation(entry, adminDir, oldAbs)
+			defer expect.cleanup()
+		}
+		if foreign == nil && expect == nil {
 			var uerr error
 			if unfinished, uerr = unfinishedInTrash(adminDir, oldAbs); uerr != nil {
 				return adminDir, fmt.Errorf("whether it was ever finished cannot be read now: %w", uerr)
 			}
-		}
-		var expect *trashExpectation
-		if foreign == nil && unfinished == nil {
-			expect = readTrashExpectation(entry, adminDir, oldAbs)
-			defer expect.cleanup()
 		}
 		var notStarted atomic.Bool
 		ctx := context.WithValue(ctx, gitNotStartedKey{}, &notStarted)

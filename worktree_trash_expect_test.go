@@ -3,6 +3,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // cutOffRemoval runs a removal that ends right after the move into the trash, as when the
@@ -315,5 +317,56 @@ func TestARemovalThatWasCutOffWaitsForGit(t *testing.T) {
 	reapWorktreeTrash(fx.Root)
 	if left := trashEntryNames(t, fx.Root); len(left) != 0 {
 		t.Errorf("the trash still holds %v", left)
+	}
+}
+
+// A worktree that was never finished can be saved or given up as well. The next start goes
+// by what the removal noted, not by what such a folder holds at most.
+func TestARemovalOfAnUnfinishedFolderThatWasCutOffIsFinished(t *testing.T) {
+	for _, c := range []struct {
+		kind      string
+		restoring bool
+		late      bool
+	}{
+		{kind: "snapshot"},
+		{kind: "confirmed delete"},
+		{kind: "reviewed discard"},
+		{kind: "reviewed discard", restoring: true},
+		{kind: "snapshot", late: true},
+	} {
+		t.Run(fmt.Sprintf("%s, restoring %v, late write %v", c.kind, c.restoring, c.late), func(t *testing.T) {
+			isolateTrashRoots(t)
+			isolateTrashRecords(t)
+			fx, created := busyFixture(t, "feature/cut-off")
+			wtWrite(t, filepath.Join(created.Path, "mine.txt"), "mine\n")
+			wt, err := resolveWorktreePath(fx.Root, fx.wtPath("demo"))
+			mustDo(t, err)
+			mark := worktreeMark{Since: time.Now().Add(-time.Hour), Commit: wtMustGit(t, created.Path, "rev-parse", "HEAD")}
+			if c.restoring {
+				mark.Restoring = mark.Commit
+			}
+			mustDo(t, writeWorktreeMark(wt, makingMarkSuffix, mark))
+			req := unseenKinds[c.kind](t, fx, created.Path)
+			entry, _ := cutOffRemoval(t, fx, created.Path, req)
+			if c.late {
+				wtWrite(t, filepath.Join(entry, "late.txt"), "late\n")
+			}
+
+			reapWorktreeTrash(fx.Root)
+
+			left := trashEntryNames(t, fx.Root)
+			if c.late {
+				if len(left) != 1 || !strings.HasSuffix(left[0], trashHeldSuffix) {
+					t.Fatalf("the trash holds %v, want the folder with the late file kept", left)
+				}
+				return
+			}
+			if len(left) != 0 {
+				t.Fatalf("the trash still holds %v", left)
+			}
+			if res := mustRemove(t, req); !res.Removed || len(res.HeldEntries) != 0 {
+				t.Fatalf("res = %+v, want removed and nothing held", res)
+			}
+		})
 	}
 }
