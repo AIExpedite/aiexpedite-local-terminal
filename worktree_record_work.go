@@ -106,13 +106,6 @@ func (r recordWork) saveStaged(ctx context.Context, rescueRef string) (*worktree
 	failed := func(err error) error {
 		return fmt.Errorf("files that were staged and not committed, which could not be saved: %w", err)
 	}
-	out, err := wtGitReadRaw(ctx, r.adminDir, "--git-dir="+r.adminDir, "--work-tree="+r.adminDir, "ls-files", "-z", "--unmerged")
-	if err != nil {
-		return nil, failed(err)
-	}
-	if out != "" {
-		return nil, errUnresolvedConflicts
-	}
 	prefix, err := snapshotRefPrefixOf(r.wt)
 	if err != nil {
 		return nil, failed(err)
@@ -127,7 +120,17 @@ func (r recordWork) saveStaged(ctx context.Context, rescueRef string) (*worktree
 	if err := copyIndexKeepingTime(filepath.Join(r.adminDir, "index"), s.index); err != nil {
 		return nil, failed(err)
 	}
-	if s.stagedTree, err = s.treeOfIndex(ctx, s.index); err != nil {
+	// In the main repository, which has the same objects: git reads nothing through a record
+	// whose HEAD is damaged.
+	index := snapshotGitCall{dir: r.mainRepo, index: s.index}
+	out, err := index.run(ctx, "ls-files", "-z", "--unmerged")
+	if err != nil {
+		return nil, failed(err)
+	}
+	if out != "" {
+		return nil, errUnresolvedConflicts
+	}
+	if s.stagedTree, err = index.value(ctx, "write-tree"); err != nil {
 		return nil, failed(err)
 	}
 	name := r.wt.FeatureFolder + "/" + r.wt.RepoFolder

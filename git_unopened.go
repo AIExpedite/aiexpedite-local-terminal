@@ -108,10 +108,11 @@ func placeOptionsOf(args []string) []string {
 }
 
 // wtGitStatus is wtGitReadRaw for a status. A folder that git could not open is an
-// unopenedFolderError, beside what git said of the rest.
+// unopenedFolderError, beside what git said of the rest. One with a path that is only too
+// long for git on Windows is opened, whatever the repository says of such paths.
 func wtGitStatus(ctx context.Context, dir string, args ...string) (string, error) {
 	env := append(slices.Clone(wtReadOnlyGitEnv), gitWarnsOfUnopened)
-	out, errOut, err := wtRunGitFull(ctx, dir, wtGitTimeout, env, "", args...)
+	out, errOut, err := wtRunGitFull(ctx, dir, wtGitTimeout, env, "", append([]string{"-c", "core.longpaths=true"}, args...)...)
 	if err == nil {
 		err = unopenedFolderErrorOf(ctx, dir, args, errOut)
 	}

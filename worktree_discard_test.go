@@ -1703,12 +1703,14 @@ func TestRemovalSavesTheCommitsOnlyTheGitDirectoryNames(t *testing.T) {
 		"a bisect of them":                {"bisect start LAST origin/main", "", discard, 2},
 		"a merge of a branch":             {"merge LAST", "branch the-persons LAST", discard, 0},
 		"a revert of a commit below HEAD": {"revert --no-edit FIRST", "checkout -q --detach LAST", discard, 1},
+		// What is staged has no commit to be a change of then, so it gets a branch of its own.
 		"a merge in a folder that is gone, with a record git cannot read": {"merge LAST", "", func(t *testing.T, fx wtFixture, path string) worktreeRemoveRequest {
+			wtMustGit(t, path, "add", "README.md")
 			wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "HEAD"), "")
 			_, err := linkSafeRemoveAll(path)
 			mustDo(t, err)
 			return fx.removeReq(fx.wtPath("demo"))
-		}, 1},
+		}, 2},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
