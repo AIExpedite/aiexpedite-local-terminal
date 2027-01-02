@@ -216,8 +216,8 @@ func removeSandboxTree(path string) (failures int, firstErr error) {
 // way a `.git` sits above every fixture, and without a fence every
 // __worktree_ensure__ under test is refused as parent_inside_repository.
 //
-// Must run AFTER HOME/USERPROFILE point at the sandbox: the core.longpaths
-// write below is to the SANDBOX's global config, never the developer's.
+// Must run AFTER HOME/USERPROFILE point at the sandbox: the write below is to
+// the SANDBOX's global git config, never the developer's.
 func fenceSandboxFromEnclosingRepositories(dir string) {
 	// The Go walk: a `.git` above the sandbox cannot reach a test, and one a
 	// test creates inside it is still found. Production leaves this empty.
@@ -226,20 +226,25 @@ func fenceSandboxFromEnclosingRepositories(dir string) {
 	// (fx.Base, the control worktrees) cannot find an enclosing repository.
 	setEnvOrDie("GIT_CEILING_DIRECTORIES", dir)
 
-	// Windows only, and required: the fixture's `git push` into remote.git runs
-	// before any worktree exists, so createWorktree's own core.longpaths write
-	// comes too late, and in a deep temp folder the push failed with
-	// "Filename too long". No git on PATH: skipped, and the git fixtures skip
-	// on their own. Git present but the write failing: setup fails, because a
-	// silently missing setting brings the flake back.
-	if runtime.GOOS != "windows" {
-		return
+	// One setting, and it is required. No git on PATH: skipped, and the git
+	// fixtures skip on their own. Git present but the write failing: setup fails,
+	// because a silently missing setting brings the flake back.
+	//
+	// Linux and macOS: a commit leaves git's maintenance at work in the folder for
+	// a moment after it has answered, and a test that removes that folder then
+	// finds it in use, or its files changed.
+	key, value := "maintenance.auto", "false"
+	if runtime.GOOS == "windows" {
+		// The fixture's `git push` into remote.git runs before any worktree exists,
+		// so createWorktree's own core.longpaths write comes too late, and in a deep
+		// temp folder the push failed with "Filename too long".
+		key, value = "core.longpaths", "true"
 	}
 	if _, err := exec.LookPath("git"); err != nil {
 		return
 	}
-	if out, err := exec.Command("git", "config", "--global", "core.longpaths", "true").CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "sandboxTestConfigDir: cannot set the sandbox's global core.longpaths: %v: %s\n", err, out)
+	if out, err := exec.Command("git", "config", "--global", key, value).CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "sandboxTestConfigDir: cannot set the sandbox's global %s: %v: %s\n", key, err, out)
 		os.Exit(1)
 	}
 }
