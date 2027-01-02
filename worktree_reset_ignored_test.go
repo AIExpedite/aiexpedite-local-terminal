@@ -344,6 +344,43 @@ func TestEnsureResetKeepsAFileUnderAnUntrackedGitignore(t *testing.T) {
 	}
 }
 
+// Where the disk tells capitals apart, folders that differ in them alone each have their
+// own rules.
+func TestEnsureResetTellsFoldersApartByTheirCapitals(t *testing.T) {
+	const after = "/.env\n/keep.env\n/config/local.json\n/secrets/\n"
+	for name, tracked := range map[string]string{"both untracked": "", "one tracked by the target": "Upper"} {
+		t.Run(name, func(t *testing.T) {
+			fx, path, _, target := exposedFixture(t, after)
+			if _, err := os.Lstat(filepath.Join(path, ".GIT")); err == nil {
+				t.Skip("this disk does not tell capitals apart")
+			}
+			req := exposedReq(fx)
+			if tracked != "" {
+				target = fx.publish(t, func(seed string) {
+					wtWrite(t, filepath.Join(seed, tracked, ".gitignore"), "other\n")
+					wtMustGit(t, seed, "add", "-A")
+				})
+			}
+			for _, dir := range []string{"Upper", "upper"} {
+				if dir == tracked {
+					continue
+				}
+				wtWrite(t, filepath.Join(path, dir, ".gitignore"), "*\n")
+				wtWrite(t, filepath.Join(path, dir, "token"), "nobody else has this\n")
+				req.CopyUntracked = append(req.CopyUntracked, dir+"/token")
+			}
+			res, err := ensureWorktree(context.Background(), req)
+			assertResetTo(t, fx, res, err, target)
+			for _, name := range req.CopyUntracked[1:] {
+				assertBody(t, filepath.Join(path, filepath.FromSlash(name)), "nobody else has this\n")
+			}
+			if len(res.SeedSkipped) != 0 {
+				t.Fatalf("seedSkipped = %+v, want nothing taken out", res.SeedSkipped)
+			}
+		})
+	}
+}
+
 // A pattern that says "not ignored" is the last one to match `.env` here, and git
 // names it as the match.
 func TestEnsureResetReadsANegatedPattern(t *testing.T) {

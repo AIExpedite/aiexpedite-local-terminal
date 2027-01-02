@@ -180,6 +180,16 @@ func (e excludesFile) is(name string) bool { return e.in != "" && strings.EqualF
 
 func isGitignore(name string) bool { return strings.EqualFold(path.Base(name), ".gitignore") }
 
+// nameKeyIn returns what the names of files in the worktree are compared by: in lower
+// case, and as they are where the disk tells capitals apart. git's pointer, which every
+// worktree has, says which it is.
+func nameKeyIn(worktree string) func(name string) string {
+	if _, err := os.Lstat(filepath.Join(worktree, ".GIT")); errors.Is(err, fs.ErrNotExist) {
+		return func(name string) string { return name }
+	}
+	return strings.ToLower
+}
+
 // changedIgnoreRules is the files with such rules that differ between two commits.
 // When none does, the move changes nothing about what is ignored.
 func changedIgnoreRules(ctx context.Context, worktree string, excludes excludesFile, from, to string) ([]string, error) {
@@ -193,13 +203,13 @@ func changedIgnoreRules(ctx context.Context, worktree string, excludes excludesF
 // do in the root checkout alone.
 func (p *exposedFiles) declared(ctx context.Context, req worktreeEnsureRequest) ([]worktreeSeedFile, error) {
 	var files []worktreeSeedFile
-	seen := map[string]bool{}
+	seen, key := map[string]bool{}, nameKeyIn(p.wt.Abs)
 	add := func(source, rel string) error {
 		full := filepath.Join(p.wt.Abs, filepath.FromSlash(rel))
-		if seen[pathIdentityKey(full)] {
+		if seen[key(rel)] {
 			return nil
 		}
-		seen[pathIdentityKey(full)] = true
+		seen[key(rel)] = true
 		info, err := os.Lstat(full)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || noFileCanHaveName(err) {
 			return nil
@@ -282,14 +292,15 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	}
 	defer func() { _, _ = linkSafeRemoveAll(scratch) }()
 
-	// Without case, and written as the commit spells them: whether `Config/` is
-	// `config/` is then up to the file system, as it is in the worktree.
-	onTheWay := map[string]string{".": "."} // lower case to a name's own spelling
+	// Whether `Config/` is `config/` is up to the disk. Where it is, the commit may spell
+	// a folder otherwise than names do.
+	key := nameKeyIn(wt.Abs)
+	onTheWay, spelled := map[string]bool{".": true}, map[string]bool{".": true}
 	var stdin strings.Builder
 	for _, name := range names {
 		stdin.WriteString("./" + name + "\x00") // as wtPathIsIgnored
 		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-			onTheWay[strings.ToLower(dir)] = dir
+			onTheWay[key(dir)], spelled[dir] = true, true
 		}
 	}
 	out, err := wtGitReadRaw(ctx, wt.Abs, "ls-tree", "-r", "-z", "--full-tree", commit)
@@ -304,16 +315,16 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 		defer folder.Close()
 		return folder.replaceFile(path.Base(name), rules, 0o600) // two may differ in case alone
 	}
-	tracked := map[string]bool{} // by either commit, in lower case
+	tracked := map[string]bool{} // by either commit, by key
 	for _, name := range changed {
-		tracked[strings.ToLower(name)] = true
+		tracked[key(name)] = true
 	}
 	for _, entry := range splitNul(out) {
 		meta, name, _ := strings.Cut(entry, "\t") // <mode> <type> <id>
-		if !excludes.is(name) && (!isGitignore(name) || onTheWay[strings.ToLower(path.Dir(name))] == "") {
+		if !excludes.is(name) && (!isGitignore(name) || !onTheWay[key(path.Dir(name))]) {
 			continue
 		}
-		tracked[strings.ToLower(name)] = true
+		tracked[key(name)] = true
 		// git follows no link for a .gitignore. It does for excludes, but what is behind
 		// one is not looked up, and counts for nothing: rather a file taken out than one
 		// left in the open.
@@ -332,14 +343,14 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	// One that neither commit tracks, such as the `*` a tool writes into a folder of
 	// its own, stays where it is and still counts.
 	var onDisk []string
-	for _, dir := range onTheWay {
+	for dir := range spelled {
 		onDisk = append(onDisk, path.Join(dir, ".gitignore"))
 	}
 	if excludes.in != "" {
 		onDisk = append(onDisk, excludes.in)
 	}
 	for _, name := range onDisk {
-		if tracked[strings.ToLower(name)] {
+		if tracked[key(name)] {
 			continue
 		}
 		rules, _, err := filesOf(wt).read(name, maxGitignoreBytes)
@@ -379,7 +390,7 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	}
 	// A file with rules that is taken out takes them with it.
 	for _, name := range names {
-		if excludes.holdsRules(name) && !ignored[name] && !tracked[strings.ToLower(name)] {
+		if excludes.holdsRules(name) && !ignored[name] && !tracked[key(name)] {
 			return ignoredByCommit(ctx, mainRepo, wt, commit, excludes, slices.Concat(changed, []string{name}), names)
 		}
 	}

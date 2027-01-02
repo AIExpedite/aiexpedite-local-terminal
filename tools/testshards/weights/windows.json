@@ -292,6 +292,7 @@
     "TestEnsureResetSwapsATrackedFileAndFolder": 12.22,
     "TestEnsureResetTakesNothingOutThroughALink": 6.37,
     "TestEnsureResetTakesOutTheRootsCopiesItsTargetDoesNotIgnore": 4.04,
+    "TestEnsureResetTellsFoldersApartByTheirCapitals": 4.5,
     "TestEnsureResetThatDidNotFinishIsReported": 3.2,
     "TestEnsureResetThatFailsPutsTheFilesBack": 8.04,
     "TestEnsureResetThatStopsHalfWayLeavesTheFileOut": 3.94,
