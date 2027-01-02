@@ -188,7 +188,7 @@ func checkSnapshotsReadable(ctx context.Context, mainRepo string, wt resolvedWor
 // the first commit its HEAD had. Zero when that is not known. An error is a read that
 // ran out of time.
 func firstReflogTime(ctx context.Context, adminDir string) (time.Time, error) {
-	if adminRecordRefTableError(adminDir) != nil {
+	if hasRefTables(adminDir) {
 		// Its last entry first, each as `HEAD@{<time>}`. rev-list leaves that empty.
 		out, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "log", "--no-show-signature", "--walk-reflogs", "--date=unix", "--format=%gd", "HEAD", "--")
 		log := nonEmptyLines(out)
