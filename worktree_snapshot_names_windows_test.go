@@ -172,3 +172,25 @@ func TestSnapshotFailsOnAReservedNameItCannotSave(t *testing.T) {
 		}
 	})
 }
+
+// Under another name a restore would bring it back where git does not ignore it.
+func TestADeclaredFileWithAReservedNameKeepsTheFolder(t *testing.T) {
+	const rules = "*.env*\nnul\n"
+	fx := includeFixture(t, rules, rules, map[string]string{worktreeIncludeFile: rules})
+	created := mustEnsure(t, includeReq(fx, "feature/reserved-declared"))
+	req := fx.snapshotReq()
+	req.UseWorktreeInclude = true
+	for _, name := range []string{"aux.env", "nul", "dot.env."} {
+		writeReserved(t, created.Path, name, "SECRET=1\n")
+		res := mustRemove(t, req)
+		assertKept(t, res, keptReasonUncommittedWork, keptCodeSnapshotFailed, created.Path)
+		if !strings.Contains(res.Detail, "'"+name+"' is a name Windows reserves") {
+			t.Errorf("%s: detail = %s", name, res.Detail)
+		}
+		folder, err := openStrictBase(created.Path)
+		mustDo(t, err)
+		mustDo(t, folder.remove(name))
+		folder.Close()
+	}
+	assertRemoved(t, mustRemove(t, req), created.Path)
+}

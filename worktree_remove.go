@@ -508,6 +508,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 
 	var snap *worktreeSnapshot
 	var ignored []string // ignoredFilesToSave
+	told := state        // what a folder that stays is kept for: with those files, which no status lists
 	if discard {
 		// A confirmed feature delete: the person was told the worktree goes
 		// with its uncommitted changes, so those proofs are skipped and nothing
@@ -730,6 +731,11 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 			}
 		}
 		if (state.Dirty || len(ignored) > 0) && reviewed == nil {
+			told.DirtyPaths = slices.Clone(state.DirtyPaths)
+			for _, rel := range ignored {
+				told.addDirty("!! "+rel, rel)
+			}
+			read = &told
 			half, herr := halfRestored(ctx, mainRepo, adminDir, state.Head)
 			if herr != nil {
 				res.setBusy(worktreeBusyStatusTimeout, 0, herr.Error())
@@ -738,14 +744,14 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 			if half != "" {
 				// A snapshot of it would be the newest one, with half of the work.
 				res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeOperationInProgress
-				res.DirtyPaths = state.DirtyPaths
+				res.DirtyPaths = told.DirtyPaths
 				res.Detail = fmt.Sprintf("saved work (commit %s) was only partly put back into it", shortCommit(half))
 				return res, nil
 			}
 			// Built and proved here; named only once the folder is about to move.
 			taken, serr := snapshotUncommittedWork(ctx, mainRepo, wt, adminDir, state, ignored)
 			if serr != nil {
-				serr = res.setSnapshotNotTaken(state, serr)
+				serr = res.setSnapshotNotTaken(told, serr)
 				return res, serr
 			}
 			snap = taken
@@ -805,7 +811,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 			return ierr
 		}
 		if ierr := declaredUnchanged(wt.Abs, ""); ierr != nil {
-			ierr = res.setSnapshotNotTaken(state, ierr)
+			ierr = res.setSnapshotNotTaken(told, ierr)
 			return res, ierr
 		}
 	}
@@ -822,7 +828,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	// (removeThroughTrash).
 	if snap != nil {
 		if rerr := snap.createRef(ctx); rerr != nil {
-			rerr = res.setSnapshotNotTaken(state, rerr)
+			rerr = res.setSnapshotNotTaken(told, rerr)
 			return res, rerr
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "snapshot_ref_created")

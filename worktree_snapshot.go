@@ -314,6 +314,9 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 	if !gitShaPattern.MatchString(head) {
 		return nil, headUnreadableError(wt)
 	}
+	if i := slices.IndexFunc(ignored, windowsReservesPath); i >= 0 {
+		return nil, snapshotFailure("saving the files", &reservedNameError{ignored[i], errors.New("git takes no file of such a name")})
+	}
 	prefix, err := snapshotRefPrefixOf(wt)
 	if err != nil {
 		return nil, snapshotFailure("naming it", err)
@@ -722,8 +725,9 @@ func snapshotCommit(ctx context.Context, mainRepo, tree string, parents []string
 // git cannot take is in it under another name; room is how many bytes those may have.
 //
 // Each of ignored goes in with `update-index --add`, not `add -f`: that reads a
-// name as the name of a file, and fails on one it cannot add, where `add -f`
-// says nothing of a file in a nested repository and leaves it out.
+// name as the name of a file, and fails on one in a nested repository, where `add -f`
+// says nothing and leaves it out. One whose name git refuses it leaves out too, and
+// exits 0: verify looks for each.
 //
 // The index is then dated back to just before the add. git trusts a recorded
 // size and time (to the second) of a file older than the index, so a file
@@ -833,6 +837,15 @@ func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 	// at: a repository made over committed files changes none of them.
 	if out, err = call.run(ctx, "ls-files", "-z"); err != nil {
 		return snapshotFailure(step, err)
+	}
+	names := map[string]bool{}
+	for _, name := range splitNul(out) {
+		names[strings.ToLower(name)] = true
+	}
+	for _, name := range s.ignored {
+		if !names[strings.ToLower(name)] {
+			return snapshotFailure(step, fmt.Errorf("git did not take %s", name))
+		}
 	}
 	// Not the folders only an ignored file is in: a repository in there is ignored
 	// itself, and goes with the folder like everything else git ignores.

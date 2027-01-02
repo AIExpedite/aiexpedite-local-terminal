@@ -606,11 +606,20 @@ func declaredFilesToSave(ctx context.Context, mainRepo string, here checkoutFile
 			return nil
 		}
 		seen[rel] = true
-		info, err := os.Lstat(filepath.Join(here.dir, filepath.FromSlash(rel)))
-		if err != nil || !info.Mode().IsRegular() || info.Size() > maxSeedFileBytes || refuseLinkedComponents(here.dir, rel) != nil {
+		if windowsReservesPath(rel) {
+			// By such a name Windows itself finds a device, or nothing.
+			_, _, err := here.read(rel, maxSeedFileBytes)
+			var larger *strictTooLargeError
+			var noFile *strictRefusal
+			if errors.Is(err, fs.ErrNotExist) || errors.As(err, &larger) || errors.As(err, &noFile) {
+				return nil
+			}
+		} else if info, err := os.Lstat(filepath.Join(here.dir, filepath.FromSlash(rel))); err != nil ||
+			!info.Mode().IsRegular() || info.Size() > maxSeedFileBytes || refuseLinkedComponents(here.dir, rel) != nil {
 			return nil
 		}
 		if !ignored {
+			var err error
 			ignored, err = here.ignores(ctx, rel)
 			if err != nil && !saysPathIsInSubmodule(err) {
 				return snapshotFailure(step, err)

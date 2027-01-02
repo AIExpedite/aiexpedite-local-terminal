@@ -1178,3 +1178,27 @@ func TestWorktreeIncludeOnTheWire(t *testing.T) {
 		t.Fatalf("answer = %v, want both files saved", removed)
 	}
 }
+
+// git exits 0 when it leaves out a file whose name it refuses, as this one.
+func TestSnapshotKeepsAFolderForADeclaredFileThatGitRefuses(t *testing.T) {
+	const name = "conf/git~1" // what Windows calls a .git there
+	fx := includeFixture(t, "git~1\n", "git~1\n", nil)
+	created := mustEnsure(t, includeReq(fx, "feature/refused-name"))
+	wtWrite(t, filepath.Join(created.Path, name), "only here\n")
+	req := fx.snapshotReq()
+	req.IncludeFiles = []string{name}
+
+	res := mustRemove(t, req)
+
+	assertKept(t, res, keptReasonUncommittedWork, keptCodeSnapshotFailed, created.Path)
+	if !strings.Contains(res.Detail, "git did not take "+name) {
+		t.Errorf("detail = %s", res.Detail)
+	}
+	// No status lists the file, and the answer does not say that there is nothing.
+	if res.DirtyCount == nil || *res.DirtyCount != 1 || !slices.Equal(res.DirtyPaths, []string{"!! " + name}) {
+		t.Errorf("dirtyCount = %v, dirtyPaths = %q", res.DirtyCount, res.DirtyPaths)
+	}
+	if refs := snapshotRefsOf(t, fx); len(refs) != 0 {
+		t.Errorf("a folder that stayed left the snapshots %v", refs)
+	}
+}

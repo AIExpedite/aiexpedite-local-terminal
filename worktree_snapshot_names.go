@@ -7,6 +7,9 @@
 // fails, and with it every snapshot of the folder. Such a file is saved beside its place
 // as aix-unsafe-name.nul.saved, with its bytes as they are. Nothing is changed in the
 // worktree, and git's own refusal of such names (core.protectNTFS) stays on.
+//
+// One that git ignores and its owner declared keeps the folder instead: under another
+// name a restore would bring it back as a file that git does not ignore.
 // -----------------------------------------------------------------------------
 
 package main
@@ -53,6 +56,11 @@ func windowsReservesName(name string) bool {
 		digit, isPort = strings.CutPrefix(base, "LPT")
 	}
 	return isPort && slices.Contains(strings.Split("0123456789¹²³", ""), digit)
+}
+
+// windowsReservesPath reports whether this is Windows and it reserves an element of rel.
+func windowsReservesPath(rel string) bool {
+	return runtime.GOOS == "windows" && slices.ContainsFunc(strings.Split(rel, "/"), windowsReservesName)
 }
 
 // reservedNameError is a failed `git add` beside a file whose name Windows reserves.
