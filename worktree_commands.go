@@ -417,6 +417,19 @@ type worktreeEnsureRequest struct {
 	// it only to a computer that reports `capabilities.worktree.branchReset`.
 	// Ignored with Detach.
 	ResetBranchToRemote bool `json:"resetBranchToRemote"`
+	// RestoreSnapshotRef names a snapshot of this folder (worktree_snapshot.go)
+	// whose files and staged state are put back, after any reset and before
+	// seeding (worktree_restore.go). RestoreSnapshotCommit, when sent, is the
+	// commit it must point at. terminal-service sends them only to a computer
+	// that reports `capabilities.worktree.restoreSnapshot`.
+	RestoreSnapshotRef    string `json:"restoreSnapshotRef"`
+	RestoreSnapshotCommit string `json:"restoreSnapshotCommit"`
+	// RestoreSnapshotSince, in epoch milliseconds of the server's clock, is when it
+	// sent a removal of this folder whose answer it never got. This computer looks
+	// for the work that was saved since then, and restores it like one that
+	// RestoreSnapshotRef names (worktree_restore_since.go). Never with that field or
+	// ResetBranchToRemote, and only to the same computers.
+	RestoreSnapshotSince *int64 `json:"restoreSnapshotSince"`
 }
 
 type worktreeSeedReport struct {
@@ -520,6 +533,11 @@ type worktreeEnsureResult struct {
 	BranchResetTarget string `json:"branchResetTarget,omitempty"`
 	RescueBranch      string `json:"rescueBranch,omitempty"`
 
+	// SnapshotRestore is absent when the request asked for no saved work. Every
+	// answer to one with RestoreSnapshotSince has it: without it the server takes
+	// this app for one that does not know the field.
+	SnapshotRestore *worktreeSnapshotRestoreResult `json:"snapshotRestore,omitempty"`
+
 	Deps        []worktreeDepsReport      `json:"deps,omitempty"`
 	Submodules  *worktreeSubmoduleResult  `json:"submodules,omitempty"`
 	SeededNow   []string                  `json:"seededNow,omitempty"`
@@ -560,6 +578,9 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	if err != nil {
 		return res, err
 	}
+	if err := checkRestoreRequest(wt, req); err != nil {
+		return res, err
+	}
 	remote := remoteOrDefault(req.Remote)
 	if err := checkGitNames(remote, branch, defaultBranch); err != nil {
 		return res, err
@@ -573,7 +594,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	res.Path, res.Rel = wt.Abs, wt.Rel
 
 	if wt.Exists {
-		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &res)
+		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &req, &res)
 		if cerr != nil {
 			return res, cerr
 		}
@@ -726,8 +747,16 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 					wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
 			}
 			if adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs); aerr == nil && adminDir != "" {
-				if cerr := clearStaleAdminRecord(ctx, mainRepo, adminDir, wt.Abs); cerr != nil {
-					return res, cerr
+				cleared := false
+				if since := req.RestoreSnapshotSince; since != nil {
+					if cleared, err = clearRecordOfSavedWork(ctx, mainRepo, wt, adminDir, *since); err != nil {
+						return res, err
+					}
+				}
+				if !cleared {
+					if cerr := clearStaleAdminRecord(ctx, mainRepo, adminDir, wt.Abs); cerr != nil {
+						return res, cerr
+					}
 				}
 			}
 		}
@@ -759,6 +788,15 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		res.Registered = true
 	}
 
+	looking := req.RestoreSnapshotSince != nil
+	if looking {
+		// Before anything is read of it, so that no removal saves or takes the folder
+		// between the look and what follows from it.
+		if ctx, err = turn.work(ctx, "looking for the work that was saved before it was removed"); err != nil {
+			return res, err
+		}
+	}
+
 	// Step 3 / 5: report state. Read strictly when the branch decides anything:
 	// a branch read that ran out of time is not a detached HEAD.
 	branchDecides := onBranch && (req.RefuseOtherBranch || resetting)
@@ -785,6 +823,47 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 			return res, err
 		}
 	}
+	// A making that goes on has found it already (goOnRestoring).
+	if looking && req.RestoreSnapshotRef == "" {
+		if res.SnapshotRestore, err = findUnheardSnapshot(ctx, mainRepo, wt, &req, turn.making != nil); err != nil {
+			return res, err
+		}
+	}
+	checkOutSubmodules := func() {
+		turn.does("checking out its submodules")
+		_, unpatched := submoduleGitVersion()
+		res.Submodules = initSubmodules(ctx, wt, req.Submodules, unpatched && req.EnforceGitFloor)
+		if res.Submodules.attempted() {
+			noteUnpatchedSubmoduleGit(&res)
+		}
+	}
+	// Before the saved work, when there is some: a restore that is cut off is finished
+	// by the next ensure, and no submodule is half checked out then.
+	restoring := req.RestoreSnapshotRef != ""
+	if restoring && res.Created {
+		checkOutSubmodules()
+	} else if turn.making != nil && !res.Created {
+		// The next ensure, which answers for the whole making.
+		res.Created, res.Submodules = true, submodulesNow(ctx, wt, req)
+	}
+	// Before seeding, which never replaces a file: a saved `.env` wins over the
+	// root checkout's copy.
+	if restoring {
+		if ctx, err = turn.work(ctx, "putting its saved work back"); err != nil {
+			return res, err
+		}
+		restored, detail, rerr := restoreParkedSnapshot(ctx, mainRepo, wt, req, state, turn)
+		if rerr == nil && restored.Outcome == snapshotRestoreRestored {
+			state, rerr = readState(ctx, wt.Abs)
+		}
+		if rerr != nil {
+			return res, rerr
+		}
+		if restored.Reason != "" {
+			res.Notes = append(res.Notes, fmt.Sprintf("%s was not restored (%s): %s", restored.Ref, restored.Reason, detail))
+		}
+		res.SnapshotRestore = restored
+	}
 	res.Branch, res.Head, res.Detached = state.Branch, state.Head, state.Detached
 	res.Dirty, res.DirtyPaths = state.Dirty, state.DirtyPaths
 	res.HasUpstream = state.HasUpstream
@@ -801,8 +880,9 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	}
 
 	// Step 4: seeding — ONCE, at creation only. Every further step of a making
-	// belongs in this block, before its last line: until finishMaking the worktree
-	// counts as unfinished, and an error from here takes it away again. A step that
+	// belongs in this block, or, when seeding must find what it wrote, before it as
+	// the restore does, and always before the block's last line: until finishMaking the
+	// worktree counts as unfinished, and an error takes it away again. A step that
 	// writes files names them first (willPutInto), and says when they are whole
 	// (didPutInto).
 	if res.Created {
@@ -811,11 +891,8 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 			return res, err
 		}
 		worktreeMakingStep("seeded")
-		turn.does("checking out its submodules")
-		_, unpatched := submoduleGitVersion()
-		res.Submodules = initSubmodules(ctx, wt, req.Submodules, unpatched && req.EnforceGitFloor)
-		if res.Submodules.attempted() {
-			noteUnpatchedSubmoduleGit(&res)
+		if !restoring {
+			checkOutSubmodules()
 		}
 		if err := turn.finishMaking(); err != nil {
 			return res, err
@@ -1024,7 +1101,7 @@ func ensureCompanion(
 	// Read again: the turn may have been waited for.
 	_, lerr := os.Lstat(wt.Abs)
 	if wt.Exists = lerr == nil; wt.Exists {
-		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &worktreeEnsureResult{})
+		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &worktreeEnsureRequest{}, &worktreeEnsureResult{})
 		if cerr != nil {
 			out.Error = cerr.Error()
 			out.Reason = worktreePolicyRuleOf(cerr)
@@ -1186,8 +1263,9 @@ func ensureCompanion(
 //
 // A file is copied only when git ignores it in the NEW worktree, whose branch
 // has a `.gitignore` of its own: one it does not ignore is an ordinary untracked
-// file there, which a coding agent's `git add -A` commits and pushes.
-func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreePath, files []worktreeSeedFile, res *worktreeEnsureResult) {
+// file there, which a coding agent's `git add -A` commits and pushes. rulesHold is what
+// a copied .gitignore must leave true (restoredStayIgnored).
+func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreePath, files []worktreeSeedFile, rulesHold seedRulesCheck, res *worktreeEnsureResult) {
 	// A .gitignore that is copied counts for what is below it. So those go first, and the one
 	// of a folder before those further down: each file is checked against the rules that it
 	// will have here. core.excludesFile needs no such place, because every other rule goes
@@ -1200,7 +1278,7 @@ func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorkt
 			res.skipSeed(f, seedSkipUnsafePath, err.Error())
 			continue
 		}
-		if reason, err := copySeedFile(ctx, mainRepo, wt, rel); err != nil {
+		if reason, err := copySeedFile(ctx, mainRepo, wt, rel, rulesHold); err != nil {
 			res.skipSeed(f, reason, err.Error())
 			continue
 		}
@@ -1229,7 +1307,7 @@ func seedRank(file string) int {
 // reached through a link, nor is a hard link read: `config` -> `/etc` would copy a
 // file from outside the checkout into the agent's hands, and a link in the worktree
 // would write one outside it. Both are refused by the open itself (strict_dir.go).
-func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath, rel string) (reason string, err error) {
+func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath, rel string, rulesHold seedRulesCheck) (reason string, err error) {
 	const inRoot, inWorktree = "in the root checkout", "in the worktree"
 	// git answers for no path behind a link, so a link there is said first.
 	if refuseLinkedComponents(wt.Abs, rel) != nil {
@@ -1283,7 +1361,9 @@ func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
 		return "", nil
 	}
 	// Its rules count now, for itself too: `*` and then `!.gitignore` leaves it in the open.
-	reason, err = mustBeIgnored()
+	if reason, err = mustBeIgnored(); err == nil && rulesHold != nil {
+		reason, err = rulesHold(rel)
+	}
 	if err != nil {
 		if left := tryWorktreeMark(worktreeMarkPatience, func() error { return removeOneWithin(wt.Root, dst) }); left != nil {
 			err = fmt.Errorf("%w, and it could not be taken out again: %s", err, withoutPaths(left))

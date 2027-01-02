@@ -379,7 +379,8 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use")
 	worktreeRemoveAfterBusyCheck()
 	if mainErr == nil {
-		discards := req.DiscardChanges && !req.SnapshotUncommitted || req.discardsUncommitted()
+		discards := req.DiscardChanges && !req.SnapshotUncommitted || req.discardsUncommitted() ||
+			req.discardsUnregistered() && worktreeRecordOf(mainRepo, wt.Abs) == ""
 		if out, done, uerr := removeUnfinished(ctx, mainRepo, wt, proved, discards, res); done {
 			return out, uerr
 		}
@@ -693,6 +694,18 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 			}
 		}
 		if (state.Dirty || len(ignored) > 0) && reviewed == nil {
+			half, herr := halfRestored(ctx, mainRepo, adminDir, state.Head)
+			if herr != nil {
+				res.setBusy(worktreeBusyStatusTimeout, 0, herr.Error())
+				return res, nil
+			}
+			if half != "" {
+				// A snapshot of it would be the newest one, with half of the work.
+				res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeOperationInProgress
+				res.DirtyPaths = state.DirtyPaths
+				res.Detail = fmt.Sprintf("saved work (commit %s) was only partly put back into it", shortCommit(half))
+				return res, nil
+			}
 			// Built and proved here; named only once the folder is about to move.
 			taken, serr := snapshotUncommittedWork(ctx, mainRepo, wt, adminDir, state, ignored)
 			if serr != nil {

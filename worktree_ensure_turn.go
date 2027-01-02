@@ -463,6 +463,12 @@ func (res *worktreeEnsureResult) tellEarlier(earlier worktreeEnsureResult) {
 		res.BranchReset, res.BranchResetFrom, res.BranchResetTo = true, earlier.BranchResetFrom, earlier.BranchResetTo
 		res.BranchResetTarget, res.RescueBranch = earlier.BranchResetTarget, earlier.RescueBranch
 	}
+	// This one found in place what that one put back, or its copy is gone since.
+	if then, now := earlier.SnapshotRestore, res.SnapshotRestore; then != nil && !made &&
+		(now == nil || then.Outcome == snapshotRestoreRestored &&
+			(now.AlreadyRestored && now.Commit == then.Commit || now.Outcome == snapshotRestoreNoneSaved)) {
+		res.SnapshotRestore = then
+	}
 	for _, skip := range earlier.SeedSkipped {
 		if !made && len(res.SeedSkipped) < maxSeedSkips && !slices.Contains(res.SeedSkipped, skip) {
 			res.SeedSkipped = append(res.SeedSkipped, skip)

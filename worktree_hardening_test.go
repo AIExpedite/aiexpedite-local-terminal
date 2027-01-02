@@ -307,7 +307,7 @@ func seedOwners(t *testing.T, mainRepo string, wt resolvedWorktreePath, files ..
 	for _, file := range files {
 		named = append(named, worktreeSeedFile{File: file, Source: seedSourceOwner})
 	}
-	seedAllowlistedFiles(t.Context(), mainRepo, wt, named, &res)
+	seedAllowlistedFiles(t.Context(), mainRepo, wt, named, nil, &res)
 	return res
 }
 

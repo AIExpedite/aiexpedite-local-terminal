@@ -278,13 +278,15 @@ func worktreeGitFloorGate(enforce bool) (note string, err error) {
 // version parses, and none of the three when it does not. The machine-info
 // gather calls it after newMachineCapabilities, never inside it: the protocol
 // flags are facts about this build and stand before any probe runs, and
-// `worktreeBuiltIns` never depends on git.
+// `worktreeBuiltIns` never depends on git. restoreSnapshot is the one flag that
+// does, so it is set here.
 func applyWorktreeGitVerdict(caps *capabilitiesInfo) {
 	if caps == nil || caps.Worktree == nil {
 		return
 	}
 	block := caps.Worktree
 	v, ok := worktreeGitVersion()
+	block.RestoreSnapshot = ok && gitMeetsWorktreeFloor(v)
 	if !ok {
 		block.GitVersion, block.GitMeetsFloor, block.GitSubmoduleSafe = "", nil, nil
 		return

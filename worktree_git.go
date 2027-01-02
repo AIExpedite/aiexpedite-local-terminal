@@ -895,24 +895,45 @@ func wtPathIsIgnored(ctx context.Context, worktree, rel string) (bool, error) {
 }
 
 // pathIsIgnored is wtPathIsIgnored through run, in the checkout rel is a path in.
+func pathIsIgnored(rel string, run func(stdin string, args ...string) (string, error)) (bool, error) {
+	rules, err := ignoringFiles([]string{rel}, run)
+	_, ignored := rules[rel]
+	return ignored, err
+}
+
+// ignoringFiles is, for each of names that git ignores, the file that holds the rule,
+// as git names it: a .gitignore from the root of the checkout.
+//
 // `check-ignore` exits 0 when a pattern matches, 1 when none does, and >1 on a real
 // error. A git that is killed at its deadline exits 1 on Windows too, and said nothing.
 // The `./` makes a name that starts with `:` a plain one: check-ignore does not take
 // --literal-pathspecs.
-func pathIsIgnored(rel string, run func(stdin string, args ...string) (string, error)) (bool, error) {
-	out, err := run("./"+rel+"\x00", "check-ignore", "-v", "-z", "--stdin")
-	if err == nil {
-		ignored, err := readIgnoreRules(out)
-		if err == nil && len(ignored) != 1 {
-			err = errors.New("git check-ignore named no rule")
+func ignoringFiles(names []string, run func(stdin string, args ...string) (string, error)) (map[string]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	out, err := run("./"+strings.Join(names, "\x00./")+"\x00", "check-ignore", "-v", "-z", "--stdin")
+	if err != nil {
+		var exit *exec.ExitError
+		if !wtGitTimedOut(err) && errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return nil, nil
 		}
-		return ignored[rel], err
+		return nil, err
 	}
-	var exit *exec.ExitError
-	if !wtGitTimedOut(err) && errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return false, nil
+	ignored, err := readIgnoreRules(out)
+	if err == nil && len(ignored) == 0 {
+		err = errors.New("git check-ignore named no rule")
 	}
-	return false, err
+	if err != nil {
+		return nil, err
+	}
+	rules := map[string]string{}
+	for rule := range slices.Chunk(splitNul(out), 4) {
+		if name := strings.TrimPrefix(rule[3], "./"); ignored[name] {
+			rules[name] = rule[0]
+		}
+	}
+	return rules, nil
 }
 
 // readIgnoreRules reads the answer of `check-ignore -v -z`: whether git ignores each
