@@ -868,7 +868,7 @@
     "TestSnapshotSavesAFileOnALongPath": 2.04,
     "TestSnapshotSavesAFileOutsideTheSparsePatterns": 2.26,
     "TestSnapshotSavesAFileWhoseNameWindowsReserves": 2.62,
-    "TestSnapshotSavesAReservedNameWithoutGitsFileCache": 2.15,
+    "TestSnapshotSavesAReservedNameWithoutGitsFileCache": 1.82,
     "TestSnapshotSavesEditsTheIndexHides": 2.63,
     "TestSnapshotSavesEveryShapeOfUncommittedWork": 6.41,
     "TestSnapshotSavesTheIgnoredFilesItsOwnerDeclared": 3.57,

@@ -87,7 +87,9 @@ func (c snapshotGitCall) addAllItCan(ctx context.Context, addErr error, leaveOut
 	if runtime.GOOS != "windows" || wtGitTimedOut(addErr) {
 		return addErr
 	}
-	_, err := c.run(ctx, slices.Concat([]string{"add", "-A", "--ignore-errors", "--", "."}, leaveOut)...)
+	// Without that setting, which an install of git need not have, git asks Windows for the
+	// file by its name, finds none and ends, whatever --ignore-errors says.
+	_, err := c.run(ctx, slices.Concat([]string{"-c", "core.fscache=true", "add", "-A", "--ignore-errors", "--", "."}, leaveOut)...)
 	if err == nil || wtGitTimedOut(err) {
 		return err
 	}

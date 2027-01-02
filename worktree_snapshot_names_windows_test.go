@@ -89,6 +89,18 @@ func TestSnapshotSavesAFileWhoseNameWindowsReserves(t *testing.T) {
 	}
 }
 
+// Not every install of git has its cache of file names on.
+func TestSnapshotSavesAReservedNameWithoutGitsFileCache(t *testing.T) {
+	fx, path := snapshotFixture(t, "feature/reserved", nil, map[string]string{"core.fscache": "false"})
+	writeReserved(t, path, "nul", "what nul held\n")
+	wtWrite(t, filepath.Join(path, "note.txt"), "beside it\n")
+	res := mustRemove(t, fx.snapshotReq())
+	assertSnapshotted(t, fx, res, path)
+	if got := slices.Sorted(slices.Values(res.SnapshotPaths)); !slices.Equal(got, []string{"aix-unsafe-name.nul.saved", "note.txt"}) {
+		t.Errorf("paths = %q", got)
+	}
+}
+
 // A write to such a file counts as one wherever it lands.
 func TestSnapshotIsBusyWhenAFileWithAReservedNameChanges(t *testing.T) {
 	for _, body := range []string{"more than before\n", "Before\n", ""} {
