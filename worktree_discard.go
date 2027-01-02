@@ -857,8 +857,10 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 		found.keep(&res)
 		return res, nil
 	}
+	var staged *worktreeSnapshot
 	if record != "" {
-		if kept := saveRecordOfUnregistered(ctx, wt, mainRepo, record, req, &res); kept {
+		var kept bool
+		if staged, kept = saveRecordOfUnregistered(ctx, wt, mainRepo, record, req, &res); kept {
 			return res, nil
 		}
 	}
@@ -921,6 +923,7 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 	// record it names: that record can be another worktree's, so only this
 	// path's own is marked.
 	res.Removed, res.ChangesDiscarded = true, true
+	res.reportStagedOfRecord(staged)
 	if named, ok := entryPointerRecord(entry); ok && record != "" && sameFolder(named, record) {
 		markTrashEntrySettled(entry, record)
 	} else {
@@ -956,16 +959,18 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 }
 
 // saveRecordOfUnregistered makes sure nothing is lost with record, or turns res
-// into the answer that says why the folder stays.
-func saveRecordOfUnregistered(ctx context.Context, wt resolvedWorktreePath, mainRepo, record string, req worktreeRemoveRequest, res *worktreeRemoveResult) (kept bool) {
+// into the answer that says why the folder stays. What is staged in it is saved when it can
+// be (saveStaged), and that copy returned: the owner gave up the files, and no check had
+// said what is staged.
+func saveRecordOfUnregistered(ctx context.Context, wt resolvedWorktreePath, mainRepo, record string, req worktreeRemoveRequest, res *worktreeRemoveResult) (staged *worktreeSnapshot, kept bool) {
 	pins := submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch}
 	if work := wtSubmoduleWork(ctx, wt.Abs, record, pins, false); work != nil {
 		if work.TimedOut {
 			res.setBusy(worktreeBusyStatusTimeout, 0, work.Detail)
-			return true
+			return nil, true
 		}
 		res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
-		return true
+		return nil, true
 	}
 	head, detached, err := recordHead(ctx, mainRepo, record, false)
 	rescued := ""
@@ -976,16 +981,30 @@ func saveRecordOfUnregistered(ctx context.Context, wt resolvedWorktreePath, main
 		detail := fmt.Sprintf("the commits of its admin record %s could not be saved: %v", record, err)
 		if wtGitTimedOut(err) {
 			res.setBusy(worktreeBusyStatusTimeout, 0, detail)
-			return true
+			return nil, true
 		}
 		res.Kept, res.KeptReason, res.Detail = true, keptReasonRescueFailed, detail
-		return true
+		return nil, true
+	}
+	if head == "" {
+		head, _, err = recordHead(ctx, mainRepo, record, true)
+	}
+	if err == nil {
+		staged, err = recordWork{mainRepo: mainRepo, adminDir: record, wt: wt, head: head}.saveStaged(ctx, res.RescueBranch)
+	}
+	if wtGitTimedOut(err) {
+		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
+		return nil, true
+	}
+	if err != nil {
+		logLocalOnly("[worktree-snapshot] what is staged in the record %s of %s, which its owner discards, is not saved: %v", record, wt.Abs, err)
+		staged = nil
 	}
 	if rescued != "" {
 		res.RescueBranch, res.RescueOutcome = rescued, rescueOutcomeBranchCreated
 		res.ChecksPassed = append(res.ChecksPassed, "rescue_branch_created")
 	}
-	return false
+	return staged, false
 }
 
 // unlinkUnregisteredSubmodulePointers unlinks the submodules' pointers in entry,

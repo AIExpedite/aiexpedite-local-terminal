@@ -315,8 +315,8 @@ func unheldCommits(ctx context.Context, mainRepo, names string) ([]string, error
 
 // rescueRecordCommits saves the commits that only the admin record adminDir, which
 // is about to go without its folder, may name: its detached HEAD
-// (rescueGoneDetachedHead) and what it set aside (rescueSetAside). It returns the
-// branch to report, "" when nothing needed one.
+// (rescueGoneDetachedHead) and what it set aside (rescueSetAside, rescueSetAsideEdits).
+// It returns the branch to report, "" when nothing needed one.
 func rescueRecordCommits(ctx context.Context, mainRepo, adminDir, head string, detached bool, rescueRef string) (string, error) {
 	rescued := ""
 	if detached {
@@ -330,10 +330,19 @@ func rescueRecordCommits(ctx context.Context, mainRepo, adminDir, head string, d
 		return rescued, err
 	}
 	ref, _, err := rescueSetAside(ctx, mainRepo, head, aside.commits, rescueRef)
-	if err != nil || ref == "" {
+	if err != nil {
 		return rescued, err
 	}
-	return ref, nil
+	edits, err := rescueSetAsideEdits(ctx, mainRepo, aside.edits, rescueRef)
+	if err != nil {
+		return rescued, err
+	}
+	for _, branch := range []string{ref, rescued, edits} {
+		if branch != "" {
+			return branch, nil
+		}
+	}
+	return "", nil
 }
 
 // rescueRefSha answers the THREE states a ref read actually has, because
