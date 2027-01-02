@@ -220,8 +220,10 @@ func TestWorkInASubmoduleKeepsAnUnfinishedFolder(t *testing.T) {
 		// The same once more where the move into the trash put it.
 		setForTest(t, &worktreeRemoveAfterTrashRename, func(entry string) {
 			files := filepath.Join(entry, "sub")
-			_, _ = wtGit(context.Background(), files, "--git-dir="+filepath.Join(unfinishedRecordAt(t, fx, wt), "modules", "sub"),
-				"--work-tree="+files, "update-index", "--skip-worktree", "sub.txt")
+			if _, err := personsGit(files, "--git-dir="+filepath.Join(unfinishedRecordAt(t, fx, wt), "modules", "sub"),
+				"--work-tree="+files, "update-index", "--skip-worktree", "sub.txt"); err != nil {
+				t.Errorf("hiding the edit: %v", err)
+			}
 			wtWrite(t, filepath.Join(files, "sub.txt"), "work\n")
 		})
 		if _, err := ensureWorktree(context.Background(), req); err == nil || !strings.Contains(err.Error(), "sub/sub.txt") {
