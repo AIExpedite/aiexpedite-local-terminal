@@ -158,6 +158,10 @@ func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
 			wtMustGit(t, entry, "commit", "-q", "-m", "late")
 			return "staged.txt"
 		},
+		"a commit under a ref of its own": func(t *testing.T, _ wtFixture, entry string) string {
+			ownRef(t, entry, "late")
+			return "new/note.txt"
+		},
 		"no saved copy any more": func(t *testing.T, fx wtFixture, _ string) string {
 			wtMustGit(t, fx.MainRepo, "update-ref", "-d", nonEmptyLines(wtMustGit(t, fx.MainRepo, "for-each-ref", "--format=%(refname)", "refs/aix/"))[0])
 			return "new/note.txt"
@@ -171,7 +175,7 @@ func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
 	}{
 		{snapshot, "a new file"}, {snapshot, "a file that was listed before"}, {snapshot, "a commit"}, {snapshot, "no saved copy any more"},
 		{discard, "a new file"}, {discard, "a file that was listed before"}, {discard, "a commit"},
-		{declaredCutOff, "a declared file"}, {deleted, "a commit on no branch"},
+		{declaredCutOff, "a declared file"}, {deleted, "a commit on no branch"}, {deleted, "a commit under a ref of its own"},
 	} {
 		t.Run(c.name+"/"+c.write, func(t *testing.T) {
 			isolateTrashRoots(t)

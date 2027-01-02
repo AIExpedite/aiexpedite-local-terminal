@@ -128,6 +128,21 @@ func TestEveryRemovalSeesACommitMadeMeanwhile(t *testing.T) {
 	}
 }
 
+// So does one under a ref of the worktree's own.
+func TestARemovalSeesARefMadeMeanwhile(t *testing.T) {
+	fx, created := busyFixture(t, "feature/late-ref")
+	gitDir, commit := adminDirOf(t, fx, created.Path), ""
+	onTrashRename(t, func(entry string) { commit = ownRef(t, entry, "late", "--git-dir="+gitDir) })
+	res := mustRemove(t, fx.removeReq(fx.wtPath("demo")))
+	if res.Removed || !res.Busy || !strings.Contains(res.Detail, "while it was being removed") {
+		t.Fatalf("res = %+v, want the folder back and a reason", res)
+	}
+	assertStillRegistered(t, fx, created.Path)
+	if got := wtMustGit(t, created.Path, "rev-parse", "refs/worktree/keep"); got != commit {
+		t.Errorf("the ref is at %s, want %s", got, commit)
+	}
+}
+
 func TestEditsThatGitWasToldToHide(t *testing.T) {
 	for mark, show := range map[string]string{"--assume-unchanged": "--no-assume-unchanged", "--skip-worktree": "--no-skip-worktree"} {
 		setup := func(t *testing.T) (wtFixture, string, string) {
@@ -231,7 +246,7 @@ func TestTheLastLookRunsNoGitForACleanFolder(t *testing.T) {
 	mustDo(t, err)
 	trace := filepath.Join(tempRootDir(t), "trace")
 	t.Setenv("GIT_TRACE", trace)
-	u := &unseenWork{mainRepo: fx.MainRepo, adminDir: adminDir, wt: wt, head: headTextOf(ctx, fx.MainRepo, adminDir), state: state}
+	u := &unseenWork{mainRepo: fx.MainRepo, adminDir: adminDir, wt: wt, names: ownNamesOf(ctx, fx.MainRepo, adminDir), state: state}
 	var res worktreeRemoveResult
 	mustDo(t, state.addUnseen(ctx, created.Path))
 	if u.look(ctx, nil, "aix/rescue/x", &res) || u.noteInner() != nil || u.changedInTrash(ctx, created.Path) != "" {

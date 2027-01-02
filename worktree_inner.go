@@ -7,7 +7,8 @@
 // go with it. git's own records name every one, so they are found there, and each is judged
 // by the proofs that the outer worktree gets. Files nobody committed, a stopped operation,
 // a submodule's commits or a lock in one keep the whole folder. One with nothing to lose
-// goes with it: its branch keeps its commits, and a commit that no branch names gets one.
+// goes with it: its branch keeps its commits, and a commit that no branch names, only its
+// HEAD or a ref of its own, gets one.
 //
 // Two are left alone that have a record here too: a worktree beside the folder, and one
 // whose own folder is gone while its record still holds something.
@@ -46,7 +47,7 @@ type innerWorktree struct {
 	path     string // where it stands, or stood before the move
 	adminDir string // git's record of it
 	gone     bool   // its folder is not there
-	head     string // headTextOf, before its proofs
+	names    string // ownNamesOf, before its proofs
 	state    wtWorktreeState
 	// before is the status that the check after the move compares an owner's discard with.
 	before    string
@@ -207,7 +208,7 @@ func (u *unseenWork) judgeInner(ctx context.Context, in *innerWorktree) *foundWo
 		}
 		return kept(fmt.Sprintf("and what is in it could not be read (%v)", err), "Move what you need out of it and remove it")
 	}
-	in.head = headTextOf(ctx, u.mainRepo, in.adminDir)
+	in.names = ownNamesOf(ctx, u.mainRepo, in.adminDir)
 	if gitDir, _, ok := resolveGitDirs(in.path); !ok || !sameFolder(gitDir, in.adminDir) {
 		return unread(errors.New("its .git does not lead to git's record of it"))
 	}
@@ -280,23 +281,34 @@ func innerFileCount(ctx context.Context, in *innerWorktree) (int, error) {
 	return len(newLinksIn(in.path).foldEntries(entries)) + len(in.state.hidden), err
 }
 
-// rescueInner saves the commit that in's detached HEAD is at when nothing else names it.
+// rescueInner saves what only in's git record names: the commit that its detached HEAD is
+// at, and what readSetAside finds. Who gives up files gives up the edits among that too.
 func (u *unseenWork) rescueInner(ctx context.Context, in innerWorktree, rescueRef string, res *worktreeRemoveResult) *foundWork {
-	if in.gone || !in.state.Detached || in.state.Head == "" {
+	if in.gone {
 		return nil
 	}
+	own, err := readSetAside(ctx, in.adminDir)
+	if err != nil {
+		return unseenTimeout(err.Error())
+	}
+	if in.state.Detached && in.state.Head != "" {
+		own.commits = append(own.commits, in.state.Head)
+	}
+	if u.givesUpFiles() {
+		own.edits = nil
+	}
 	name := strings.Trim(nameOutsideRefs.ReplaceAllString(filepath.Base(in.rel), "-"), "-")
-	branch, commits, err := rescueSetAside(ctx, u.mainRepo, "", []string{in.state.Head}, rescueRef+"-in-"+name)
+	branch, commits, err := rescueOwn(ctx, u.mainRepo, "", own, rescueRef+"-in-"+name)
 	if wtGitTimedOut(err) {
 		return unseenTimeout(err.Error())
 	}
 	if err != nil {
-		return &foundWork{reason: keptReasonRescueFailed, detail: fmt.Sprintf("It contains %s, which no branch has, and it could not be saved on one: %v", in.name(), err)}
+		return &foundWork{reason: keptReasonRescueFailed, detail: fmt.Sprintf("It contains %s, and a commit that no branch has could not be saved on one: %v", in.name(), err)}
 	}
 	if branch == "" {
 		return nil
 	}
-	logLocalOnly("[worktree-rescue] %s: the commit %s of the worktree at %s is saved on %s", u.mainRepo, in.state.Head, in.path, branch)
+	logLocalOnly("[worktree-rescue] %s: what only the git record of the worktree at %s named is saved on %s", u.mainRepo, in.path, branch)
 	if res.RescueOutcome == "" {
 		res.RescueBranch, res.RescueOutcome, res.RescueCommits = branch, rescueOutcomeBranchCreated, commits
 	}
@@ -434,7 +446,7 @@ func (u *unseenWork) innerChangedInTrash(ctx context.Context, in *innerWorktree,
 	}
 	place := filepath.Join(entry, in.rel)
 	where := "in the worktree " + filepath.ToSlash(in.rel) + " inside it, "
-	if headTextOf(ctx, u.mainRepo, in.adminDir) != in.head {
+	if ownNamesOf(ctx, u.mainRepo, in.adminDir) != in.names {
 		return where + "somebody committed or changed branch while it was being removed"
 	}
 	if reason, locked := ownerLock(in.adminDir); locked {

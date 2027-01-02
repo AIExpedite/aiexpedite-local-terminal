@@ -438,7 +438,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 	discard := req.DiscardChanges && !req.SnapshotUncommitted && !discardReviewed
 
-	unseen := &unseenWork{mainRepo: mainRepo, adminDir: adminDir, wt: wt, discards: discard, head: headTextOf(ctx, mainRepo, adminDir)}
+	unseen := &unseenWork{mainRepo: mainRepo, adminDir: adminDir, wt: wt, discards: discard, names: ownNamesOf(ctx, mainRepo, adminDir)}
 	// A status that cannot be read stops every removal that needs it. A discard
 	// does not: HEAD and the branch were read before it, and are in state.
 	state, stateErr := removeWorktreeReadState(ctx, wt.Abs)
@@ -689,29 +689,36 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 				return res, nil
 			}
 		}
-		aside := ""
+		// What would be lost with the worktree's own git directory, which the proof
+		// above did not look at: a ref of its own names a commit that HEAD does not
+		// reach. An owner who discards gives up the edits among it, not a commit.
+		var own setAside
+		var oerr error
 		if reviewed != nil {
-			// The commits that the discard would lose with the worktree's own git
-			// directory, which the proof above did not look at.
-			var n int
-			var aerr error
-			if aside, n, aerr = rescueSetAside(ctx, mainRepo, state.Head, reviewed.seen.aside.commits, rescueRef); aerr != nil {
-				if wtGitTimedOut(aerr) {
-					res.setBusy(worktreeBusyStatusTimeout, 0, aerr.Error())
-					return res, nil
-				}
-				res.Kept, res.KeptReason, res.Detail = true, keptReasonRescueFailed, aerr.Error()
+			own.commits = reviewed.seen.aside.commits
+		} else {
+			own, oerr = readSetAside(ctx, adminDir)
+		}
+		aside, n := "", 0
+		if oerr == nil {
+			aside, n, oerr = rescueOwn(ctx, mainRepo, state.Head, own, rescueRef)
+		}
+		if oerr != nil {
+			if wtGitTimedOut(oerr) {
+				res.setBusy(worktreeBusyStatusTimeout, 0, oerr.Error())
 				return res, nil
 			}
-			if aside != "" {
-				if res.RescueOutcome != "" {
-					// The answer has room for one branch, and HEAD's may be the
-					// worktree's own.
-					logLocalOnly("[worktree-rescue] %s: its HEAD is saved on %s", wt.Abs, res.RescueBranch)
-				}
-				res.RescueBranch, res.RescueOutcome, res.RescueCommits = aside, rescueOutcomeBranchCreated, n
-				res.ChecksPassed = append(res.ChecksPassed, "rescue_branch_created")
+			res.Kept, res.KeptReason, res.Detail = true, keptReasonRescueFailed, oerr.Error()
+			return res, nil
+		}
+		if aside != "" {
+			if res.RescueOutcome != "" {
+				// The answer has room for one branch, and HEAD's may be the
+				// worktree's own.
+				logLocalOnly("[worktree-rescue] %s: its HEAD is saved on %s", wt.Abs, res.RescueBranch)
 			}
+			res.RescueBranch, res.RescueOutcome, res.RescueCommits = aside, rescueOutcomeBranchCreated, n
+			res.ChecksPassed = append(res.ChecksPassed, "rescue_branch_created")
 		}
 		if !unpushed && aside == "" {
 			// ONLY when there was nothing to save. This token used to be appended

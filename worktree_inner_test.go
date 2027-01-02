@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -201,6 +202,92 @@ func TestACommitOfAWorktreeInsideThatNoBranchHasGetsOne(t *testing.T) {
 	}
 }
 
+// ownRef makes a commit that only a ref of the worktree's own names. git keeps that ref in
+// its record of the worktree at dir, which a test can name with its --git-dir.
+func ownRef(t *testing.T, dir, message string, gitDir ...string) string {
+	t.Helper()
+	commit := wtMustGit(t, dir, append(gitDir, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", message)...)
+	wtMustGit(t, dir, append(gitDir, "update-ref", "refs/worktree/keep", commit)...)
+	return commit
+}
+
+// Such a commit gets a branch before the record goes, that of the folder and that of each
+// worktree inside it. A confirmed delete takes the folder's own, as every commit of the
+// feature that is on no branch.
+func TestACommitUnderARefOfAWorktreesOwnGetsABranch(t *testing.T) {
+	for _, tc := range []struct{ kind, refs string }{
+		{"removal", "files"}, {"snapshot", "files"}, {"confirmed delete", "files"}, {"reviewed discard", "files"},
+		{"removal", "reftable"},
+	} {
+		t.Run(tc.kind+", refs in "+tc.refs, func(t *testing.T) {
+			isolateTrashRoots(t)
+			fx := newWorktreeFixture(t)
+			if tc.refs == "reftable" {
+				inRefTables(t, fx)
+			}
+			ignoredPlace(t, fx)
+			created, err := ensureWorktree(context.Background(), fx.ensureReq("feature/outer"))
+			mustDo(t, err)
+			want := map[string]string{
+				"the folder":                ownRef(t, created.Path, "outer"),
+				"the worktree on a branch":  ownRef(t, addInnerWorktree(t, fx, created.Path, "attached", "helper"), "attached"),
+				"the worktree on no branch": ownRef(t, addInnerWorktree(t, fx, created.Path, "detached", ""), "detached"),
+			}
+			if tc.kind == "confirmed delete" {
+				delete(want, "the folder")
+			}
+			res := mustRemove(t, unseenKinds[tc.kind](t, fx, created.Path))
+			assertRemoved(t, res, created.Path)
+			if n := worktreesLeft(t, fx); n != 0 {
+				t.Errorf("%d worktrees are left", n)
+			}
+			for whose, commit := range want {
+				if held := wtMustGit(t, fx.MainRepo, "for-each-ref", "--contains", commit, "refs/heads/aix/rescue"); held == "" {
+					t.Errorf("no branch holds the commit that only %s named", whose)
+				}
+			}
+			if res.RescueOutcome != rescueOutcomeBranchCreated || res.RescueCommits != 1 || !slices.Contains(rescueBranchesOf(t, fx), res.RescueBranch) {
+				t.Errorf("res = %+v, want it to name one of %v", res, rescueBranchesOf(t, fx))
+			}
+		})
+	}
+}
+
+// A merge that was ended can leave the edits it set aside, in a folder that git calls clean.
+func TestEditsThatOnlyTheRecordNamesGetABranch(t *testing.T) {
+	fx, created, inner := innerFixture(t, "helper")
+	for _, dir := range []string{created.Path, inner} {
+		wtWrite(t, filepath.Join(dir, "README.md"), "edited in "+filepath.Base(dir)+"\n")
+		wtMustGit(t, dir, "update-ref", "MERGE_AUTOSTASH", wtMustGit(t, dir, "stash", "create"))
+		wtMustGit(t, dir, "checkout", "-q", "--", "README.md")
+	}
+	res := mustRemove(t, fx.removeReq(fx.wtPath("demo")))
+	assertRemoved(t, res, created.Path)
+	saved := map[string]bool{}
+	for _, branch := range rescueBranchesOf(t, fx) {
+		saved[wtMustGit(t, fx.MainRepo, "show", branch+":README.md")] = true
+	}
+	if len(saved) != 2 || !saved["edited in helper"] || !saved["edited in "+filepath.Base(created.Path)] {
+		t.Errorf("saved = %v, want the edits of both", saved)
+	}
+	if res.RescueOutcome != rescueOutcomeBranchCreated || !slices.Contains(rescueBranchesOf(t, fx), res.RescueBranch) {
+		t.Errorf("res = %+v, want it to name one of %v", res, rescueBranchesOf(t, fx))
+	}
+}
+
+// A record that cannot be read through says nothing of what it names, so the folder stays.
+func TestAWorktreeInsideWhoseRefsCannotBeReadKeepsTheFolder(t *testing.T) {
+	fx, created, inner := innerFixture(t, "helper")
+	refs := filepath.Join(adminDirOf(t, fx, inner), "refs", "worktree")
+	mustDo(t, os.MkdirAll(refs, 0o755))
+	makeAbsDirLink(t, filepath.Join(refs, "linked"), fx.Base)
+	res := mustRemove(t, fx.removeReq(fx.wtPath("demo")))
+	assertKept(t, res, keptReasonRescueFailed, "", created.Path)
+	if !strings.Contains(res.Detail, ".claude/worktrees/helper") {
+		t.Errorf("the detail does not name the worktree: %s", res.Detail)
+	}
+}
+
 // Work that comes into it after it was judged brings the whole folder back.
 func TestWorkThatComesIntoAWorktreeInsideDuringTheRemoval(t *testing.T) {
 	for name, work := range map[string]func(t *testing.T, fx wtFixture, inner string, gitDir string){
@@ -209,6 +296,9 @@ func TestWorkThatComesIntoAWorktreeInsideDuringTheRemoval(t *testing.T) {
 		},
 		"a commit": func(t *testing.T, _ wtFixture, inner, gitDir string) {
 			wtMustGit(t, inner, "--git-dir="+gitDir, "commit", "-q", "--allow-empty", "-m", "late")
+		},
+		"a ref of its own": func(t *testing.T, _ wtFixture, inner, gitDir string) {
+			ownRef(t, inner, "late", "--git-dir="+gitDir)
 		},
 		"a lock": func(t *testing.T, fx wtFixture, _, gitDir string) {
 			wtWrite(t, filepath.Join(gitDir, "locked"), "mine\n")

@@ -300,6 +300,23 @@ func rescueSetAside(ctx context.Context, mainRepo, head string, commits []string
 	return ref, saved, nil
 }
 
+// rescueOwn saves what only a worktree's own git directory names: the commits
+// (rescueSetAside), and the edits (rescueSetAsideEdits). It returns one of the branches, a
+// commit's first, and how many commits that one saves.
+func rescueOwn(ctx context.Context, mainRepo, head string, own setAside, rescueRef string) (ref string, saved int, err error) {
+	if ref, saved, err = rescueSetAside(ctx, mainRepo, head, own.commits, rescueRef); err != nil {
+		return "", 0, err
+	}
+	edits, err := rescueSetAsideEdits(ctx, mainRepo, own.edits, rescueRef)
+	if err != nil {
+		return "", 0, err
+	}
+	if ref == "" && edits != "" {
+		ref, saved = edits, 1
+	}
+	return ref, saved, nil
+}
+
 // unheldCommits is the commits reached from names, one to a line and `^` before one
 // to leave out, that no branch of the person's, no remote-tracking branch and no tag
 // reaches. Each comes with its parents after it. A name of no commit is passed over.

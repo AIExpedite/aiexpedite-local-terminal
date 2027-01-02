@@ -10,7 +10,8 @@
 //   - AN EDIT THAT GIT WAS TOLD TO HIDE, of a file marked assume-unchanged or
 //     skip-worktree. It counts as uncommitted work from the state read on (addUnseen), so
 //     a removal keeps it, a snapshot saves it and a review shows it.
-//   - A COMMIT made while the removal ran, on a HEAD that no branch names.
+//   - A COMMIT made while the removal ran, on a HEAD that no branch names, or under a ref
+//     of the worktree's own.
 //   - A LOCK that somebody made meanwhile (worktree_lock.go).
 //
 // For a folder with none of them nothing here starts git. The two looks at the files read
@@ -205,8 +206,8 @@ func readRemovalState(ctx context.Context, path string) (wtWorktreeState, error)
 type unseenWork struct {
 	mainRepo, adminDir string
 	wt                 resolvedWorktreePath
-	// head is what the worktree's HEAD said before the first proof read it.
-	head string
+	// names is ownNamesOf, before the first proof.
+	names string
 	// reviewed is the review of an owner's Discard. discards is a confirmed delete of the
 	// whole feature. Either gives up uncommitted files, and neither a commit.
 	reviewed *reviewedDiscard
@@ -232,6 +233,15 @@ func headTextOf(ctx context.Context, mainRepo, adminDir string) string {
 	}
 	head, _ := readAdminRecordFile(adminDir, "HEAD")
 	return head
+}
+
+// ownNamesOf is what a worktree's git record names that may be named nowhere else: where
+// its HEAD is (headTextOf), and the commits and edits of readSetAside. It is for comparing
+// two looks: they differ when somebody committed, changed branch, or gave the worktree a ref
+// of its own in between.
+func ownNamesOf(ctx context.Context, mainRepo, adminDir string) string {
+	aside, err := readSetAside(ctx, adminDir)
+	return fmt.Sprintf("%s\n%v %t", headTextOf(ctx, mainRepo, adminDir), aside, err == nil)
 }
 
 // foundWork is something a removal must not delete, as its answer says it.
@@ -292,7 +302,7 @@ func (u *unseenWork) changedInTrash(ctx context.Context, entry string) string {
 		return ""
 	}
 	not := u.wt.Abs + " was not removed: "
-	if headTextOf(ctx, u.mainRepo, u.adminDir) != u.head {
+	if ownNamesOf(ctx, u.mainRepo, u.adminDir) != u.names {
 		return not + "somebody committed or changed branch in it while it was being removed"
 	}
 	if reason, locked := ownerLock(u.adminDir); locked && u.reviewed == nil {

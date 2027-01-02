@@ -50,9 +50,9 @@ const (
 // as its bytes: not every name on a disk is a text.
 type trashExpectation struct {
 	Entry string `json:"entry"` // trashEntryKey
-	// HeadText is headTextOf.
-	HeadText string        `json:"headText"`
-	State    expectedState `json:"state"`
+	// Names is ownNamesOf.
+	Names string        `json:"names"`
+	State expectedState `json:"state"`
 	// At most one of the two is there. Neither is a confirmed delete of the whole feature.
 	Snapshot *expectedSnapshot `json:"snapshot,omitempty"`
 	Discard  *expectedDiscard  `json:"discard,omitempty"`
@@ -121,10 +121,10 @@ type expectedEdit struct {
 
 // expectedInner is a worktree inside the folder, by the name of its git record.
 type expectedInner struct {
-	Record   string          `json:"record"`
-	HeadText string          `json:"headText"`
-	State    expectedState   `json:"state"`
-	Seen     *expectedReview `json:"seen,omitempty"`
+	Record string          `json:"record"`
+	Names  string          `json:"names"`
+	State  expectedState   `json:"state"`
+	Seen   *expectedReview `json:"seen,omitempty"`
 	expectedStatus
 }
 
@@ -139,7 +139,7 @@ func expectationOf(snap *worktreeSnapshot, unseen *unseenWork) *trashExpectation
 	if unseen == nil || snap == nil && !unseen.givesUpFiles() {
 		return nil
 	}
-	x := &trashExpectation{HeadText: unseen.head, State: stateToExpect(unseen.state)}
+	x := &trashExpectation{Names: unseen.names, State: stateToExpect(unseen.state)}
 	if snap != nil {
 		x.Snapshot = &expectedSnapshot{Ref: snap.ref, Commit: snap.commit, Head: snap.head, StagedTree: snap.stagedTree,
 			Folders: bytesOf(snap.folders), LeftOut: bytesOf(snap.leftOut), Links: bytesOf(snap.links)}
@@ -156,7 +156,7 @@ func expectationOf(snap *worktreeSnapshot, unseen *unseenWork) *trashExpectation
 		}
 	}
 	for _, in := range unseen.inner {
-		inner := expectedInner{Record: filepath.Base(in.adminDir), HeadText: in.head, State: stateToExpect(in.state),
+		inner := expectedInner{Record: filepath.Base(in.adminDir), Names: in.names, State: stateToExpect(in.state),
 			expectedStatus: statusToExpect(in.before, in.beforeErr)}
 		if seen, ok := seenInner[pathIdentityKey(in.adminDir)]; ok {
 			review := reviewToExpect(seen)
@@ -280,7 +280,7 @@ func (x *trashExpectation) cleanup() {
 // worktree that stood at oldAbs at entry now. It says what changed, "" when nothing did,
 // and then which submodules it found.
 func (x *trashExpectation) changedInTrash(ctx context.Context, oldAbs, adminDir, entry string) (why string, moved []trashMovedSubmodule) {
-	unseen := &unseenWork{mainRepo: entry, adminDir: adminDir, wt: resolvedWorktreePath{Abs: oldAbs}, head: x.HeadText,
+	unseen := &unseenWork{mainRepo: entry, adminDir: adminDir, wt: resolvedWorktreePath{Abs: oldAbs}, names: x.Names,
 		state: x.State.state(), saved: x.Snapshot != nil, discards: x.Snapshot == nil && x.Discard == nil}
 	expected := map[string]expectedInner{}
 	for _, in := range x.Inner {
@@ -292,7 +292,7 @@ func (x *trashExpectation) changedInTrash(ctx context.Context, oldAbs, adminDir,
 		if !ok {
 			return fmt.Sprintf("%s was not deleted: nothing says what the worktree %s in it held", entry, in.rel), nil
 		}
-		in.head, in.state = e.HeadText, e.State.state()
+		in.names, in.state = e.Names, e.State.state()
 		in.before, in.beforeErr = e.status()
 		unseen.inner = append(unseen.inner, in)
 		if e.Seen != nil {
