@@ -530,17 +530,13 @@ func TestTheLookAfterTheMoveReachesIntoNestedSubmodules(t *testing.T) {
 func TestAnAppKilledAfterTheMoveLeavesTheLookToTheNextOne(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	cleanTrashLinkSafely(t, fx.Root)
-	gate := newCheckoutGate(t, fx)
+	newCheckoutGate(t, fx)
 	setForTest(t, &worktreeQuietAfter, 0)
 	for _, work := range []bool{false, true} {
 		t.Run(fmt.Sprintf("with a file that came meanwhile %v", work), func(t *testing.T) {
-			name := fmt.Sprintf("work-%v", work)
-			req := fx.featureReq(name+"-a1b2c3d4e5f6", "feature/"+name)
-			wt := resolvedReq(t, req)
-			gate.close()
-			killAppAt(t, req, "", gate.waitReached)
-			endRecordedProcess(gitLeftAtWork(t, wt, makingMarkSuffix), time.Minute)
-			gate.open()
+			// By hand: a git that is ended can begin to take its record back first, and a
+			// folder without one is kept in the trash another way.
+			req, wt, _ := fx.cutInCheckout(t, fmt.Sprintf("work-%v", work))
 			killAppAt(t, req, "moved", nil)
 			names := trashEntryNames(t, fx.Root)
 			if len(names) != 1 {
