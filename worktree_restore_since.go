@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -106,6 +107,9 @@ func clearRecordOfSavedWork(ctx context.Context, mainRepo string, wt resolvedWor
 	}
 	if _, marked := readWorktreeMark(wt, makingMarkSuffix); marked {
 		return false, nil
+	}
+	if _, err := os.Lstat(filepath.Join(adminDir, "locked")); !errors.Is(err, fs.ErrNotExist) {
+		return false, nil // somebody asked git to keep it
 	}
 	if _, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "--work-tree="+adminDir, "diff-index", "--cached", "--quiet", found.commit+"^2", "--"); err != nil {
 		return false, wtTimeoutOnly(err)

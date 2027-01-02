@@ -158,11 +158,16 @@ func TestEnsureFindsTheWorkOfARemovalThatWasCutOff(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		seam  *func(string)
-		later bool // something else was staged in the record since
+		stays func(t *testing.T, fx wtFixture, adminDir string) // why the record is not to go
 	}{
-		{"after the move", &worktreeRemoveAfterTrashRename, false},
-		{"before the record went", &worktreeRemoveBeforeRecordRemoval, false},
-		{"and the record holds more", &worktreeRemoveBeforeRecordRemoval, true},
+		{"after the move", &worktreeRemoveAfterTrashRename, nil},
+		{"before the record went", &worktreeRemoveBeforeRecordRemoval, nil},
+		{"and the record holds more", &worktreeRemoveBeforeRecordRemoval, func(t *testing.T, fx wtFixture, adminDir string) {
+			wtMustGit(t, fx.MainRepo, "--git-dir="+adminDir, "update-index", "--force-remove", "a.txt")
+		}},
+		{"and somebody locked the record", &worktreeRemoveBeforeRecordRemoval, func(t *testing.T, _ wtFixture, adminDir string) {
+			wtWrite(t, filepath.Join(adminDir, "locked"), "mine\n")
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			since := time.Now()
@@ -182,8 +187,8 @@ func TestEnsureFindsTheWorkOfARemovalThatWasCutOff(t *testing.T) {
 			}()
 			name, commit, _ := strings.Cut(snapshotRefsOf(t, fx)[0], " ")
 			saved := worktreeRemoveResult{SnapshotRef: name, SnapshotCommit: commit}
-			if tc.later {
-				wtMustGit(t, fx.MainRepo, "--git-dir="+adminDir, "update-index", "--force-remove", "a.txt")
+			if tc.stays != nil {
+				tc.stays(t, fx, adminDir)
 				_, err := ensureWorktree(context.Background(), fx.sinceReq(since))
 				assertEnsureRule(t, err, ruleStaleRecordKeepsWork)
 				if _, err := os.Stat(filepath.Join(adminDir, "index")); err != nil {
