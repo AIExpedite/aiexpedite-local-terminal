@@ -75,6 +75,42 @@ func TestTheRecordOfAMovedFolderKeepsItsSubmodulesCommit(t *testing.T) {
 	}
 }
 
+// So is what was staged in it, and what a stopped operation there set aside.
+func TestTheRecordOfAGoneFolderKeepsItsSubmodulesEdits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		work func(t *testing.T, sub string)
+		says string
+	}{
+		"staged": {func(t *testing.T, sub string) {
+			wtWrite(t, filepath.Join(sub, "new.txt"), "staged\n")
+			wtMustGit(t, sub, "add", "new.txt")
+		}, "files that were staged in submodule sub and not committed"},
+		"set aside": {func(t *testing.T, sub string) {
+			tracked := nonEmptyLines(wtMustGit(t, sub, "ls-files"))[0]
+			wtWrite(t, filepath.Join(sub, tracked), "mine\n")
+			stash := wtMustGit(t, sub, "stash", "create")
+			wtWrite(t, filepath.Join(wtMustGit(t, sub, "rev-parse", "--absolute-git-dir"), "MERGE_AUTOSTASH"), stash+"\n")
+		}, "a git operation in submodule sub that nobody finished"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sw := newSubmoduleWorktree(t, "feature/gone-sub-edits")
+			record := adminDirOf(t, sw.fx, sw.path)
+			tc.work(t, sw.sub)
+			_, err := linkSafeRemoveAll(sw.path)
+			mustDo(t, err)
+			before := treeOf(t, record)
+			res := mustRemove(t, sw.fx.removeReq(sw.fx.wtPath("demo")))
+			assertRecordKept(t, sw.fx, res, keptReasonUncommittedWork, keptCodeSubmoduleWork, record, before)
+			if !strings.Contains(res.Detail, tc.says) {
+				t.Errorf("the detail does not say %q: %s", tc.says, res.Detail)
+			}
+			all := sw.fx.removeReq(sw.fx.wtPath("demo"))
+			all.DiscardChanges = true
+			assertRecordGone(t, sw.fx, mustRemove(t, all), record)
+		})
+	}
+}
+
 func TestTheRecordOfAGoneFolderWithAPushedSubmoduleGoes(t *testing.T) {
 	sw := newSubmoduleWorktree(t, "feature/gone-sub")
 	record := adminDirOf(t, sw.fx, sw.path)

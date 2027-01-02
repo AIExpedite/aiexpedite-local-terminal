@@ -6,8 +6,8 @@
 // The record goes at the end of such a removal, so what nothing else holds is saved first:
 // commits and edits that were set aside on a rescue branch (rescueRecordCommits), and what
 // was staged in a snapshot, as the owner of any other folder gets it back. What cannot be
-// saved keeps the record: a commit of a submodule, whose whole repository is in there, and
-// files with conflicts.
+// saved keeps the record: work in a submodule, whose whole repository is in there, and files
+// with conflicts.
 //
 // A folder that is gone may have been moved. Nothing here can tell, so an answer that keeps
 // the record names both ways on: `git worktree repair` for one that was moved, and
@@ -73,6 +73,11 @@ func saveWorkOfGoneFolder(ctx context.Context, wt resolvedWorktreePath, mainRepo
 	if req.DiscardChanges && !req.SnapshotUncommitted {
 		return nil, false // the person gave up what was not committed
 	}
+	if holds, err := submoduleEditsInRecord(ctx, adminDir); wtGitTimedOut(err) {
+		return timedOut(err)
+	} else if holds != "" {
+		return keep(keptReasonUncommittedWork, keptCodeSubmoduleWork, holds)
+	}
 	record := recordWork{mainRepo: mainRepo, adminDir: adminDir, wt: wt, head: head}
 	staged, err = record.saveStaged(ctx, res.RescueBranch)
 	switch {
@@ -87,6 +92,32 @@ func saveWorkOfGoneFolder(ctx context.Context, wt resolvedWorktreePath, mainRepo
 		return keep(keptReasonUncommittedWork, keptCodeOperationInProgress, err.Error())
 	}
 	return keep(keptReasonUncommittedWork, keptCodeSnapshotFailed, err.Error())
+}
+
+// submoduleEditsInRecord says what the record holds of the files of its submodules, which
+// nothing here can save: files that were staged, or a git operation that set edits aside.
+// What cannot be read counts. err is a read that ran out of time.
+func submoduleEditsInRecord(ctx context.Context, adminDir string) (holds string, err error) {
+	submodules, _, err := findSubmoduleGitDirs(adminDir)
+	if err != nil {
+		return fmt.Sprintf("its submodules, which could not be listed (%v)", err), nil
+	}
+	for _, sub := range submodules {
+		if adminRecordOperationStateError(sub.Dir) != nil {
+			return fmt.Sprintf("a git operation in submodule %s that nobody finished, which may have set edits aside", sub.Name), nil
+		}
+		if !hasIndex(sub.Dir) {
+			continue
+		}
+		differs, err := recordStagedDiffers(ctx, sub.Dir)
+		if err != nil {
+			return fmt.Sprintf("what is staged in submodule %s, which could not be read (%v)", sub.Name, err), wtTimeoutOnly(err)
+		}
+		if differs {
+			return fmt.Sprintf("files that were staged in submodule %s and not committed", sub.Name), nil
+		}
+	}
+	return "", nil
 }
 
 var errUnresolvedConflicts = errors.New("files with conflicts that nobody resolved, which cannot be saved as they are")
