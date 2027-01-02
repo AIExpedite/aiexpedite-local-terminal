@@ -49,7 +49,8 @@ import (
 	"time"
 )
 
-const (
+// Variables so that the test suite points them away from the real servers.
+var (
 	// The host `agy` itself talks to. `agy` sends its model calls, loadCodeAssist
 	// and fetchAvailableModels to daily-cloudcode-pa (every CLI log on AIE2 since
 	// at least 2026-10-13 names it), and the quota is metered there. The
@@ -60,6 +61,9 @@ const (
 	// used (verified 2026-12-02, agy 1.5.22).
 	antigravityCodeAssistEndpoint = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 	antigravityUserinfoEndpoint   = "https://www.googleapis.com/oauth2/v3/userinfo"
+)
+
+const (
 	// Loopback-only overrides for tests (see antigravityPinnedURL).
 	antigravityCodeAssistURLEnv = "AIEXPEDITE_AGY_CODEASSIST_URL"
 	antigravityUserinfoURLEnv   = "AIEXPEDITE_AGY_USERINFO_URL"

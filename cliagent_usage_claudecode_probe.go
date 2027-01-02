@@ -88,18 +88,21 @@ import (
 	"time"
 )
 
+// claudeUsageProbeEndpoint is the OAuth usage endpoint Claude Code's own
+// /usage panel reads, and the ONLY non-loopback host this probe may reach.
+//
+// AIEXPEDITE_CLAUDE_USAGE_PROBE_URL can redirect it to a LOOPBACK address
+// only — it is a test seam, deliberately NOT an ops knob for pointing at a
+// proxy. This request carries the user's subscription bearer token, so an
+// override that accepted arbitrary hosts would be a credential-exfiltration
+// primitive for anything able to influence the agent's environment. Do not
+// relax claudeUsageProbeURL to restore proxy support without replacing that
+// protection with something equivalent.
+//
+// A variable so that the test suite points it away from the real server.
+var claudeUsageProbeEndpoint = "https://api.anthropic.com/api/oauth/usage"
+
 const (
-	// claudeUsageProbeEndpoint is the OAuth usage endpoint Claude Code's own
-	// /usage panel reads, and the ONLY non-loopback host this probe may reach.
-	//
-	// AIEXPEDITE_CLAUDE_USAGE_PROBE_URL can redirect it to a LOOPBACK address
-	// only — it is a test seam, deliberately NOT an ops knob for pointing at a
-	// proxy. This request carries the user's subscription bearer token, so an
-	// override that accepted arbitrary hosts would be a credential-exfiltration
-	// primitive for anything able to influence the agent's environment. Do not
-	// relax claudeUsageProbeURL to restore proxy support without replacing that
-	// protection with something equivalent.
-	claudeUsageProbeEndpoint = "https://api.anthropic.com/api/oauth/usage"
 	// claudeUsageProbeEndpointEnv / claudeUsageProbeMinIntervalEnv are the two
 	// pinnable values. The endpoint override is loopback-only (see above); the
 	// interval override is a plain operator knob.
