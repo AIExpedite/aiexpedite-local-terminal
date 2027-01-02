@@ -40,6 +40,15 @@ func darwinStartToken(kp *unix.KinfoProc) (string, error) {
 		strconv.FormatInt(int64(st.Usec), 10), nil
 }
 
+// processProgram is the name of the program that pid runs.
+func processProgram(pid int) (string, error) {
+	kp, err := kinfoForPID(pid)
+	if err != nil {
+		return "", err
+	}
+	return unix.ByteSliceToString(kp.Proc.P_comm[:]), nil
+}
+
 // processStartToken returns the opaque start-time identity of a live PID.
 func processStartToken(pid int) (string, error) {
 	if pid <= 0 {

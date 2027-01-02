@@ -21,6 +21,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -127,6 +128,11 @@ func endRecordedProcess(rec ledgerProcess, wait time.Duration) processProbeResul
 		return res
 	}
 	defer windows.CloseHandle(h)
+	return endOpenProcess(h, rec, wait)
+}
+
+// endOpenProcess is the end of endRecordedProcess, for the recorded process open as h.
+func endOpenProcess(h windows.Handle, rec ledgerProcess, wait time.Duration) processProbeResult {
 	// The handle pins the PID for the tree kill (a PID is never reused while a
 	// handle to its process object is open).
 	_ = runRecordedTreeKill(rec.PID)
@@ -136,4 +142,39 @@ func endRecordedProcess(rec ledgerProcess, wait time.Duration) processProbeResul
 		return processGone
 	}
 	return processOurs
+}
+
+// openRecordedGit is openRecordedProcess for a process recorded as a git. One that runs
+// another program is not ours (git_process.go).
+func openRecordedGit(rec ledgerProcess, access uint32) (windows.Handle, processProbeResult) {
+	h, res := openRecordedProcess(rec, access)
+	if res != processOurs {
+		return 0, res
+	}
+	path := make([]uint16, windows.MAX_LONG_PATH)
+	size := uint32(len(path))
+	err := windows.QueryFullProcessImageName(h, 0, &path[0], &size)
+	if res = gitProbe(filepath.Base(windows.UTF16ToString(path[:size])), err); res != processOurs {
+		windows.CloseHandle(h)
+		return 0, res
+	}
+	return h, processOurs
+}
+
+func probeRecordedGit(rec ledgerProcess) processProbeResult {
+	h, res := openRecordedGit(rec, windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE)
+	if h != 0 {
+		windows.CloseHandle(h)
+	}
+	return res
+}
+
+// endRecordedGit is endRecordedProcess for a process recorded as a git.
+func endRecordedGit(rec ledgerProcess, wait time.Duration) processProbeResult {
+	h, res := openRecordedGit(rec, windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE|windows.PROCESS_TERMINATE)
+	if res != processOurs {
+		return res
+	}
+	defer windows.CloseHandle(h)
+	return endOpenProcess(h, rec, wait)
 }

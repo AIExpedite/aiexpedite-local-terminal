@@ -215,11 +215,12 @@ func forgetRemovedWorktree(wt resolvedWorktreePath) {
 	_, _ = takeUntoldOutcome(wt)
 }
 
-// gitRuns is what is known of the git a mark names.
+// gitRuns is what is known of the git a mark names. A process that runs another program is
+// not that git: it is never waited for, and never ended.
 func (m worktreeMark) gitRuns() processProbeResult {
 	switch {
 	case m.Git != nil:
-		return probeRecordedProcess(*m.Git)
+		return probeRecordedGit(*m.Git)
 	case m.GitStarting:
 		return processUnknown
 	}
@@ -252,7 +253,7 @@ func (m worktreeMark) gitMayRun() bool {
 // take: this app was restarted since, and nothing else would.
 func (m worktreeMark) endOverdueGit() {
 	if m.Git != nil && time.Since(m.Since) > worktreeWorkLimit {
-		endRecordedProcess(*m.Git, wtGitWaitDelay*5)
+		endRecordedGit(*m.Git, wtGitWaitDelay*5)
 	}
 }
 
@@ -1528,7 +1529,7 @@ func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, req
 		return false, err
 	}
 	if u.mark != nil && u.mark.Git != nil && u.mark.gitMayRun() {
-		endRecordedProcess(*u.mark.Git, wtGitWaitDelay*5)
+		endRecordedGit(*u.mark.Git, wtGitWaitDelay*5)
 	}
 	if why := u.gitWorks(); why != "" {
 		return false, policyRefusal(ruleStillInProgress, why+"; ensure it again in a moment")
