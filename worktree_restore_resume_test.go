@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -260,6 +261,66 @@ func TestRestoreNeverFinishesOverSomebodysWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertNotApplied(t, mustEnsure(t, fx.restoreSnapshotReq(saved)), saved, snapshotRestoreNotClean)
+}
+
+// The index comes last. When somebody stages a file in between, work that was only staged
+// is missing although every saved file is there.
+func TestRestoreMissesWorkThatWasOnlyStaged(t *testing.T) {
+	fx, path, saved := parked(t, map[string]string{"a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n"}, nil, func(worktree string) {
+		wtWrite(t, filepath.Join(worktree, "a.txt"), "only staged\n")
+		wtWrite(t, filepath.Join(worktree, "b.txt"), "staged\n")
+		wtMustGit(t, worktree, "add", "a.txt", "b.txt")
+		wtWrite(t, filepath.Join(worktree, "a.txt"), "a\n")
+		wtWrite(t, filepath.Join(worktree, "new.txt"), "new\n")
+	})
+	req := fx.restoreSnapshotReq(saved)
+	staged := func(t *testing.T) string { t.Helper(); return wtMustGit(t, path, "show", ":a.txt") }
+
+	t.Run("in a worktree that was there", func(t *testing.T) {
+		fx.freshWorktree(t, path)
+		killedRestore(t, req, killAtGit(stagesAgain, false, nil))
+		wtMustGit(t, path, "add", "new.txt")
+		files, status := treeOnDisk(t, path), rawStatus(t, path)
+		res := mustEnsure(t, req)
+		assertNotApplied(t, res, saved, snapshotRestoreNotClean)
+		if !slices.ContainsFunc(res.Notes, func(note string) bool { return strings.Contains(note, "staged of a.txt") }) {
+			t.Fatalf("notes = %q, want the file named", res.Notes)
+		}
+		if got := rawStatus(t, path); got != status || !sameFiles(files, treeOnDisk(t, path)) {
+			t.Fatalf("the worktree changed: status %q, want %q", got, status)
+		}
+		assertPending(t, fx, path, saved.SnapshotCommit)
+
+		// Out of the index again, it is the restore's own state, which is finished.
+		wtMustGit(t, path, "reset", "--quiet", "--", "new.txt")
+		assertRestored(t, mustEnsure(t, req), saved, true)
+		if got := staged(t); got != "only staged" {
+			t.Fatalf("staged a.txt = %q", got)
+		}
+	})
+	t.Run("in a new worktree", func(t *testing.T) {
+		wt := resolvedReq(t, req)
+		fx.takeWorktreeAway(t, wt)
+		killedRestore(t, req, killAtGit(stagesAgain, false, nil))
+		wtMustGit(t, path, "add", "new.txt")
+		_, err := ensureWorktree(context.Background(), req)
+		assertEnsureRule(t, err, ruleIncompleteKeepsWork)
+		if !strings.Contains(err.Error(), "staged of a.txt") {
+			t.Fatalf("err = %v, want the file named", err)
+		}
+		assertRestoreMarked(t, wt, saved.SnapshotCommit)
+	})
+	// Whoever goes on after a whole restore stages more, or takes out what the file has too.
+	t.Run("nothing is missing", func(t *testing.T) {
+		fx.takeWorktreeAway(t, resolvedReq(t, req))
+		assertRestored(t, mustEnsure(t, req), saved, false)
+		wtMustGit(t, path, "add", "new.txt")
+		wtMustGit(t, path, "reset", "--quiet", "--", "b.txt")
+		assertRestored(t, mustEnsure(t, req), saved, true)
+		if got := staged(t); got != "only staged" {
+			t.Fatalf("staged a.txt = %q", got)
+		}
+	})
 }
 
 // An empty folder somebody linked to elsewhere stands where the killed restore took

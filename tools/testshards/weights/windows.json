@@ -599,6 +599,7 @@
     "TestRestoreKilledWithTheRootsCopyTakenOut": 6.24,
     "TestRestoreLeavesAStoppedRebaseAlone": 4.42,
     "TestRestoreLeavesAWorktreeWithOtherChangesAlone": 15.29,
+    "TestRestoreMissesWorkThatWasOnlyStaged": 12,
     "TestRestoreNamesBothFailuresWhenTheFolderCannotGoBack": 5.14,
     "TestRestoreNeverCreatesThroughALinkThatAppears": 3.94,
     "TestRestoreNeverFinishesANewWorktreeOverSomebodysWork": 12.67,

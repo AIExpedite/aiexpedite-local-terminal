@@ -540,7 +540,7 @@ func (r *snapshotRestore) compare(ctx context.Context) (restoreFinding, error) {
 			r.create = append(r.create, rel)
 		}
 	}
-	return r.conclude(ctx, stagedIndex, len(saved) > 0, holdsIt, holdsSome, stagedSomething)
+	return r.conclude(ctx, stagedIndex, saved, holdsIt, holdsSome, stagedSomething)
 }
 
 // begunFiles is the files of W that git had only begun to write into the new worktree
@@ -567,29 +567,19 @@ func (r *snapshotRestore) begunFiles(ctx context.Context, saved, now map[string]
 }
 
 // conclude turns what compare read file by file into its finding.
-func (r *snapshotRestore) conclude(ctx context.Context, stagedIndex string, hasFiles, holdsIt bool, holdsSome string, stagedSomething bool) (restoreFinding, error) {
+func (r *snapshotRestore) conclude(ctx context.Context, stagedIndex string, saved map[string]treeChange, holdsIt bool, holdsSome string, stagedSomething bool) (restoreFinding, error) {
 	if holdsIt {
 		if !stagedSomething {
-			return restoreFinding{holdsIt: hasFiles || r.staged == "", toStage: r.staged != ""}, nil
+			return restoreFinding{holdsIt: len(saved) > 0 || r.staged == "", toStage: r.staged != ""}, nil
 		}
-		if hasFiles {
-			return restoreFinding{holdsIt: true}, nil
-		}
-		// The snapshot is only what was staged, so that alone tells whether it is here.
-		tree, err := r.git(stagedIndex).value(ctx, "write-tree")
+		missing, err := r.notStaged(ctx, stagedIndex, saved)
 		if err != nil {
 			return restoreFinding{}, err
 		}
-		if r.staged != "" {
-			want, err := snapshotGitCall{dir: r.mainRepo}.value(ctx, "rev-parse", "--verify", r.staged+"^{tree}")
-			if err != nil {
-				return restoreFinding{}, err
-			}
-			if tree == want {
-				return restoreFinding{holdsIt: true}, nil
-			}
+		if missing != "" {
+			return otherChange("other changes are staged, and not what the snapshot had staged of %s", missing)
 		}
-		return otherChange("other changes are staged")
+		return restoreFinding{holdsIt: true}, nil
 	}
 	if stagedSomething {
 		return otherChange("changes are staged")
@@ -607,6 +597,38 @@ func (r *snapshotRestore) conclude(ctx context.Context, stagedIndex string, hasF
 		return otherChange("%s stands where the snapshot has a file", taken)
 	}
 	return restoreFinding{toStage: r.staged != ""}, nil
+}
+
+// notStaged is a path whose staged version is in the snapshot alone: another one is on
+// disk, and the worktree's index, of which stagedIndex is a copy, has not that one either.
+// "" when there is none. A path that is on disk as it was staged is not one, whatever is
+// staged of it now: nothing of it is lost.
+func (r *snapshotRestore) notStaged(ctx context.Context, stagedIndex string, saved map[string]treeChange) (string, error) {
+	if r.staged == "" {
+		return "", nil
+	}
+	tree, err := r.git(stagedIndex).value(ctx, "write-tree")
+	if err != nil {
+		return "", err
+	}
+	here, err := r.changesFromHead(ctx, tree)
+	if err != nil {
+		return "", err
+	}
+	staged, err := r.changesFromHead(ctx, r.staged)
+	if err != nil {
+		return "", err
+	}
+	var missing []string
+	for rel, c := range staged {
+		if saved[rel].now != c.now && here[rel].now != c.now {
+			missing = append(missing, rel)
+		}
+	}
+	if len(missing) == 0 {
+		return "", nil
+	}
+	return slices.Min(missing), nil
 }
 
 // git is a call in the worktree on one of the restore's own indexes.
