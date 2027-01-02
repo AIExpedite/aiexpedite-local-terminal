@@ -398,16 +398,21 @@ func TestTellEarlierCarriesARestore(t *testing.T) {
 	already := &worktreeSnapshotRestoreResult{Outcome: snapshotRestoreRestored, Ref: "r", Commit: "c", AlreadyRestored: true}
 	missing := &worktreeSnapshotRestoreResult{Outcome: snapshotRestoreNotApplied, Reason: snapshotRestoreRefMissing, Ref: "r"}
 	another := &worktreeSnapshotRestoreResult{Outcome: snapshotRestoreRestored, Ref: "q", Commit: "d", AlreadyRestored: true}
+	none := &worktreeSnapshotRestoreResult{Outcome: snapshotRestoreNoneSaved}
 	cases := map[string]struct {
 		made               bool
 		now, earlier, want *worktreeSnapshotRestoreResult
 	}{
-		"this one asked for none":           {false, nil, restored, restored},
-		"this one found it in place":        {false, already, restored, restored},
-		"this one found another":            {false, another, restored, another},
-		"the ref is gone since":             {false, missing, restored, missing},
-		"the earlier one found it in place": {false, already, already, already},
-		"this one made the worktree":        {true, nil, restored, nil},
+		"this one asked for none":              {false, nil, restored, restored},
+		"this one found it in place":           {false, already, restored, restored},
+		"this one found another":               {false, another, restored, another},
+		"the ref is gone since":                {false, missing, restored, missing},
+		"the earlier one found it in place":    {false, already, already, already},
+		"this one made the worktree":           {true, nil, restored, nil},
+		"nothing was saved":                    {false, nil, none, none},
+		"nothing was saved, both times":        {false, none, none, none},
+		"the copy that was found is gone":      {false, none, restored, restored},
+		"this one found what that one did not": {false, restored, none, restored},
 	}
 	for _, name := range slices.Sorted(maps.Keys(cases)) {
 		tc := cases[name]

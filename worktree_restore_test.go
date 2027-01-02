@@ -1342,6 +1342,7 @@ func TestRestoreOnTheWire(t *testing.T) {
 			`"snapshotRestore":{"outcome":"restored","ref":"r","commit":"c","alreadyRestored":true}`},
 		{worktreeSnapshotRestoreResult{Outcome: snapshotRestoreNotApplied, Reason: snapshotRestoreRefMissing, Ref: "r"},
 			`"snapshotRestore":{"outcome":"snapshot_not_applied","reason":"ref_missing","ref":"r"}`},
+		{worktreeSnapshotRestoreResult{Outcome: snapshotRestoreNoneSaved}, `"snapshotRestore":{"outcome":"none_saved"}`},
 	} {
 		raw, err := json.Marshal(worktreeEnsureResult{SnapshotRestore: &tc.res})
 		if err != nil {
@@ -1360,6 +1361,7 @@ func TestRestoreVocabularyContract(t *testing.T) {
 	for got, want := range map[string]string{
 		snapshotRestoreRestored:       "restored",
 		snapshotRestoreNotApplied:     "snapshot_not_applied",
+		snapshotRestoreNoneSaved:      "none_saved",
 		snapshotRestoreBranchMoved:    "branch_moved",
 		snapshotRestoreRefMissing:     "ref_missing",
 		snapshotRestoreCommitMismatch: "commit_mismatch",

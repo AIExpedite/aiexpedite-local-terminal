@@ -424,6 +424,12 @@ type worktreeEnsureRequest struct {
 	// that reports `capabilities.worktree.restoreSnapshot`.
 	RestoreSnapshotRef    string `json:"restoreSnapshotRef"`
 	RestoreSnapshotCommit string `json:"restoreSnapshotCommit"`
+	// RestoreSnapshotSince, in epoch milliseconds of the server's clock, is when it
+	// sent a removal of this folder whose answer it never got. This computer looks
+	// for the work that was saved since then, and restores it like one that
+	// RestoreSnapshotRef names (worktree_restore_since.go). Never with that field or
+	// ResetBranchToRemote, and only to the same computers.
+	RestoreSnapshotSince *int64 `json:"restoreSnapshotSince"`
 }
 
 type worktreeSeedReport struct {
@@ -527,7 +533,9 @@ type worktreeEnsureResult struct {
 	BranchResetTarget string `json:"branchResetTarget,omitempty"`
 	RescueBranch      string `json:"rescueBranch,omitempty"`
 
-	// SnapshotRestore is absent when the request named no snapshot.
+	// SnapshotRestore is absent when the request asked for no saved work. Every
+	// answer to one with RestoreSnapshotSince has it: without it the server takes
+	// this app for one that does not know the field.
 	SnapshotRestore *worktreeSnapshotRestoreResult `json:"snapshotRestore,omitempty"`
 
 	Deps        []worktreeDepsReport      `json:"deps,omitempty"`
@@ -586,7 +594,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	res.Path, res.Rel = wt.Abs, wt.Rel
 
 	if wt.Exists {
-		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, req, &res)
+		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &req, &res)
 		if cerr != nil {
 			return res, cerr
 		}
@@ -772,6 +780,15 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		res.Registered = true
 	}
 
+	looking := req.RestoreSnapshotSince != nil
+	if looking {
+		// Before anything is read of it, so that no removal saves or takes the folder
+		// between the look and what follows from it.
+		if ctx, err = turn.work(ctx, "looking for the work that was saved before it was removed"); err != nil {
+			return res, err
+		}
+	}
+
 	// Step 3 / 5: report state. Read strictly when the branch decides anything:
 	// a branch read that ran out of time is not a detached HEAD.
 	branchDecides := onBranch && (req.RefuseOtherBranch || resetting)
@@ -795,6 +812,12 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 			return res, err
 		}
 		if state, err = resetWorktreeBranchToRemote(ctx, mainRepo, wt, req, resetTarget, state, &res); err != nil {
+			return res, err
+		}
+	}
+	// A making that goes on has found it already (goOnRestoring).
+	if looking && req.RestoreSnapshotRef == "" {
+		if res.SnapshotRestore, err = findUnheardSnapshot(ctx, mainRepo, wt, &req, turn.making != nil); err != nil {
 			return res, err
 		}
 	}
@@ -1070,7 +1093,7 @@ func ensureCompanion(
 	// Read again: the turn may have been waited for.
 	_, lerr := os.Lstat(wt.Abs)
 	if wt.Exists = lerr == nil; wt.Exists {
-		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, worktreeEnsureRequest{}, &worktreeEnsureResult{})
+		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &worktreeEnsureRequest{}, &worktreeEnsureResult{})
 		if cerr != nil {
 			out.Error = cerr.Error()
 			out.Reason = worktreePolicyRuleOf(cerr)

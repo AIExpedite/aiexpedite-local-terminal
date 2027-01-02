@@ -1071,6 +1071,12 @@ type savedSnapshot struct {
 	staged bool
 }
 
+// claimedSince is the earliest time that this computer's clock can have shown when the
+// server's was at claimedAt, in epoch milliseconds.
+func claimedSince(claimedAt int64) time.Time {
+	return time.UnixMilli(claimedAt).Add(-snapshotClaimSkew)
+}
+
 // findSavedSnapshot finds the snapshot the removal claimed at claimedAt (the
 // server's clock, epoch milliseconds) already took of wt: the newest ref of
 // this path stamped since then, less snapshotClaimSkew, whose first parent is
@@ -1090,7 +1096,7 @@ func findSavedSnapshot(ctx context.Context, mainRepo string, wt resolvedWorktree
 	if err != nil {
 		return nil, err
 	}
-	since := time.UnixMilli(claimedAt).Add(-snapshotClaimSkew)
+	since := claimedSince(claimedAt)
 	for _, r := range refs {
 		if r.stamp.Before(since) {
 			break

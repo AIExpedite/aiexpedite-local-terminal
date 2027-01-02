@@ -1330,27 +1330,34 @@ func firstReflogCommit(ctx context.Context, adminDir string) (string, error) {
 		}
 		return "", wtTimeoutOnly(err)
 	}
+	// "<before> <after> <who> ...".
+	if fields := strings.Fields(firstReflogLine(adminDir)); len(fields) > 1 && gitShaPattern.MatchString(fields[1]) {
+		return fields[1], nil
+	}
+	return "", nil
+}
+
+// firstReflogLine is the first line of the log that a worktree's HEAD has in its admin
+// record, or "".
+func firstReflogLine(adminDir string) string {
 	record, err := openAdminRecord(adminDir)
 	if err != nil {
-		return "", nil
+		return ""
 	}
 	defer record.Close()
 	logs, err := record.dir("logs")
 	if err != nil {
-		return "", nil
+		return ""
 	}
 	defer logs.Close()
 	file, _, err := logs.openFile("HEAD")
 	if err != nil {
-		return "", nil
+		return ""
 	}
 	defer file.Close()
-	// Its first line: "<before> <after> <who> ...".
-	line, _ := io.ReadAll(io.LimitReader(file, gitPointerLimit))
-	if fields := strings.Fields(string(line)); len(fields) > 1 && gitShaPattern.MatchString(fields[1]) {
-		return fields[1], nil
-	}
-	return "", nil
+	start, _ := io.ReadAll(io.LimitReader(file, gitPointerLimit))
+	line, _, _ := strings.Cut(string(start), "\n")
+	return line
 }
 
 // unopenedFolderError is a folder that git could not open. git leaves it out with a
@@ -1527,7 +1534,8 @@ func resolvedUnder(base, p string) string {
 // of anybody's in it: it is in the trash, and the worktree is to be made. git that
 // an earlier run of this app left at work there is waited for, or ended. One whose
 // restore of the saved work that req asks for was cut off becomes the turn's own making.
-func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, req worktreeEnsureRequest, res *worktreeEnsureResult) (cleared bool, err error) {
+// When req asks for that by its time, it names the work afterwards.
+func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, req *worktreeEnsureRequest, res *worktreeEnsureResult) (cleared bool, err error) {
 	if err := t.waitForLeftReset(ctx); err != nil {
 		return false, err
 	}
@@ -1565,9 +1573,19 @@ func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, req
 }
 
 // goOnRestoring makes the making that u is left of the turn's own, when it was cut off
-// while the saved work that req names was being put back.
-func (t *worktreeTurn) goOnRestoring(ctx context.Context, u *unfinishedWorktree, req worktreeEnsureRequest) (bool, error) {
-	if u.mark == nil || u.mark.Restoring == "" || req.RestoreSnapshotRef == "" || !hasIndex(u.adminDir) || u.pointerFinding() != "" {
+// while the saved work that req names, or looks for, was being put back.
+func (t *worktreeTurn) goOnRestoring(ctx context.Context, u *unfinishedWorktree, req *worktreeEnsureRequest) (bool, error) {
+	if u.mark == nil || u.mark.Restoring == "" || !hasIndex(u.adminDir) || u.pointerFinding() != "" {
+		return false, nil
+	}
+	if req.RestoreSnapshotSince != nil {
+		found, err := lookForSnapshotSince(ctx, u.mainRepo, t.wt, *req.RestoreSnapshotSince)
+		if err != nil || found == nil || found.commit != u.mark.Restoring {
+			return false, err
+		}
+		req.RestoreSnapshotRef, req.RestoreSnapshotCommit = found.ref, found.commit
+	}
+	if req.RestoreSnapshotRef == "" {
 		return false, nil
 	}
 	commit, _, err := readRestoreRef(ctx, u.mainRepo, req.RestoreSnapshotRef)

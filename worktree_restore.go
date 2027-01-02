@@ -8,7 +8,8 @@
 // tree is the files as they were on disk, its first parent the worktree's HEAD,
 // and its second parent, when there is one, what was staged.
 // `__worktree_ensure__` restores the one the request names
-// (`restoreSnapshotRef`), only on the HEAD it was taken from.
+// (`restoreSnapshotRef`), or one it looks for (worktree_restore_since.go), only on the
+// HEAD it was taken from.
 //
 // IT WRITES INTO A PERSON'S FOLDER, so it never touches a file it cannot name:
 //
@@ -50,7 +51,7 @@ import (
 
 // What an ensure answers about the restore it was asked for: shared-constants
 // WORKTREE_SNAPSHOT_RESTORE_OUTCOMES and WORKTREE_SNAPSHOT_NOT_APPLIED_REASONS,
-// word for word.
+// word for word. The third outcome is snapshotRestoreNoneSaved.
 const (
 	snapshotRestoreRestored   = "restored"
 	snapshotRestoreNotApplied = "snapshot_not_applied"
@@ -73,7 +74,7 @@ type worktreeSnapshotRestoreResult struct {
 	Outcome string `json:"outcome"`
 	// Reason is why Outcome is snapshot_not_applied.
 	Reason string `json:"reason,omitempty"`
-	Ref    string `json:"ref"`
+	Ref    string `json:"ref,omitempty"`
 	// Commit is what Ref points at, empty when there is no such ref.
 	Commit string `json:"commit,omitempty"`
 	// AlreadyRestored: the worktree held the snapshot before this ensure.
@@ -90,6 +91,9 @@ var (
 
 // checkRestoreRequest refuses a restore of anything but a snapshot of wt's own.
 func checkRestoreRequest(wt resolvedWorktreePath, req worktreeEnsureRequest) error {
+	if err := checkRestoreSince(req); err != nil {
+		return err
+	}
 	if req.RestoreSnapshotRef == "" {
 		return nil
 	}
