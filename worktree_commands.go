@@ -835,7 +835,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	if serr != nil {
 		return res, serr
 	}
-	state, back, err := withLostBranchBack(ctx, mainRepo, wt, worktreeRecordOf(mainRepo, wt.Abs), state, readState)
+	state, back, err := withLostBranchBack(ctx, mainRepo, wt, worktreeRecordOf(mainRepo, wt.Abs), state, readBranchState)
 	if err != nil {
 		return res, err
 	}

@@ -436,13 +436,8 @@ func moveLostBranchBack(ctx context.Context, mainRepo string, wt resolvedWorktre
 // time, or the refusal of a worktree whose commits are known and could not be put back.
 func withLostBranchBack(ctx context.Context, mainRepo string, wt resolvedWorktreePath, adminDir string, state wtWorktreeState,
 	readState func(context.Context, string) (wtWorktreeState, error)) (wtWorktreeState, string, error) {
-	if state.Head == "" {
-		// Once more, because a read that ran out of time names no commit either.
-		now, err := readWorktreeHead(ctx, wt.Abs, true)
-		if err != nil {
-			return state, "", err
-		}
-		state.Head, state.Branch, state.Detached = now.Head, now.Branch, now.Detached
+	if state.headErr != nil {
+		return state, "", nil // a HEAD that could not be read does not say that commits are lost
 	}
 	note, err := putBackLostBranch(ctx, mainRepo, wt, adminDir, state)
 	switch {
