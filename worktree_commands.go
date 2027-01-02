@@ -866,6 +866,9 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	}
 	res.Branch, res.Head, res.Detached = state.Branch, state.Head, state.Detached
 	res.Dirty, res.DirtyPaths = state.Dirty, state.DirtyPaths
+	if state.unopened != nil {
+		res.Notes = append(res.Notes, state.unopened.Error()+"; it counts as uncommitted work")
+	}
 	res.HasUpstream = state.HasUpstream
 	if state.Branch != "" {
 		res.Ahead, res.Behind, res.AheadBehindAgainst = wtAheadBehind(ctx, wt.Abs, remote, state.Branch, defaultBranch)

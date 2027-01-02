@@ -420,6 +420,9 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		}
 		if !discard && !discardReviewed {
 			res.Kept, res.KeptReason, res.Detail = true, keptReasonStateUnreadable, stateErr.Error()
+			if unopened := unopenedFolderOf(stateErr); unopened != nil {
+				res.Detail = unopenedFolderDetail(unopened)
+			}
 			return res, nil
 		}
 	}
@@ -1088,7 +1091,13 @@ var worktreeRemoveBeforeCheck = func(check string) {}
 // removeWorktreeReadState is the state read of a removal: the strict one,
 // because a removal decides from HEAD and the branch (wtReadStateStrict). A
 // test seam: a test makes it time out, or fail otherwise.
-var removeWorktreeReadState = wtReadStateStrict
+var removeWorktreeReadState = func(ctx context.Context, path string) (wtWorktreeState, error) {
+	state, err := wtReadStateStrict(ctx, path)
+	if err == nil && state.unopened != nil {
+		err = state.unopened
+	}
+	return state, err
+}
 
 // removeWorktreeUnpushedCommits is the unpushed read of a removal: the proof,
 // and a confirmed delete's report. A test seam: a test makes it time out while

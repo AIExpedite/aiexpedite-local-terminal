@@ -1164,7 +1164,7 @@ func (u *unfinishedWorktree) filesNotOf(ctx context.Context, gitDir, commit stri
 	}
 	entries, err := look.foreign(ctx, gitDir, u.wt.Abs, commit, "", 0)
 	if unopened := (*unopenedFolderError)(nil); errors.As(err, &unopened) {
-		return unfinishedFinding{what: unopened.Error(), keptReason: keptReasonStateUnreadable}, nil
+		return unfinishedFinding{what: "a folder that git cannot open, so what is in it is not known: " + unopened.folder, keptReason: keptReasonStateUnreadable}, nil
 	}
 	if err != nil {
 		return unfinishedFinding{}, err
@@ -1366,22 +1366,14 @@ func firstReflogLine(adminDir string) string {
 	return line
 }
 
-// unopenedFolderError is a folder that git could not open. git leaves it out with a
-// warning and exits 0, so what is in there is not known.
-type unopenedFolderError struct{ folder string }
-
-func (e *unopenedFolderError) Error() string {
-	return fmt.Sprintf("a folder that git cannot open, so what is in it is not known: %s", e.folder)
-}
-
 // lookGit runs a git that reads the repository at gitDir with its files at workTree, and
-// splits what it prints at each NUL. LC_ALL=C, because one of its warnings is read.
+// splits what it prints at each NUL. A folder that git ignores counts here when it cannot be
+// opened: nothing in an unfinished folder is known to be derived.
 func lookGit(ctx context.Context, gitDir, workTree string, env []string, args ...string) ([]string, error) {
-	out, errOut, err := wtRunGitFull(ctx, workTree, worktreeWorkLimit, slices.Concat(wtReadOnlyGitEnv, []string{"LC_ALL=C"}, env), "",
+	out, errOut, err := wtRunGitFull(ctx, workTree, worktreeWorkLimit, slices.Concat(wtReadOnlyGitEnv, []string{gitWarnsOfUnopened}, env), "",
 		append([]string{"--git-dir=" + gitDir, "--work-tree=" + workTree}, args...)...)
-	if _, warned, found := strings.Cut(errOut, "could not open directory '"); err == nil && found {
-		folder, _, _ := strings.Cut(warned, "':")
-		err = &unopenedFolderError{folder}
+	if folders := unopenedFoldersIn(errOut); err == nil && len(folders) > 0 {
+		err = &unopenedFolderError{folder: folders[0]}
 	}
 	return splitNul(out), err
 }
@@ -1654,7 +1646,7 @@ func (t *worktreeTurn) cutOffResetError(ctx context.Context, reset *worktreeRese
 	if reset == nil {
 		return nil
 	}
-	out, err := wtGitReadRaw(ctx, t.wt.Abs, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=all")
+	out, err := wtGitStatus(ctx, t.wt.Abs, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=all")
 	if err != nil {
 		return fmt.Errorf("a reset of this worktree's branch was cut off, and what it left could not be read: %w", err)
 	}

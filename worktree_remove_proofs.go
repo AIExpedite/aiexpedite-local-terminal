@@ -377,6 +377,13 @@ func submoduleWorkOf(ctx context.Context, sub submoduleGitDir, wtAbs string, pin
 	}
 	// Everything in it, whatever the settings leave out of a status: this is work.
 	dirty, serr := worktreeStatus(ctx, workTree, true, false)
+	if unopened := unopenedFolderOf(serr); unopened != nil {
+		at, err := filepath.Rel(wtAbs, workTree)
+		if err != nil {
+			at = sub.Name
+		}
+		return &submoduleWork{KeptReason: keptReasonUncommittedWork, Detail: unopenedFolderDetail(unopened.in(filepath.ToSlash(at)))}
+	}
 	if serr != nil {
 		return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(serr),
 			Detail: fmt.Sprintf("could not read the status of submodule %s: %v", sub.Name, serr)}

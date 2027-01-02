@@ -527,6 +527,9 @@ type wtWorktreeState struct {
 	// stands that is none of this one's. Nobody looked into them, so a caller that
 	// would delete or move files treats them as work.
 	foreign []string
+	// unopened is a folder that git could not open. Its name is among the dirty paths,
+	// because nobody knows what is in it.
+	unopened *unopenedFolderError
 }
 
 // wtMaxDirtySample bounds the dirty-path sample in a result.
@@ -609,7 +612,10 @@ func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wt
 		return st, err
 	}
 	entries, err := worktreeStatus(ctx, path, true, true)
-	if err != nil {
+	if st.unopened = unopenedFolderOf(err); st.unopened != nil {
+		folder := st.unopened.folder
+		entries = append([]statusEntry{{line: untrackedEntry + folder, path: folder}}, entries...)
+	} else if err != nil {
 		return st, err
 	}
 	for _, e := range entries {

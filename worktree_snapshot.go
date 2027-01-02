@@ -248,11 +248,10 @@ type snapshotGitCall struct {
 	timeout time.Duration
 }
 
-// run runs the call and returns stdout untrimmed. LC_ALL=C, because two of
-// git's messages are read: a full disk, and a folder it could not open, which
-// git only warns about and which is a failure here.
+// run runs the call and returns stdout untrimmed. Two of git's messages are read: a full
+// disk, and a folder it could not open, which is a failure here (git_unopened.go).
 func (c snapshotGitCall) run(ctx context.Context, args ...string) (string, error) {
-	env := append(append([]string(nil), wtReadOnlyGitEnv...), "LC_ALL=C")
+	env := append(append([]string(nil), wtReadOnlyGitEnv...), gitWarnsOfUnopened)
 	if c.index != "" {
 		env = append(env, "GIT_INDEX_FILE="+c.index)
 	}
@@ -263,8 +262,8 @@ func (c snapshotGitCall) run(ctx context.Context, args ...string) (string, error
 		timeout = c.timeout
 	}
 	out, errOut, err := snapshotRunGit(ctx, c.dir, timeout, env, c.stdin, full...)
-	if err == nil && strings.Contains(errOut, "could not open directory") {
-		err = &wtGitError{Args: full, Stderr: errOut, Err: errors.New("git could not read a folder")}
+	if err == nil {
+		err = unopenedFolderErrorOf(ctx, c.dir, full, errOut)
 	}
 	return out, err
 }

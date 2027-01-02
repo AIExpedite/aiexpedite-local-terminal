@@ -233,7 +233,7 @@ var trashPointerUnlink = func(path string, unlink func() error) error { return u
 // trashEntryStatus runs one `git status` of the check after the rename: a read
 // (wtGitReadRaw: no optional locks, no fsmonitor), untrimmed. A test seam: a
 // test makes it fail.
-var trashEntryStatus wtGitRunner = wtGitReadRaw
+var trashEntryStatus wtGitRunner = wtGitStatus
 
 // worktreeRemoveAfterTrashRename runs right after a removal renamed the
 // worktree into the trash, before the check after the rename. A test seam: a
