@@ -73,6 +73,7 @@ var runClaudeSmokeCommand = func(ctx context.Context, path string, args []string
 	// a console window flashes on the user's desktop. Same treatment as every
 	// other silent probe.
 	hideWindow(cmd)
+	guardBatchLaunch(cmd)
 	err = cmd.Run()
 	return outBuf.Bytes(), errBuf.Bytes(), err
 }

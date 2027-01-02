@@ -67,7 +67,7 @@ func TestSetOfflinePersistsToConfig(t *testing.T) {
 	// cfg.Save(ConfigPath()) writes into a tmpdir we control rather than the
 	// real user profile. baseDir is a package-level var set once in init();
 	// swapping it here is safe because none of the other concurrent-goroutine
-	// code (pubsub, tmux, ttyd) runs during a `go test` invocation.
+	// code (pubsub) runs during a `go test` invocation.
 	oldBaseDir := baseDir
 	baseDir = t.TempDir()
 	t.Cleanup(func() { baseDir = oldBaseDir })

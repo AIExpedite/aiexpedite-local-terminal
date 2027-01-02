@@ -540,8 +540,8 @@ func TestSnapshotBesideUnpushedCommits(t *testing.T) {
 	}
 }
 
-// Every git call of a snapshot is a read of the worktree: no optional locks, no
-// file-system monitor, and every one that can write an index names a copy.
+// Every git call of a snapshot is a read of the worktree: no optional locks, and every
+// one that can write an index names a copy.
 func TestSnapshotNeverWritesTheRealIndex(t *testing.T) {
 	fx, path := snapshotFixture(t, "feature/snapshot-read-only", nil, nil)
 	wtWrite(t, filepath.Join(path, "README.md"), "staged\n")
@@ -555,7 +555,7 @@ func TestSnapshotNeverWritesTheRealIndex(t *testing.T) {
 	prev := snapshotRunGit
 	ran := map[string]bool{}
 	snapshotRunGit = func(ctx context.Context, dir string, timeout time.Duration, env []string, stdin string, args ...string) (string, string, error) {
-		if !slices.Contains(env, "GIT_OPTIONAL_LOCKS=0") || !slices.Contains(args, "core.fsmonitor=false") {
+		if !slices.Contains(env, "GIT_OPTIONAL_LOCKS=0") {
 			t.Errorf("git %v ran with env %v", args, env)
 		}
 		for _, verb := range []string{"add", "write-tree", "update-index", "status", "ls-files"} {

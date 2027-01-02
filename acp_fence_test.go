@@ -156,14 +156,14 @@ func TestACPSendFencesOnlyTheSelectedDrivers(t *testing.T) {
 	t.Cleanup(func() { child.exit(); _ = child.stdinW.Close() })
 
 	m := newACPManager(nil, openCodeACPProfile)
-	m.sessions["oc"] = &ACPSession{ID: "oc", Stdin: child.stdinW, status: "running", WorkspaceRoot: root, fence: newACPClientFence(openCodeACPProfile)}
+	m.sessions["oc"] = &ACPSession{ID: "oc", Stdin: child.stdinW, status: "running", ranIn: startedIn(t, root), fence: newACPClientFence(openCodeACPProfile)}
 	err = m.Send("oc", `{"jsonrpc":"2.0","id":1,"method":"session/set_mode","params":{"sessionId":"s","modeId":"auto"}}`)
 	if acpTypedErrorCode(err) != acpErrorCodeFrameRefused {
 		t.Fatalf("opencode set_mode: %v", err)
 	}
 
 	g := NewGrokACPManager(nil)
-	g.sessions["gk"] = &GrokACPSession{ID: "gk", Stdin: child.stdinW, status: "running", WorkspaceRoot: root}
+	g.sessions["gk"] = &GrokACPSession{ID: "gk", Stdin: child.stdinW, status: "running", ranIn: startedIn(t, root)}
 	if err := g.Send("gk", `{"jsonrpc":"2.0","id":2,"method":"_x.ai/interject","params":{"sessionId":"s","text":"x","interjectionId":"a"}}`); err != nil {
 		t.Fatalf("a Grok frame was fenced by the family allowlist: %v", err)
 	}

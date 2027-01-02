@@ -17,6 +17,11 @@ import (
 	"time"
 )
 
+// startAgyPTY starts agy in a terminal with the signed full auto it needs there.
+func startAgyPTY(sm *SessionManager, id, dir string, publishFn PublishFunc) error {
+	return sm.StartSessionResumingWithPermission(id, "agy", nil, dir, "ws", "uid", 30000, true, "", permissionModeFullAuto, publishFn)
+}
+
 // runAgyPTYSession copies the test binary to an `agy` on PATH (so the PTY
 // eligibility allowlist matches), starts a tty=true session in the given mock
 // mode, and returns every published frame once the session ends.
@@ -27,7 +32,7 @@ func runAgyPTYSession(t *testing.T, mockMode string) []resultMsg {
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(mockCLIEnvVar, mockMode)
 
-	sm := NewSessionManager(nil)
+	sm := NewSessionManager(permCfg(true))
 	id := fmt.Sprintf("pty-agy-%d", time.Now().UnixNano())
 	var mu sync.Mutex
 	var captured []resultMsg
@@ -37,8 +42,8 @@ func runAgyPTYSession(t *testing.T, mockMode string) []resultMsg {
 		mu.Unlock()
 	}
 
-	if err := sm.StartSession(id, "agy", nil, tmpDir, "ws", "uid", 30000, true, publishFn); err != nil {
-		t.Fatalf("StartSession(tty=true): %v", err)
+	if err := startAgyPTY(sm, id, tmpDir, publishFn); err != nil {
+		t.Fatalf("starting agy in a terminal: %v", err)
 	}
 
 	deadline := time.Now().Add(15 * time.Second)
@@ -132,10 +137,10 @@ func TestStartSession_PTY_HoldsItsWorkDirInTheFence(t *testing.T) {
 	t.Setenv(mockCLIEnvVar, "agy-prompt-hang")
 	before := liveWorkDirKeys()
 
-	sm := NewSessionManager(nil)
+	sm := NewSessionManager(permCfg(true))
 	id := fmt.Sprintf("pty-fence-%d", time.Now().UnixNano())
-	if err := sm.StartSession(id, "agy", nil, tmpDir, "ws", "uid", 30000, true, func(resultMsg) {}); err != nil {
-		t.Fatalf("StartSession(tty=true): %v", err)
+	if err := startAgyPTY(sm, id, tmpDir, func(resultMsg) {}); err != nil {
+		t.Fatalf("starting agy in a terminal: %v", err)
 	}
 	assertLiveWorkDir(t, id, tmpDir)
 	if err := sm.EndSession(id); err != nil {
@@ -147,7 +152,7 @@ func TestStartSession_PTY_HoldsItsWorkDirInTheFence(t *testing.T) {
 	fenced := t.TempDir()
 	fenceDirForTest(t, fenced)
 	refused := id + "-fenced"
-	assertFenceRefusal(t, sm.StartSession(refused, "agy", nil, fenced, "ws", "uid", 30000, true, func(resultMsg) {}))
+	assertFenceRefusal(t, startAgyPTY(sm, refused, fenced, func(resultMsg) {}))
 	if sm.GetSession(refused) != nil {
 		t.Fatal("a refused start left a session")
 	}
@@ -156,7 +161,7 @@ func TestStartSession_PTY_HoldsItsWorkDirInTheFence(t *testing.T) {
 	// Admitted, registered, and then pty.Start cannot run the child.
 	installUnlaunchableCLI(t, "agy")
 	unlaunchable := id + "-unlaunchable"
-	assertLaunchFailed(t, sm.StartSession(unlaunchable, "agy", nil, tmpDir, "ws", "uid", 30000, true, func(resultMsg) {}))
+	assertLaunchFailed(t, startAgyPTY(sm, unlaunchable, tmpDir, func(resultMsg) {}))
 	if sm.GetSession(unlaunchable) != nil {
 		t.Fatal("a start whose child never ran left a session")
 	}

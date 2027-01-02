@@ -219,9 +219,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	// Once started, the move runs to its end although the caller may have stopped
 	// waiting: a git stopped in the middle leaves a half-moved tree and its index
 	// lock, and every later ensure would refuse that tree as uncommitted work. The
-	// network time limit, because a filter such as Git LFS downloads here. And no
-	// file-system monitor: --keep must look at the files themselves, and a daemon
-	// must not be started in the worktree (wtReadOnlyGitConfig).
+	// network time limit, because a filter such as Git LFS downloads here.
 	moving := context.WithoutCancel(ctx)
 	if err := submodules.prepare(moving); err != nil {
 		return state, err
@@ -234,8 +232,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		}
 		return state, err
 	}
-	_, resetErr := wtGitNetwork(moving, wt.Abs,
-		slices.Concat(wtReadOnlyGitConfig, []string{"reset", "--keep", "--no-recurse-submodules", target.Sha})...)
+	_, resetErr := wtGitNetwork(moving, wt.Abs, "reset", "--keep", "--no-recurse-submodules", target.Sha)
 	var left []string
 	if head, err := wtRevParse(moving, wt.Abs, "HEAD"); err == nil && head == target.Sha {
 		left = submodules.finish(moving)

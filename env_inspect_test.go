@@ -43,20 +43,25 @@ func TestApplyTimeoutPolicy_DestructiveNeverAutoApprovedOnTimeout(t *testing.T) 
 	allowOnTimeout := &Config{ApprovalTimeoutAction: "allow"}
 	denyOnTimeout := &Config{ApprovalTimeoutAction: "deny"}
 
-	// Destructive step + allow-on-timeout: a timeout/deny MUST stay denied.
+	// Destructive step + allow-on-timeout: a timeout MUST be a denial.
 	destructive := commandMsg{RiskLevel: "destructive"}
-	if got := applyTimeoutPolicy(ApprovalDeny, allowOnTimeout, destructive); got != ApprovalDeny {
+	if got := applyTimeoutPolicy(ApprovalNoAnswer, allowOnTimeout, destructive); got != ApprovalDeny {
 		t.Errorf("destructive step must stay denied on timeout even with allow-on-timeout, got %v", got)
 	}
 
 	// Non-destructive step + allow-on-timeout: timeout upgrades to a one-time approval.
 	safe := commandMsg{RiskLevel: "safe_write"}
-	if got := applyTimeoutPolicy(ApprovalDeny, allowOnTimeout, safe); got != ApprovalOnce {
+	if got := applyTimeoutPolicy(ApprovalNoAnswer, allowOnTimeout, safe); got != ApprovalOnce {
 		t.Errorf("safe_write step should auto-approve on timeout with allow-on-timeout, got %v", got)
 	}
 
+	// Only silence is upgraded, never a person's "No".
+	if got := applyTimeoutPolicy(ApprovalDeny, allowOnTimeout, safe); got != ApprovalDeny {
+		t.Errorf("allow-on-timeout turned a No into %v", got)
+	}
+
 	// deny-on-timeout: nothing is ever upgraded.
-	if got := applyTimeoutPolicy(ApprovalDeny, denyOnTimeout, safe); got != ApprovalDeny {
+	if got := applyTimeoutPolicy(ApprovalNoAnswer, denyOnTimeout, safe); got != ApprovalDeny {
 		t.Errorf("deny-on-timeout config must keep a deny, got %v", got)
 	}
 

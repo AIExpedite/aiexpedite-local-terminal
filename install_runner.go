@@ -46,9 +46,6 @@ type DependencySpec struct {
 	PromptDescription string
 	// WingetID is the WinGet package identifier, e.g. "Git.Git".
 	WingetID string
-	// ScoopID, when non-empty, is a Scoop package id used as a Windows
-	// fallback if WinGet is unavailable or fails (e.g. "ttyd").
-	ScoopID string
 	// UnixPackage is the package name for brew/apt on macOS/Linux, e.g. "git".
 	UnixPackage string
 	// Optional marks a dependency the app keeps running without (e.g. Git,
@@ -62,13 +59,6 @@ type DependencySpec struct {
 	// install succeeds, e.g. "git". Used to confirm the install actually
 	// landed (WinGet can report success while the binary isn't yet visible).
 	VerifyCommand string
-	// PostInstall, when set, is an in-process detector run after each manager
-	// attempt; its result — not the manager exit code — decides success, and
-	// it may augment the process PATH so a freshly-installed tool is usable
-	// immediately (needed for tools used in-process, e.g. ttyd). When nil,
-	// success is inferred from the manager exit code (fine for tools the app
-	// only needs after a restart, e.g. Git).
-	PostInstall func() bool
 	// ManualURL is the vendor download page opened for "install manually".
 	ManualURL string
 	// TroubleshootURL is the docs page opened for "view troubleshooting".
@@ -230,10 +220,9 @@ func runDependencyInstall(spec DependencySpec) error {
 
 // installDeclinedAtRecovery records an explicit opt-out from the recovery
 // dialog ("Skip for now") and returns an error WRAPPING errInstallDeclined.
-// Callers distinguish the two outcomes: installTtydWindows exits cleanly with
-// finish-the-install instructions on an opt-out but treats an unrecovered
-// failure as fatal, and ensureGit reports "skipped" rather than a raw error. It
-// still carries the classified reason in its message for logs and support.
+// Callers distinguish the two outcomes: ensureGit reports an opt-out as
+// "skipped" rather than as a raw error. It still carries the classified reason
+// in its message for logs and support.
 func installDeclinedAtRecovery(spec DependencySpec, o installOutcome) error {
 	LogSecurityEvent(SecEvtInstallDeclined, "user exited recovery",
 		"component", spec.DisplayName, "at", "recovery",

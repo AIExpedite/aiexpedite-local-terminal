@@ -3,10 +3,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,7 +31,9 @@ func SetStorageConfig(cfg *Config) {
 	globalStorageConfig = cfg
 }
 
-// GetStorageClient returns a reusable GCS client (creates one if needed)
+// GetStorageClient returns a reusable GCS client (creates one if needed). It signs
+// in as this computer's registration or not at all: left to itself the library
+// takes the Google login of whoever uses this computer.
 func GetStorageClient(ctx context.Context) (*storage.Client, error) {
 	globalStorageClientLock.Lock()
 	defer globalStorageClientLock.Unlock()
@@ -40,30 +42,25 @@ func GetStorageClient(ctx context.Context) (*storage.Client, error) {
 		return globalStorageClient, nil
 	}
 
-	// Build client options - use WIF if configured, otherwise fall back to ADC
-	var clientOpts []option.ClientOption
-	if globalStorageConfig != nil && IsWIFConfigured(globalStorageConfig) {
-		fmt.Println("[storage] using Workload Identity Federation for authentication")
-		fmt.Printf("[storage]   Token endpoint:  %s\n", globalStorageConfig.TokenEndpoint)
-		fmt.Printf("[storage]   WIF audience:    %s\n", globalStorageConfig.WIFAudience)
-		fmt.Printf("[storage]   Service account: %s\n", globalStorageConfig.WIFServiceAccount)
-		fmt.Printf("[storage]   Bucket:          %s\n", globalStorageConfig.StorageBucket)
-		tokenSource := NewWIFTokenSource(globalStorageConfig)
-		// Wrap with ReuseTokenSource to cache and auto-refresh tokens
-		clientOpts = append(clientOpts, option.WithTokenSource(
-			oauth2.ReuseTokenSource(nil, tokenSource),
-		))
-	} else {
-		fmt.Println("[storage] using Application Default Credentials (ADC)")
+	if globalStorageConfig == nil || !IsWIFConfigured(globalStorageConfig) {
+		return nil, errors.New("this computer's registration has no cloud sign-in")
 	}
+	fmt.Println("[storage] using Workload Identity Federation for authentication")
+	fmt.Printf("[storage]   Token endpoint:  %s\n", globalStorageConfig.TokenEndpoint)
+	fmt.Printf("[storage]   WIF audience:    %s\n", globalStorageConfig.WIFAudience)
+	fmt.Printf("[storage]   Service account: %s\n", globalStorageConfig.WIFServiceAccount)
+	fmt.Printf("[storage]   Bucket:          %s\n", globalStorageConfig.StorageBucket)
 
-	client, err := storage.NewClient(ctx, clientOpts...)
+	// Wrap with ReuseTokenSource to cache and auto-refresh tokens
+	client, err := storage.NewClient(ctx, option.WithTokenSource(
+		oauth2.ReuseTokenSource(nil, NewWIFTokenSource(globalStorageConfig)),
+	))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create GCS client: %w", err)
 	}
 
 	// Validate auth by checking bucket exists (catches WIF token exchange errors early)
-	if globalStorageConfig != nil && globalStorageConfig.StorageBucket != "" {
+	if globalStorageConfig.StorageBucket != "" {
 		_, err = client.Bucket(globalStorageConfig.StorageBucket).Attrs(ctx)
 		if err != nil {
 			client.Close()
@@ -107,18 +104,18 @@ type UploadResult struct {
 type UploadError struct {
 	File  string `json:"file"`
 	Error string `json:"error"`
+	// refused: what was in the file's place is never uploaded (artifact_upload.go).
+	// Reported like a failure, so the agent can write a real file instead, but it
+	// says nothing about the command that ran.
+	refused bool
 }
 
-// InitStorageClient creates GCS client using ADC (Application Default Credentials)
-func InitStorageClient(ctx context.Context) (*storage.Client, error) {
-	return storage.NewClient(ctx)
-}
-
-// UploadFile uploads a single file to GCS with workspace isolation
-func UploadFile(
+// uploadArtifact uploads the file found at localPath to GCS with workspace isolation
+func uploadArtifact(
 	ctx context.Context,
 	client *storage.Client,
 	bucketName string,
+	found *foundArtifacts,
 	localPath string,
 	workspaceID string,
 	executionID string,
@@ -130,23 +127,14 @@ func UploadFile(
 	trackUploadStart()
 	defer trackUploadEnd()
 
-	// Open local file
-	file, err := os.Open(localPath)
+	file, stat, err := found.open(localPath)
 	if err != nil {
 		return FileInfo{}, fmt.Errorf("failed to open file: %w", err)
 	}
 	defer file.Close()
 
-	// Get file info
-	stat, err := file.Stat()
-	if err != nil {
-		return FileInfo{}, fmt.Errorf("failed to stat file: %w", err)
-	}
-
-	// Reject files exceeding size cap (100 MB)
-	const maxUploadFileSize = 100 * 1024 * 1024
 	if stat.Size() > maxUploadFileSize {
-		return FileInfo{}, fmt.Errorf("file too large: %d bytes (max %d)", stat.Size(), maxUploadFileSize)
+		return FileInfo{}, uploadTooLarge(stat.Size())
 	}
 
 	// Build GCS path with workspace isolation
@@ -163,35 +151,15 @@ func UploadFile(
 		"size", stat.Size(),
 		"gcsPath", gcsPath)
 
-	// Upload to GCS
-	bucket := client.Bucket(bucketName)
-	obj := bucket.Object(gcsPath)
-	writer := obj.NewWriter(ctx)
-
-	// Set metadata. Custom-Time marks the object as TRANSIENT: the bucket's
-	// lifecycle rule sweeps media by `daysSinceCustomTime`, which GCS never
-	// satisfies for an object without it, so permanent workspace media under
-	// the same `private/workspace/` root (scene clips, uploads, renders) is
-	// left alone and only these session uploads age out.
-	writer.ContentType = detectContentType(filename)
-	writer.CustomTime = time.Now().UTC()
-	writer.Metadata = map[string]string{
+	contentType := detectContentType(filename)
+	size, err := storeObject(ctx, client.Bucket(bucketName).Object(gcsPath), contentType, map[string]string{
 		"uploaded-by":   "aiexpedite-local-terminal",
 		"workspace-id":  workspaceID,
 		"execution-id":  executionID,
 		"original-name": filename,
-	}
-
-	// Copy file data
-	if _, err := io.Copy(writer, file); err != nil {
-		// Close the writer to release the GCS connection; ignore the close error
-		// here since the copy error is the root cause we want to surface.
-		_ = writer.Close()
-		return FileInfo{}, fmt.Errorf("failed to upload: %w", err)
-	}
-
-	if err := writer.Close(); err != nil {
-		return FileInfo{}, fmt.Errorf("failed to finalize upload: %w", err)
+	}, file)
+	if err != nil {
+		return FileInfo{}, err
 	}
 
 	log.Info("File uploaded successfully", "file", filename, "gcsPath", gcsPath)
@@ -199,32 +167,55 @@ func UploadFile(
 	return FileInfo{
 		Path: fmt.Sprintf("gs://%s/%s", bucketName, gcsPath),
 		Name: filename,
-		Size: stat.Size(),
-		Type: writer.ContentType,
+		Size: size,
+		Type: contentType,
 	}, nil
 }
 
-// UploadFiles uploads multiple files concurrently with error collection
-func UploadFiles(
-	ctx context.Context,
-	client *storage.Client,
-	bucketName string,
-	localPaths []string,
-	workspaceID string,
-	executionID string,
-	log *slog.Logger,
-) UploadResult {
-	return uploadFilesWithProgress(ctx, client, bucketName, localPaths, workspaceID, executionID, log, nil)
+// storeObject stores all that file holds as obj, or nothing. The file can still be
+// growing, so the limit on an upload is held while it is read.
+func storeObject(ctx context.Context, obj *storage.ObjectHandle, contentType string, metadata map[string]string, file io.Reader) (int64, error) {
+	// Closing a writer stores what it was given so far. Cancelling its context is
+	// what abandons it.
+	ctx, abandon := context.WithCancel(ctx)
+	defer abandon()
+	writer := obj.NewWriter(ctx)
+
+	// Set metadata. Custom-Time marks the object as TRANSIENT: the bucket's
+	// lifecycle rule sweeps media by `daysSinceCustomTime`, which GCS never
+	// satisfies for an object without it, so permanent workspace media under
+	// the same `private/workspace/` root (scene clips, uploads, renders) is
+	// left alone and only these session uploads age out.
+	writer.ContentType = contentType
+	writer.CustomTime = time.Now().UTC()
+	writer.Metadata = metadata
+
+	size, err := io.Copy(writer, io.LimitReader(file, maxUploadFileSize+1))
+	if err == nil && size > maxUploadFileSize {
+		err = uploadTooLarge(size)
+	}
+	if err != nil {
+		// Close the writer to release the GCS connection; ignore the close error
+		// here since the copy error is the root cause we want to surface.
+		abandon()
+		_ = writer.Close()
+		return 0, fmt.Errorf("failed to upload: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return 0, fmt.Errorf("failed to finalize upload: %w", err)
+	}
+	return size, nil
 }
 
-// uploadFilesWithProgress reports each result as soon as its worker completes.
-// This lets bounded callers retain metadata for successful objects even when
-// another worker does not unwind promptly after cancellation.
-func uploadFilesWithProgress(
+// uploadArtifacts uploads what a scan found, several files at once. A non-nil
+// onResult is told each result as soon as its worker completes, which lets a
+// bounded caller retain metadata for successful objects even when another worker
+// does not unwind promptly after cancellation.
+func uploadArtifacts(
 	ctx context.Context,
 	client *storage.Client,
 	bucketName string,
-	localPaths []string,
+	found *foundArtifacts,
 	workspaceID string,
 	executionID string,
 	log *slog.Logger,
@@ -235,21 +226,21 @@ func uploadFilesWithProgress(
 		Failed:     make([]UploadError, 0),
 	}
 
-	if len(localPaths) == 0 {
+	if len(found.paths) == 0 {
 		return result
 	}
 
 	log.Info("Starting batch file upload",
-		"fileCount", len(localPaths),
+		"fileCount", len(found.paths),
 		"workspaceID", workspaceID,
 		"executionID", executionID)
 
 	// Upload files concurrently (max 10 at a time)
 	semaphore := make(chan struct{}, 10)
-	resultChan := make(chan interface{}, len(localPaths))
+	resultChan := make(chan interface{}, len(found.paths))
 	var wg sync.WaitGroup
 
-	for _, localPath := range localPaths {
+	for _, localPath := range found.paths {
 		wg.Add(1)
 		go func(path string) {
 			defer wg.Done()
@@ -257,10 +248,15 @@ func uploadFilesWithProgress(
 			semaphore <- struct{}{}        // Acquire
 			defer func() { <-semaphore }() // Release
 
-			fileInfo, err := UploadFile(ctx, client, bucketName, path, workspaceID, executionID, log)
+			fileInfo, err := uploadArtifact(ctx, client, bucketName, found, path, workspaceID, executionID, log)
 			if err != nil {
-				log.Error("Upload failed", "file", path, "error", err.Error())
-				uploadErr := UploadError{File: path, Error: err.Error()}
+				uploadErr := UploadError{File: path, Error: err.Error(), refused: isRefusedArtifact(err)}
+				if uploadErr.refused {
+					LogSecurityEvent(SecEvtPathTraversal, "blocked what was in a found file's place from upload",
+						"path", path, "error", err.Error(), "site", "uploadArtifacts")
+				} else {
+					log.Error("Upload failed", "file", path, "error", err.Error())
+				}
 				if onResult != nil {
 					onResult(FileInfo{}, &uploadErr)
 				}

@@ -59,7 +59,7 @@ func newMSPLiveHarnessWith(t *testing.T, opts mspLiveHarnessOpts) (*liveFollowUp
 	s := &ACPSession{
 		ID: h.sid, Stdin: h.child.stdinW, Stdout: h.child.stdoutR, Stderr: h.child.stderrR,
 		status: "running", done: make(chan struct{}), processExited: make(chan struct{}), streamDone: make(chan struct{}),
-		firstFrame: make(chan struct{}), launchedVersion: opts.LaunchedVersion, WorkspaceRoot: root,
+		firstFrame: make(chan struct{}), launchedVersion: opts.LaunchedVersion, ranIn: startedIn(t, root),
 		liveFollowUps: newLiveFollowUpTracker(museCodeCliAgentID, opts.LaunchedVersion), fence: newACPClientFence(museCodeMSPProfile),
 	}
 	m.sessions[h.sid] = s

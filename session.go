@@ -65,7 +65,10 @@ type CLISession struct {
 	ID      string
 	Command string // "claude", "codex"
 	Process *exec.Cmd
-	Stdin   io.WriteCloser
+	// ranIn is the folder Process was started in: what it wrote is looked for there
+	// and nowhere else (session_artifacts.go).
+	ranIn workFolder
+	Stdin io.WriteCloser
 	// stdinMu serializes writes to Stdin, and the closes that retire it.
 	//
 	// A CLI's stdin is one pipe with several writers: the initial prompt
@@ -428,27 +431,10 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 		permissionMode = ""
 	}
 
-	// The coding agent's level on this launch (permission_modes.go), decided
-	// before anything is spawned. "" keeps today's argv exactly.
-	permissionAgent, permissionAgentName := sessionStartPermissionAgent(command)
-	if permissionAgent == "" {
-		permissionMode = ""
-	}
-	var permissionLevel string
-	switch permissionAgent {
-	case "":
-	case claudeCodeCliAgentID:
-		permissionLevel = effectivePermissionMode(sm.Config, permissionAgent, permissionMode, claudeBuiltInPermissionMode(args))
-	case grokCliAgentID:
-		permissionLevel = effectivePermissionMode(sm.Config, permissionAgent, permissionMode, grokBuiltInPermissionMode(sm.Config))
-	case codexCliAgentID:
-		permissionLevel = effectivePermissionMode(sm.Config, permissionAgent, permissionMode, permissionModeFullAuto)
-	default:
-		// Antigravity, OpenCode and Muse Code run one-shot here with their
-		// approvals off: only full auto can be honoured.
-		if err := oneShotPermissionRefusal(sm.Config, permissionAgent, permissionAgentName, permissionMode); err != nil {
-			return err
-		}
+	// A level this launch cannot honour is refused before anything is spawned
+	// (permission_modes.go). The argv itself is built under the lock below.
+	if _, err := sessionStartPermissionLevel(sm.Config, command, args, tty, permissionMode); err != nil {
+		return err
 	}
 
 	// Re-verify Claude's status-line hook before launching a claude session. A
@@ -576,15 +562,6 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 	// stdinPrompt is non-empty when the target CLI transports its prompt outside
 	// argv (Claude/Antigravity NDJSON, Codex/OpenCode plain stdin).
 	antigravityManagedStream := isAntigravityCommand(command) && shouldUseAntigravityManagedStream(args)
-	// A maintenance smoke is always fail-closed, regardless of the workspace's
-	// ordinary Grok approval preference. This also prevents the builder from
-	// injecting --always-approve before the strict child-argv validation below.
-	enableGrokAlwaysApprove := !grokMaintenanceSmoke && sm.Config != nil && sm.Config.EnableGrokAlwaysApprove
-	if permissionLevel != "" && isGrokCommand(command) {
-		// The signed level decides (permission_modes.go): full auto adds
-		// --always-approve, ask strips every caller spelling of it.
-		enableGrokAlwaysApprove = !grokMaintenanceSmoke && permissionLevel == permissionModeFullAuto
-	}
 	var cliArgs []string
 	var stdinPrompt *string
 	if readOnly {
@@ -599,18 +576,10 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 			logSession(id, "%s[session] Read-only %s session %s: dropped caller flags: %s%s\n",
 				colorYellow, command, id, strings.Join(dropped, ", "), colorReset)
 		}
-	} else {
-		cliArgs, stdinPrompt = buildInteractiveCLIArgs(command, args, enableGrokAlwaysApprove)
-		switch {
-		case permissionLevel == "":
-		case isClaudeCommand(command):
-			permitted, permErr := applyClaudePermissionMode(cliArgs, permissionLevel)
-			if permErr != nil {
-				return permErr
-			}
-			cliArgs = permitted
-		case isCodexCommand(command):
-			cliArgs = applyCodexExecPermissionMode(cliArgs, permissionLevel)
+	} else if !grokMaintenanceSmoke { // that one's argv is its ladder's, below
+		var launchErr error
+		if cliArgs, stdinPrompt, launchErr = sessionLaunchArgs(sm.Config, command, args, tty, permissionMode); launchErr != nil {
+			return launchErr
 		}
 	}
 	if openCodeMaintenanceSmoke {
@@ -750,25 +719,7 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 	// stay on the pipe path below, so tty is a no-op for anything not on the
 	// allowlist. See EXECUTION_LIVENESS_REDESIGN.md → PTY mode.
 	if tty && isPTYEligibleCommand(command, args) {
-		// Antigravity's PTY path predates its stream-json stdin protocol and
-		// startPTYSession has no separate initial-prompt channel. Keep the legacy
-		// --print argv shaping for this Unix-only operator path. The normal pipe
-		// path (including Windows feature-agent kicks) uses stdin below.
-		if isAntigravityCommand(command) {
-			cliArgs = buildAntigravityInteractiveArgs(args)
-		}
-		// The direct-command branch above shapes agy/antigravity into its legacy
-		// one-shot `--print --dangerously-skip-permissions <prompt>` form, but
-		// a shell-wrapped single-agent payload (`bash -c "agy …"`, how
-		// terminal-service ships operator-joined commands) falls through its
-		// default branch unshaped — the base command is the shell, not agy. Apply
-		// the same shell-payload shaping the execute path (shapePTYExecArgs) uses
-		// so the inner agy reaches its non-interactive `--print` path and returns a
-		// one-shot result instead of dropping into the interactive TUI and hanging
-		// until the prompt timeout. Direct agy argv is already shaped and passes
-		// through unchanged (shellDashCPayload only matches a shell -c wrapper).
-		ptyArgs := shapeShellWrappedPTYArgs(command, cliArgs)
-		return sm.startPTYSession(id, command, ptyArgs, cwd, workspaceID, uid, timeoutMs, publishFn)
+		return sm.startPTYSession(id, command, cliArgs, cwd, workspaceID, uid, timeoutMs, publishFn)
 	}
 
 	// grok's headless mode takes its prompt on argv (`-p <prompt>`) and does NOT
@@ -934,6 +885,7 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 		}
 		proc = launched
 	}
+	guardBatchLaunch(proc)
 	if len(strippedVars) > 0 {
 		logSession(id, "%s[session] Stripped env vars from session %s: %s%s\n",
 			colorYellow, id, strings.Join(strippedVars, ", "), colorReset)
@@ -1162,6 +1114,7 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 		stderrR.Close()
 		stderrW.Close()
 	}
+	ranIn := folderNow(proc.Dir)
 	if err := beginSessionSpawn(id, proc, proc.Dir); err != nil {
 		undoFailedSpawn()
 		return err
@@ -1193,6 +1146,7 @@ func (sm *SessionManager) startSession(id, command string, args []string, cwd, w
 		ID:                           id,
 		Command:                      command,
 		Process:                      proc,
+		ranIn:                        ranIn,
 		Stdin:                        stdin,
 		Stdout:                       stdout,
 		Stderr:                       stderr,
@@ -3304,7 +3258,7 @@ func (sm *SessionManager) waitForExit(session *CLISession, publishFn PublishFunc
 	var uploadedFiles []FileInfo
 	var uploadErrors []UploadError
 	if reserveSessionForTerminalWork(&sm.mu, sm.sessions, session.ID, session, &session.terminalPublishState) {
-		uploadedFiles, uploadErrors, _ = collectSessionArtifactsBounded(sm.Config, session.ID, session.WorkspaceID, session.Process.Dir, session.StartedAt, sessionArtifactCollectTimeout)
+		uploadedFiles, uploadErrors, _ = collectSessionArtifactsBounded(sm.Config, session.ID, session.WorkspaceID, session.ranIn, session.StartedAt, sessionArtifactCollectTimeout)
 	}
 
 	// Publish session_ended in a goroutine: publishFn blocks up to 30 s on
@@ -3675,6 +3629,48 @@ func buildInteractiveCLIArgs(command string, args []string, enableGrokAlwaysAppr
 	default:
 		return args, nil
 	}
+}
+
+// sessionLaunchArgs is the argv a generic session_start runs, and the prompt it
+// hands the CLI on stdin, after this app's own shaping: the one decision behind
+// both the launch (startSession) and its approval (gateSessionEntryCommand), so
+// a person, or the allow list, approves exactly the command line that starts.
+// The builders turn an agent's own approvals off, and approving the caller's
+// argv instead would hide that.
+//
+// Two rewrites come later and are not in it: a long Grok or Muse Code prompt is
+// moved to a file, and OpenCode 2's effort is spelled from its model list.
+func sessionLaunchArgs(cfg *Config, command string, args []string, tty bool, permissionMode string) ([]string, *string, error) {
+	level, err := sessionStartPermissionLevel(cfg, command, args, tty, permissionMode)
+	if err != nil {
+		return nil, nil, err
+	}
+	if tty && isPTYEligibleCommand(command, args) {
+		// startPTYSession has no separate prompt channel, so this path keeps
+		// Antigravity's older --print argv, also inside `bash -c "agy …"`.
+		// Unshaped, agy opens its interactive screen and waits for somebody.
+		if isAntigravityCommand(command) {
+			return buildAntigravityInteractiveArgs(args), nil, nil
+		}
+		return shapeShellWrappedPTYArgs(command, args), nil, nil
+	}
+	grokAlwaysApprove := cfg != nil && cfg.EnableGrokAlwaysApprove
+	if level != "" {
+		// The signed level decides: full auto adds --always-approve, ask strips
+		// every caller spelling of it.
+		grokAlwaysApprove = level == permissionModeFullAuto
+	}
+	argv, prompt := buildInteractiveCLIArgs(command, args, grokAlwaysApprove)
+	switch {
+	case level == "":
+	case isClaudeCommand(command):
+		if argv, err = applyClaudePermissionMode(argv, level); err != nil {
+			return nil, nil, err
+		}
+	case isCodexCommand(command):
+		argv = applyCodexExecPermissionMode(argv, level)
+	}
+	return argv, prompt, nil
 }
 
 // stdinPromptFormat returns how the initial stdinPrompt should be written
@@ -5336,9 +5332,8 @@ func interruptProcess(cmd *exec.Cmd) error {
 var sessionShutdownBudget = 2 * time.Second
 
 // sessionShutdownBudgetFor is sessionShutdownBudget capped at HALF of what is
-// left of the caller's shutdown deadline, so the resident CLI managers, ttyd
-// and tmux that follow it in tearDownSubprocesses keep the other half. It
-// mirrors antigravityShutdownDrainBudget, which splits the same deadline with
+// left of the caller's shutdown deadline, so the resident CLI managers that
+// follow it in tearDownSubprocesses keep the other half. It mirrors antigravityShutdownDrainBudget, which splits the same deadline with
 // notifyOffline for the same reason.
 //
 // This matters because the budget above is NOT the deadline: notifyOffline and

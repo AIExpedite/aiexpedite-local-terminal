@@ -72,20 +72,12 @@ type installAttempt struct {
 }
 
 // platformPackageID returns the package identifier performInstall actually
-// hands to the Windows package managers. WinGet is the primary, so its id
-// leads; when a Scoop fallback is configured it is named too, since either
-// manager may be the one that failed.
-func platformPackageID(spec DependencySpec) string {
-	if spec.ScoopID != "" {
-		return fmt.Sprintf("%s (scoop: %s)", spec.WingetID, spec.ScoopID)
-	}
-	return spec.WingetID
-}
+// hands to WinGet.
+func platformPackageID(spec DependencySpec) string { return spec.WingetID }
 
-// performInstall installs the dependency via WinGet, falling back to Scoop
-// when the spec configures it (e.g. ttyd). Output streams to the console
-// (preserving the setup UX) while a bounded tail is captured for diagnostics
-// and classification.
+// performInstall installs the dependency via WinGet. Output streams to the
+// console (preserving the setup UX) while a bounded tail is captured for
+// diagnostics and classification.
 func performInstall(spec DependencySpec) installOutcome {
 	// Surface the console so install progress is visible, but remember whether it
 	// was already showing and restore that state when we're done. The tray's
@@ -116,7 +108,6 @@ func performInstall(spec DependencySpec) installOutcome {
 		return false
 	}
 
-	// 1) WinGet (primary).
 	if _, err := exec.LookPath("winget"); err == nil {
 		if tryManager("winget", []string{
 			"install", "-e", "--id", spec.WingetID,
@@ -127,23 +118,10 @@ func performInstall(spec DependencySpec) installOutcome {
 		}
 	}
 
-	// 2) Scoop (optional Windows fallback, e.g. ttyd).
-	if spec.ScoopID != "" {
-		if _, err := exec.LookPath("scoop"); err == nil {
-			if tryManager("scoop", []string{"install", spec.ScoopID}) {
-				return installOutcome{Kind: InstallOK}
-			}
-		}
-	}
-
 	if len(attempts) == 0 {
-		managers := "winget"
-		if spec.ScoopID != "" {
-			managers = "winget/scoop"
-		}
 		return installOutcome{
 			Kind:   InstallExecFailed,
-			Output: fmt.Sprintf("No supported package manager (%s) is available to install %s.", managers, spec.DisplayName),
+			Output: fmt.Sprintf("No supported package manager (winget) is available to install %s.", spec.DisplayName),
 		}
 	}
 	return aggregateFailures(attempts)
@@ -153,29 +131,20 @@ func performInstall(spec DependencySpec) installOutcome {
 // success is true when the tool is now considered installed. How that is
 // decided depends on the spec:
 //
-//   - PostInstall set (e.g. ttyd): its in-process detector — not the exit code —
-//     is authoritative, and it may augment PATH so the tool is usable now.
-//   - No PostInstall but VerifyCommand set (e.g. Git): a clean exit is NOT
-//     trusted on its own. WinGet writes the updated PATH to the registry but
-//     cannot mutate this already-running process's environment, so a tool it
-//     just installed stays invisible to this process (and to the ttyd/shell
-//     StartAgent launches next) until a restart. verifyInstalledOnPath refreshes
-//     PATH from the registry and re-checks, so success means "usable now".
-//   - Neither set: the exit code is trusted directly.
+//   - VerifyCommand set (e.g. Git): a clean exit is NOT trusted on its own.
+//     WinGet writes the updated PATH to the registry but cannot mutate this
+//     already-running process's environment, so a tool it just installed stays
+//     invisible to this process (and to what it launches) until a restart.
+//     verifyInstalledOnPath refreshes PATH from the registry and re-checks, so
+//     success means "usable now".
+//   - Not set: the exit code is trusted directly.
 //
 // A clean exit that still fails verification is NOT success: the manager
 // reported success but the tool isn't usable/visible, so we return an explicit
 // InstallOther verification-failure outcome instead of leaking a zero exit
 // code through classifyRun (which would look like InstallOK).
 func attemptOutcome(spec DependencySpec, manager string, exitOK bool, out string, code int, runErr error) (installOutcome, bool) {
-	detected := exitOK
-	switch {
-	case spec.PostInstall != nil:
-		detected = spec.PostInstall()
-	case exitOK && spec.VerifyCommand != "":
-		detected = verifyInstalledOnPath(spec.VerifyCommand)
-	}
-	if detected {
+	if exitOK && (spec.VerifyCommand == "" || verifyInstalledOnPath(spec.VerifyCommand)) {
 		return installOutcome{Kind: InstallOK}, true
 	}
 	if exitOK {
@@ -372,6 +341,7 @@ func runInstallManager(display, manager string, args []string) (bool, string, in
 		display, manager, manager, strings.Join(args, " "))
 
 	cmd := exec.Command(manager, args...)
+	guardBatchLaunch(cmd)
 	// Tee both streams into one bounded tail buffer: WinGet writes most output
 	// (including the actionable error, which comes last) to stdout, so
 	// classification must see both streams and keep the end.

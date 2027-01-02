@@ -375,7 +375,7 @@ func TestACPDriverSignedStartSkipsTheAllowlist(t *testing.T) {
 	defaultAllowList = &AllowList{}
 	t.Cleanup(func() { defaultAllowList = prevList })
 	prevDialog := commandApprovalDialogFn
-	commandApprovalDialogFn = func(string, []string, int) ApprovalResult {
+	commandApprovalDialogFn = func(string, []string, string, int) ApprovalResult {
 		t.Fatal("a signed ACP start showed the approval dialog")
 		return ApprovalDeny
 	}
@@ -396,7 +396,7 @@ func TestACPDriverUnsignedStartShowsTheDialogAndNeverPersists(t *testing.T) {
 	t.Cleanup(func() { defaultAllowList = prevList })
 	var shown [][]string
 	prevDialog := commandApprovalDialogFn
-	commandApprovalDialogFn = func(cmd string, args []string, _ int) ApprovalResult {
+	commandApprovalDialogFn = func(cmd string, args []string, _ string, _ int) ApprovalResult {
 		shown = append(shown, append([]string{cmd}, args...))
 		return ApprovalAlways
 	}

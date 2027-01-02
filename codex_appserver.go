@@ -147,8 +147,11 @@ var codexAppServerEnqueueTimeout = 30 * time.Second
 // All public state is guarded by mu; stdin writes are serialised separately
 // by stdinMu so concurrent Send callers cannot interleave JSONL frames.
 type CodexAppServerSession struct {
-	ID          string
-	Process     *exec.Cmd
+	ID      string
+	Process *exec.Cmd
+	// ranIn is the folder Process was started in: what it wrote is looked for there
+	// and nowhere else (session_artifacts.go).
+	ranIn       workFolder
 	Stdin       io.WriteCloser
 	Stdout      io.ReadCloser
 	Stderr      io.ReadCloser
@@ -616,6 +619,7 @@ func (m *CodexAppServerManager) StartWithMessaging(id, cwd string, extraArgs, me
 	if cwd != "" {
 		proc.Dir = cwd
 	}
+	guardBatchLaunch(proc)
 	proc.Env = sanitizeCodexAppServerEnv(os.Environ())
 
 	stdin, err := proc.StdinPipe()
@@ -640,6 +644,7 @@ func (m *CodexAppServerManager) StartWithMessaging(id, cwd string, extraArgs, me
 	// since an installer can replace the binary in the pin→exec window.
 	codexCaptureVersionPin := codexCaptureVersionPinForLaunch("codex", executable)
 
+	ranIn := folderNow(proc.Dir)
 	if err := beginSessionSpawn(id, proc, proc.Dir); err != nil {
 		// The feature-folder fence refused it: nothing ran.
 		abortSessionSpawn(id)
@@ -661,6 +666,7 @@ func (m *CodexAppServerManager) StartWithMessaging(id, cwd string, extraArgs, me
 	session := &CodexAppServerSession{
 		ID:                  id,
 		Process:             proc,
+		ranIn:               ranIn,
 		Stdin:               stdin,
 		Stdout:              stdout,
 		Stderr:              stderr,
@@ -1405,7 +1411,7 @@ func (m *CodexAppServerManager) waitForExit(session *CodexAppServerSession, publ
 	var uploadedFiles []FileInfo
 	var uploadErrors []UploadError
 	if reserveSessionForTerminalWork(&m.mu, m.sessions, session.ID, session, &session.terminalPublishState) {
-		uploadedFiles, uploadErrors, _ = collectSessionArtifactsBounded(m.Config, session.ID, session.WorkspaceID, session.Process.Dir, session.StartedAt, sessionArtifactCollectTimeout)
+		uploadedFiles, uploadErrors, _ = collectSessionArtifactsBounded(m.Config, session.ID, session.WorkspaceID, session.ranIn, session.StartedAt, sessionArtifactCollectTimeout)
 	}
 
 	seq := atomic.AddInt64(&session.seq, 1)

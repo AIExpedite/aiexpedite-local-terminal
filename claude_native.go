@@ -94,8 +94,11 @@ const (
 // state is guarded by mu; stdin writes are serialised by stdinMu so concurrent
 // Send callers cannot interleave NDJSON envelopes.
 type ClaudeNativeSession struct {
-	ID          string
-	Process     *exec.Cmd
+	ID      string
+	Process *exec.Cmd
+	// ranIn is the folder Process was started in: what it wrote is looked for there
+	// and nowhere else (session_artifacts.go).
+	ranIn       workFolder
 	Stdin       io.WriteCloser
 	Stdout      io.ReadCloser
 	Stderr      io.ReadCloser
@@ -333,6 +336,7 @@ func (m *ClaudeNativeManager) StartForAgentWithApproval(commandAgentID, id, cwd 
 	proc := exec.Command(executable, args...)
 	hideWindow(proc)
 	proc.Dir = cwd
+	guardBatchLaunch(proc)
 	// Reuse the generic Claude env prep: strips billing/nested-IDE markers and
 	// pins CLAUDE_CODE_ENTRYPOINT=cli so this counts against the interactive
 	// subscription allowance, not the Agent SDK credit pool.
@@ -355,6 +359,7 @@ func (m *ClaudeNativeManager) StartForAgentWithApproval(commandAgentID, id, cwd 
 		return fmt.Errorf("failed to create stderr pipe: %w", err)
 	}
 
+	ranIn := folderNow(proc.Dir)
 	if err := beginSessionSpawn(id, proc, proc.Dir); err != nil {
 		// The feature-folder fence refused it: nothing ran.
 		abortSessionSpawn(id)
@@ -376,6 +381,7 @@ func (m *ClaudeNativeManager) StartForAgentWithApproval(commandAgentID, id, cwd 
 	session := &ClaudeNativeSession{
 		ID:              id,
 		Process:         proc,
+		ranIn:           ranIn,
 		Stdin:           stdin,
 		Stdout:          stdout,
 		Stderr:          stderr,
@@ -1234,7 +1240,7 @@ func (m *ClaudeNativeManager) waitForExit(session *ClaudeNativeSession, publishF
 	var uploadedFiles []FileInfo
 	var uploadErrors []UploadError
 	if reserveSessionForTerminalWork(&m.mu, m.sessions, session.ID, session, &session.terminalPublishState) {
-		uploadedFiles, uploadErrors, _ = collectSessionArtifactsBounded(m.Config, session.ID, session.WorkspaceID, session.Process.Dir, session.StartedAt, sessionArtifactCollectTimeout)
+		uploadedFiles, uploadErrors, _ = collectSessionArtifactsBounded(m.Config, session.ID, session.WorkspaceID, session.ranIn, session.StartedAt, sessionArtifactCollectTimeout)
 	}
 
 	seq := atomic.AddInt64(&session.seq, 1)

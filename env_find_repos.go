@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -444,20 +443,12 @@ func readGitHead(gitDir, commonDir string) (sha, branch string) {
 // gitHeadViaCLI asks git for HEAD — only for reftable repositories, whose refs
 // are not plain files. Bounded; failures leave the values empty.
 func gitHeadViaCLI(ctx context.Context, checkout, branch string) (string, string) {
-	if _, err := exec.LookPath("git"); err != nil {
-		return "", branch
-	}
 	run := func(args ...string) string {
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		c := exec.CommandContext(cctx, "git", append([]string{"-C", checkout}, args...)...)
-		hideWindow(c)
-		c.Env = append(append([]string(nil), c.Environ()...), headlessEnvOverlay()...)
-		out, err := c.Output()
+		out, _, err := runGitCall(ctx, checkout, 5*time.Second, gitCall{}, "", args...)
 		if err != nil {
 			return ""
 		}
-		return strings.TrimSpace(string(out))
+		return strings.TrimSpace(out)
 	}
 	sha := run("rev-parse", "--verify", "-q", "HEAD")
 	if !gitShaPattern.MatchString(sha) {

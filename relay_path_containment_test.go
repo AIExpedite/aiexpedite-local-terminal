@@ -166,19 +166,18 @@ func TestDirWithin_CaseVariantOnDarwin(t *testing.T) {
 	}
 }
 
-func TestContainedCwd_UsesDirWithin(t *testing.T) {
-	tree := newContainmentTree(t)
-	if got, err := containedCwd(tree.nested, tree.root); err != nil || got != tree.nested {
-		t.Fatalf("containedCwd(nested, root) = %q, %v; want %q", got, err, tree.nested)
-	}
-	if _, err := containedCwd(tree.sibling, tree.root); err == nil {
-		t.Fatalf("containedCwd must refuse a shared-prefix sibling")
-	}
-	escape := filepath.Join(tree.root, "link-outside")
-	makeAbsDirLink(t, escape, tree.outside)
-	if _, err := containedCwd(escape, tree.root); err == nil {
-		t.Fatalf("containedCwd must refuse a link that escapes the root")
-	}
+// sessionStartTypes is every kind of command that starts a session.
+var sessionStartTypes = []string{
+	"session_start",
+	"claude_native_start",
+	"codex_appserver_start",
+	"antigravity_native_start",
+	"opencode_native_start",
+	"musecode_native_start",
+	"grok_acp_start",
+	"antigravity_acp_start",
+	"opencode_acp_start",
+	"musecode_msp_start",
 }
 
 // Every start a voice grant admits carries the same fence, whatever kind of
@@ -190,18 +189,6 @@ func TestRefuseCwdOutsideFence_EveryStartType(t *testing.T) {
 	escape := filepath.Join(tree.root, "link-outside")
 	makeAbsDirLink(t, escape, tree.outside)
 
-	startTypes := []string{
-		"session_start",
-		"claude_native_start",
-		"codex_appserver_start",
-		"antigravity_native_start",
-		"opencode_native_start",
-		"musecode_native_start",
-		"grok_acp_start",
-		"antigravity_acp_start",
-		"opencode_acp_start",
-		"musecode_msp_start",
-	}
 	cases := []struct {
 		name    string
 		cwd     string
@@ -215,7 +202,7 @@ func TestRefuseCwdOutsideFence_EveryStartType(t *testing.T) {
 		{"missing", filepath.Join(tree.root, "missing"), true},
 	}
 	want := 0
-	for _, typ := range startTypes {
+	for _, typ := range sessionStartTypes {
 		for _, c := range cases {
 			cmd := commandMsg{ID: "cmd-" + typ, Type: typ, SessionID: "sess", Cwd: c.cwd, CwdFence: tree.root}
 			got := refuseCwdOutsideFence(context.Background(), nil, nil, cmd, cfg)

@@ -13,13 +13,11 @@
 // THE SECURITY BOUNDARY IS THE SAME AS EVERYWHERE ELSE IN PREPARE (§6): this
 // runs before any coding agent exists, so it must not be able to execute
 // repository-controlled code. `.gitmodules` is repository-controlled DATA, and
-// a URL in it reaches git's transport layer, so two transports are turned off
-// explicitly:
-//
-//   - `ext::<command>` runs an arbitrary command AS the transport. That is
-//     remote code execution with a URL as the payload, and a tracked
-//     `.gitmodules` is the delivery mechanism. Denied on the command line,
-//     which outranks every config file, so a repository cannot re-enable it.
+// a URL in it reaches git's transport layer, where `ext::<command>` runs an
+// arbitrary command AS the transport. That is remote code execution with a URL
+// as the payload, and a tracked `.gitmodules` is the delivery mechanism. It is
+// denied to every git call of this app, on the command line, which outranks every
+// config file, so a repository cannot re-enable it (gitNeverOptions).
 //
 // `submodule.<name>.update = !<command>` looks like the same hazard by another
 // route, AND IT IS NOT: measured on git 2.49 and 2.56, git refuses that form
@@ -39,10 +37,9 @@
 // would override the owner's choice and protect against nothing; this way
 // prepare behaves exactly as that person's own `git clone --recursive` does.
 //
-// Hooks are already covered: wtNoHooksArgs passes `core.hooksPath=<empty
-// absolute dir>` as a `-c` override, and git exports its `-c` options to child
+// Hooks are covered the same way: git exports its `-c` options to child
 // processes through GIT_CONFIG_PARAMETERS, so the submodule helper's own
-// checkouts inherit the suppression.
+// checkouts inherit them.
 // -----------------------------------------------------------------------------
 
 package main
@@ -68,13 +65,6 @@ import (
 // It is also what bounds recursion: a submodule that declares itself, or a
 // cycle between two, would otherwise recurse as long as git let it.
 const wtSubmoduleTimeout = 75 * time.Second
-
-// wtSubmoduleSafeTransport is the denial above, as `-c` overrides. On the
-// command line on purpose: `-c` outranks every config file, so neither
-// `.gitmodules` nor a repository's own `.git/config` can put `ext::` back.
-func wtSubmoduleSafeTransport() []string {
-	return []string{"-c", "protocol.ext.allow=never"}
-}
 
 // The reasons for which git was never run on a checkout's submodules. The same
 // words as shared-constants WORKTREE_SUBMODULE_REASONS.
@@ -142,8 +132,8 @@ func initSubmodules(ctx context.Context, wt resolvedWorktreePath, enabled *bool,
 	// `--checkout` pins the update MODE instead of taking it from configuration:
 	// a new worktree has nothing to rebase or merge onto. See the file header for
 	// why this is NOT the security control it first looked like.
-	args := append(wtSubmoduleSafeTransport(), "submodule", "update", "--init", "--recursive", "--checkout")
-	if _, uerr := wtRunGitIn(ctx, wt.Abs, wtSubmoduleTimeout, args...); uerr != nil {
+	if _, uerr := wtRunGitIn(ctx, wt.Abs, wtSubmoduleTimeout,
+		"submodule", "update", "--init", "--recursive", "--checkout"); uerr != nil {
 		out.Reason = "failed"
 		if ctx.Err() != nil || strings.Contains(uerr.Error(), "signal: killed") ||
 			strings.Contains(uerr.Error(), "context deadline exceeded") {

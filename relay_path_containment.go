@@ -1,9 +1,9 @@
 // File: relay_path_containment.go
 // -----------------------------------------------------------------------------
 // ONE folder-containment check for every voice start path: the signed grant
-// fence (relay_cwd_fence.go), the one-shot drivers' per-turn re-check
-// (containedCwd: Antigravity, OpenCode, Muse Code), the Grok ACP cwd probe and
-// the ACP and MSP fences. The filesystem answers it, never a string compare:
+// fence (relay_cwd_fence.go), the Grok ACP cwd probe and the ACP and MSP fences.
+// (A one-shot agent's turns do not ask it: work_folder.go.)
+// The filesystem answers it, never a string compare:
 // case variants match exactly where the volume folds case, a shared-prefix
 // sibling is never inside, and a symlink or junction resolves to where it
 // really points before anything is compared.
@@ -12,7 +12,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -66,37 +65,6 @@ func dirWithin(root, candidate string) bool {
 			return false
 		}
 	}
-}
-
-// containedCwd resolves symlinks on cwd and, when workspaceRoot is set,
-// verifies the resolved cwd stays inside the root (dirWithin), returning the
-// real (symlink-free) cwd to use as the process working directory. Called from
-// a one-shot-per-turn manager's Start with an empty root (resolve-only — the
-// result BECOMES the session's root) and again per turn (in the Send path,
-// just before launch) against that captured root, so a cwd component that is
-// swapped for a symlink between <kind>_native_start and <kind>_native_send
-// resolves elsewhere and cannot run an auto-approving CLI outside the
-// directory the session was started in.
-//
-// Shared by the Antigravity, OpenCode and one-shot native managers: they
-// launch no process until a turn arrives, which is exactly what leaves the
-// TOCTOU window this closes.
-func containedCwd(cwd, workspaceRoot string) (string, error) {
-	resolvedCwd, err := filepath.EvalSymlinks(cwd)
-	if err != nil {
-		return "", fmt.Errorf("cwd %q symlink resolution failed: %w", cwd, err)
-	}
-	if workspaceRoot == "" {
-		return resolvedCwd, nil
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(workspaceRoot)
-	if err != nil {
-		return "", fmt.Errorf("workspace root %q symlink resolution failed: %w", workspaceRoot, err)
-	}
-	if !dirWithin(resolvedRoot, resolvedCwd) {
-		return "", fmt.Errorf("cwd %q is outside the session's workspace root %q (the directory the session was started in)", resolvedCwd, resolvedRoot)
-	}
-	return resolvedCwd, nil
 }
 
 // resolvedPathWithin is dirWithin for a path that may name a folder that does

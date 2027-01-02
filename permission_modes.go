@@ -122,9 +122,8 @@ func resolvePermissionModeForAgent(cliAgent, mode string) string {
 }
 
 // remotePermissionModesAllowed is the local OK: the person's tray setting, and
-// only on a computer that verifies command signatures. An unsigned command
-// (the pre-registration mode) authenticates nothing, so its level may only
-// lower.
+// only on a computer that holds the secret to check the level's signature with.
+// Without it a level may only lower.
 func remotePermissionModesAllowed(cfg *Config) bool {
 	return cfg != nil && cfg.CommandSecret != "" && cfg.IsRemotePermissionModesAllowed()
 }
@@ -249,6 +248,51 @@ func sessionStartPermissionAgent(command string) (cliAgent, agentName string) {
 		return museCodeCliAgentID, "Muse Code"
 	}
 	return "", ""
+}
+
+// sessionStartPermissionLevel is the level a generic session_start of a coding
+// agent runs at, or a refusal when its launch cannot honour it. "" is a start
+// that carried none (an unattended run below full auto, or an older server) and
+// one that is no coding agent: the agent's built-in launch, unchanged. The
+// signature covers that absence too: removing a signed level breaks it.
+func sessionStartPermissionLevel(cfg *Config, command string, args []string, tty bool, signed string) (string, error) {
+	if tty && isPTYEligibleCommand(command, args) {
+		return ptyStartPermissionLevel(cfg, signed)
+	}
+	agent, name := sessionStartPermissionAgent(command)
+	switch agent {
+	case "":
+		return "", nil
+	case claudeCodeCliAgentID:
+		return effectivePermissionMode(cfg, agent, signed, claudeBuiltInPermissionMode(args)), nil
+	case grokCliAgentID:
+		return effectivePermissionMode(cfg, agent, signed, grokBuiltInPermissionMode(cfg)), nil
+	case codexCliAgentID:
+		return effectivePermissionMode(cfg, agent, signed, permissionModeFullAuto), nil
+	}
+	// Antigravity, OpenCode and Muse Code run one-shot here with their approvals
+	// off: only full auto can be honoured.
+	return "", oneShotPermissionRefusal(cfg, agent, name, signed)
+}
+
+// ptyStartPermissionLevel is sessionStartPermissionLevel for a start in a
+// terminal (tty), which only Antigravity has (ptyEligibleAgents). Its one-shot
+// shape there turns Antigravity's approvals off, and `tty` is not among the
+// fields every server signs, so tty must never be what turns them off: the start
+// needs a SIGNED full auto, on a computer whose person lets the web set levels.
+func ptyStartPermissionLevel(cfg *Config, signed string) (string, error) {
+	if signed == "" {
+		return "", &permissionModeError{
+			Code: permissionNoApprovalChannelErrorCode,
+			Message: "Antigravity was not started in a terminal: it would run there without asking, " +
+				"and this start carries no permission level that allows it",
+		}
+	}
+	level := effectivePermissionMode(cfg, antigravityCliAgentID, signed, permissionModeAsk)
+	if level != permissionModeFullAuto {
+		return "", newNoApprovalChannelError("Antigravity", level, "its terminal launch here")
+	}
+	return level, nil
 }
 
 /* --------------------------------------------------------------------------

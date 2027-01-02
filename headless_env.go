@@ -151,10 +151,11 @@ func isTestRunnerCommand(command string) bool {
 // tty=true. Everything else — git, test runners, bash/sh/PowerShell, ssh,
 // credential-helper probes, and the pipe-protocol agents (claude/codex/gemini/
 // grok, which use structured stdio) — stays on the hardened pipe path. This is
-// deliberate: `tty` is unsigned metadata, so a blocklist would let an attacker
-// flip a signed `bash`/`ssh` command from the hardened pipe path onto a PTY
-// (no controlling-terminal hardening, free to prompt). An allowlist makes tty a
-// no-op on anything but a recognized TUI agent.
+// deliberate: not every signature covers `tty`, so a blocklist would let an
+// attacker flip a signed `bash`/`ssh` command from the hardened pipe path onto a
+// PTY (no controlling-terminal hardening, free to prompt). An allowlist makes
+// tty a no-op on anything but a recognized TUI agent, and on that one it needs a
+// signed full auto (ptyStartPermissionLevel).
 var ptyEligibleAgents = map[string]bool{
 	"agy":         true,
 	"antigravity": true,

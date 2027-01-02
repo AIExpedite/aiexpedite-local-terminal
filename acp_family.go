@@ -348,15 +348,16 @@ type ACPSession struct {
 	WorkspaceID string
 	UID         string
 	TimeoutMs   int64 // 0 = no per-session timeout (rely on acpFamilyMaxLifetime stale GC)
-	// WorkspaceRoot is the session's own symlink-resolved start cwd. Send uses
+	// ranIn is the session's own symlink-resolved start cwd. Send uses
 	// it to pin later JSON-RPC session-setup frames whose `params.cwd` could
 	// otherwise re-point the session anywhere, so "the session runs where the
 	// start said" is the invariant this field enforces. It is deliberately NOT
 	// the agent's configured WorkingDirectory — comparing a server-derived cwd
 	// against that unrelated root is the two-sources-of-truth drift that
 	// refused every repo checked out outside the device home (the same defect
-	// class as terminal-service §8.5). Always set on a started session.
-	WorkspaceRoot string
+	// class as terminal-service §8.5). What the session wrote is looked for there
+	// too, and nowhere else (session_artifacts.go). Always set on a started session.
+	ranIn workFolder
 	// IsolatedHome (Grok) is the per-session temp dir Start points the child's
 	// GROK_HOME at: copied auth, a minimal clean config, a persistent sessions
 	// link, and a session-private billing log. It is removed through
@@ -589,11 +590,10 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 	// at start on a device whose home is C:\Users\dkupi). What IS worth
 	// enforcing on this device is "the session stays where the start said" —
 	// hence the session-rooted gate in Send.
-	resolvedCwd, err := filepath.EvalSymlinks(cwd)
+	ranIn, err := openWorkFolder(cwd)
 	if err != nil {
-		return fmt.Errorf("cwd %q symlink resolution failed: %w", cwd, err)
+		return err
 	}
-	resolvedRoot := resolvedCwd
 	args, err := p.buildArgs(extraArgs, opts)
 	if err != nil {
 		return err
@@ -627,6 +627,7 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 	if cwd != "" {
 		proc.Dir = cwd
 	}
+	guardBatchLaunch(proc)
 	proc.Env = launch.env
 
 	// cleanupFailedStart undoes prepare on any pre-spawn failure path. Once
@@ -700,6 +701,7 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 	session := &ACPSession{
 		ID:                id,
 		Process:           proc,
+		ranIn:             ranIn,
 		Stdin:             stdin,
 		Stdout:            stdout,
 		Stderr:            stderr,
@@ -707,7 +709,6 @@ func (m *ACPManager) Start(id, cwd string, extraArgs []string, workspaceID, uid 
 		WorkspaceID:       workspaceID,
 		UID:               uid,
 		TimeoutMs:         timeoutMs,
-		WorkspaceRoot:     resolvedRoot,
 		IsolatedHome:      launch.isolatedHome,
 		PersistentHome:    launch.persistentHome,
 		limitNoticeScope:  launch.limitNoticeScope,
@@ -890,13 +891,20 @@ func (m *ACPManager) sendAccepting(id string, payload string, accept func() erro
 	switch {
 	case deviceBuilt:
 	case session.fence != nil:
-		check, err := session.fence.check(trimmed, session.WorkspaceRoot)
+		check, err := session.fence.check(trimmed, session.ranIn.path)
 		if err != nil {
 			return err
 		}
 		fenceCheck = check
-	case session.WorkspaceRoot != "":
-		if err := validateGrokACPSendCwd(trimmed, session.WorkspaceRoot); err != nil {
+	case session.ranIn.path != "":
+		if err := validateGrokACPSendCwd(trimmed, session.ranIn.path); err != nil {
+			return err
+		}
+	}
+	// That compared one path with another. What is at the session's own must also
+	// still be the folder it was started in, or being inside it says nothing.
+	if !deviceBuilt && session.ranIn.path != "" && opensACPConversation(trimmed) {
+		if err := session.ranIn.check(); err != nil {
 			return err
 		}
 	}
@@ -1426,7 +1434,7 @@ func (m *ACPManager) readStream(session *ACPSession, publishFn PublishFunc) {
 			// The MSP fence also holds a resumed conversation to the session's
 			// folder: an answer naming another is never published, and the
 			// host is ended (msp_fence.go).
-			if err := session.fence.inboundFrame(trimmed, session.WorkspaceRoot); err != nil {
+			if err := session.fence.inboundFrame(trimmed, session.ranIn.path); err != nil {
 				fmt.Printf("%s%s Refused a frame from %s — ending it: %v%s\n",
 					colorRed, p.logTag, session.ID, err, colorReset)
 				merger.close()
@@ -1602,7 +1610,7 @@ func (m *ACPManager) waitForExit(session *ACPSession, publishFn PublishFunc) {
 	var uploadedFiles []FileInfo
 	var uploadErrors []UploadError
 	if reserveSessionForTerminalWork(&m.mu, m.sessions, session.ID, session, &session.terminalPublishState) {
-		uploadedFiles, uploadErrors, _ = collectSessionArtifactsBounded(m.Config, session.ID, session.WorkspaceID, session.Process.Dir, session.StartedAt, sessionArtifactCollectTimeout)
+		uploadedFiles, uploadErrors, _ = collectSessionArtifactsBounded(m.Config, session.ID, session.WorkspaceID, session.ranIn, session.StartedAt, sessionArtifactCollectTimeout)
 	}
 
 	seq := atomic.AddInt64(&session.seq, 1)

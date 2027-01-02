@@ -6,9 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,11 +130,8 @@ func TestBrowserIdentityServerConfiguration(t *testing.T) {
 			t.Fatalf("unexpected timeouts: %#v", server)
 		}
 	}
-	if _, err := browserIdentityServer(&Config{LocalTtydPort: 7683}, "dev"); err == nil {
-		t.Fatal("expected ttyd/identity port collision to be rejected")
-	}
-	if resolvedTtydPort(0) != 7681 {
-		t.Fatal("zero ttyd port must normalize to 7681")
+	if server, err := browserIdentityServer(&Config{}, "canary"); err == nil {
+		t.Fatalf("a channel without a port of its own listens on %s", server.Addr)
 	}
 }
 
@@ -215,3 +217,52 @@ func containsAny(value string, candidates ...string) bool {
 	}
 	return false
 }
+
+// Every program and every account on this computer can reach what listens here. So who
+// may use a listener is for the listener to check, and is written down in this list.
+func TestEveryListenerIsKnown(t *testing.T) {
+	known := map[string]string{
+		"startBrowserIdentityServer": "the platform's own pages, by their Origin; it signs which computer this is and runs nothing",
+		"listenAgentMessaging":       "programs of this account, which Accept looks up before anything is answered",
+		"newInstance":                "the pipe of listenAgentMessaging on Windows, for this account only",
+	}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range parsed.Decls {
+			for name, body := range namedBodies(decl) {
+				ast.Inspect(body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					if fun, ok := call.Fun.(*ast.SelectorExpr); ok && listens.MatchString(fun.Sel.Name) {
+						if seen[name] = true; known[name] == "" {
+							t.Errorf("%s: %s calls %s: who can connect, and what checks it?", file, name, fun.Sel.Name)
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	for name := range known {
+		if !seen[name] {
+			t.Errorf("%s is listed but listens to nothing", name)
+		}
+	}
+}
+
+// listens is what the calls that open a listener are named, in net, net/http,
+// crypto/tls and golang.org/x/sys.
+var listens = regexp.MustCompile(`^(Listen|Serve|CreateNamedPipe)`)

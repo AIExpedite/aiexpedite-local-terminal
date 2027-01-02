@@ -191,9 +191,9 @@ func TestPostUpdateColdStart_Antigravity(t *testing.T) {
 			t.Cleanup(antigravityUsageRefreshWaitIdle)
 
 			if path == "direct run" {
-				session := &AntigravityNativeSession{ID: "cold-start-native", status: "idle"}
+				session := &AntigravityNativeSession{ID: "cold-start-native", status: "idle", folder: startedIn(t, t.TempDir())}
 				run := NewAntigravityNativeManager(nil).runOneShot(
-					session, t.TempDir(), executable, "hello", "", 30*time.Second, "test:antigravity-cold-start")
+					session, executable, "hello", "", 30*time.Second, "test:antigravity-cold-start")
 				out, exitCode, timedOut, runErr := run.resultText, run.exitCode, run.timedOut, run.startErr
 				if runErr != nil || exitCode != 0 || timedOut {
 					t.Fatalf("stub turn failed: out=%q exit=%d timedOut=%v err=%v", out, exitCode, timedOut, runErr)

@@ -220,11 +220,9 @@ func (al *AllowList) Load() error {
 //
 // Newlines inside individual args (e.g. a multi-line prompt passed to
 // `claude`/`codex`) are collapsed to spaces before matching. The
-// allowlist's job is to decide whether the *command pattern* is permitted —
-// the newline-injection defense lives downstream in pubsub.go's shell-quoting
-// layer, which rejects newlines for shell-bound invocations. Direct-exec
-// paths (`exec.Command(cmd, args...)`) pass args as distinct argv slots, so
-// a newline inside an arg can't break out into a second shell command.
+// allowlist's job is to decide whether the *command pattern* is permitted.
+// Every launcher hands an arg to the program as one value (program_launch.go),
+// so a newline inside an arg can't break out into a second shell command.
 //
 // Without this normalization, any agent prompt containing `\n` (almost all
 // of them) fails `^claude [^\n]*$` and gets routed to the approval dialog.
@@ -232,12 +230,7 @@ func (al *AllowList) IsAllowed(cmd string, args []string) bool {
 	al.mu.RLock()
 	defer al.mu.RUnlock()
 
-	// Build full command string
-	fullCmd := cmd
-	if len(args) > 0 {
-		fullCmd = cmd + " " + strings.Join(args, " ")
-	}
-	fullCmd = newlineToSpace.Replace(fullCmd)
+	fullCmd := newlineToSpace.Replace(policyCommandLine(cmd, args))
 
 	for _, re := range al.compiled {
 		if re.MatchString(fullCmd) {
@@ -288,8 +281,8 @@ func (al *AllowList) GetConfigPath() string {
 // Wildcard explicitly excludes newlines: a remote message could in principle
 // contain `\n` in a command string (JSON parsers accept `\n` escapes), and
 // `[\s\S]*` would let that through, allowing an attacker to chain "git status\n; rm -rf ~"
-// against a `git *` allowlist entry. The shell-quoting layer in pubsub.go
-// also rejects newlines, so this is defense-in-depth — but we want both
+// against a `git *` allowlist entry. Such a command is refused before it gets
+// here (programProblem), so this is defense-in-depth — but we want both
 // independent layers to be correct.
 func patternToRegex(pattern string) *regexp.Regexp {
 	// Escape regex special chars except *
@@ -318,7 +311,7 @@ func patternToRegex(pattern string) *regexp.Regexp {
 // "npm run test" -> "npm *"
 func GeneratePatternFromCommand(cmd string, args []string) string {
 	// Base command + wildcard (user preference: most permissive)
-	return cmd + " *"
+	return policyCommandLine(cmd, nil) + " *"
 }
 
 // CreateDefault writes the default allow list file

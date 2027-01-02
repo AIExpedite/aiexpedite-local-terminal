@@ -66,7 +66,7 @@ func deleteWorktreeSnapshot(ctx context.Context, req worktreeSnapshotDeleteReque
 	if err != nil {
 		return res, err
 	}
-	mainRepo, err := resolveMainRepoPath(req.MainRepo)
+	ctx, mainRepo, err := openMainRepository(ctx, req.MainRepo, false)
 	if err != nil {
 		return res, err
 	}

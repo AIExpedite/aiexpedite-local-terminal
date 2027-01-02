@@ -46,6 +46,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -208,8 +209,7 @@ func saysDiskIsFull(text string) bool {
 	return false
 }
 
-// snapshotGitConfig is the configuration of every git call of a snapshot,
-// beside wtReadOnlyGitConfig:
+// snapshotGitConfig is the configuration of every git call of a snapshot:
 //
 //   - core.longpaths: Windows git without it skips an untracked folder whose
 //     path is too long, with only a warning;
@@ -250,7 +250,7 @@ func (c snapshotGitCall) run(ctx context.Context, args ...string) (string, error
 		env = append(env, "GIT_INDEX_FILE="+c.index)
 	}
 	env = append(env, c.env...)
-	full := append(append(append([]string(nil), wtReadOnlyGitConfig...), snapshotGitConfig...), args...)
+	full := slices.Concat(snapshotGitConfig, args)
 	out, errOut, err := snapshotRunGit(ctx, c.dir, wtGitTimeout, env, c.stdin, full...)
 	if err == nil && strings.Contains(errOut, "could not open directory") {
 		err = &wtGitError{Args: full, Stderr: errOut, Err: errors.New("git could not read a folder")}
@@ -368,11 +368,18 @@ func snapshotTempDir(wt resolvedWorktreePath) (string, error) {
 // index itself: a copy dated now would hide an edit of the same size made in
 // the second the index was written, and that edit would not be saved.
 func copyIndexKeepingTime(src, dst string) error {
-	info, err := os.Lstat(src)
+	from, err := openStrictBase(filepath.Dir(src))
 	if err != nil {
 		return err
 	}
-	if err := copyRegularFileExclusive(src, dst); err != nil {
+	defer from.Close()
+	to, err := openStrictBase(filepath.Dir(dst))
+	if err != nil {
+		return err
+	}
+	defer to.Close()
+	info, err := copyStrictFile(from, filepath.Base(src), to, filepath.Base(dst))
+	if err != nil {
 		return err
 	}
 	return os.Chtimes(dst, info.ModTime(), info.ModTime())
@@ -459,6 +466,13 @@ func measureUncommittedWork(ctx context.Context, worktree, index string) (int64,
 			detail: fmt.Sprintf("%s holds %d untracked files, more than the %d a snapshot takes", worktree, len(files), maxSnapshotUntracked)}
 	}
 
+	sub, _, err := changedSubmodule(ctx, worktree, index)
+	if err != nil {
+		return 0, snapshotFailure(step, err)
+	}
+	if sub != "" {
+		return 0, nestedRepositoryError(worktree, sub)
+	}
 	changed, err := changedTrackedFiles(ctx, call)
 	if err != nil {
 		return 0, snapshotFailure(step, err)
@@ -505,18 +519,32 @@ func measureUncommittedWork(ctx context.Context, worktree, index string) (int64,
 
 // changedTrackedFiles is the entries of `git status` for the tracked files that
 // differ from HEAD, or only those among paths. porcelain=v2, because it carries
-// each path's mode in HEAD, in the index and on disk.
+// each path's mode in HEAD, in the index and on disk. A submodule is one when it
+// is at another commit, unless the settings hide that; what is in it is
+// changedSubmodules' to say.
 func changedTrackedFiles(ctx context.Context, call snapshotGitCall, paths ...string) ([]string, error) {
-	args := []string{"--literal-pathspecs", "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=no", "--"}
+	args := []string{"--literal-pathspecs", "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=no",
+		"--ignore-submodules=dirty", "--"}
 	out, err := call.run(ctx, append(args, paths...)...)
 	if err != nil {
 		return nil, err
 	}
 	var entries []string
 	for _, rec := range splitNul(out) {
-		if !strings.HasPrefix(rec, "# ") { // a header: status.showStash adds one
-			entries = append(entries, rec)
+		if strings.HasPrefix(rec, "# ") { // a header: status.showStash adds one
+			continue
 		}
+		fields := strings.SplitN(rec, " ", 9) // 1 XY sub mH mI mW hH hI path
+		if len(fields) == 9 && strings.HasPrefix(fields[1], ".") && fields[4] == gitlinkMode {
+			ignored, err := submoduleIgnored(ctx, call.dir, nil, fields[8])
+			if err != nil {
+				return nil, err
+			}
+			if ignored == "all" {
+				continue
+			}
+		}
+		entries = append(entries, rec)
 	}
 	return entries, nil
 }
@@ -616,7 +644,26 @@ func snapshotCommit(ctx context.Context, mainRepo, tree string, parents []string
 func worktreeTreeInto(ctx context.Context, worktree, index string) (string, error) {
 	call := snapshotGitCall{dir: worktree, index: index}
 	before := time.Now().Add(-snapshotTimeGrain)
-	if _, err := call.run(ctx, "add", "-A"); err != nil {
+	// `git add` goes into every checked-out submodule that it is not told to leave out.
+	// The commit each of those is at is put in by hand.
+	submodules, err := recordedSubmodules(ctx, worktree, index)
+	if err != nil {
+		return "", err
+	}
+	var checkedOut, leaveOut []string
+	for _, sub := range submodules {
+		there, err := isOnDisk(worktree, sub+"/.git")
+		if err != nil {
+			return "", err
+		}
+		if there {
+			checkedOut, leaveOut = append(checkedOut, sub), append(leaveOut, ":(exclude,literal)"+sub)
+		}
+	}
+	if _, err := call.run(ctx, append([]string{"add", "-A", "--", "."}, leaveOut...)...); err != nil {
+		return "", err
+	}
+	if err := addSubmoduleCommits(ctx, call, checkedOut); err != nil {
 		return "", err
 	}
 	tree, err := call.value(ctx, "write-tree") // may rewrite the index too
@@ -626,6 +673,30 @@ func worktreeTreeInto(ctx context.Context, worktree, index string) (string, erro
 	return tree, os.Chtimes(index, before, before)
 }
 
+// addSubmoduleCommits puts the commit that each of submodules is at into the index of
+// call, as `git add` would.
+func addSubmoduleCommits(ctx context.Context, call snapshotGitCall, submodules []string) error {
+	var entries strings.Builder
+	for _, sub := range submodules {
+		commit, err := wtRevParseWith(ctx, wtGitRead, filepath.Join(call.dir, filepath.FromSlash(sub)), "HEAD")
+		if errors.Is(err, errForeignGitDir) {
+			continue // what a stopped clone left, or verify finds it
+		}
+		if err != nil {
+			return err
+		}
+		if commit != "" {
+			fmt.Fprintf(&entries, "%s %s 0\t%s\x00", gitlinkMode, commit, sub)
+		}
+	}
+	if entries.Len() == 0 {
+		return nil
+	}
+	call.stdin = entries.String()
+	_, err := call.run(ctx, "update-index", "-z", "--index-info")
+	return err
+}
+
 // verify proves that the snapshot holds all of the worktree: its files are still
 // what went into the index copy, none of them is in a repository of its own, and
 // its admin record still is what W was made from. A change means somebody is
@@ -633,12 +704,24 @@ func worktreeTreeInto(ctx context.Context, worktree, index string) (string, erro
 func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 	const step = "checking what was saved"
 	call := snapshotGitCall{dir: worktree, index: s.index}
-	out, err := call.run(ctx, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	out, err := call.run(ctx, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty")
 	if err != nil {
 		return snapshotFailure(step, err)
 	}
-	if left := unsavedStatusEntries(out); left != "" {
-		first, _, _ := strings.Cut(left, "\x00")
+	first, _, _ := strings.Cut(unsavedStatusEntries(out), "\x00")
+	if first == "" {
+		sub, foreign, err := changedSubmodule(ctx, worktree, s.index)
+		if err != nil {
+			return snapshotFailure(step, err)
+		}
+		if foreign {
+			return nestedRepositoryError(worktree, sub)
+		}
+		if sub != "" {
+			first = " M " + sub
+		}
+	}
+	if first != "" {
 		return &snapshotRefusedError{detail: fmt.Sprintf(
 			"files in %s were changing while its uncommitted work was being saved (%q), so nothing was removed", worktree, first)}
 	}
@@ -982,14 +1065,13 @@ func recordHead(ctx context.Context, mainRepo, adminDir string, resolveBranch bo
 	if adminRecordRefTableError(adminDir) != nil {
 		return refTableHead(ctx, adminDir, resolveBranch)
 	}
-	raw, err := os.ReadFile(filepath.Join(adminDir, "HEAD"))
+	text, err := readAdminRecordFile(adminDir, "HEAD")
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
-	text := strings.TrimSpace(string(raw))
 	if ref, ok := strings.CutPrefix(text, "ref:"); ok {
 		if !resolveBranch {
 			return "", false, nil

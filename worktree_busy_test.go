@@ -340,8 +340,8 @@ func TestRemoveWorktreeFenceRefusesStartsInsideTheFolderWhileItRuns(t *testing.T
 	if !errors.As(err, &fenced) {
 		t.Fatalf("executeTerminalCommand inside a fenced folder = %v, want the fence refusal", err)
 	}
-	if root, scan := commandArtifactScanRoot(uploads, insideCmd, ranIn, err); scan || root != "" {
-		t.Fatalf("the upload scan of a refused command would walk %q (scan %v), want no walk at all", root, scan)
+	if root, scan := commandArtifactScanRoot(uploads, insideCmd, ranIn, err); scan || root.path != "" {
+		t.Fatalf("the upload scan of a refused command would walk %q (scan %v), want no walk at all", root.path, scan)
 	}
 	if _, serr := os.Stat(probe); !os.IsNotExist(serr) {
 		t.Fatalf("a refused command ran: %v", serr)
@@ -371,8 +371,8 @@ func TestRemoveWorktreeFenceRefusesStartsInsideTheFolderWhileItRuns(t *testing.T
 	}
 	// …and its upload scan walks where it ran, as before.
 	if root, scan := commandArtifactScanRoot(uploads, outsideCmd, outsideRanIn, err); !scan ||
-		root != commandUploadScanRoot(uploads, cwdScopeFor(outsideCmd), outsideRanIn) {
-		t.Fatalf("the upload scan of a command that ran = %q (scan %v), want the root it always had", root, scan)
+		root.path != commandUploadScanRoot(uploads, cwdScopeFor(outsideCmd), outsideRanIn).path {
+		t.Fatalf("the upload scan of a command that ran = %q (scan %v), want the root it always had", root.path, scan)
 	}
 
 	resumed = true
@@ -445,16 +445,17 @@ func TestCommandArtifactScanRootSkipsOnlyAFenceRefusal(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			root, scan := commandArtifactScanRoot(cfg, cmd, cmd.Cwd, tc.err)
+			ranIn := workFolder{path: cmd.Cwd}
+			root, scan := commandArtifactScanRoot(cfg, cmd, ranIn, tc.err)
 			if scan != tc.scan {
 				t.Fatalf("scan = %v, want %v", scan, tc.scan)
 			}
 			want := ""
 			if tc.scan {
-				want = commandUploadScanRoot(cfg, cwdScopeFor(cmd), cmd.Cwd)
+				want = commandUploadScanRoot(cfg, cwdScopeFor(cmd), ranIn).path
 			}
-			if root != want {
-				t.Fatalf("root = %q, want %q", root, want)
+			if root.path != want {
+				t.Fatalf("root = %q, want %q", root.path, want)
 			}
 		})
 	}
@@ -1139,7 +1140,7 @@ func gitIndexOf(t *testing.T, dir string) string {
 // No git read a removal makes starts git's file-system monitor in the folder it
 // is judging, runs a configured monitor program there, or rewrites an index
 // there: every read of an index runs with core.fsmonitor off and no optional
-// locks (wtReadOnlyGitConfig, wtReadOnlyGitEnv), the worktree's status, its
+// locks (gitNeverOptions, wtReadOnlyGitEnv), the worktree's status, its
 // unmerged entries and each submodule's status alike. Real git, with the
 // owner's global core.fsmonitor naming a program that records each run (HOME
 // is sandboxed for the whole test binary), and stale stat data in the

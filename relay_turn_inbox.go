@@ -787,6 +787,34 @@ func (b *relayTurnInbox) ReleaseSession(sessionID string) {
 	}
 }
 
+// holds reports whether the inbox has a row for a turn, or one in flight.
+func (b *relayTurnInbox) holds(sessionID, turnID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := relayTurnKey{sessionID, turnID}
+	if b.inFlight[key] {
+		return true
+	}
+	// Another process's rows cannot be read: assume it may hold one, which
+	// sends the frame to BeginFenced, and that hands it back to the owner.
+	return !b.ownLocked() || b.rows[key] != nil
+}
+
+// mayStillRun reports whether a later delivery of a turn could still start it:
+// its row is claimed and nothing more, so its dispatch returned without
+// reaching the acceptance boundary. An accepted or refused row is final, and so
+// is a row that is gone, which a watermark confirmed during the dispatch.
+func (b *relayTurnInbox) mayStillRun(sessionID, turnID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := relayTurnKey{sessionID, turnID}
+	if !b.ownLocked() || b.inFlight[key] {
+		return true
+	}
+	r := b.rows[key]
+	return r != nil && r.State == relayTurnStateClaimed
+}
+
 // snapshot returns a copy of the current rows (tests, diagnostics); nil when
 // another process owns the inbox.
 func (b *relayTurnInbox) snapshot() map[relayTurnKey]relayTurnRow {

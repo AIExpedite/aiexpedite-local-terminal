@@ -177,7 +177,7 @@ func TestNpmGlobalPrefix(t *testing.T) {
 
 func TestPersistentPSPathAssignment(t *testing.T) {
 	got := persistentPSPathAssignment("C:\\a;C:\\O'Brien\u2019s\\bin;C:\\$env:x\r\n")
-	want := "$env:Path = 'C:\\a;C:\\O''Brien\u2019\u2019s\\bin;C:\\$env:x'\n"
+	want := "$env:Path = ('C:\\a;C:\\O''Brien'+[char]8217+'s\\bin;C:\\$env:x')\n"
 	if got != want {
 		t.Fatalf("got  %q\nwant %q", got, want)
 	}

@@ -146,6 +146,8 @@ func TestMain(m *testing.M) {
 	// file-based tests. Default the reader to "no keychain credential"; tests that
 	// exercise the Keychain path override claudeKeychainReader explicitly.
 	claudeKeychainReader = func(context.Context) ([]byte, bool) { return nil, false }
+	// A test may call a worktree function on its own (git_repository_test.go).
+	allowDirectGitCalls()
 	// Same rule for Antigravity's keyring login. A finished `agy` run now owes a
 	// Code Assist read when it captured nothing
 	// (cliagent_usage_antigravity_freshness.go), so a suite that spawns a fake
@@ -295,6 +297,15 @@ func runMockCLI(mode string) {
 	switch mode {
 	case mockCLIWarmupMode:
 		os.Exit(0)
+
+	case mockPrintArgvMode:
+		printMockArgv()
+
+	case mockSleepMode:
+		recordAndSleep()
+
+	case mockLeaveChildMode:
+		leaveChild()
 
 	case mockACPDriverMode:
 		runMockACPDriver()

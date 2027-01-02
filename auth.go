@@ -231,6 +231,11 @@ type oidcTokenResponse struct {
 	// SetupToolCatalog: the tool detect probes for the computer setup
 	// checklist. nil = absent (an older backend); stored like cliAgentCatalog.
 	SetupToolCatalog []setupToolCatalogEntry `json:"setupToolCatalog,omitempty"`
+	// CommandFrameSignature is the version of the whole-frame signature
+	// terminal-service puts on EVERY command it publishes
+	// (command_frame_signature.go). 0 = absent (an older backend, or one whose
+	// instances do not all sign yet).
+	CommandFrameSignature int `json:"commandFrameSignature,omitempty"`
 }
 
 // getOIDCToken requests an OIDC ID token from our backend.
@@ -396,6 +401,7 @@ func (ts *WIFTokenSource) getOIDCToken() (string, error) {
 	if tokenResp.IDToken == "" {
 		return "", fmt.Errorf("empty id_token in response")
 	}
+	globalCommandFramePolicy.learn(tokenResp.CommandFrameSignature)
 
 	return tokenResp.IDToken, nil
 }

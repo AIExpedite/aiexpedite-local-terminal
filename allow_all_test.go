@@ -186,7 +186,7 @@ func TestGateSessionEntryCommand_GrokAlwaysDoesNotPersistBypass(t *testing.T) {
 	t.Cleanup(func() { defaultAllowList = prevList })
 
 	prevDialog := commandApprovalDialogFn
-	commandApprovalDialogFn = func(string, []string, int) ApprovalResult { return ApprovalAlways }
+	commandApprovalDialogFn = func(string, []string, string, int) ApprovalResult { return ApprovalAlways }
 	t.Cleanup(func() { commandApprovalDialogFn = prevDialog })
 
 	// CommandSecret empty → unsigned mode, so grok_acp_start does NOT take the
@@ -259,7 +259,7 @@ func TestGateSessionEntryCommand_OpenCodeAlwaysDoesNotPersistBlanketPattern(t *t
 	t.Cleanup(func() { defaultAllowList = prevList })
 
 	prevDialog := commandApprovalDialogFn
-	commandApprovalDialogFn = func(string, []string, int) ApprovalResult { return ApprovalAlways }
+	commandApprovalDialogFn = func(string, []string, string, int) ApprovalResult { return ApprovalAlways }
 	t.Cleanup(func() { commandApprovalDialogFn = prevDialog })
 
 	cfg := &Config{EnableAllowList: true}
@@ -314,7 +314,7 @@ func TestGateSessionEntryCommand_ReadOnlyAlwaysDoesNotPersistBlanketPattern(t *t
 
 	var shown []string
 	prevDialog := commandApprovalDialogFn
-	commandApprovalDialogFn = func(_ string, args []string, _ int) ApprovalResult {
+	commandApprovalDialogFn = func(_ string, args []string, _ string, _ int) ApprovalResult {
 		shown = append([]string(nil), args...)
 		return ApprovalAlways
 	}

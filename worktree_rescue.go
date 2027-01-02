@@ -51,6 +51,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -94,8 +95,7 @@ func rescueUnpushedCommits(
 	// Opt-in, and nothing in the platform sends it. Kept because a person who
 	// asks for their work on the remote should get it.
 	if req.AllowRescuePush != nil && *req.AllowRescuePush {
-		if _, perr := wtGitNetwork(ctx, wt.Abs, "push", remoteOrDefault(req.Remote),
-			"HEAD:refs/heads/"+rescueRef); perr != nil {
+		if perr := pushRescueBranch(ctx, wt.Abs, remoteOrDefault(req.Remote), rescueRef); perr != nil {
 			return &rescuePushError{err: perr}
 		}
 		res.RescuePushed = true
@@ -128,6 +128,54 @@ func rescueUnpushedCommits(
 	res.RescueOutcome = rescueOutcomeBranchCreated
 	res.ChecksPassed = append(res.ChecksPassed, "rescue_branch_created")
 	return nil
+}
+
+// pushRescueBranch pushes the HEAD of the worktree at dir to the branch ref of remote.
+func pushRescueBranch(ctx context.Context, dir, remote, ref string) error {
+	// git takes a name that is no remote for an address.
+	if err := assertWorktreeRemote(ctx, dir, remote); err != nil {
+		return err
+	}
+	addresses, err := wtGit(ctx, dir, "remote", "get-url", "--push", "--all", "--", remote)
+	if err != nil {
+		return err
+	}
+	push := []string{"push", "--no-recurse-submodules"}
+	if slices.ContainsFunc(nonEmptyLines(addresses), isFolderAddress) {
+		receive, err := receivePackHere()
+		if err != nil {
+			return err
+		}
+		push = append(push, "--receive-pack="+receive)
+	}
+	_, err = wtGitNetwork(ctx, dir, append(push, "--", remote, "HEAD:refs/heads/"+ref)...)
+	return err
+}
+
+// isFolderAddress reports whether git takes the address of a remote for a folder on
+// this computer.
+func isFolderAddress(address string) bool {
+	scheme, _, isURL := strings.Cut(address, "://")
+	if isURL {
+		return strings.EqualFold(scheme, "file")
+	}
+	host, _, named := strings.Cut(address, ":")
+	return !named || strings.Contains(host, "/") || (runtime.GOOS == "windows" && len(host) == 1)
+}
+
+// receivePackHere is the command git runs for the other side of a push into a folder on
+// this computer. It would run the hooks, and what else the settings there name, and it
+// is not told what the app tells its own git (gitNeverOptions), so that is put here.
+func receivePackHere() (string, error) {
+	never, err := gitNeverOptions()
+	if err != nil {
+		return "", err
+	}
+	command := "git"
+	for _, word := range append(never, "-c", "core.alternateRefsCommand=true", "-c", "receive.denyCurrentBranch=refuse") {
+		command += " '" + strings.ReplaceAll(word, "'", `'\''`) + "'"
+	}
+	return command + " receive-pack", nil
 }
 
 // rescuePushError marks a failure of the OPT-IN push, so the caller can report
@@ -181,7 +229,7 @@ func createLocalRescueBranch(ctx context.Context, mainRepo, ref, head string) (s
 		}
 		ref = checked
 	}
-	if _, berr := wtGit(ctx, mainRepo, "branch", ref, head); berr != nil {
+	if _, berr := wtGit(ctx, mainRepo, "branch", "--", ref, head); berr != nil {
 		return "", fmt.Errorf("creating the local rescue branch %q at %s: %w", ref, head, berr)
 	}
 	return ref, nil
@@ -256,9 +304,9 @@ func rescueSetAside(ctx context.Context, mainRepo, head string, commits []string
 // to leave out, that no branch of the person's, no remote-tracking branch and no tag
 // reaches. Each comes with its parents after it. A name of no commit is passed over.
 func unheldCommits(ctx context.Context, mainRepo, names string) ([]string, error) {
-	out, _, err := wtRunGitFull(ctx, mainRepo, wtGitTimeout, wtReadOnlyGitEnv, names, wtReadOnlyGitArgs([]string{
+	out, _, err := wtRunGitFull(ctx, mainRepo, wtGitTimeout, wtReadOnlyGitEnv, names,
 		"rev-list", "--ignore-missing", "--parents", "--stdin",
-		"--not", "--exclude=aix/rescue/*", "--branches", "--remotes", "--tags"})...)
+		"--not", "--exclude=aix/rescue/*", "--branches", "--remotes", "--tags")
 	if err != nil {
 		return nil, fmt.Errorf("reading which commits nothing else holds: %w", err)
 	}

@@ -23,7 +23,7 @@ import (
 var sessionArtifactCollectTimeout = 2 * time.Minute
 
 // Give context-aware collectors a short, bounded window to report uploads
-// that completed before cancellation. UploadFiles waits for its workers after
+// that completed before cancellation. uploadArtifacts waits for its workers after
 // cancellation, so discarding that result immediately would orphan successful
 // objects from a partially completed batch.
 var sessionArtifactCancelDrainTimeout = time.Second
@@ -44,12 +44,12 @@ func collectSessionArtifactsBounded(
 	cfg *Config,
 	sessionID string,
 	workspaceID string,
-	workDir string,
+	ranIn workFolder,
 	startedAt time.Time,
 	timeout time.Duration,
 ) ([]FileInfo, []UploadError, bool) {
 	return boundedArtifactCollectWithProgress(func(ctx context.Context, report artifactProgressFunc) ([]FileInfo, []UploadError) {
-		return collectSessionArtifactsWithProgress(ctx, cfg, sessionID, workspaceID, workDir, startedAt, report)
+		return collectSessionArtifactsWithProgress(ctx, cfg, sessionID, workspaceID, ranIn, startedAt, report)
 	}, timeout, sessionID)
 }
 
@@ -139,9 +139,10 @@ func boundedArtifactCollectWithProgress(collect func(context.Context, artifactPr
 // Never gated on exit code: a UI test that screenshots and then crashes is the
 // case where the image matters MOST.
 //
-// @param workDir  the session's own spawn directory. Callers pass
+// @param ranIn  the session's own spawn directory (folderNow of Process.Dir,
 //
-//	Process.Dir; the tracked cwd is a last-resort fallback only, never an
+//	right before the start). Another folder in its place by now is not
+//	scanned. The tracked cwd is a last-resort fallback only, never an
 //	additional root — scanning it while another workspace's command wrote
 //	fresh media there would upload those files under THIS session's id. It is
 //	read under this session's own scope, so a one-off command the session sent
@@ -151,10 +152,10 @@ func collectSessionArtifacts(
 	cfg *Config,
 	sessionID string,
 	workspaceID string,
-	workDir string,
+	ranIn workFolder,
 	startedAt time.Time,
 ) ([]FileInfo, []UploadError) {
-	return collectSessionArtifactsWithProgress(ctx, cfg, sessionID, workspaceID, workDir, startedAt, nil)
+	return collectSessionArtifactsWithProgress(ctx, cfg, sessionID, workspaceID, ranIn, startedAt, nil)
 }
 
 func collectSessionArtifactsWithProgress(
@@ -162,7 +163,7 @@ func collectSessionArtifactsWithProgress(
 	cfg *Config,
 	sessionID string,
 	workspaceID string,
-	workDir string,
+	ranIn workFolder,
 	startedAt time.Time,
 	report artifactProgressFunc,
 ) ([]FileInfo, []UploadError) {
@@ -170,11 +171,11 @@ func collectSessionArtifactsWithProgress(
 		return nil, nil
 	}
 
-	effectiveDir := workDir
-	if effectiveDir == "" {
-		effectiveDir = getTrackedCwd(cwdScope{sessionID: sessionID})
+	scanned := ranIn
+	if scanned.path == "" {
+		scanned = folderNow(getTrackedCwd(cwdScope{sessionID: sessionID}))
 	}
-	if effectiveDir == "" {
+	if scanned.path == "" {
 		// Without a workdir we cannot scope the scan, so we skip it entirely.
 		// Surface the reason — silently dropping every screenshot from a
 		// session is the kind of thing operators need to see, not have to
@@ -183,12 +184,13 @@ func collectSessionArtifactsWithProgress(
 		return nil, nil
 	}
 
-	files, refusal := scanOutputFilesSince(ctx, effectiveDir, startedAt)
+	found, refusal := scanOutputFilesSince(ctx, scanned, startedAt)
+	defer found.Close()
 	if refusal != "" {
 		// Said instead of the "scanned" line below, which would report a scan
 		// that never ran as one that found nothing.
 		fmt.Printf("[session-file-upload] Session %s: skipping media scan of %s: it is %s; artifacts are collected only from a project folder\n",
-			sessionID, effectiveDir, refusal)
+			sessionID, scanned.path, refusal)
 		return nil, nil
 	}
 	// Always log the scan outcome (root + count), even on zero hits. A silent
@@ -196,8 +198,8 @@ func collectSessionArtifactsWithProgress(
 	// this line is what turns a future `hasFiles:false` report into a one-grep
 	// diagnosis (scan root vs. where the agent actually wrote).
 	fmt.Printf("[session-file-upload] Session %s: scanned %s since %s → %d media file(s)\n",
-		sessionID, effectiveDir, startedAt.Format(time.RFC3339), len(files))
-	if len(files) == 0 {
+		sessionID, scanned.path, startedAt.Format(time.RFC3339), len(found.paths))
+	if len(found.paths) == 0 {
 		return nil, nil
 	}
 
@@ -205,12 +207,12 @@ func collectSessionArtifactsWithProgress(
 	// go on to write objects the ended frame will never reference.
 	if err := ctx.Err(); err != nil {
 		fmt.Printf("[session-file-upload] Session %s: skipping upload of %d file(s) — collection was cancelled (%v)\n",
-			sessionID, len(files), err)
+			sessionID, len(found.paths), err)
 		return nil, nil
 	}
 
 	fmt.Printf("[session-file-upload] Detected %d output files, uploading to GCS (workspace: %s)...\n",
-		len(files), workspaceID)
+		len(found.paths), workspaceID)
 
 	// Derived from ctx, not Background: the five minutes is an upper bound on a
 	// legitimate upload, never a licence to outlive the caller's deadline.
@@ -220,15 +222,15 @@ func collectSessionArtifactsWithProgress(
 	storageClient, storageErr := GetStorageClient(uploadCtx)
 	if storageErr != nil {
 		fmt.Printf("[session-file-upload] Failed to get storage client: %v\n", storageErr)
-		return nil, uploadErrorsForFiles(files, storageErr)
+		return nil, uploadErrorsForFiles(found.paths, storageErr)
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	uploadResult := uploadFilesWithProgress(
+	uploadResult := uploadArtifacts(
 		uploadCtx,
 		storageClient,
 		cfg.StorageBucket,
-		files,
+		found,
 		workspaceID,
 		sessionID,
 		logger,

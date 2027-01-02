@@ -259,6 +259,17 @@ func TestEnsureResetRefusesToLoseWorkInASubmodule(t *testing.T) {
 			sw.fx.publish(t, func(seed string) { recordGitlink(t, seed, "sub", pinned) })
 		}, func(t *testing.T, sw submoduleWorktree) { ignoreIn(t, sw, ".env") },
 			ruleResetBlockedIgnoredOverwrite, "submodule sub at paths already on disk: .env"},
+		// At the same commit, with the same files, so that it looks like the submodule.
+		"another repository in its place": {move, func(t *testing.T, sw submoduleWorktree) {
+			planted, other := newPlantedProgram(t), filepath.Join(tempRootDir(t), "other")
+			wtMustGit(t, sw.fx.Base, "clone", "-q", "--no-checkout", sw.subRemote, other)
+			gitDir := filepath.Join(other, ".git")
+			wtMustGit(t, sw.sub, "--git-dir="+gitDir, "--work-tree=.", "reset", "-q")
+			pointGitAt(t, sw.sub, gitDir)
+			wtMustGit(t, sw.sub, "config", "filter.planted.smudge", planted.command)
+			wtWrite(t, filepath.Join(gitDir, "info", "attributes"), "* filter=planted\n")
+			t.Cleanup(func() { planted.assertNotRun(t) })
+		}, ruleResetBlockedDirty, "the repository of submodule sub is not in this worktree's record"},
 		"an ignored file where the target has no submodule": {remove,
 			func(t *testing.T, sw submoduleWorktree) { ignoreIn(t, sw, ".env") },
 			ruleResetBlockedIgnoredOverwrite, "submodule sub goes away, and it holds ignored files: .env"},

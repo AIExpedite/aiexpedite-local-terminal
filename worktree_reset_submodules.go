@@ -138,7 +138,7 @@ func planSubmoduleReset(ctx context.Context, mainRepo string, wt resolvedWorktre
 		return p, p.unproved("the repositories of the submodules could not be found", err)
 	}
 	p.adminDir, top.Modules = adminDir, filepath.Join(adminDir, "modules")
-	if _, err := linkSafeRemoveAll(p.scratch()); err != nil {
+	if _, err := linkSafeRemoveWithin(adminRecordBase(p.adminDir), p.scratch(), nil); err != nil {
 		return p, fmt.Errorf("clearing what an earlier branch reset left: %w", err)
 	}
 	var overflow bool
@@ -208,7 +208,6 @@ func gitlinkChanges(ctx context.Context, level submoduleLevel, from string) ([]g
 	if err != nil {
 		return nil, err
 	}
-	const gitlinkMode = "160000"
 	var changes []gitlinkChange
 	fields := strings.Split(out, "\x00")
 	for i := 0; i+1 < len(fields); i += 2 {
@@ -457,7 +456,7 @@ func (p *submoduleReset) planAdded(ctx context.Context, level submoduleLevel, c 
 	label, checkout := add.label(), add.checkout()
 	if p.finishing {
 		if p.gate == "" && p.neverFilled(ctx, checkout, label) {
-			if err := os.Remove(filepath.Join(checkout, ".git")); err != nil {
+			if err := removeOneWithin(p.wtAbs, filepath.Join(checkout, ".git")); err != nil {
 				return err
 			}
 		}
@@ -620,7 +619,7 @@ func (p *submoduleReset) fetchCommit(ctx context.Context, gitDir, commit, label 
 			break
 		}
 		_, ferr := wtRunGitEnv(ctx, gitDir, timeout, []string{"GIT_PROTOCOL_FROM_USER=0"}, slices.Concat(
-			[]string{"--git-dir=" + gitDir}, wtSubmoduleSafeTransport(), wtFetchArgs("--no-recurse-submodules"), what)...)
+			[]string{"--git-dir=" + gitDir}, wtFetchArgs(nil, what[0], what[1:]...))...)
 		if ok, err := held(); ok || err != nil {
 			return true, err
 		}
@@ -761,11 +760,8 @@ func (p *submoduleReset) cloneAdded(ctx context.Context, level submoduleLevel, a
 	if _, err := wtGit(ctx, p.adminDir, "init", "-q", "--template=", scratch); err != nil {
 		return failed(err)
 	}
-	info := filepath.Join(gitDir, "objects", "info")
-	if err := os.MkdirAll(info, 0o755); err != nil {
-		return failed(err)
-	}
-	if err := os.WriteFile(filepath.Join(info, "alternates"), []byte(filepath.ToSlash(objects)+"\n"), 0o644); err != nil {
+	if err := writeFileBelow(adminRecordBase(p.adminDir), filepath.Join(gitDir, "objects", "info", "alternates"),
+		[]byte(filepath.ToSlash(objects)+"\n"), 0o644); err != nil {
 		return failed(err)
 	}
 	// What `submodule update` reads of the parent's configuration: the remote a
@@ -799,7 +795,7 @@ func (p *submoduleReset) cloneAdded(ctx context.Context, level submoduleLevel, a
 	if timeout <= 0 {
 		return failed(errors.New("no time was left"))
 	}
-	if _, err := wtRunGitIn(ctx, scratch, timeout, slices.Concat(wtSubmoduleSafeTransport(), []string{"-c", "core.longpaths=true",
+	if _, err := wtRunGitIn(ctx, scratch, timeout, slices.Concat([]string{"-c", "core.longpaths=true",
 		"submodule", "update", "--init", "--recursive", "--checkout", "--"}, paths)...); err != nil {
 		return failed(err)
 	}
@@ -832,13 +828,26 @@ func (p *submoduleReset) cloneAdded(ctx context.Context, level submoduleLevel, a
 // record, so that a clone's repository is renamed into place.
 func (p *submoduleReset) scratch() string { return filepath.Join(p.adminDir, resetScratchDir) }
 
+// makeScratch makes the scratch folder when it is absent, in the admin record
+// itself: neither may be a link to somewhere else.
+func (p *submoduleReset) makeScratch() error {
+	record, err := openAdminRecord(p.adminDir)
+	if err != nil {
+		return err
+	}
+	defer record.Close()
+	scratch, err := record.makeDir(resetScratchDir, 0o755)
+	scratch.Close()
+	return err
+}
+
 // discardScratch deletes the scratch folder. What was moved aside into it is in
 // its submodule's repository, and only clones are left otherwise.
 func (p *submoduleReset) discardScratch() {
 	if p.adminDir == "" {
 		return
 	}
-	if _, err := linkSafeRemoveAll(p.scratch()); err != nil {
+	if _, err := linkSafeRemoveWithin(adminRecordBase(p.adminDir), p.scratch(), nil); err != nil {
 		logLocalOnly("[worktree-reset] %s was not deleted: %v", p.scratch(), err)
 	}
 }
@@ -907,10 +916,7 @@ func (p *submoduleReset) prepare(ctx context.Context) error {
 		}
 	}
 	for _, c := range p.clones {
-		err := os.MkdirAll(filepath.Dir(c[1]), 0o755)
-		if err == nil {
-			err = os.Rename(c[0], c[1])
-		}
+		err := p.placeRepository(c[0], c[1])
 		if err != nil {
 			return fmt.Errorf("the branch was not reset, because a submodule it needs could not be put in place: %w", err)
 		}
@@ -938,7 +944,7 @@ func (p *submoduleReset) prepare(ctx context.Context) error {
 	if len(p.moves)+len(p.adds) == 0 {
 		return nil
 	}
-	if err := os.WriteFile(p.pendingFile(), []byte(p.from+" "+p.to+"\n"), 0o644); err != nil {
+	if err := replaceAdminRecordFile(p.adminDir, resetPendingFile, []byte(p.from+" "+p.to+"\n")); err != nil {
 		err = fmt.Errorf("the branch was not reset, because that could not be recorded: %w", err)
 		return errors.Join(err, p.putBack(ctx))
 	}
@@ -952,7 +958,7 @@ func (p *submoduleReset) settled() {
 	if p.adminDir == "" {
 		return
 	}
-	if err := os.Remove(p.pendingFile()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := removeOneWithin(adminRecordBase(p.adminDir), p.pendingFile()); err != nil {
 		logLocalOnly("[worktree-reset] %s was not deleted: %v", p.pendingFile(), err)
 	}
 }
@@ -962,7 +968,10 @@ func (p *submoduleReset) settled() {
 func withoutPaths(err error) string {
 	var link *os.LinkError
 	var path *fs.PathError
+	var refusal *strictRefusal
 	switch {
+	case errors.As(err, &refusal):
+		return "it " + refusal.why.Error()
 	case errors.As(err, &link):
 		return link.Op + ": " + link.Err.Error()
 	case errors.As(err, &path):
@@ -971,16 +980,30 @@ func withoutPaths(err error) string {
 	return err.Error()
 }
 
-func (p *submoduleReset) takeAway(ctx context.Context, a *submoduleAway, aside string) error {
-	if err := os.MkdirAll(p.scratch(), 0o755); err != nil {
+// placeRepository moves a cloned repository out of the scratch folder to where the
+// admin record keeps the one of its submodule.
+func (p *submoduleReset) placeRepository(from, to string) error {
+	base := adminRecordBase(p.adminDir)
+	above, err := makeDirsWithin(base, filepath.Dir(to), 0o755)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(a.Checkout, aside); err != nil {
+	above.Close()
+	return renameWithin(base, from, to)
+}
+
+func (p *submoduleReset) takeAway(ctx context.Context, a *submoduleAway, aside string) error {
+	if err := p.makeScratch(); err != nil {
+		return err
+	}
+	if err := renameBetween(p.wtAbs, a.Checkout, adminRecordBase(p.adminDir), aside); err != nil {
 		return err
 	}
 	a.aside, a.workTrees = aside, map[string]string{}
-	if err := os.Mkdir(a.Checkout, 0o755); err != nil {
+	if emptied, err := makeDirsWithin(p.wtAbs, a.Checkout, 0o755); err != nil {
 		return err
+	} else {
+		emptied.Close()
 	}
 	// A repository that names files which are gone fails every git command, and
 	// with them the proofs of a later removal.
@@ -1005,11 +1028,11 @@ func (p *submoduleReset) putBack(ctx context.Context) error {
 		if a.aside == "" {
 			continue
 		}
-		if err := os.Remove(a.Checkout); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := removeOneWithin(p.wtAbs, a.Checkout); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if err := os.Rename(a.aside, a.Checkout); err != nil {
+		if err := renameBetween(adminRecordBase(p.adminDir), a.aside, p.wtAbs, a.Checkout); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -1036,16 +1059,16 @@ func (p *submoduleReset) finish(ctx context.Context) []string {
 		head, err := p.commitAt(ctx, m.Label, m.Checkout)
 		if err == nil && head == m.From {
 			// planPresent found no ignored file in the way: one that is there now is new.
-			_, err = wtGitNetwork(ctx, m.Checkout, slices.Concat(wtReadOnlyGitConfig,
-				[]string{"checkout", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--detach", m.Commit})...)
+			_, err = wtGitNetwork(ctx, m.Checkout,
+				"checkout", "--quiet", "--no-recurse-submodules", "--no-overwrite-ignore", "--detach", m.Commit)
 		}
 		check(m.Label, m.Checkout, m.Commit, err)
 	}
 	for _, add := range p.adds {
 		var err error
 		if !add.Level.Covered {
-			_, err = wtGitNetwork(ctx, add.Level.Checkout, slices.Concat(wtSubmoduleSafeTransport(), wtReadOnlyGitConfig,
-				[]string{"submodule", "update", "--init", "--recursive", "--checkout", "--no-fetch", "--", add.Path})...)
+			_, err = wtGitNetwork(ctx, add.Level.Checkout,
+				"submodule", "update", "--init", "--recursive", "--checkout", "--no-fetch", "--", add.Path)
 		}
 		check(add.label(), add.checkout(), add.Commit, err)
 	}
@@ -1069,8 +1092,8 @@ func (p *submoduleReset) notAt(ctx context.Context, label, checkout, commit stri
 	if isCheckedOut(checkout) {
 		head, herr := wtGitRead(ctx, checkout, "rev-parse", "--verify", "-q", "HEAD")
 		if herr == nil && head == commit {
-			files, serr := wtGitRead(ctx, checkout, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
-			if serr == nil && files == "" {
+			changed, serr := worktreeStatus(ctx, checkout, true, false)
+			if serr == nil && len(changed) == 0 {
 				return ""
 			}
 			at = "did not end clean at"

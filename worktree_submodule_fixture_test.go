@@ -226,7 +226,7 @@ func wtFixtureShape(t *testing.T, base, path string, repos []string) []string {
 // is a space.
 func wtMustGitRaw(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	out, err := wtGitReadRaw(context.Background(), dir, args...)
+	out, err := personsGit(dir, args...)
 	if err != nil {
 		t.Fatalf("git %s in %s: %v", strings.Join(args, " "), dir, err)
 	}

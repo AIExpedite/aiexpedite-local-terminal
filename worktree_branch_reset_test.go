@@ -519,7 +519,7 @@ func TestResetOutlivesACallerThatStoppedWaiting(t *testing.T) {
 	// A filter that says it has started, then takes its time.
 	filter := filepath.Join(fx.Base, "filter")
 	wtWrite(t, filepath.Join(filter, "slow.sh"), "#!/bin/sh\n: > \"$(dirname \"$0\")/started\"\nsleep 3\ncat\n")
-	wtMustGit(t, fx.MainRepo, "config", "filter.slow.smudge", "sh \""+filepath.ToSlash(filepath.Join(filter, "slow.sh"))+"\"")
+	personsGitSetting(t, "filter.slow.smudge", "sh \""+filepath.ToSlash(filepath.Join(filter, "slow.sh"))+"\"")
 	wtWrite(t, filepath.Join(fx.MainRepo, ".git", "info", "attributes"), "slow.txt filter=slow\n")
 	target := fx.seedCommit(t, "slow.txt")
 	wtMustGit(t, filepath.Join(fx.Base, "seed"), "push", "--force", "origin", "main:refs/heads/"+resetTestBranch)

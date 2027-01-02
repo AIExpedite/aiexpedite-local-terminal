@@ -77,6 +77,7 @@ const (
 	ruleMainRepoNotCheckout = "main_repo_not_a_checkout"
 	ruleMainRepoInsideAixwt = "main_repo_inside_aixwt"
 	ruleRescueRefUnsafe     = "rescue_ref_unsafe"
+	ruleRefNameUnsafe       = "ref_name_unsafe"
 	ruleSeedFileUnsafe      = "seed_file_unsafe"
 )
 
@@ -195,11 +196,59 @@ func resolveMainRepoPath(mainRepo string) (string, error) {
 	return mainRepo, nil
 }
 
+// openMainRepository looks at the root checkout a dispatch names before git works
+// there: that it is one (resolveMainRepoPath, openGitRepository), that this computer
+// lets the platform use it (repository_registry.go; mayAsk: a person may be asked),
+// and that its settings name no program git would run for us (git_settings.go).
+//
+// Git calls with the returned context work on that repository. The path is the
+// dispatch's own, cleaned.
+func openMainRepository(ctx context.Context, named string, mayAsk bool) (context.Context, string, error) {
+	mainRepo, err := resolveMainRepoPath(named)
+	if err != nil {
+		return ctx, "", err
+	}
+	repo, err := openGitRepository(ctx, mainRepo)
+	if err == nil {
+		err = admitRepository(ctx, repo, mayAsk)
+	}
+	if err == nil {
+		_, err = repo.settingsOptions(ctx, repo.place(), false)
+	}
+	if err != nil {
+		return ctx, "", err
+	}
+	return withGitRepository(ctx, repo), mainRepo, nil
+}
+
 func remoteOrDefault(remote string) string {
 	if r := strings.TrimSpace(remote); r != "" {
 		return r
 	}
 	return "origin"
+}
+
+// checkGitNames refuses a name that git does not take for a branch or a remote: the
+// rules of `git check-ref-format`, and no leading dash, which would make it an option.
+// An absent name is for the caller to refuse.
+func checkGitNames(names ...string) error {
+	for _, name := range names {
+		if name != "" && !isGitName(name) {
+			return policyRefusal(ruleRefNameUnsafe, fmt.Sprintf("%q is not a name git takes for a branch or a remote", name))
+		}
+	}
+	return nil
+}
+
+func isGitName(name string) bool {
+	if name == "@" || strings.HasPrefix(name, "-") || strings.HasSuffix(name, ".") ||
+		strings.Contains(name, "..") || strings.Contains(name, "@{") || strings.ContainsAny(name, " ~^:?*[\\") ||
+		strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return false
+	}
+	return !slices.ContainsFunc(strings.Split(name, "/"), func(part string) bool {
+		return part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock")
+	})
 }
 
 // safeRefNamePattern is what a rescue ref may look like. Deliberately narrow:
@@ -501,20 +550,24 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	if err != nil {
 		return res, err
 	}
-	mainRepo, err := resolveMainRepoPath(req.MainRepo)
+	remote := remoteOrDefault(req.Remote)
+	if err := checkGitNames(remote, branch, defaultBranch); err != nil {
+		return res, err
+	}
+	ctx, mainRepo, err := openMainRepository(ctx, req.MainRepo, true)
 	if err != nil {
 		return res, err
 	}
-	remote := remoteOrDefault(req.Remote)
 	res.Path, res.Rel = wt.Abs, wt.Rel
 
 	// A NEW worktree needs the remote: without one its branch could never be
 	// pushed, even when that branch already exists here. A worktree that stands
 	// is reused whatever the remote says, because it may hold work that a run
 	// moved to another computer would leave behind.
+	noRemote := assertWorktreeRemote(ctx, mainRepo, remote)
 	if !wt.Exists {
-		if rerr := assertWorktreeRemote(ctx, mainRepo, remote); rerr != nil {
-			return res, rerr
+		if noRemote != nil {
+			return res, noRemote
 		}
 		// The disk floor, ahead of the fetch: that fills a disk as well.
 		if derr := checkWorktreeCreateDiskFloor(wt.Root); derr != nil {
@@ -526,7 +579,11 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	// is a note while the base ref is already here (assertWorktreeBaseRef). A
 	// stalled one ends while there is still time to create or to say so.
 	if !fetch.Skipped {
-		if _, ferr := wtRunGitIn(ctx, mainRepo, worktreeFetchBudget(ctx), wtFetchArgs(remote, "--prune")...); ferr != nil {
+		ferr := noRemote
+		if ferr == nil {
+			_, ferr = wtRunGitIn(ctx, mainRepo, worktreeFetchBudget(ctx), wtFetchArgs([]string{"--prune"}, remote)...)
+		}
+		if ferr != nil {
 			fetch.Err = ferr
 			res.Notes = append(res.Notes, "fetch failed: "+ferr.Error())
 		} else {
@@ -812,7 +869,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 			res.Notes = append(res.Notes, "could not set core.longpaths: "+err.Error())
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(wt.Abs), 0o755); err != nil {
+	if err := makeFeatureFolder(wt); err != nil {
 		return fmt.Errorf("creating the feature folder %s: %w", filepath.Dir(wt.Abs), err)
 	}
 
@@ -821,7 +878,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 			return errors.New("a companion needs defaultBranch to detach at")
 		}
 		target := remote + "/" + defaultBranch
-		if _, err := wtGit(ctx, mainRepo, "worktree", "add", "--detach", wt.Abs, target); err != nil {
+		if _, err := wtGit(ctx, mainRepo, "worktree", "add", "--detach", "--", wt.Abs, target); err != nil {
 			return err
 		}
 		return nil
@@ -848,7 +905,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 	}
 	if localExists {
 		// Attach it UNCHANGED. No -b, no -B, no reset.
-		_, err = wtGit(ctx, mainRepo, "worktree", "add", wt.Abs, branch)
+		_, err = wtGit(ctx, mainRepo, "worktree", "add", "--", wt.Abs, branch)
 		return err
 	}
 	remoteExists, err := wtRemoteBranchExists(ctx, mainRepo, remote, branch)
@@ -856,13 +913,24 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 		return err
 	}
 	if remoteExists {
-		_, err = wtGit(ctx, mainRepo, "worktree", "add", "--track", "-b", branch, wt.Abs, remote+"/"+branch)
+		_, err = wtGit(ctx, mainRepo, "worktree", "add", "--track", "-b", branch, "--", wt.Abs, remote+"/"+branch)
 		return err
 	}
 	if defaultBranch == "" {
 		return fmt.Errorf("neither %q nor %s/%s exists and no defaultBranch was given to branch from", branch, remote, branch)
 	}
-	_, err = wtGit(ctx, mainRepo, "worktree", "add", "--no-track", "-b", branch, wt.Abs, remote+"/"+defaultBranch)
+	_, err = wtGit(ctx, mainRepo, "worktree", "add", "--no-track", "-b", branch, "--", wt.Abs, remote+"/"+defaultBranch)
+	return err
+}
+
+// makeFeatureFolder makes `<root>/aixwt/<feature>` when it is absent. Below the
+// root it goes through no link.
+func makeFeatureFolder(wt resolvedWorktreePath) error {
+	if err := os.MkdirAll(wt.Root, 0o755); err != nil {
+		return err
+	}
+	folder, err := makeDirsWithin(wt.Root, filepath.Dir(wt.Abs), 0o755)
+	folder.Close()
 	return err
 }
 
@@ -896,14 +964,17 @@ func ensureCompanion(
 		return out
 	}
 	out.Path = wt.Abs
-	mainRepo, err := resolveMainRepoPath(c.MainRepo)
+	remote := remoteOrDefault(c.Remote)
+	defaultBranch := strings.TrimSpace(c.DefaultBranch)
+	mainRepo := ""
+	if err = checkGitNames(remote, defaultBranch); err == nil {
+		ctx, mainRepo, err = openMainRepository(ctx, c.MainRepo, true)
+	}
 	if err != nil {
 		out.Error = err.Error()
 		out.Reason = worktreePolicyRuleOf(err)
 		return out
 	}
-	remote := remoteOrDefault(c.Remote)
-	defaultBranch := strings.TrimSpace(c.DefaultBranch)
 	if defaultBranch == "" {
 		out.Error = "companion has no defaultBranch"
 		out.Reason = "no_default_branch"
@@ -945,7 +1016,11 @@ func ensureCompanion(
 		// refusing a whole refresh because one companion's network call failed
 		// is worse than proceeding and reporting. The staleness is then bounded
 		// by whatever the last successful fetch left, and `fetchFailed` says so.
-		if _, ferr := wtGitNetwork(ctx, mainRepo, wtFetchArgs(remote, "--prune")...); ferr != nil {
+		ferr := assertWorktreeRemote(ctx, mainRepo, remote)
+		if ferr == nil {
+			_, ferr = wtGitNetwork(ctx, mainRepo, wtFetchArgs([]string{"--prune"}, remote)...)
+		}
+		if ferr != nil {
 			out.FetchFailed = true
 			out.FetchError = redactSensitiveData(ferr.Error())
 		}
@@ -981,11 +1056,11 @@ func ensureCompanion(
 			out.Error = perr.Error()
 			return out
 		}
-		if err := os.MkdirAll(filepath.Dir(wt.Abs), 0o755); err != nil {
+		if err := makeFeatureFolder(wt); err != nil {
 			out.Error = err.Error()
 			return out
 		}
-		if _, aerr := wtGit(ctx, mainRepo, "worktree", "add", "--detach", wt.Abs, target); aerr != nil {
+		if _, aerr := wtGit(ctx, mainRepo, "worktree", "add", "--detach", "--", wt.Abs, target); aerr != nil {
 			out.Error = aerr.Error()
 			out.Reason = "add_failed"
 			return out
@@ -1005,7 +1080,8 @@ func ensureCompanion(
 		out.Reason = "already_current"
 		return out
 	}
-	if state.Dirty {
+	if state.Dirty || len(state.foreign) > 0 {
+		// A repository inside it that was not looked into may hold edits too.
 		out.Reason = "left_alone_dirty"
 		return out
 	}
@@ -1022,7 +1098,9 @@ func ensureCompanion(
 		out.Reason = "left_alone_diverged"
 		return out
 	}
-	if _, cerr := wtGit(ctx, wt.Abs, "checkout", "--detach", target); cerr != nil {
+	// --quiet: git ends a checkout with a list of what is changed, and looks into every
+	// submodule for it (git_submodules.go).
+	if _, cerr := wtGit(ctx, wt.Abs, "checkout", "--quiet", "--detach", target); cerr != nil {
 		out.Error = cerr.Error()
 		out.Reason = "advance_failed"
 		return out
@@ -1032,15 +1110,14 @@ func ensureCompanion(
 	return out
 }
 
-// validateSeedFile keeps an allowlisted untracked file to a relative path with
-// no traversal and no link in its way.
-func validateSeedFile(wt resolvedWorktreePath, file string) (src string, dst string, err error) {
-	cand, verr := resolveInsideWorktree(wt, file)
-	if verr != nil {
-		return "", "", policyRefusal(ruleSeedFileUnsafe, verr.Error())
+// seedFilePath is an allowlisted untracked file as a relative slash path, with no
+// traversal in it and no link in its way in the worktree.
+func seedFilePath(wt resolvedWorktreePath, file string) (string, error) {
+	cand, err := resolveInsideWorktree(wt, file)
+	if err != nil {
+		return "", policyRefusal(ruleSeedFileUnsafe, err.Error())
 	}
-	abs := cand.Abs
-	return filepath.Join(filepath.FromSlash(file)), abs, nil
+	return cand.GitPath, nil
 }
 
 // seedAllowlistedFiles copies the approved untracked files from the root
@@ -1055,51 +1132,12 @@ func validateSeedFile(wt resolvedWorktreePath, file string) (src string, dst str
 func seedAllowlistedFiles(mainRepo string, wt resolvedWorktreePath, files []string, notes []string) ([]string, []string) {
 	var seeded []string
 	for _, file := range files {
-		rel, dst, err := validateSeedFile(wt, file)
+		rel, err := seedFilePath(wt, file)
+		if err == nil {
+			err = copySeedFile(mainRepo, wt, rel)
+		}
 		if err != nil {
 			notes = append(notes, "not seeded: "+err.Error())
-			continue
-		}
-		src := filepath.Join(mainRepo, rel)
-		// The DESTINATION's components were walked for links by
-		// resolveInsideWorktree. The source's were not, and it is read through:
-		// a linked directory component in the root checkout (`config` ->
-		// `/etc`, say) would let an allowlist entry of `config/<name>` copy a
-		// file from outside the checkout into the worktree, where the feature's
-		// coding agent can read it. Checking the file itself is not enough,
-		// because the link is above it.
-		if lerr := refuseLinkedComponents(mainRepo, rel); lerr != nil {
-			notes = append(notes, "not seeded: "+lerr.Error())
-			continue
-		}
-		info, serr := os.Lstat(src)
-		if serr != nil {
-			notes = append(notes, fmt.Sprintf("not seeded: %s is not in the root checkout", file))
-			continue
-		}
-		if isWorktreeLink(info, src) || info.IsDir() {
-			notes = append(notes, fmt.Sprintf("not seeded: %s is a directory or a link", file))
-			continue
-		}
-		if info.Size() > maxSeedFileBytes {
-			notes = append(notes, fmt.Sprintf("not seeded: %s is %d bytes", file, info.Size()))
-			continue
-		}
-		if _, derr := os.Lstat(dst); derr == nil {
-			notes = append(notes, fmt.Sprintf("not seeded: %s already exists in the worktree", file))
-			continue
-		}
-		raw, rerr := os.ReadFile(src)
-		if rerr != nil {
-			notes = append(notes, fmt.Sprintf("not seeded: reading %s: %v", file, rerr))
-			continue
-		}
-		if merr := os.MkdirAll(filepath.Dir(dst), 0o755); merr != nil {
-			notes = append(notes, fmt.Sprintf("not seeded: %s: %v", file, merr))
-			continue
-		}
-		if werr := os.WriteFile(dst, raw, info.Mode().Perm()); werr != nil {
-			notes = append(notes, fmt.Sprintf("not seeded: %s: %v", file, werr))
 			continue
 		}
 		seeded = append(seeded, filepath.ToSlash(file))
@@ -1107,39 +1145,88 @@ func seedAllowlistedFiles(mainRepo string, wt resolvedWorktreePath, files []stri
 	return seeded, notes
 }
 
+// copySeedFile copies the file at rel from the root checkout to the same path in
+// the worktree, where it must be absent.
+//
+// A coding agent reads what lands in the worktree, and one that worked in the root
+// checkout, or a branch it pushed, decides what is on both sides. So neither side is
+// reached through a link, nor is a hard link read: `config` -> `/etc` would copy a
+// file from outside the checkout into the agent's hands, and a link in the worktree
+// would write one outside it. Both are refused by the open itself (strict_dir.go).
+func copySeedFile(mainRepo string, wt resolvedWorktreePath, rel string) error {
+	raw, info, err := readSeedFile(mainRepo, rel)
+	if err != nil {
+		return seedFileError(rel, "in the root checkout", err)
+	}
+	dst := filepath.Join(wt.Abs, filepath.FromSlash(rel))
+	if err := writeFileBelow(wt.Root, dst, raw, info.Mode()); err != nil {
+		return seedFileError(rel, "in the worktree", err)
+	}
+	return nil
+}
+
+// seedFileError says why the file at rel was not copied, without the paths of this
+// computer.
+func seedFileError(rel, where string, err error) error {
+	var large *strictTooLargeError
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("%s is not %s", rel, where)
+	case errors.Is(err, fs.ErrExist):
+		return fmt.Errorf("%s already exists %s", rel, where)
+	case errors.As(err, &large):
+		return fmt.Errorf("%s is %d bytes", rel, large.size)
+	}
+	return fmt.Errorf("%s %s: %s", rel, where, withoutPaths(err))
+}
+
 // reportSeededFiles says what became of the files the registry records having
 // seeded: present, missing (an agent removed it on purpose — "absent because
-// removed" must stay distinguishable from "never seeded"), differing, or
-// unreadable. Reported only. Synchronising one is an explicit act.
+// removed" must stay distinguishable from "never seeded"), differing,
+// unreadable, or unsafe to read (a link). Reported only. Synchronising one is an
+// explicit act.
 func reportSeededFiles(mainRepo string, wt resolvedWorktreePath, seeded []string) []worktreeSeedReport {
 	var reports []worktreeSeedReport
 	for _, file := range seeded {
-		rel, dst, err := validateSeedFile(wt, file)
-		if err != nil {
-			reports = append(reports, worktreeSeedReport{File: file, State: "unsafe"})
-			continue
+		state := "unsafe"
+		if rel, err := seedFilePath(wt, file); err == nil {
+			state = seededFileState(mainRepo, wt, rel)
+			file = filepath.ToSlash(file)
 		}
-		have, herr := os.ReadFile(dst)
-		if herr != nil {
-			if errors.Is(herr, fs.ErrNotExist) {
-				reports = append(reports, worktreeSeedReport{File: filepath.ToSlash(file), State: "missing"})
-			} else {
-				reports = append(reports, worktreeSeedReport{File: filepath.ToSlash(file), State: "unreadable"})
-			}
-			continue
-		}
-		want, werr := os.ReadFile(filepath.Join(mainRepo, rel))
-		if werr != nil {
-			reports = append(reports, worktreeSeedReport{File: filepath.ToSlash(file), State: "present"})
-			continue
-		}
-		state := "present"
-		if !bytes.Equal(have, want) {
-			state = "differs"
-		}
-		reports = append(reports, worktreeSeedReport{File: filepath.ToSlash(file), State: state})
+		reports = append(reports, worktreeSeedReport{File: file, State: state})
 	}
 	return reports
+}
+
+func seededFileState(mainRepo string, wt resolvedWorktreePath, rel string) string {
+	have, _, err := readSeedFile(wt.Root, filepath.Join(wt.Rel, filepath.FromSlash(rel)))
+	var refusal *strictRefusal
+	var large *strictTooLargeError
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "missing"
+	case errors.As(err, &refusal):
+		return "unsafe"
+	case errors.As(err, &large):
+		return "differs" // a file this large was never seeded
+	case err != nil:
+		return "unreadable"
+	}
+	want, _, err := readSeedFile(mainRepo, rel)
+	if err == nil && !bytes.Equal(have, want) {
+		return "differs"
+	}
+	return "present"
+}
+
+// readSeedFile reads the file at rel under base, reached through no link.
+func readSeedFile(base, rel string) ([]byte, fs.FileInfo, error) {
+	folder, name, err := openStrictParent(base, rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer folder.Close()
+	return folder.readFile(name, maxSeedFileBytes)
 }
 
 // reconcileDeps compares each dependency directory's recorded lockfile digest
@@ -1312,7 +1399,7 @@ func listWorktrees(ctx context.Context, req worktreeListRequest) (worktreeListRe
 
 	seen := map[string]bool{}
 	for _, raw := range req.MainRepos {
-		mainRepo, err := resolveMainRepoPath(raw)
+		ctx, mainRepo, err := openMainRepository(ctx, raw, false)
 		if err != nil {
 			res.Errors = append(res.Errors, err.Error())
 			continue

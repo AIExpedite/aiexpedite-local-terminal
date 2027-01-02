@@ -208,7 +208,7 @@ func TestOpenCodeSessionStartGate_MatchesSynthesisedArgv(t *testing.T) {
 	unsignedCfg := &Config{EnableAllowList: true, CommandSecret: ""}
 
 	prevDialog := commandApprovalDialogFn
-	commandApprovalDialogFn = func(string, []string, int) ApprovalResult { return ApprovalDeny }
+	commandApprovalDialogFn = func(string, []string, string, int) ApprovalResult { return ApprovalDeny }
 	t.Cleanup(func() { commandApprovalDialogFn = prevDialog })
 
 	rawArgs := []string{"--model", openCodeTestModel, "implement the feature"}

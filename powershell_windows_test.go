@@ -761,8 +761,8 @@ func TestRunLocalCommandWindows_LaunchesCmdShimNotPs1(t *testing.T) {
 	ShutdownPowerShell()
 	t.Cleanup(ShutdownPowerShell)
 
-	if got := preferBatchShim("aixshim", []string{"--version"}); got != "aixshim.cmd" {
-		t.Fatalf("preferBatchShim = %q, want aixshim.cmd", got)
+	if got, want := startableFile("aixshim", ""), filepath.Join(dir, "aixshim.cmd"); !strings.EqualFold(got, want) {
+		t.Fatalf("startableFile = %q, want %q", got, want)
 	}
 
 	out, err := runLocalCommandWindows("aixshim", []string{"--version"}, "", 30*time.Second, cwdScope{})

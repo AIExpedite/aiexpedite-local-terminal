@@ -13,21 +13,20 @@
 // The fix is to read the server WHILE it exists. Every path that spawns `agy`
 // arms this bounded poller for the life of the child: it probes immediately and
 // ramps down to a steady interval. The next signed refresh then replays a
-// snapshot whose observedAt falls inside the run. The five arm sites, and the
+// snapshot whose observedAt falls inside the run. The four arm sites, and the
 // per-path timing that goes with them, are documented in CLI_AGENT_INTEGRATION.md
 // ("Antigravity quota capture"):
 //
 //   - runOneShot            (antigravity_native.go) — native chat, after Start
-//   - runPTYCommand         (pty_session_unix.go)   — PTY session + execute, after Start
 //   - StartSession          (session.go)            — pipe session, after Start, released in waitForExit
-//   - runLocalCommandUnix   (pubsub.go)             — tty=false execute, incl. a DIRECT
+//   - runLocalCommandUnix   (pubsub.go)             — execute, incl. a DIRECT
 //     `agy` on Windows, after Start
 //   - runLocalCommandWindows (pubsub.go)            — the wrapped Windows transport
 //     chain, armed at function ENTRY because no single post-Start hook exists there
 //
 // Each arm returns an *antigravityRunCapture that owns the run's agy PID: a
 // site that started agy itself calls SetPID after Start; a site that started a
-// shell wrapper (`bash -c "agy …"` on the PTY and Unix execute paths, and every
+// shell wrapper (`bash -c "agy …"` on the Unix execute path, and every
 // transport of the Windows chain) hands the wrapper PID to SetWrapper, whose
 // resolver finds the agy process that wrapper runs. Finish settles the run
 // with that PID, so the settle can read the run's OWN log block

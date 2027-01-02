@@ -19,6 +19,9 @@ const (
 	artifactScanRefusedFilesystemRoot = "a filesystem root"
 	artifactScanRefusedHome           = "the home folder"
 	artifactScanRefusedHomeAncestor   = "a folder that contains the home folder"
+	// artifactScanRefusedReplaced is not about the folder's place but about what is
+	// in it now: whoever put it there may have wanted its files uploaded.
+	artifactScanRefusedReplaced = "no longer the folder the work was started in"
 )
 
 // artifactScanRootRefusal says why the media-artifact scan must not walk root,
@@ -99,12 +102,23 @@ func artifactScanRootRefusal(root string) string {
 			return dir.refusal
 		}
 	}
-	rootInfo, err := os.Stat(root)
+	folder, err := openStrictBase(root)
 	if err != nil {
 		return ""
 	}
-	for _, dir := range homeDirs {
-		if info, err := os.Stat(dir.path); err == nil && os.SameFile(rootInfo, info) {
+	defer folder.Close()
+	return artifactScanFolderRefusal(folder)
+}
+
+// artifactScanFolderRefusal is artifactScanRootRefusal for a folder that is open,
+// whatever path it was opened by.
+func artifactScanFolderRefusal(folder *strictDir) string {
+	identity, err := folder.identity()
+	if err != nil {
+		return ""
+	}
+	for _, dir := range artifactScanHomeAndAncestors() {
+		if identity.isAt(dir.path) {
 			return dir.refusal
 		}
 	}

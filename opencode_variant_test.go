@@ -530,11 +530,7 @@ func TestOpenCodeNativeTurn_SpellsTheEffortForTheInstalledVersion(t *testing.T) 
 				}
 				return
 			}
-			runDir, err := containedCwd(cwd, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := "api model.list --param location[directory]=" + runDir
+			want := "api model.list --param location[directory]=" + startedIn(t, cwd).path
 			if len(api) != 1 || api[0] != want {
 				t.Fatalf("model list read as %q, want [%q]", api, want)
 			}

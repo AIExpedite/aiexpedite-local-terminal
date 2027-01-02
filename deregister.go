@@ -361,7 +361,7 @@ func notifyConnectivityUnless(ctx context.Context, cfg *Config, path string, ext
 // to authenticate the call) and not currently in user-toggled offline
 // mode (otherwise we'd be silently overriding the user's explicit
 // disconnect). Extracted so the boot-path logic is unit-testable in
-// isolation from StartAgent's many side effects (ttyd, tmux, etc.).
+// isolation from StartAgent's many side effects.
 //
 // Best-effort: errors are logged but never bubble up. Boot must not
 // block on a transient backend failure — the next graceful shutdown +

@@ -32,12 +32,18 @@
 // branch the person checked out themselves is never moved, whatever state it is
 // in. The restore is NEVER REQUIRED: a stale-but-known root costs a stale read,
 // while a wrong switch costs a person's working state.
+//
+// WHICH checkout that is, is the server's word, so it is held to three things: it is
+// under the root the command names and reached from there through no link, this
+// computer lets the platform use its repository (repository_registry.go), and it is
+// one and the same folder from the first look to the switch.
 // -----------------------------------------------------------------------------
 
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -65,7 +71,8 @@ const (
 )
 
 type rootRestoreRequest struct {
-	// Root, when given, contains the restore: repoPath must sit under it.
+	// Root contains the restore: repoPath has to be under it, or be it, and no name on
+	// the way may be a link.
 	Root     string `json:"root"`
 	RepoPath string `json:"repoPath"`
 	// DefaultBranch is the branch to return to.
@@ -171,22 +178,25 @@ func restoreRootCheckout(ctx context.Context, req rootRestoreRequest) (rootResto
 		return refuseRestore(res, restoreReasonInsideAixwt,
 			fmt.Sprintf("%s is a worktree, not a root checkout", repoPath))
 	}
-	if strings.TrimSpace(req.Root) != "" {
-		root := filepath.Clean(strings.TrimSpace(req.Root))
-		if !filepath.IsAbs(root) {
-			return res, policyRefusal(rulePathRootNotAbsolute, fmt.Sprintf("root %q is not absolute", req.Root))
-		}
-		if !isPathWithin(root, repoPath) {
-			return res, policyRefusal(rulePathNotUnderRoot,
-				fmt.Sprintf("%s is not under the recorded root %s", repoPath, root))
-		}
+	root := strings.TrimSpace(req.Root)
+	switch {
+	case root == "":
+		return res, policyRefusal(rulePathRootMissing, "the dispatch named no root")
+	case !filepath.IsAbs(root):
+		return res, policyRefusal(rulePathRootNotAbsolute, fmt.Sprintf("root %q is not absolute", req.Root))
+	case !isPathWithin(root, repoPath):
+		return res, policyRefusal(rulePathNotUnderRoot,
+			fmt.Sprintf("%s is not under the recorded root %s", repoPath, filepath.Clean(root)))
 	}
 	if !isGitCheckout(repoPath) {
 		return refuseRestore(res, restoreReasonNotCheckout, repoPath+" is not a git checkout")
 	}
-	defaultBranch := strings.TrimSpace(req.DefaultBranch)
+	defaultBranch, remote := strings.TrimSpace(req.DefaultBranch), remoteOrDefault(req.Remote)
 	if defaultBranch == "" {
 		return res, fmt.Errorf("defaultBranch is required")
+	}
+	if err := checkGitNames(defaultBranch, remote); err != nil {
+		return res, err
 	}
 	res.ToBranch = defaultBranch
 
@@ -230,6 +240,38 @@ func restoreRootCheckout(ctx context.Context, req rootRestoreRequest) (rootResto
 	defer release()
 	res.ChecksPassed = append(res.ChecksPassed, "root_use_fence_held")
 
+	ctx, _, err := openMainRepository(ctx, repoPath, false)
+	if worktreePolicyRuleOf(err) != "" {
+		return res, err
+	}
+	if err != nil {
+		return refuseRestore(res, restoreReasonStateUnreadable, err.Error())
+	}
+	repo := gitRepositoryOf(ctx)
+	if repo.bare {
+		return refuseRestore(res, restoreReasonNotCheckout, repoPath+" holds no files of its own")
+	}
+	// Until the switch is over it stays where it is, where the system can do that, and
+	// every git call looks again that it is the same folder (placeOf).
+	letGo, err := repo.folder.hold()
+	if err != nil {
+		return refuseRestore(res, restoreReasonStateUnreadable, repositoryFolderError(err).Error())
+	}
+	defer letGo()
+	// It was opened by its path, and a link on the way was followed. So the same names
+	// are followed once more from the root, where each has to be a folder, and they have
+	// to end at the folder that was opened.
+	below, err := folderBelow(root, repoPath)
+	switch {
+	case errors.Is(err, errStrictLink):
+		return res, policyRefusal(rulePathComponentIsLink, fmt.Sprintf("%v, and a restore goes through none", err))
+	case err != nil:
+		return refuseRestore(res, restoreReasonStateUnreadable, err.Error())
+	case !below.is(repo.folder.identity):
+		return refuseRestore(res, restoreReasonStateUnreadable, replacedMeanwhile(repoPath).Error())
+	}
+	res.ChecksPassed = append(res.ChecksPassed, "checkout_allowed_and_under_root")
+
 	state, serr := wtReadState(ctx, repoPath)
 	if serr != nil {
 		return refuseRestore(res, restoreReasonStateUnreadable, serr.Error())
@@ -259,9 +301,13 @@ func restoreRootCheckout(ctx context.Context, req rootRestoreRequest) (rootResto
 		return refuseRestore(res, restoreReasonNotClean,
 			fmt.Sprintf("%d uncommitted or untracked path(s)", len(state.DirtyPaths)))
 	}
+	if len(state.foreign) > 0 {
+		return refuseRestore(res, restoreReasonNotClean,
+			state.foreign[0]+" is a git repository of its own, which was not looked into")
+	}
 	res.ChecksPassed = append(res.ChecksPassed, "clean")
 
-	idle, lockPath := collectIdleEvidence(repoPath)
+	idle, lockPath := collectIdleEvidence(repo.gitDir)
 	res.IdleEvidence = idle
 	if lockPath != "" {
 		return refuseRestore(res, restoreReasonIndexLockPresent,
@@ -269,7 +315,7 @@ func restoreRootCheckout(ctx context.Context, req rootRestoreRequest) (rootResto
 	}
 
 	// Condition 3: every commit pushed.
-	unpushed, sample, uerr := wtUnpushedCommits(ctx, repoPath, remoteOrDefault(req.Remote), defaultBranch)
+	unpushed, sample, uerr := wtUnpushedCommits(ctx, repoPath, remote, defaultBranch)
 	if uerr != nil {
 		return refuseRestore(res, restoreReasonUnpushedCommits, uerr.Error())
 	}
@@ -296,8 +342,10 @@ func restoreRootCheckout(ctx context.Context, req rootRestoreRequest) (rootResto
 	if herr != nil {
 		return refuseRestore(res, restoreReasonStateUnreadable, herr.Error())
 	}
+	// --quiet, both: git ends a switch with a list of what is changed, and looks into every
+	// submodule for it (git_submodules.go).
 	if heldElsewhere {
-		if _, cerr := wtGit(ctx, repoPath, "checkout", "--detach", target); cerr != nil {
+		if _, cerr := wtGit(ctx, repoPath, "checkout", "--quiet", "--detach", target); cerr != nil {
 			return refuseRestore(res, restoreReasonSwitchFailed, cerr.Error())
 		}
 		res.Restored = true
@@ -306,7 +354,7 @@ func restoreRootCheckout(ctx context.Context, req rootRestoreRequest) (rootResto
 		res.ChecksPassed = append(res.ChecksPassed, "detached_at_default_held_elsewhere")
 		return res, nil
 	}
-	if _, cerr := wtGit(ctx, repoPath, "switch", defaultBranch); cerr != nil {
+	if _, cerr := wtGit(ctx, repoPath, "switch", "--quiet", "--no-guess", "--", defaultBranch); cerr != nil {
 		// A failed or refused switch is REPORTED, never retried blindly.
 		return refuseRestore(res, restoreReasonSwitchFailed, cerr.Error())
 	}
@@ -334,17 +382,28 @@ func restoreRootCheckout(ctx context.Context, req rootRestoreRequest) (rootResto
 // The server's "no live execution" pre-filter is therefore still load-bearing
 // for that one condition. Building the session-cwd registry so the device can
 // re-check it too is recorded as remaining work rather than claimed here.
-func collectIdleEvidence(repoPath string) ([]string, string) {
+func collectIdleEvidence(gitDir string) ([]string, string) {
 	evidence := []string{"root_use_fence", "server_prefilter_no_live_execution"}
-	gitDir, _, ok := resolveGitDirs(repoPath)
-	if !ok {
-		return evidence, ""
-	}
 	lock := filepath.Join(gitDir, "index.lock")
 	if _, err := os.Lstat(lock); err == nil {
 		return evidence, lock
 	}
 	return append(evidence, "no_git_index_lock"), ""
+}
+
+// folderBelow is the folder at path, which is root itself or inside it, reached from
+// root through no link.
+func folderBelow(root, path string) (folderIdentity, error) {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return folderIdentity{}, err
+	}
+	d, err := openStrictBelow(root, rel)
+	if err != nil {
+		return folderIdentity{}, err
+	}
+	defer d.Close()
+	return d.identity()
 }
 
 // defaultBranchHeldElsewhere reports whether a worktree OTHER than repoPath has

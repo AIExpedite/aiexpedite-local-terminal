@@ -1,7 +1,7 @@
 // File: powershell_launch_test.go
 // Cross-platform unit tests for powershell_launch.go: .cmd/.bat shim selection
-// through the lookPathFn seam, routing in runLocalCommandWindows (classify on
-// the original name, launch the shim), and the exit-capture script's contract.
+// through the lookPathFn seam, routing in runLocalCommandWindows, and the
+// exit-capture script's contract.
 // The Windows host behavior is covered in powershell_windows_test.go.
 package main
 
@@ -25,121 +25,78 @@ func stubLookPath(t *testing.T, table map[string]string) {
 	}
 }
 
-func TestPreferBatchShim(t *testing.T) {
-	stubLookPath(t, map[string]string{
-		"npm":  `C:\Program Files\nodejs\npm.cmd`,
-		"grok": `C:\Users\u\AppData\Local\Microsoft\WinGet\Links\grok.exe`,
-		"tool": `C:\tools\tool.bat`,
-		"up":   `C:\tools\UP.CMD`,
-		"bare": `C:\tools\bare`,
-		"dots": `C:\node.js\dots`,
-	})
-
-	cases := []struct {
-		name string
-		cmd  string
-		args []string
-		want string
-	}{
-		{"npm resolves to npm.cmd", "npm", []string{"install", "-g", "@xai-org/grok"}, "npm.cmd"},
-		{"exe hit unchanged (winget grok.exe)", "grok", []string{"--version"}, "grok"},
-		{"lookup fails (Node missing) unchanged", "node", []string{"--version"}, "node"},
-		{"bat hit", "tool", nil, "tool.bat"},
-		{"upper-case CMD keeps its case", "up", nil, "up.CMD"},
-		{"hit with no extension unchanged", "bare", nil, "bare"},
-		{"dot in directory is not an extension", "dots", nil, "dots"},
-		{"path-qualified unchanged", `C:\x\npm`, nil, `C:\x\npm`},
-		{"forward-slash path unchanged", "./npm", nil, "./npm"},
-		{"explicit .cmd unchanged", "npm.cmd", nil, "npm.cmd"},
-		{"explicit .ps1 unchanged", "npm.ps1", nil, "npm.ps1"},
-		{"empty unchanged", "", nil, ""},
-		{"at sign is cmd-safe", "npm", []string{"view", "@xai-org/grok", "version"}, "npm.cmd"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := preferBatchShim(tc.cmd, tc.args); got != tc.want {
-				t.Fatalf("preferBatchShim(%q, %q) = %q, want %q", tc.cmd, tc.args, got, tc.want)
-			}
-		})
-	}
-
-	// Any cmd.exe metacharacter in any argument keeps the original name.
-	for _, meta := range []string{"&", "%", "^", "|", "<", ">", "!", `"`, "\n", "\r"} {
-		args := []string{"run", "a" + meta + "b"}
-		if got := preferBatchShim("npm", args); got != "npm" {
-			t.Errorf("arg with %q: preferBatchShim = %q, want npm unchanged", meta, got)
+func TestIsBatchFile(t *testing.T) {
+	for file, want := range map[string]bool{
+		`C:\Program Files\nodejs\npm.cmd`: true,
+		`C:\tools\UP.BAT`:                 true,
+		`C:\tools\grok.exe`:               false,
+		`C:\tools\bare`:                   false,
+		`C:\node.cmd\bare`:                false, // the extension is a folder's
+		"/usr/bin/x.cmd/bare":             false,
+		"":                                false,
+	} {
+		if got := isBatchFile(file); got != want {
+			t.Errorf("isBatchFile(%q) = %v, want %v", file, got, want)
 		}
 	}
 }
 
-// withSpiedFallback replaces runLocalCommandFallbackFn and records the command
-// line it was handed.
-func withSpiedFallback(t *testing.T) *[]string {
+// fallbackLaunch is one call of the one-shot PowerShell transport.
+type fallbackLaunch struct{ line, effective string }
+
+// withSpiedFallback replaces runLocalCommandFallbackFn and records what it was
+// handed.
+func withSpiedFallback(t *testing.T) *[]fallbackLaunch {
 	t.Helper()
 	orig := runLocalCommandFallbackFn
 	t.Cleanup(func() { runLocalCommandFallbackFn = orig })
-	var lines []string
-	runLocalCommandFallbackFn = func(cmdLine, workDir string, timeout time.Duration, onStart func(pid int), scope cwdScope) (string, error) {
-		lines = append(lines, cmdLine)
+	var launches []fallbackLaunch
+	runLocalCommandFallbackFn = func(cmdLine, effective, workDir string, timeout time.Duration, onStart func(pid int), scope cwdScope) (string, error) {
+		launches = append(launches, fallbackLaunch{cmdLine, effective})
 		return "fallback-stub", nil
 	}
-	return &lines
+	return &launches
 }
 
-func TestRunLocalCommandWindows_TestRunnerClassifiesOnOriginalLaunchesShim(t *testing.T) {
-	stubLookPath(t, map[string]string{"npm": `C:\Program Files\nodejs\npm.cmd`})
-	lines := withSpiedFallback(t)
+// The transport is told the plain command as well: it cannot recognise a test
+// runner, and give it CI=1, from the PowerShell source that starts it.
+func TestRunLocalCommandWindows_TestRunnerTakesTheOneShotHost(t *testing.T) {
+	stubLookPath(t, map[string]string{"pytest": `C:\Python\Scripts\pytest.exe`})
+	launches := withSpiedFallback(t)
 
-	out, err := runLocalCommandWindows("npm", []string{"test", "--", "--watch=false"}, "", 5*time.Second, cwdScope{})
+	out, err := runLocalCommandWindows("pytest", []string{"-k", "a; calc"}, "", 5*time.Second, cwdScope{})
 	if err != nil || out != "fallback-stub" {
 		t.Fatalf("expected the test-runner branch (fallback stub), got out=%q err=%v", out, err)
 	}
-	if len(*lines) != 1 {
-		t.Fatalf("expected one fallback launch, got %d: %q", len(*lines), *lines)
-	}
-	if got := (*lines)[0]; !strings.HasPrefix(got, "npm.cmd test") {
-		t.Fatalf("test runner must launch the shim; got %q", got)
+	want := fallbackLaunch{line: `$__aix_args2 = @('a; calc'); & 'pytest' -k @__aix_args2`, effective: "pytest -k a; calc"}
+	if len(*launches) != 1 || (*launches)[0] != want {
+		t.Fatalf("launches = %q, want %q", *launches, want)
 	}
 }
 
-func TestRunLocalCommandWindows_CLIAgentNeverRewritten(t *testing.T) {
-	stubLookPath(t, map[string]string{
-		"claude": `C:\Users\u\AppData\Roaming\npm\claude.cmd`,
-		"codex":  `C:\Users\u\AppData\Roaming\npm\codex.cmd`,
-	})
-	// The CLI-agent branch runs before shim resolution: no wasted PATH lookup
-	// and no misleading "Launching claude.cmd" log line.
-	stubbed := lookPathFn
-	lookPathFn = func(name string) (string, error) {
-		t.Errorf("preferBatchShim must not run for CLI agents; looked up %q", name)
-		return stubbed(name)
-	}
-	lines := withSpiedFallback(t)
-	// The claude branch memoizes its resolved path; don't leak it to other tests.
-	resetCachedClaudePath()
+func TestRunLocalCommandWindows_CLIAgentTakesADedicatedProcess(t *testing.T) {
+	stubLookPath(t, map[string]string{})
+	launches := withSpiedFallback(t)
+	// Neither is installed here, whatever the computer running the test has.
+	claudePathMu.Lock()
+	claudePathCached, claudePathKnown = "claude", true
+	claudePathMu.Unlock()
 	t.Cleanup(resetCachedClaudePath)
 
-	if _, err := runLocalCommandWindows("claude", []string{"--version"}, "", 5*time.Second, cwdScope{}); err != nil {
-		t.Fatalf("claude: unexpected error %v", err)
-	}
-	if _, err := runLocalCommandWindows("codex", []string{"--version"}, "", 5*time.Second, cwdScope{}); err != nil {
-		t.Fatalf("codex: unexpected error %v", err)
-	}
-	if len(*lines) != 2 {
-		t.Fatalf("expected two dedicated-process launches, got %q", *lines)
-	}
-	for _, line := range *lines {
-		// claude may still be swapped for its resolved full path
-		// (cachedResolveClaudePath) — just never for the bare shim name.
-		if lower := strings.ToLower(line); strings.HasPrefix(lower, "claude.cmd") || strings.HasPrefix(lower, "codex.cmd") {
-			t.Errorf("CLI agent line must not be shim-rewritten; got %q", line)
-		}
-		if !strings.HasSuffix(line, " --version") {
-			t.Errorf("CLI agent line lost its args; got %q", line)
+	for _, cli := range []string{"claude", "codex"} {
+		if _, err := runLocalCommandWindows(cli, []string{"--version"}, "", 5*time.Second, cwdScope{}); err != nil {
+			t.Fatalf("%s: unexpected error %v", cli, err)
 		}
 	}
-	if got := (*lines)[1]; got != "codex --version" {
-		t.Errorf("codex line = %q, want %q", got, "codex --version")
+	if len(*launches) != 2 {
+		t.Fatalf("expected two dedicated-process launches, got %q", *launches)
+	}
+	claude, codex := (*launches)[0], (*launches)[1]
+	if want := (fallbackLaunch{`$__aix_args1 = @('--version'); & 'claude' @__aix_args1`, "claude --version"}); claude != want {
+		t.Errorf("claude = %q, want %q", claude, want)
+	}
+	if want := (fallbackLaunch{`$__aix_args1 = @('--version'); & 'codex' @__aix_args1`, "codex --version"}); codex != want {
+		t.Errorf("codex = %q, want %q", codex, want)
 	}
 }
 
@@ -191,17 +148,6 @@ func TestPsHostArgs_ProcessScopedBypassThenTransport(t *testing.T) {
 	}
 	if b := psHostArgs("-File", "c.ps1"); b[len(b)-1] != "c.ps1" {
 		t.Fatalf("psHostArgs shared backing array: %q", b)
-	}
-}
-
-func TestIsCmdSafeArg(t *testing.T) {
-	for _, s := range []string{"install", "-g", "@xai-org/grok", "--prefix=C:\\x y", "a(b)", "x=1,2"} {
-		if !isCmdSafeArg(s) {
-			t.Errorf("isCmdSafeArg(%q) = false, want true", s)
-		}
-	}
-	if isCmdSafeArg("100%") {
-		t.Error("isCmdSafeArg(\"100%\") = true, want false")
 	}
 }
 

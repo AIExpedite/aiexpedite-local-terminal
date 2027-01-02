@@ -7,26 +7,25 @@
 // LocalMachine execution policy:
 //   - psHostArgs: every PowerShell host the agent spawns runs with
 //     `-ExecutionPolicy Bypass`, which applies to that process only.
-//   - preferBatchShim: a bare command whose PATH hit is a .cmd/.bat shim
-//     (`npm` -> npm.cmd) is launched by that name, so PowerShell never loads the
-//     sibling .ps1 (npm.ps1). This also covers a Group-Policy-pinned policy,
-//     where Windows ignores the -ExecutionPolicy flag.
+//   - a command that is a .cmd/.bat shim (`npm` -> npm.cmd) is started without
+//     PowerShell (program_launch.go), so the sibling .ps1 (npm.ps1) never loads.
+//     This also covers a Group-Policy-pinned policy, where Windows ignores the
+//     -ExecutionPolicy flag.
 //   - psExitCaptureScript: a final statement that failed because PowerShell
 //     could not start the program (not found, or script blocked) reports exit
 //     code 1 instead of the $LASTEXITCODE = 0 left over from the reset.
 //
-// No build tag and no runtime.GOOS guard: the only caller of preferBatchShim is
-// runLocalCommandWindows, which the Unix path never reaches, and keeping this
-// file portable lets the lookPathFn-driven tests run on every CI leg.
 // See local/documents/features/terminal/ENVIRONMENT_SETUP.md →
 // "Windows execution policy (npm.ps1)".
 
 package main
 
-import (
-	"os/exec"
-	"strings"
-)
+import "errors"
+
+// errCommandHandedOver marks a failure of the persistent host after it was given
+// the command. The command may have taken effect, so no other transport may run
+// it again.
+var errCommandHandedOver = errors.New("it had already started, so it was not run again")
 
 // psHostPolicyArgs is passed to every powershell.exe / pwsh.exe host the agent
 // starts to run commands. `-ExecutionPolicy Bypass` sets the policy for that
@@ -49,53 +48,6 @@ func psHostArgs(transport ...string) []string {
 	args = append(args, psHostPolicyArgs...)
 	args = append(args, "-OutputFormat", "Text")
 	return append(args, transport...)
-}
-
-// lookPathFn resolves a bare command name the way Go's exec does (PATHEXT on
-// Windows, which does not include .PS1). Test seam.
-var lookPathFn = exec.LookPath
-
-// preferBatchShim returns the name to launch for cmd. When cmd is a bare name
-// (no directory, no extension) whose PATH hit is a .cmd or .bat shim, and every
-// argument survives cmd.exe re-parsing, it returns the shim's bare name
-// (`npm` -> `npm.cmd`) so PowerShell resolves that same file and never loads
-// npm.ps1. Anything else — a path, an explicit extension, an .exe hit (winget
-// grok.exe), a failed lookup (Node missing) — is returned unchanged, so the
-// real PowerShell error still surfaces.
-func preferBatchShim(cmd string, args []string) string {
-	if cmd == "" || strings.ContainsAny(cmd, `/\:`) || strings.Contains(cmd, ".") {
-		return cmd
-	}
-	for _, arg := range args {
-		if !isCmdSafeArg(arg) {
-			return cmd
-		}
-	}
-	resolved, err := lookPathFn(cmd)
-	if err != nil {
-		return cmd
-	}
-	// Take the extension from the base name by hand: filepath.Ext on Linux/macOS
-	// does not treat `\` as a separator, and the seam-driven tests feed it
-	// Windows paths.
-	base := resolved[strings.LastIndexAny(resolved, `/\`)+1:]
-	dot := strings.LastIndex(base, ".")
-	if dot < 0 {
-		return cmd
-	}
-	ext := base[dot:]
-	if !strings.EqualFold(ext, ".cmd") && !strings.EqualFold(ext, ".bat") {
-		return cmd
-	}
-	return cmd + ext
-}
-
-// isCmdSafeArg reports whether s can be handed to a .cmd/.bat shim unchanged.
-// A shim runs through cmd.exe, which re-parses its arguments: `%` and `!`
-// expand variables, `^` escapes, `&` `|` `<` `>` chain or redirect, `"` toggles
-// quoting and CR/LF end the line. `@` is safe, so `@xai-org/grok` qualifies.
-func isCmdSafeArg(s string) bool {
-	return !strings.ContainsAny(s, "%^&|<>!\"\r\n")
 }
 
 // psResetScript runs before the user command in both the persistent host and
@@ -130,6 +82,12 @@ const psExitCaptureScript = "$__aix_exit = $LASTEXITCODE; " +
 	"if (-not $__aix_ok -and ($null -eq $__aix_exit -or $__aix_exit -eq 0) -and $Error.Count -gt 0 -and " +
 	"@('CommandNotFoundException', 'UnauthorizedAccess') -contains $Error[0].FullyQualifiedErrorId) " +
 	"{ $__aix_exit = 1 }"
+
+// psCwdProbe prints where the host is now, encoded (decodeBase64PowerShell).
+// Plain text goes through the console's legacy code page, which turns a curly
+// quote into a straight one and an accented letter into another byte: the path
+// that came back could be a different folder's.
+const psCwdProbe = "[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-Location).Path))"
 
 // psWrapUserCommand wraps one user command for the persistent host.
 //

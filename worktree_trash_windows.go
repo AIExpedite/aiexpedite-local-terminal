@@ -45,8 +45,3 @@ func isUnlinkInUseError(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
 		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
-
-// makeDirOwnerWritable does nothing on Windows: a folder's read-only
-// attribute never stops what is in it from being unlinked, and the walk
-// clears a read-only file's own attribute (removeOne).
-func makeDirOwnerWritable(string) error { return nil }

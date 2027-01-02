@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -221,6 +223,171 @@ func TestRootRestoreRefusesAPathOutsideTheRecordedRoot(t *testing.T) {
 	}
 	if got := worktreePolicyRuleOf(err); got != rulePathNotUnderRoot {
 		t.Fatalf("rule = %q, want %q (%v)", got, rulePathNotUnderRoot, err)
+	}
+}
+
+// A restore moves a checkout only when the root the command names holds it, reached from
+// there through no link, and only in a repository this computer lets the platform use.
+func TestRootRestoreLeavesACheckoutThatIsNotItsToMove(t *testing.T) {
+	const branch = "feature/left-behind"
+	for name, tc := range map[string]struct {
+		change func(t *testing.T, fx wtFixture, req *rootRestoreRequest)
+		gate   *repositoryGate
+		rule   string
+	}{
+		"no root": {rule: rulePathRootMissing, change: func(_ *testing.T, _ wtFixture, req *rootRestoreRequest) {
+			req.Root = " "
+		}},
+		"a relative root": {rule: rulePathRootNotAbsolute, change: func(_ *testing.T, _ wtFixture, req *rootRestoreRequest) {
+			req.Root = "work"
+		}},
+		"the checkout is a link": {rule: rulePathComponentIsLink, change: func(t *testing.T, fx wtFixture, req *rootRestoreRequest) {
+			req.RepoPath = filepath.Join(fx.Root, "alias")
+			makeAbsDirLink(t, req.RepoPath, fx.MainRepo)
+		}},
+		"a folder above it is a link": {rule: rulePathComponentIsLink, change: func(t *testing.T, fx wtFixture, req *rootRestoreRequest) {
+			alias := filepath.Join(fx.Root, "alias")
+			makeAbsDirLink(t, alias, filepath.Dir(fx.MainRepo))
+			req.RepoPath = filepath.Join(alias, filepath.Base(fx.MainRepo))
+		}},
+		"a branch that reads as an option": {rule: ruleRefNameUnsafe, change: func(_ *testing.T, _ wtFixture, req *rootRestoreRequest) {
+			req.DefaultBranch = "--force"
+		}},
+		"a remote that reads as an option": {rule: ruleRefNameUnsafe, change: func(_ *testing.T, _ wtFixture, req *rootRestoreRequest) {
+			req.Remote = "--upload-pack=x"
+		}},
+		"a repository nobody allowed": {rule: ruleRepositoryNotAllowed, gate: &repositoryGate{cfg: &Config{EnableAllowList: true}, list: &AllowList{}}},
+		"its settings name a program": {rule: ruleRepositorySettings, change: func(t *testing.T, fx wtFixture, _ *rootRestoreRequest) {
+			wtMustGit(t, fx.MainRepo, "config", "filter.planted.smudge", "planted")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			parkRootOnAPlatformBranch(t, fx, branch)
+			req, ctx := fx.restoreReq(branch), context.Background()
+			if tc.change != nil {
+				tc.change(t, fx, &req)
+			}
+			if tc.gate != nil {
+				ctx = withRepositoryGate(ctx, *tc.gate)
+			}
+			res, err := restoreRootCheckout(ctx, req)
+			if got := worktreePolicyRuleOf(err); got != tc.rule || res.Restored {
+				t.Errorf("rule = %q (%v), restored = %v; want %q and no restore", got, err, res.Restored, tc.rule)
+			}
+			if at := wtMustGit(t, fx.MainRepo, "symbolic-ref", "--short", "HEAD"); at != branch {
+				t.Errorf("the checkout was moved to %q", at)
+			}
+		})
+	}
+}
+
+// outsideCheckout is a repository outside the root with the same branches, on branch:
+// one that a restore would take for the right one, were it not for where it is.
+func (fx wtFixture) outsideCheckout(t *testing.T, branch string) string {
+	t.Helper()
+	outside := filepath.Join(tempRootDir(t), "outside")
+	wtMustGit(t, fx.Base, "clone", "--branch", branch, fx.Remote, outside)
+	wtMustGit(t, outside, "branch", fx.Default, "origin/"+fx.Default)
+	return outside
+}
+
+// A path that named another checkout while it was opened, and the right one again when
+// the way there is looked at, gets neither of them moved. What was found out is about the
+// other one, also when both are of one repository.
+func TestRootRestoreRefusesACheckoutThatWasALinkWhenItWasOpened(t *testing.T) {
+	const branch = "feature/left-behind"
+	for _, tc := range []struct {
+		name string
+		// setUp returns the fixture with the checkout to restore, and the other one.
+		setUp func(t *testing.T, fx wtFixture) (of wtFixture, other string)
+	}{
+		{"another repository", func(t *testing.T, fx wtFixture) (wtFixture, string) {
+			parkRootOnAPlatformBranch(t, fx, branch)
+			return fx, fx.outsideCheckout(t, branch)
+		}},
+		{"the same repository", func(t *testing.T, fx wtFixture) (wtFixture, string) {
+			of, other := fx, filepath.Join(tempRootDir(t), "outside")
+			of.MainRepo = filepath.Join(fx.Root, "second")
+			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "--detach", of.MainRepo)
+			parkRootOnAPlatformBranch(t, of, branch)
+			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "-b", "other", other)
+			return of, other
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, other := tc.setUp(t, newWorktreeFixture(t))
+			checkouts := map[string]string{fx.MainRepo: branch, other: wtMustGit(t, other, "symbolic-ref", "--short", "HEAD")}
+			moved := fx.MainRepo + "-moved"
+			if err := os.Rename(fx.MainRepo, moved); err != nil {
+				t.Fatal(err)
+			}
+			makeAbsDirLink(t, fx.MainRepo, other)
+			asked := repositoryWithoutGate
+			t.Cleanup(func() { repositoryWithoutGate = asked })
+			repositoryWithoutGate = func(*gitRepository) error { // the repository is open by now
+				if err := os.Remove(fx.MainRepo); err != nil {
+					t.Error(err)
+				}
+				if err := os.Rename(moved, fx.MainRepo); err != nil {
+					t.Error(err)
+				}
+				return nil
+			}
+
+			res, err := restoreRootCheckout(context.Background(), fx.restoreReq(branch))
+			if err != nil || res.Restored || res.Reason != restoreReasonStateUnreadable {
+				t.Errorf("res = %+v, %v; want refused with %q", res, err, restoreReasonStateUnreadable)
+			}
+			for checkout, want := range checkouts {
+				if at, err := personsGit(checkout, "symbolic-ref", "--short", "HEAD"); strings.TrimSpace(at) != want {
+					t.Errorf("%s was moved to %q (%v), want %q", checkout, at, err, want)
+				}
+			}
+		})
+	}
+}
+
+// What is put in the place of a checkout during a restore is not switched. Windows does
+// not let it be put there.
+func TestRootRestoreRefusesACheckoutSwappedBeforeTheSwitch(t *testing.T) {
+	const branch = "feature/left-behind"
+	fx := newWorktreeFixture(t)
+	parkRootOnAPlatformBranch(t, fx, branch)
+	outside, moved := fx.outsideCheckout(t, branch), fx.MainRepo+"-moved"
+	read := wtReadStateGit
+	t.Cleanup(func() { wtReadStateGit = read })
+	tried, swap := false, error(nil)
+	wtReadStateGit = func(ctx context.Context, dir string, args ...string) (string, error) {
+		if !tried {
+			tried = true
+			if swap = os.Rename(fx.MainRepo, moved); swap == nil {
+				swap = os.Rename(outside, fx.MainRepo)
+			}
+		}
+		return read(ctx, dir, args...)
+	}
+
+	res, err := restoreRootCheckout(context.Background(), fx.restoreReq(branch))
+	if runtime.GOOS == "windows" {
+		if swap == nil {
+			t.Fatal("the checkout could be renamed in the middle of its restore")
+		}
+		if err != nil || !res.Restored {
+			t.Errorf("res = %+v, %v; want the checkout restored where it stayed", res, err)
+		}
+		return
+	}
+	if swap != nil {
+		t.Fatal(swap)
+	}
+	if err != nil || res.Restored || res.Reason != restoreReasonStateUnreadable {
+		t.Errorf("res = %+v, %v; want refused with %q", res, err, restoreReasonStateUnreadable)
+	}
+	for _, checkout := range []string{fx.MainRepo, moved} {
+		if at := wtMustGit(t, checkout, "symbolic-ref", "--short", "HEAD"); at != branch {
+			t.Errorf("%s was moved to %q", checkout, at)
+		}
 	}
 }
 

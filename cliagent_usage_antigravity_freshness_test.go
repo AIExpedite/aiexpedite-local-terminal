@@ -104,9 +104,9 @@ func TestAntigravityFreshness_NativeTurnAdvancesObservedAt(t *testing.T) {
 		t.Fatalf("parse seed: %v", err)
 	}
 
-	session := &AntigravityNativeSession{ID: "freshness-native", status: "idle"}
+	session := &AntigravityNativeSession{ID: "freshness-native", status: "idle", folder: startedIn(t, t.TempDir())}
 	run := NewAntigravityNativeManager(nil).runOneShot(
-		session, t.TempDir(), executable, "hello", "", 30*time.Second, "test:antigravity-freshness")
+		session, executable, "hello", "", 30*time.Second, "test:antigravity-freshness")
 	out, exitCode, timedOut, runErr := run.resultText, run.exitCode, run.timedOut, run.startErr
 	if runErr != nil || exitCode != 0 || timedOut {
 		t.Fatalf("stub turn failed: out=%q exit=%d timedOut=%v err=%v", out, exitCode, timedOut, runErr)
@@ -295,9 +295,9 @@ func helperAwaitPaidRefresh(t *testing.T, cache string, after time.Time) antigra
 func TestAntigravityFreshness_GatedNativeTurnAdvancesObservedAt(t *testing.T) {
 	home, cache, stale, executable := helperGatedRunFreshnessFixture(t)
 
-	session := &AntigravityNativeSession{ID: "freshness-native-gated", status: "idle"}
+	session := &AntigravityNativeSession{ID: "freshness-native-gated", status: "idle", folder: startedIn(t, t.TempDir())}
 	run := NewAntigravityNativeManager(nil).runOneShot(
-		session, t.TempDir(), executable, "hello", "", 30*time.Second, "test:antigravity-freshness-gated")
+		session, executable, "hello", "", 30*time.Second, "test:antigravity-freshness-gated")
 	out, exitCode, timedOut, runErr := run.resultText, run.exitCode, run.timedOut, run.startErr
 	if runErr != nil || exitCode != 0 || timedOut {
 		t.Fatalf("stub turn failed: out=%q exit=%d timedOut=%v err=%v", out, exitCode, timedOut, runErr)

@@ -199,9 +199,9 @@ func main() {
 	// a losing Dock/LaunchAgent launcher must exit without deleting them.
 	recoverInterruptedInstall()
 
-	// The browser identity endpoint is deliberately independent from ttyd and
-	// non-fatal. A port collision or unsupported release environment must never
-	// prevent the terminal agent, registration flow, or tray from starting.
+	// The browser identity endpoint is deliberately non-fatal. A port collision
+	// or unsupported release environment must never prevent the terminal agent,
+	// registration flow, or tray from starting.
 	startBrowserIdentityServer(cfg)
 
 	// Register startup and uninstall metadata only after relocation and the
@@ -223,7 +223,7 @@ func main() {
 		_, _ = InitAllowList()
 	}
 
-	// Background workers (includes ttyd installation check)
+	// Background workers
 	go StartAgent(cfg)
 
 	// Catch ungraceful exits (Ctrl+C in console, `kill <pid>`, systemd stop).

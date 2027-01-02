@@ -182,14 +182,15 @@ func (d *browserDispatcher) refuseWhileDraining(cmd commandMsg) {
 const (
 	browserStaleRefusal       = "The request reached your computer too late."
 	browserRateLimitedRefusal = "Your computer is busy; try again in a moment."
+	browserUnrecordedRefusal  = "Your computer could not save its record of the request, so it did not act on it. Free some disk space and try again."
 )
 
 // refuseBeforeAdmission answers a `__browser__` command that pubsub refused as
 // stale or rate-limited, on the same path as the drain refusal, so the person
-// hears why at once instead of waiting for the command to expire. Those checks
-// run BEFORE the command's signature is verified, so it is verified here: an
-// unsigned or forged message, or one for another agent, never makes this agent
-// post a result against a command id it names. Reports whether one was posted.
+// hears why at once instead of waiting for the command to expire. The frame was
+// authenticated before either check (receiveCommand); it is verified once more
+// here because a result is posted against a command id the frame names. Reports
+// whether one was posted.
 func (d *browserDispatcher) refuseBeforeAdmission(cmd commandMsg, agentID, secret, code, message string) bool {
 	if cmd.Command != browserDeviceCommand || secret == "" {
 		return false

@@ -4,7 +4,7 @@
 // File: approval_other.go
 // Non-Windows dialog implementations using osascript (macOS) or zenity/kdialog (Linux).
 // Provides the same dialog functions as approval_windows.go so platform-agnostic
-// code in main.go, ttyd.go, and pubsub.go compiles and works on all platforms.
+// code in main.go and pubsub.go compiles and works on all platforms.
 
 package main
 
@@ -281,20 +281,19 @@ func showOsascriptInstallRecovery(title, message string, allowRetry bool) Instal
 // Linux (zenity / kdialog) implementations
 // ===========================================================================
 
-// escapeZenityMarkup escapes characters that zenity interprets as Pango markup.
-func escapeZenityMarkup(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	return s
-}
+// zenityPlainText makes zenity show its text as it is, every character of it. Otherwise
+// it decodes backslash escapes and then reads the result as markup.
+const zenityPlainText = "--no-markup"
+
+// kdialogText is s the way kdialog has to be given it: it decodes \n and \\.
+func kdialogText(s string) string { return strings.ReplaceAll(s, `\`, `\\`) }
 
 // showLinuxDialog shows a simple zenity/kdialog dialog. Returns true if shown.
 func showLinuxDialog(zenityType, title, message string) bool {
 	if _, err := exec.LookPath("zenity"); err == nil {
 		_ = exec.Command("zenity", zenityType,
 			"--title="+title,
-			"--text="+escapeZenityMarkup(message),
+			zenityPlainText, "--text="+message,
 			"--width=400").Run()
 		return true
 	}
@@ -305,7 +304,7 @@ func showLinuxDialog(zenityType, title, message string) bool {
 		} else if zenityType == "--info" {
 			kType = "--msgbox"
 		}
-		_ = exec.Command("kdialog", "--title", title, kType, message).Run()
+		_ = exec.Command("kdialog", "--title", title, kType, kdialogText(message)).Run()
 		return true
 	}
 	return false
@@ -315,7 +314,7 @@ func showLinuxYesNo(title, message string) bool {
 	if _, err := exec.LookPath("zenity"); err == nil {
 		err := exec.Command("zenity", "--question",
 			"--title="+title,
-			"--text="+escapeZenityMarkup(message),
+			zenityPlainText, "--text="+message,
 			"--ok-label=Yes",
 			"--cancel-label=No",
 			"--width=400").Run()
@@ -323,7 +322,7 @@ func showLinuxYesNo(title, message string) bool {
 	}
 	if _, err := exec.LookPath("kdialog"); err == nil {
 		err := exec.Command("kdialog", "--title", title,
-			"--yesno", message).Run()
+			"--yesno", kdialogText(message)).Run()
 		return err == nil // exit 0 = Yes
 	}
 	return consoleYesNo(title, message)
@@ -333,7 +332,7 @@ func showLinuxUpdateDialog(title, message string) UpdateChoice {
 	if _, err := exec.LookPath("zenity"); err == nil {
 		out, err := exec.Command("zenity", "--question",
 			"--title="+title,
-			"--text="+escapeZenityMarkup(message)+"\n\nYes = Update now\nLater = Remind later\nSkip = Skip this version",
+			zenityPlainText, "--text="+message+"\n\nYes = Update now\nLater = Remind later\nSkip = Skip this version",
 			"--ok-label=Update Now",
 			"--cancel-label=Skip Version",
 			"--extra-button=Later",
@@ -348,7 +347,7 @@ func showLinuxUpdateDialog(title, message string) UpdateChoice {
 	}
 	if _, err := exec.LookPath("kdialog"); err == nil {
 		cmd := exec.Command("kdialog", "--title", title,
-			"--yesnocancel", message+"\n\nYes = Update now\nNo = Later\nCancel = Skip version")
+			"--yesnocancel", kdialogText(message)+"\n\nYes = Update now\nNo = Later\nCancel = Skip version")
 		_ = cmd.Run()
 		if cmd.ProcessState != nil {
 			switch cmd.ProcessState.ExitCode() {
@@ -367,10 +366,10 @@ func showLinuxInstallPrompt(title, message, cancelBtn, cancelLabel, manualLabel 
 	if _, err := exec.LookPath("zenity"); err == nil {
 		out, err := exec.Command("zenity", "--question",
 			"--title="+title,
-			"--text="+escapeZenityMarkup(message)+
+			zenityPlainText, "--text="+message+
 				"\n\nInstall = Install automatically"+
-				"\nOpen Download Page = "+escapeZenityMarkup(manualLabel)+
-				"\n"+escapeZenityMarkup(cancelBtn)+" = "+escapeZenityMarkup(cancelLabel),
+				"\nOpen Download Page = "+manualLabel+
+				"\n"+cancelBtn+" = "+cancelLabel,
 			"--ok-label=Install",
 			"--cancel-label="+cancelBtn,
 			"--extra-button=Open Download Page",
@@ -387,7 +386,7 @@ func showLinuxInstallPrompt(title, message, cancelBtn, cancelLabel, manualLabel 
 	}
 	if _, err := exec.LookPath("kdialog"); err == nil {
 		cmd := exec.Command("kdialog", "--title", title,
-			"--yesnocancel", message+"\n\nYes = Install automatically\nNo = "+manualLabel+"\nCancel = "+cancelLabel)
+			"--yesnocancel", kdialogText(message+"\n\nYes = Install automatically\nNo = "+manualLabel+"\nCancel = "+cancelLabel))
 		_ = cmd.Run()
 		if cmd.ProcessState != nil {
 			switch cmd.ProcessState.ExitCode() {
@@ -411,7 +410,7 @@ func showLinuxInstallRecovery(title, message string, allowRetry bool) InstallRec
 		zargs := []string{
 			"--question",
 			"--title=" + title,
-			"--text=" + escapeZenityMarkup(message),
+			zenityPlainText, "--text=" + message,
 			"--ok-label=" + okLabel,
 			"--cancel-label=Skip",
 			"--width=520",
@@ -445,7 +444,7 @@ func showLinuxInstallRecovery(title, message string, allowRetry bool) InstallRec
 		// troubleshooting option; use --menu so every recovery choice
 		// (including RecoveryTroubleshoot) is reachable. The selected tag is
 		// written to stdout; a cancel/dismiss exits non-zero.
-		margs := []string{"--title", title, "--menu", message}
+		margs := []string{"--title", title, "--menu", kdialogText(message)}
 		if allowRetry {
 			margs = append(margs, "retry", "Retry the automatic install")
 		}

@@ -284,7 +284,7 @@ func TestClaudeOwedRefresh_TurnKilledMidFlightLeavesNothingToReplay(t *testing.T
 // replay see an unarmed probe and CLEAR the debt instead of paying it, and
 // publishing isOffline later would let a disconnected agent make the outbound
 // call it was told not to. None of that can be pinned behaviourally, because
-// StartAgent also brings up ttyd, tmux and the Pub/Sub worker; the invariant is
+// StartAgent also brings up every session manager and the Pub/Sub worker; the invariant is
 // positional, so the assertion is too — the same reasoning as
 // TestStartSession_AttributesGrokBillingBeforeSpawn.
 func TestStartAgent_ReplaysTheOwedClaudeRefreshAfterArmingAndOffline(t *testing.T) {
