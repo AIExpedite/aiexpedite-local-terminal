@@ -546,11 +546,16 @@ func releaseKeptTrashEntry(entry string) {
 // snapshot. Its ref was made just before this call, and goes again on every path
 // that leaves the folder in place.
 //
+// declaredUnchanged, when set, says whether the ignored files the owner declared
+// are still as the removal found them, with the worktree's files at a path and its
+// git directory. No status shows those.
+//
 // reviewed is the review an owner's Discard is bound to (worktree_discard.go),
 // nil for any other removal. The check after the rename then compares the tree
 // with that review instead of with a clean one.
 func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved folderIdentity, adminDir string, checkClean bool,
-	snap *worktreeSnapshot, reviewed *reviewedDiscard, unfinished *unfinishedWorktree, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	snap *worktreeSnapshot, declaredUnchanged func(at, gitDir string) error, reviewed *reviewedDiscard, unfinished *unfinishedWorktree,
+	res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	entry, busyErr, err := renameWorktreeIntoTrash(wt)
 	if err != nil {
 		snap.undoRef(ctx)
@@ -608,6 +613,11 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 		why, changed, found := trashEntryChanged(ctx, run, wt.Abs, adminDir, entry)
 		if changed {
 			return putBack(why)
+		}
+		if declaredUnchanged != nil {
+			if derr := declaredUnchanged(entry, adminDir); derr != nil {
+				return putBack(derr.Error())
+			}
 		}
 		moved = found
 		res.ChecksPassed = append(res.ChecksPassed, "unchanged_after_rename")

@@ -34,7 +34,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -376,8 +375,12 @@ type worktreeEnsureRequest struct {
 	// checkout of the default branch (the root holds that branch, and git
 	// refuses one branch in two worktrees).
 	Detach bool `json:"detach"`
-	// CopyUntracked is the approved allowlist, seeded ONCE at creation.
+	// CopyUntracked is the approved allowlist, seeded ONCE at creation. A branch
+	// reset takes out what its target would not ignore (worktree_reset_ignored.go).
 	CopyUntracked []string `json:"copyUntracked"`
+	// UseWorktreeInclude also seeds what the root checkout's `.worktreeinclude`
+	// names (worktree_include.go), on the same two occasions.
+	UseWorktreeInclude bool `json:"useWorktreeInclude"`
 	// Seeded is what the registry entry records having seeded already. Files
 	// named here are REPORTED, never re-copied.
 	Seeded     []string                `json:"seeded"`
@@ -518,6 +521,8 @@ type worktreeEnsureResult struct {
 	Deps        []worktreeDepsReport      `json:"deps,omitempty"`
 	Submodules  *worktreeSubmoduleResult  `json:"submodules,omitempty"`
 	SeededNow   []string                  `json:"seededNow,omitempty"`
+	SeedSources map[string]string         `json:"seedSources,omitempty"` // path to seedSourceOwner or seedSourceWorktreeInclude
+	SeedSkipped []worktreeSeedSkip        `json:"seedSkipped,omitempty"`
 	SeedReports []worktreeSeedReport      `json:"seedReports,omitempty"`
 	Companions  []worktreeCompanionResult `json:"companions,omitempty"`
 	Notes       []string                  `json:"notes,omitempty"`
@@ -800,11 +805,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	// (didPutInto).
 	if res.Created {
 		turn.does("copying the approved files")
-		if err := turn.willPutInto(req.CopyUntracked); err != nil {
-			return res, err
-		}
-		res.SeededNow, res.Notes = seedAllowlistedFiles(mainRepo, wt, req.CopyUntracked, res.Notes)
-		if err := turn.didPutInto(req.CopyUntracked, res.SeededNow); err != nil {
+		if err := seedNewWorktree(ctx, mainRepo, wt, req, turn, &res); err != nil {
 			return res, err
 		}
 		worktreeMakingStep("seeded")
@@ -820,7 +821,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	} else {
 		res.Submodules = submodulesNow(ctx, wt, req)
 	}
-	res.SeedReports = reportSeededFiles(mainRepo, wt, req.Seeded)
+	res.SeedReports = reportSeededFiles(ctx, mainRepo, wt, req.Seeded)
 
 	// Step 4: companions.
 	for _, c := range req.Companions {
@@ -1171,16 +1172,6 @@ func ensureCompanion(
 	return out
 }
 
-// seedFilePath is an allowlisted untracked file as a relative slash path, with no
-// traversal in it and no link in its way in the worktree.
-func seedFilePath(wt resolvedWorktreePath, file string) (string, error) {
-	cand, err := resolveInsideWorktree(wt, file)
-	if err != nil {
-		return "", policyRefusal(ruleSeedFileUnsafe, err.Error())
-	}
-	return cand.GitPath, nil
-}
-
 // seedAllowlistedFiles copies the approved untracked files from the root
 // checkout into a NEWLY CREATED worktree.
 //
@@ -1190,40 +1181,83 @@ func seedFilePath(wt resolvedWorktreePath, file string) (string, error) {
 // absent" is not enough either: an agent that deliberately DELETED an
 // allowlisted file would have it silently restored, and the feature would run
 // with configuration it had explicitly removed.
-func seedAllowlistedFiles(mainRepo string, wt resolvedWorktreePath, files []string, notes []string) ([]string, []string) {
-	var seeded []string
-	for _, file := range files {
-		rel, err := seedFilePath(wt, file)
-		if err == nil {
-			err = copySeedFile(mainRepo, wt, rel)
-		}
+//
+// A file is copied only when git ignores it in the NEW worktree, whose branch
+// has a `.gitignore` of its own: one it does not ignore is an ordinary untracked
+// file there, which a coding agent's `git add -A` commits and pushes.
+func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreePath, files []worktreeSeedFile, res *worktreeEnsureResult) {
+	for _, f := range files {
+		rel, err := seedPathOf(f.File)
 		if err != nil {
-			notes = append(notes, "not seeded: "+err.Error())
+			res.skipSeed(f, seedSkipUnsafePath, err.Error())
 			continue
 		}
-		seeded = append(seeded, filepath.ToSlash(file))
+		if reason, err := copySeedFile(ctx, mainRepo, wt, rel); err != nil {
+			res.skipSeed(f, reason, err.Error())
+			continue
+		}
+		res.SeededNow = append(res.SeededNow, rel)
+		if res.SeedSources == nil {
+			res.SeedSources = map[string]string{}
+		}
+		res.SeedSources[rel] = f.Source
 	}
-	return seeded, notes
 }
 
 // copySeedFile copies the file at rel from the root checkout to the same path in
-// the worktree, where it must be absent.
+// the worktree, where it must be absent and ignored. A file that was not copied is an
+// error, with its seedSkip reason.
 //
 // A coding agent reads what lands in the worktree, and one that worked in the root
 // checkout, or a branch it pushed, decides what is on both sides. So neither side is
 // reached through a link, nor is a hard link read: `config` -> `/etc` would copy a
 // file from outside the checkout into the agent's hands, and a link in the worktree
 // would write one outside it. Both are refused by the open itself (strict_dir.go).
-func copySeedFile(mainRepo string, wt resolvedWorktreePath, rel string) error {
+func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath, rel string) (reason string, err error) {
+	const inRoot, inWorktree = "in the root checkout", "in the worktree"
+	// git answers for no path behind a link, so a link there is said first.
+	if refuseLinkedComponents(wt.Abs, rel) != nil {
+		return seedSkipLinkOrDirectory, fmt.Errorf("%s %s: it %w", rel, inWorktree, errStrictLink)
+	}
 	raw, info, err := readSeedFile(mainRepo, rel)
 	if err != nil {
-		return seedFileError(rel, "in the root checkout", err)
+		var refusal *strictRefusal
+		var large *strictTooLargeError
+		reason = seedSkipReadFailed
+		switch {
+		case errors.Is(err, errStrictNotFolder):
+			reason, err = seedSkipNotInRoot, fs.ErrNotExist
+		case errors.Is(err, fs.ErrNotExist):
+			reason = seedSkipNotInRoot
+		case errors.As(err, &refusal):
+			reason = seedSkipLinkOrDirectory
+		case errors.As(err, &large):
+			reason = seedSkipTooLarge
+		}
+		return reason, seedFileError(rel, inRoot, err)
+	}
+	if there, err := isOnDisk(wt.Abs, rel); err == nil && there {
+		return seedSkipAlreadyExists, seedFileError(rel, inWorktree, fs.ErrExist)
+	}
+	ignored, err := wtPathIsIgnored(ctx, wt.Abs, rel)
+	if err != nil {
+		return seedSkipIgnoreCheckFailed, fmt.Errorf("whether git ignores %s in the worktree could not be read: %s", rel, worktreeGitDetail(mainRepo, err))
+	}
+	if !ignored {
+		return seedSkipNotIgnored, fmt.Errorf("git does not ignore %s in the worktree", rel)
 	}
 	dst := filepath.Join(wt.Abs, filepath.FromSlash(rel))
 	if err := writeFileBelow(wt.Root, dst, raw, info.Mode()); err != nil {
-		return seedFileError(rel, "in the worktree", err)
+		reason = seedSkipWriteFailed
+		switch {
+		case errors.Is(err, fs.ErrExist):
+			reason = seedSkipAlreadyExists
+		case errors.Is(err, errStrictLink):
+			reason = seedSkipLinkOrDirectory
+		}
+		return reason, seedFileError(rel, inWorktree, err)
 	}
-	return nil
+	return "", nil
 }
 
 // seedFileError says why the file at rel was not copied, without the paths of this
@@ -1246,20 +1280,22 @@ func seedFileError(rel, where string, err error) error {
 // removed" must stay distinguishable from "never seeded"), differing,
 // unreadable, or unsafe to read (a link). Reported only. Synchronising one is an
 // explicit act.
-func reportSeededFiles(mainRepo string, wt resolvedWorktreePath, seeded []string) []worktreeSeedReport {
+//
+// The two copies are compared by the blob git would store, and not only by bytes: a
+// line ending the repository's own attributes convert is not a difference.
+func reportSeededFiles(ctx context.Context, mainRepo string, wt resolvedWorktreePath, seeded []string) []worktreeSeedReport {
 	var reports []worktreeSeedReport
 	for _, file := range seeded {
 		state := "unsafe"
-		if rel, err := seedFilePath(wt, file); err == nil {
-			state = seededFileState(mainRepo, wt, rel)
-			file = filepath.ToSlash(file)
+		if rel, err := seedPathOf(file); err == nil {
+			state, file = seededFileState(ctx, mainRepo, wt, rel), rel
 		}
 		reports = append(reports, worktreeSeedReport{File: file, State: state})
 	}
 	return reports
 }
 
-func seededFileState(mainRepo string, wt resolvedWorktreePath, rel string) string {
+func seededFileState(ctx context.Context, mainRepo string, wt resolvedWorktreePath, rel string) string {
 	have, _, err := readSeedFile(wt.Root, filepath.Join(wt.Rel, filepath.FromSlash(rel)))
 	var refusal *strictRefusal
 	var large *strictTooLargeError
@@ -1274,7 +1310,19 @@ func seededFileState(mainRepo string, wt resolvedWorktreePath, rel string) strin
 		return "unreadable"
 	}
 	want, _, err := readSeedFile(mainRepo, rel)
-	if err == nil && !bytes.Equal(have, want) {
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, errStrictNotFolder):
+		return "present"
+	case errors.As(err, &large):
+		return "differs"
+	case err != nil:
+		return "unreadable"
+	}
+	same, err := sameBlob(ctx, mainRepo, filesOf(wt), rel, have, want)
+	switch {
+	case err != nil:
+		return "unreadable"
+	case !same:
 		return "differs"
 	}
 	return "present"

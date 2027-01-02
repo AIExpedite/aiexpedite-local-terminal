@@ -1,0 +1,1079 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// ─── fixture ────────────────────────────────────────────────────────────────
+
+// includeFixture is a root checkout whose `.gitignore` is rootIgnore, with a
+// default branch on origin whose `.gitignore` is branchIgnore: a worktree is cut
+// from the second. rootFiles are untracked files of the root checkout.
+func includeFixture(t *testing.T, rootIgnore, branchIgnore string, rootFiles map[string]string) wtFixture {
+	t.Helper()
+	fx := newWorktreeFixture(t)
+	wtMustGit(t, fx.MainRepo, "config", "core.autocrlf", "false")
+	seed := filepath.Join(fx.Base, "seed")
+	wtWrite(t, filepath.Join(seed, ".gitignore"), rootIgnore)
+	wtWrite(t, filepath.Join(seed, "config", "base.json"), "{}\n")
+	wtWrite(t, filepath.Join(seed, ".env.example"), "TOKEN=\n")
+	wtMustGit(t, seed, "add", "-f", "-A")
+	wtMustGit(t, seed, "commit", "-q", "-m", "the root's rules")
+	wtMustGit(t, seed, "push", "-q", "origin", "main")
+	wtMustGit(t, fx.MainRepo, "pull", "-q", "origin", "main")
+	if branchIgnore != rootIgnore {
+		wtWrite(t, filepath.Join(seed, ".gitignore"), branchIgnore)
+		wtMustGit(t, seed, "commit", "-q", "-a", "-m", "the branch's rules")
+		wtMustGit(t, seed, "push", "-q", "origin", "main")
+		wtMustGit(t, fx.MainRepo, "fetch", "-q", "origin")
+	}
+	for name, body := range rootFiles {
+		wtWrite(t, filepath.Join(fx.MainRepo, filepath.FromSlash(name)), body)
+	}
+	return fx
+}
+
+const includeTestSecret = "s3cr3t-value"
+
+// envFixture is the card's own example: the branch does not ignore `.env.local`.
+func envFixture(t *testing.T) wtFixture {
+	t.Helper()
+	return includeFixture(t,
+		".env\n.env.local\n.env.link\nconfig/local.json\nbuild/\nsecrets/\n",
+		".env\n.env.link\nconfig/local.json\nbuild/\nsecrets/\n",
+		map[string]string{
+			".env":              "TOKEN=" + includeTestSecret + "\n",
+			".env.local":        "LOCAL=" + includeTestSecret + "\n",
+			"config/local.json": "{\"local\":true}\n",
+			"notes.txt":         "mine\n",
+			worktreeIncludeFile: ".env*\nconfig/local.json\n",
+		})
+}
+
+func mustEnsure(t *testing.T, req worktreeEnsureRequest) worktreeEnsureResult {
+	t.Helper()
+	res, err := ensureWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ensureWorktree: %v", err)
+	}
+	return res
+}
+
+func includeReq(fx wtFixture, branch string) worktreeEnsureRequest {
+	req := fx.ensureReq(branch)
+	req.UseWorktreeInclude = true
+	return req
+}
+
+// skipsOf is `file: reason` for each skipped file.
+func skipsOf(res worktreeEnsureResult) []string {
+	var out []string
+	for _, s := range res.SeedSkipped {
+		out = append(out, s.File+": "+s.Reason)
+	}
+	return out
+}
+
+func assertBody(t *testing.T, path, want string) {
+	t.Helper()
+	if got, err := os.ReadFile(path); err != nil || string(got) != want {
+		t.Fatalf("%s = %q, %v, want %q", path, got, err, want)
+	}
+}
+
+func assertAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); err == nil {
+		t.Fatalf("%s is there, want it not copied", path)
+	}
+}
+
+// assertNoPatternsLeft checks that no copy of the patterns outlives its use.
+func assertNoPatternsLeft(t *testing.T) {
+	t.Helper()
+	left, err := filepath.Glob(filepath.Join(GetConfigDir(), snapshotTempPrefix+"*", "patterns"))
+	if err != nil || len(left) != 0 {
+		t.Fatalf("pattern files left behind: %v, %v", left, err)
+	}
+}
+
+// onIncludeListing passes each listing of a creation through fn.
+func onIncludeListing(t *testing.T, fn func(args []string, run func() (string, error)) (string, error)) {
+	t.Helper()
+	prev := worktreeIncludeGit
+	worktreeIncludeGit = func(ctx context.Context, dir string, args ...string) (string, error) {
+		return fn(args, func() (string, error) { return prev(ctx, dir, args...) })
+	}
+	t.Cleanup(func() { worktreeIncludeGit = prev })
+}
+
+// ─── a new worktree ─────────────────────────────────────────────────────────
+
+func TestEnsureSeedsWhatWorktreeIncludeNames(t *testing.T) {
+	fx := envFixture(t)
+	makeAbsDirLink(t, filepath.Join(fx.MainRepo, ".env.link"), fx.Base)
+
+	res := mustEnsure(t, includeReq(fx, "feature/include"))
+
+	if !slices.Equal(res.SeededNow, []string{".env", "config/local.json"}) {
+		t.Fatalf("seededNow = %q, skipped %v, notes %q", res.SeededNow, res.SeedSkipped, res.Notes)
+	}
+	if !maps.Equal(res.SeedSources, map[string]string{".env": "worktreeinclude", "config/local.json": "worktreeinclude"}) {
+		t.Fatalf("seedSources = %v", res.SeedSources)
+	}
+	assertBody(t, filepath.Join(res.Path, ".env"), "TOKEN="+includeTestSecret+"\n")
+	assertBody(t, filepath.Join(res.Path, "config", "local.json"), "{\"local\":true}\n")
+	want := []string{".env.link: link_or_directory", ".env.local: not_ignored_in_worktree"}
+	if runtime.GOOS == "windows" {
+		want = want[1:] // git lists a junction as a folder, and no folder is named
+	}
+	if !slices.Equal(skipsOf(res), want) {
+		t.Fatalf("seedSkipped = %+v, want %v", res.SeedSkipped, want)
+	}
+	for _, name := range []string{".env.local", ".env.link", "notes.txt"} {
+		assertAbsent(t, filepath.Join(res.Path, name))
+	}
+	assertBody(t, filepath.Join(res.Path, ".env.example"), "TOKEN=\n")
+	if state, err := wtReadState(context.Background(), res.Path); err != nil || state.Dirty {
+		t.Fatalf("state = %+v, %v: a coding agent's `git add -A` would commit a seeded file", state, err)
+	}
+	raw, err := json.Marshal(res)
+	if err != nil || strings.Contains(string(raw), includeTestSecret) {
+		t.Fatalf("the answer holds a file's contents: %s, %v", raw, err)
+	}
+	assertNoPatternsLeft(t)
+}
+
+// The app is killed right after it copied the files. They are its own, from both
+// lists, so nothing in the folder is somebody's and it is made again.
+func TestAMakingCutOffAfterTheIncludedFilesIsMadeAgain(t *testing.T) {
+	fx := envFixture(t)
+	cleanTrashLinkSafely(t, fx.Root)
+	wtWrite(t, filepath.Join(fx.MainRepo, "config", "owner.json"), "{}\n")
+	wtWrite(t, filepath.Join(fx.MainRepo, ".git", "info", "exclude"), "config/owner.json\n")
+	req := includeReq(fx, "feature/cut")
+	req.CopyUntracked = []string{"config/owner.json"}
+	killAppAt(t, req, "seeded", nil)
+	assertBody(t, filepath.Join(resolvedReq(t, req).Abs, ".env"), "TOKEN="+includeTestSecret+"\n")
+
+	res := mustEnsure(t, req)
+
+	if !res.Created || !slices.Equal(res.SeededNow, []string{"config/owner.json", ".env", "config/local.json"}) {
+		t.Fatalf("created %v, seededNow = %q, skipped %v, notes %q", res.Created, res.SeededNow, res.SeedSkipped, res.Notes)
+	}
+	if _, unfinished := unfinishedWorktreeAt(fx.MainRepo, resolvedReq(t, req)); unfinished {
+		t.Fatal("the worktree still counts as unfinished")
+	}
+}
+
+// What changed after the copy is somebody's, and the folder stays.
+func TestAMakingCutOffKeepsAnIncludedFileThatWasEdited(t *testing.T) {
+	fx := envFixture(t)
+	cleanTrashLinkSafely(t, fx.Root)
+	req := includeReq(fx, "feature/cut-edited")
+	killAppAt(t, req, "seeded", nil)
+	env := filepath.Join(resolvedReq(t, req).Abs, ".env")
+	wtWrite(t, env, "TOKEN=edited\n")
+
+	_, err := ensureWorktree(context.Background(), req)
+
+	assertEnsureRule(t, err, ruleIncompleteKeepsWork)
+	if !strings.Contains(err.Error(), ".env") {
+		t.Fatalf("err = %v, want the file named", err)
+	}
+	assertBody(t, env, "TOKEN=edited\n")
+}
+
+// Without that note the files would count as somebody's after a cut, so an ensure
+// that cannot write it copies nothing. What stands in the note's way here keeps it from
+// being read too, so the folder waits for the ensure that can.
+func TestEnsureCopiesNothingItCouldNotNote(t *testing.T) {
+	fx := envFixture(t)
+	cleanTrashLinkSafely(t, fx.Root)
+	setForTest(t, &worktreeMarkPatience, 0)
+	req := includeReq(fx, "feature/unnoted")
+	wt := resolvedReq(t, req)
+	mark, aside := worktreeMarkPath(wt, makingMarkSuffix), filepath.Join(fx.Base, "mark")
+	copied := false
+	prev := worktreeMakingStep
+	setForTest(t, &worktreeMakingStep, func(step string) {
+		switch step {
+		case "added":
+			if err := errors.Join(os.Rename(mark, aside), os.Mkdir(mark, 0o755)); err != nil {
+				t.Error(err)
+			}
+		case "seeded":
+			copied = true
+		}
+	})
+
+	_, err := ensureWorktree(context.Background(), req)
+
+	if err == nil || !strings.Contains(err.Error(), "could not be noted") || copied {
+		t.Fatalf("err = %v, copied %v", err, copied)
+	}
+	assertAbsent(t, filepath.Join(wt.Abs, ".env"))
+
+	worktreeMakingStep = prev
+	if err := errors.Join(os.Remove(mark), os.Rename(aside, mark)); err != nil {
+		t.Fatal(err)
+	}
+	if res := mustEnsure(t, req); !res.Created || !slices.Equal(res.SeededNow, []string{".env", "config/local.json"}) {
+		t.Fatalf("created %v, seededNow = %q", res.Created, res.SeededNow)
+	}
+}
+
+func TestEnsureChecksTheOwnersListAgainstTheNewWorktreeToo(t *testing.T) {
+	fx := envFixture(t)
+	req := fx.ensureReq("feature/owner-list")
+	req.CopyUntracked = []string{".env.local", ".env"}
+
+	res := mustEnsure(t, req)
+
+	if !slices.Equal(res.SeededNow, []string{".env"}) || !maps.Equal(res.SeedSources, map[string]string{".env": "owner"}) {
+		t.Fatalf("seededNow = %q, seedSources = %v", res.SeededNow, res.SeedSources)
+	}
+	if want := []worktreeSeedSkip{{File: ".env.local", Source: "owner", Reason: "not_ignored_in_worktree"}}; !slices.Equal(res.SeedSkipped, want) {
+		t.Fatalf("seedSkipped = %+v, want %+v", res.SeedSkipped, want)
+	}
+	assertAbsent(t, filepath.Join(res.Path, ".env.local"))
+	// `.worktreeinclude` names it, and nobody asked for that file to be read.
+	assertAbsent(t, filepath.Join(res.Path, "config", "local.json"))
+}
+
+// The owner's entry wins over a pattern's, and only 32 files are looked at.
+func TestEnsureSeedsTheOwnersFilesFirstAndOnly32(t *testing.T) {
+	root := map[string]string{worktreeIncludeFile: "*.local\n"}
+	for i := range 40 {
+		root[fmt.Sprintf("f%02d.local", i)] = "x\n"
+	}
+	fx := includeFixture(t, "*.local\n", "*.local\n", root)
+	req := includeReq(fx, "feature/limit")
+	req.CopyUntracked = []string{"f39.local", "f39.local"}
+
+	res := mustEnsure(t, req)
+
+	if len(res.SeededNow) != maxSeedFiles || res.SeededNow[0] != "f39.local" || res.SeededNow[31] != "f30.local" {
+		t.Fatalf("seededNow = %q", res.SeededNow)
+	}
+	if res.SeedSources["f39.local"] != "owner" || res.SeedSources["f00.local"] != "worktreeinclude" {
+		t.Fatalf("seedSources = %v", res.SeedSources)
+	}
+	if len(res.SeedSkipped) != 8 || res.SeedSkipped[0] != (worktreeSeedSkip{File: "f31.local", Source: "worktreeinclude", Reason: "limit_reached"}) {
+		t.Fatalf("seedSkipped = %+v", res.SeedSkipped)
+	}
+}
+
+// Why an entry is not copied, one reason each. None of them fails the ensure.
+func TestEnsureSaysWhyAFileWasNotSeeded(t *testing.T) {
+	fx := includeFixture(t, "*.local\nsub/\n", "*.local\n", map[string]string{
+		"good.local": "x\n",
+		"big.local":  strings.Repeat("x", maxSeedFileBytes+1),
+		"sub/a.env":  "x\n",
+	})
+	if err := os.Mkdir(filepath.Join(fx.MainRepo, "dir.local"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	makeAbsDirLink(t, filepath.Join(fx.MainRepo, "link.local"), filepath.Join(fx.MainRepo, "config"))
+	wtWrite(t, filepath.Join(fx.MainRepo, "config", "via.local"), "x\n")
+	// On the branch, `sub` is a submodule, for whose files git does not answer.
+	seed := filepath.Join(fx.Base, "seed")
+	wtMustGit(t, seed, "update-index", "--add", "--cacheinfo", "160000,"+wtMustGit(t, seed, "rev-parse", "HEAD")+",sub")
+	wtMustGit(t, seed, "commit", "-q", "-m", "a submodule")
+	wtMustGit(t, seed, "push", "-q", "origin", "main")
+	wtMustGit(t, fx.MainRepo, "fetch", "-q", "origin")
+
+	req := fx.ensureReq("feature/reasons")
+	req.CopyUntracked = []string{"good.local", "big.local", "dir.local", "link.local", "link.local/via.local", "gone.local",
+		"README.md", "sub/a.env", "../demo/good.local", filepath.Join(fx.MainRepo, "good.local"), "config/.git/x.local", ""}
+	res := mustEnsure(t, req)
+
+	want := []string{"big.local: too_large", "dir.local: link_or_directory", "link.local: link_or_directory",
+		"link.local/via.local: link_or_directory", "gone.local: not_in_root", "README.md: already_exists", "sub/a.env: ignore_check_failed",
+		"../demo/good.local: unsafe_path", req.CopyUntracked[9] + ": unsafe_path", "config/.git/x.local: unsafe_path", ": unsafe_path"}
+	if !slices.Equal(skipsOf(res), want) {
+		t.Fatalf("seedSkipped =\n%s\nwant\n%s", strings.Join(skipsOf(res), "\n"), strings.Join(want, "\n"))
+	}
+	if !slices.Equal(res.SeededNow, []string{"good.local"}) || len(res.Notes) < len(want) {
+		t.Fatalf("seededNow = %q, notes = %q", res.SeededNow, res.Notes)
+	}
+}
+
+// `.worktreeinclude` is read from the root checkout as it is on disk, and only
+// when it is a plain file.
+func TestEnsureReadsOnlyAPlainWorktreeIncludeFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		make func(t *testing.T, fx wtFixture, path string)
+	}{
+		{"a link", func(t *testing.T, fx wtFixture, path string) {
+			target := filepath.Join(fx.Base, "elsewhere")
+			wtWrite(t, target, ".env\n")
+			if err := os.Symlink(target, path); err != nil {
+				makeAbsDirLink(t, path, fx.Base) // Windows without the privilege
+			}
+		}},
+		{"a directory", func(t *testing.T, _ wtFixture, path string) {
+			wtWrite(t, filepath.Join(path, "x"), ".env\n")
+		}},
+		{"over 64 KiB", func(t *testing.T, _ wtFixture, path string) {
+			wtWrite(t, path, ".env\n"+strings.Repeat("#", maxWorktreeIncludeBytes))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := includeFixture(t, ".env\n", ".env\n", map[string]string{".env": "x\n"})
+			tc.make(t, fx, filepath.Join(fx.MainRepo, worktreeIncludeFile))
+
+			res := mustEnsure(t, includeReq(fx, "feature/unreadable"))
+
+			if want := []worktreeSeedSkip{{File: ".worktreeinclude", Source: "worktreeinclude", Reason: "include_file_unreadable"}}; len(res.SeededNow) != 0 || !slices.Equal(res.SeedSkipped, want) {
+				t.Fatalf("seededNow = %q, seedSkipped = %+v, want %+v", res.SeededNow, res.SeedSkipped, want)
+			}
+		})
+	}
+}
+
+// A `.worktreeinclude` that only the branch has names nothing.
+func TestEnsureNeverReadsTheBranchsWorktreeInclude(t *testing.T) {
+	fx := includeFixture(t, ".env\n", ".env\n", map[string]string{".env": "x\n"})
+	seed := filepath.Join(fx.Base, "seed")
+	wtWrite(t, filepath.Join(seed, worktreeIncludeFile), ".env\n")
+	wtMustGit(t, seed, "add", "-A")
+	wtMustGit(t, seed, "commit", "-q", "-m", "include")
+	wtMustGit(t, seed, "push", "-q", "origin", "main")
+	wtMustGit(t, fx.MainRepo, "fetch", "-q", "origin")
+
+	res := mustEnsure(t, includeReq(fx, "feature/branch-include"))
+
+	if _, err := os.Stat(filepath.Join(res.Path, worktreeIncludeFile)); err != nil {
+		t.Fatalf("the branch's file is not in the worktree: %v", err)
+	}
+	if len(res.SeededNow) != 0 || len(res.SeedSkipped) != 0 {
+		t.Fatalf("seededNow = %q, seedSkipped = %+v, want nothing", res.SeededNow, res.SeedSkipped)
+	}
+}
+
+// A folder git ignores as a whole is never walked, so what is in it is not
+// found, and a large one costs nothing.
+func TestEnsureDoesNotWalkAnIgnoredFolder(t *testing.T) {
+	fx := includeFixture(t, ".env\nnode_modules/\n", ".env\nnode_modules/\n",
+		map[string]string{".env": "x\n", worktreeIncludeFile: ".env\n"})
+	for i := range 3000 {
+		name := fmt.Sprintf("%d.js", i)
+		if i == 1500 {
+			name = ".env"
+		}
+		wtWrite(t, filepath.Join(fx.MainRepo, "node_modules", "a", name), "x\n")
+	}
+	var candidateListings, matchings [][]string
+	onIncludeListing(t, func(args []string, run func() (string, error)) (string, error) {
+		if slices.Contains(args, "--exclude-standard") {
+			candidateListings = append(candidateListings, args)
+		} else {
+			matchings = append(matchings, args)
+		}
+		return run()
+	})
+
+	res := mustEnsure(t, includeReq(fx, "feature/big-folder"))
+
+	if !slices.Equal(res.SeededNow, []string{".env"}) || len(res.SeedSkipped) != 0 {
+		t.Fatalf("seededNow = %q, seedSkipped = %+v", res.SeededNow, res.SeedSkipped)
+	}
+	if len(candidateListings) != 1 || !slices.Contains(candidateListings[0], "--directory") {
+		t.Fatalf("listings = %q, want one, with --directory", candidateListings)
+	}
+	// And the patterns are matched against what was listed, never the whole tree.
+	if len(matchings) != 1 || !slices.Contains(matchings[0], "--directory") || !slices.Equal(matchings[0][slices.Index(matchings[0], "--")+1:], []string{".env"}) {
+		t.Fatalf("matchings = %q, want one of .env alone", matchings)
+	}
+}
+
+// A file's name is never read as a pattern of git's.
+func TestEnsureSeedsAFileNamedLikeAPattern(t *testing.T) {
+	names := []string{"config/[id].local", "-dash.local"}
+	if runtime.GOOS != "windows" { // which forbids the first two, and trims a space
+		names = append(names, ":(glob)x.local", "back\\slash.local", " space.local")
+	}
+	root := map[string]string{worktreeIncludeFile: "*.local\n"}
+	for _, name := range names {
+		root[name] = name + "\n"
+	}
+	fx := includeFixture(t, "*.local\n", "*.local\n", root)
+
+	res := mustEnsure(t, includeReq(fx, "feature/names"))
+
+	slices.Sort(names)
+	if !slices.Equal(res.SeededNow, names) {
+		t.Fatalf("seededNow = %q, skipped %+v, want %q", res.SeededNow, res.SeedSkipped, names)
+	}
+	for _, name := range names {
+		assertBody(t, filepath.Join(res.Path, filepath.FromSlash(name)), name+"\n")
+	}
+	req := includeReq(fx, "feature/names")
+	req.Seeded = names
+	for _, r := range mustEnsure(t, req).SeedReports {
+		if r.State != "present" {
+			t.Errorf("report = %+v, want present", r)
+		}
+	}
+}
+
+// What the listing cannot do skips `.worktreeinclude`, never the worktree or the
+// owner's own list.
+func TestEnsureSurvivesAListingItCannotUse(t *testing.T) {
+	many := strings.Repeat("a.env\x00", maxIncludeCandidates+1)
+	failed := &wtGitError{Args: []string{"ls-files", "--", "a-long-list-of-names"}, Stderr: "fatal: no", Err: errors.New("exit status 128")}
+	for _, tc := range []struct {
+		name   string
+		when   string // the argument of the call that goes wrong
+		out    string
+		err    error
+		reason string
+	}{
+		{"git fails", "--exclude-standard", "", failed, "listing_failed"},
+		{"git fails to match", "--literal-pathspecs", "", failed, "listing_failed"},
+		{"too many", "--exclude-standard", many, nil, "too_many_ignored_files"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := envFixture(t)
+			onIncludeListing(t, func(args []string, run func() (string, error)) (string, error) {
+				if slices.Contains(args, tc.when) {
+					return tc.out, tc.err
+				}
+				return run()
+			})
+			req := includeReq(fx, "feature/listing")
+			req.CopyUntracked = []string{".env"}
+
+			res := mustEnsure(t, req)
+
+			if want := []worktreeSeedSkip{{File: ".worktreeinclude", Source: "worktreeinclude", Reason: tc.reason}}; !slices.Equal(res.SeedSkipped, want) {
+				t.Fatalf("seedSkipped = %+v, want %+v", res.SeedSkipped, want)
+			}
+			if !slices.Equal(res.SeededNow, []string{".env"}) {
+				t.Fatalf("seededNow = %q, want the owner's file", res.SeededNow)
+			}
+			// The command line holds the checkout's path and up to 200 names.
+			if notes := strings.Join(res.Notes, "\n"); !strings.Contains(notes, worktreeIncludeFile) || strings.Contains(notes, "a-long-list-of-names") || strings.Contains(notes, fx.MainRepo) {
+				t.Fatalf("notes = %q, want why, without git's command line", res.Notes)
+			}
+			assertNoPatternsLeft(t)
+		})
+	}
+}
+
+// A later ensure copies nothing and compares as git would store the files.
+func TestEnsureReportsSeededFilesByBlob(t *testing.T) {
+	fx := envFixture(t)
+	wtMustGit(t, fx.MainRepo, "config", "core.autocrlf", "true")
+	req := includeReq(fx, "feature/reports")
+	created := mustEnsure(t, req)
+	req.Seeded = created.SeededNow
+	env := filepath.Join(created.Path, ".env")
+
+	report := func(want string) {
+		t.Helper()
+		res := mustEnsure(t, req)
+		if res.Created || len(res.SeededNow) != 0 || len(res.SeedSkipped) != 0 {
+			t.Fatalf("res = %+v, a later ensure only reports", res)
+		}
+		if len(res.SeedReports) != 2 || res.SeedReports[0] != (worktreeSeedReport{File: ".env", State: want}) ||
+			res.SeedReports[1] != (worktreeSeedReport{File: "config/local.json", State: "present"}) {
+			t.Fatalf("seedReports = %+v, want .env %s", res.SeedReports, want)
+		}
+	}
+	report("present")
+	wtWrite(t, env, "TOKEN="+includeTestSecret+"\r\n")
+	report("present")
+	wtWrite(t, env, "TOKEN=edited\n")
+	report("differs")
+	if err := os.Rename(filepath.Join(fx.MainRepo, ".env"), filepath.Join(fx.Base, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	report("present")
+	if err := os.Remove(env); err != nil {
+		t.Fatal(err)
+	}
+	report("missing")
+	if err := os.Mkdir(env, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	report("unsafe")
+}
+
+// Patterns as people write them. git does the matching; this checks that it is
+// handed the patterns whole, in more than one call.
+func TestMatchWorktreeInclude(t *testing.T) {
+	root := map[string]string{"a.env": "", "b.env": "", "config/a.env": "", "config/deep/a.env": "", "#odd.env": ""}
+	for i := range includeBatchPaths {
+		root[fmt.Sprintf("config/many/%03d.env", i)] = ""
+	}
+	fx := includeFixture(t, "*.env\n", "*.env\n", root)
+	for _, tc := range []struct {
+		name, patterns string
+		want           []string
+	}{
+		{"a byte-order mark and CRLF", "\ufeff# mine\r\n\r\n/a.env\r\n", []string{"a.env"}},
+		{"anchored", "config/a.env\n", []string{"config/a.env"}},
+		{"any depth", "**/a.env\n", []string{"a.env", "config/a.env", "config/deep/a.env"}},
+		{"negated", "*.env\n!a.env\n!config/many/*.env\n", []string{"#odd.env", "b.env"}},
+		{"an escaped #", "\\#odd.env\n", []string{"#odd.env"}},
+		{"a folder", "config/deep/\n", []string{"config/deep/a.env"}},
+		{"a folder, and one of its files excepted", "config/deep/*\n!config/deep/a.env\n", nil},
+		{"past the first call", "config/many/000.env\nconfig/many/199.env\n", []string{"config/many/000.env", "config/many/199.env"}},
+		{"only comments", "# nothing\n\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wtWrite(t, filepath.Join(fx.MainRepo, worktreeIncludeFile), tc.patterns)
+			got, err := worktreeIncludeMatches(context.Background(), wtGitReadRaw, fx.MainRepo, resolvedReq(t, fx.ensureReq("feature/x")), fx.MainRepo, maxIncludeCandidates)
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("matches = %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+	assertNoPatternsLeft(t)
+}
+
+func TestReadWorktreeIncludePatterns(t *testing.T) {
+	repo := tempRootDir(t)
+	wtWrite(t, filepath.Join(repo, worktreeIncludeFile), "\ufeff/a.env\r\n\r\n# mine\r\n  \n!b.env\n")
+	file, err := readWorktreeIncludePatterns(repo, resolvedWorktreePath{Abs: filepath.Join(repo, "wt")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = linkSafeRemoveAll(filepath.Dir(file)) }()
+	assertBody(t, file, "/a.env\n!b.env\n")
+	if info, err := os.Stat(file); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
+		t.Fatalf("mode = %v, %v, want 0600", info.Mode(), err)
+	}
+}
+
+// For a file `.env` git also looks into a folder `.env.d`, where it lists a
+// repository whole. Only the files git ignores one by one are ever named.
+func TestMatchWorktreeIncludeNamesOnlyTheCandidates(t *testing.T) {
+	fx := includeFixture(t, ".env\n", ".env\n", map[string]string{
+		".env": "x\n", ".env.d/nested/a": "x\n", worktreeIncludeFile: "*\n"})
+	wtMustGit(t, filepath.Join(fx.MainRepo, ".env.d", "nested"), "init", "-q")
+
+	got, err := worktreeIncludeMatches(context.Background(), wtGitReadRaw, fx.MainRepo, resolvedReq(t, fx.ensureReq("feature/x")), fx.MainRepo, maxIncludeCandidates)
+	if err != nil || !slices.Equal(got, []string{".env"}) {
+		t.Fatalf("matches = %q, %v, want .env alone", got, err)
+	}
+}
+
+// The names of one call stay far below what a Windows command line holds.
+func TestMatchWorktreeIncludeBoundsEachCall(t *testing.T) {
+	name := strings.Repeat("n", 240)
+	var list strings.Builder
+	for i := range 500 {
+		fmt.Fprintf(&list, "%s%03d\x00", name, i)
+	}
+	calls, seen := 0, 0
+	git := func(_ context.Context, _ string, args ...string) (string, error) {
+		if slices.Contains(args, "--exclude-standard") {
+			return list.String(), nil
+		}
+		calls++
+		seen += len(args) - slices.Index(args, "--") - 1
+		if size := len(strings.Join(args, " ")); size > 20_000 {
+			t.Errorf("a call of %d characters", size)
+		}
+		return "", nil
+	}
+	if _, err := matchWorktreeInclude(context.Background(), git, "repo", "patterns", 500); err != nil || calls < 2 || seen != 500 {
+		t.Fatalf("%d calls, %d names, %v", calls, seen, err)
+	}
+}
+
+// git before 2.26 exits 0 for a file whose last matching pattern says "not
+// ignored" too, so the pattern decides, and not the exit code.
+func TestPathIsIgnoredReadsThePattern(t *testing.T) {
+	for out, want := range map[string]bool{
+		".gitignore:3:!/.env\t./.env\n":               false,
+		"C:/me/my-ignores:12:!.env\t./.env\n":         false,
+		".gitignore:3:/.env\t./.env\n":                true,
+		"config/.gitignore:1:\\!odd\t./config/!odd\n": true,
+	} {
+		git := func(context.Context, string, ...string) (string, error) { return out, nil }
+		if got, err := wtPathIsIgnoredWith(context.Background(), git, ".", ".env"); err != nil || got != want {
+			t.Errorf("%q: ignored = %v, %v, want %v", out, got, err, want)
+		}
+	}
+}
+
+// ─── a removal's snapshot ───────────────────────────────────────────────────
+
+// includeRemoval is envFixture's worktree, seeded, and a removal request that
+// saves what `.worktreeinclude` names.
+func includeRemoval(t *testing.T, branch string) (wtFixture, string, worktreeRemoveRequest) {
+	t.Helper()
+	fx := envFixture(t)
+	created := mustEnsure(t, includeReq(fx, branch))
+	req := fx.snapshotReq()
+	req.UseWorktreeInclude = true
+	return fx, created.Path, req
+}
+
+func TestSnapshotSavesTheIgnoredFilesItsOwnerDeclared(t *testing.T) {
+	fx, path, req := includeRemoval(t, "feature/snapshot-include")
+	edited := "TOKEN=" + includeTestSecret + "-edited\n"
+	wtWrite(t, filepath.Join(path, ".env"), edited)
+	wtWrite(t, filepath.Join(path, "build", "out.js"), "built\n")
+	wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n")
+
+	res := mustRemove(t, req)
+
+	assertSnapshotted(t, fx, res, path)
+	if got := wtMustGitRaw(t, fx.MainRepo, "show", res.SnapshotRef+":.env"); got != edited {
+		t.Fatalf(".env in the snapshot = %q", got)
+	}
+	assertNotSaved(t, fx, res.SnapshotRef, "config/local.json") // still the root's copy
+	assertNotSaved(t, fx, res.SnapshotRef, "build/out.js")
+	if !slices.Equal(res.SnapshotPaths, []string{".env", "untracked.txt"}) || *res.SnapshotBytes != int64(len(edited)+len("work\n")) {
+		t.Fatalf("snapshotPaths = %q, snapshotBytes = %d", res.SnapshotPaths, *res.SnapshotBytes)
+	}
+	if *res.IgnoredDropped != 2 {
+		t.Fatalf("ignoredDropped = %d, want config/local.json and build/", *res.IgnoredDropped)
+	}
+	raw, err := json.Marshal(res)
+	if err != nil || strings.Contains(string(raw), includeTestSecret) {
+		t.Fatalf("the answer holds a file's contents: %s, %v", raw, err)
+	}
+	assertNoPatternsLeft(t)
+}
+
+// git calls this tree clean, and it still holds the only copy of an edit.
+func TestSnapshotOfATreeWhoseOnlyWorkIsADeclaredFile(t *testing.T) {
+	fx, path, req := includeRemoval(t, "feature/snapshot-only-env")
+	wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited\n")
+
+	res := mustRemove(t, req)
+
+	assertSnapshotted(t, fx, res, path)
+	if !slices.Equal(res.SnapshotPaths, []string{".env"}) || !hasCheck(res, "ignored_files_snapshotted") {
+		t.Fatalf("res = %+v, want .env saved alone", res)
+	}
+
+	// And a deletion of the snapshot finds and deletes it like any other.
+	del := worktreeSnapshotDeleteRequest{Root: fx.Root, MainRepo: fx.MainRepo, Path: fx.wtPath("demo"), Ref: res.SnapshotRef, Commit: res.SnapshotCommit}
+	want := worktreeSnapshotDeleteResult{Ref: res.SnapshotRef, Found: true, Matched: true, Deleted: true}
+	if got := mustSendSnapshotDelete(t, del); got != want || len(snapshotRefsOf(t, fx)) != 0 {
+		t.Fatalf("answer = %+v, refs = %v, want it deleted", got, snapshotRefsOf(t, fx))
+	}
+}
+
+// Nothing declared is work here, so there is no snapshot: each file is the
+// root's copy, but for its line endings, or was not asked for.
+func TestSnapshotIsNotTakenOfTheRootsOwnCopies(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		ask  func(*worktreeRemoveRequest)
+	}{
+		{"unchanged", "TOKEN=" + includeTestSecret + "\n", nil},
+		{"other line endings", "TOKEN=" + includeTestSecret + "\r\n", nil},
+		{"edited, and not asked for", "TOKEN=edited\n", func(r *worktreeRemoveRequest) { r.UseWorktreeInclude = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, path, req := includeRemoval(t, "feature/snapshot-same")
+			wtMustGit(t, fx.MainRepo, "config", "core.autocrlf", "true")
+			wtWrite(t, filepath.Join(path, ".env"), tc.body)
+			if tc.ask != nil {
+				tc.ask(&req)
+			}
+			res := mustRemove(t, req)
+			assertRemoved(t, res, path)
+			if refs := snapshotRefsOf(t, fx); len(refs) != 0 || res.SnapshotRef != "" {
+				t.Fatalf("res = %+v, refs = %v, want no snapshot", res, refs)
+			}
+		})
+	}
+}
+
+// The owner's own list, with a file no pattern finds, in a folder git ignores as
+// a whole, and one in a repository inside such a folder. A name that is no
+// ignored plain file of the worktree costs nothing.
+func TestSnapshotSavesTheOwnersListedFiles(t *testing.T) {
+	fx, path, req := includeRemoval(t, "feature/snapshot-owner")
+	req.UseWorktreeInclude = false
+	wtWrite(t, filepath.Join(path, "secrets", "key"), "k\n")
+	wtWrite(t, filepath.Join(path, "secrets", "other"), "o\n")
+	wtWrite(t, filepath.Join(path, "secrets", "big"), strings.Repeat("x", maxSeedFileBytes+1))
+	nested := filepath.Join(path, "build", "tool")
+	wtWrite(t, filepath.Join(nested, "x.env"), "x\n")
+	wtMustGit(t, nested, "init", "-q")
+	makeAbsDirLink(t, filepath.Join(path, "secrets", "link"), fx.Base)
+	req.IncludeFiles = []string{"secrets/key", "build/tool/x.env", "secrets/key", "secrets/big", "secrets/link", "secrets/link/seed/README.md",
+		"secrets", "gone.env", "README.md", "../demo/.env", "secrets/.git/x", ""}
+
+	res := mustRemove(t, req)
+
+	assertSnapshotted(t, fx, res, path)
+	if !slices.Equal(res.SnapshotPaths, []string{"build/tool/x.env", "secrets/key"}) {
+		t.Fatalf("snapshotPaths = %q", res.SnapshotPaths)
+	}
+}
+
+// A file git tracks is never one of these, even where the root checkout, on
+// another branch, has other content: this tree holds no work.
+func TestSnapshotIsNotTakenOfATrackedFileTheOwnerLists(t *testing.T) {
+	fx, path, req := includeRemoval(t, "feature/snapshot-tracked")
+	wtWrite(t, filepath.Join(fx.MainRepo, "README.md"), "another branch's\n")
+	req.IncludeFiles = []string{"README.md"}
+	res := mustRemove(t, req)
+	assertRemoved(t, res, path)
+	if refs := snapshotRefsOf(t, fx); len(refs) != 0 || res.SnapshotRef != "" {
+		t.Fatalf("res = %+v, refs = %v, want no snapshot", res, refs)
+	}
+}
+
+func TestSnapshotRefusesAListOverTheLimit(t *testing.T) {
+	fx, path, req := includeRemoval(t, "feature/snapshot-list")
+	req.IncludeFiles = make([]string, maxSeedFiles+1)
+	if _, err := removeWorktree(context.Background(), req); err == nil {
+		t.Fatal("33 files were accepted")
+	}
+	assertStillRegistered(t, fx, path)
+}
+
+// A declared file that is written while it is being saved stops the removal, as
+// any other file does.
+func TestSnapshotIsBusyWhenADeclaredFileChanges(t *testing.T) {
+	t.Run("after it was added", func(t *testing.T) {
+		fx, path, req := includeRemoval(t, "feature/snapshot-env-late")
+		wtWrite(t, filepath.Join(path, ".env"), "TOKEN=one\n")
+		onSnapshotAdd(t, func(worktree string) { wtWrite(t, filepath.Join(worktree, ".env"), "TOKEN=two\n") })
+		res := mustRemove(t, req)
+		if !res.Busy || res.BusyReason != worktreeBusyChanging {
+			t.Fatalf("res = %+v, want busy changing", res)
+		}
+		assertNotSnapshotted(t, fx, res, path)
+	})
+	t.Run("after the rename", func(t *testing.T) {
+		fx, path, req := includeRemoval(t, "feature/snapshot-env-trash")
+		wtWrite(t, filepath.Join(path, ".env"), "TOKEN=one\n")
+		prev := worktreeRemoveAfterTrashRename
+		worktreeRemoveAfterTrashRename = func(entry string) { wtWrite(t, filepath.Join(entry, ".env"), "TOKEN=two\n") }
+		t.Cleanup(func() { worktreeRemoveAfterTrashRename = prev })
+		res := mustRemove(t, req)
+		if !res.Busy || res.BusyReason != worktreeBusyChanging {
+			t.Fatalf("res = %+v, want busy changing", res)
+		}
+		assertNotSnapshotted(t, fx, res, path)
+		assertBody(t, filepath.Join(path, ".env"), "TOKEN=two\n")
+	})
+	t.Run("gone before it was added", func(t *testing.T) {
+		fx, path, req := includeRemoval(t, "feature/snapshot-env-gone")
+		wtWrite(t, filepath.Join(path, ".env"), "TOKEN=one\n")
+		stubSnapshotGit(t, func(args []string, run func() (string, string, error)) (string, string, error) {
+			if slices.Contains(args, "add") {
+				_ = os.Remove(filepath.Join(path, ".env"))
+			}
+			return run()
+		})
+		res := mustRemove(t, req)
+		if !res.Busy || res.BusyReason != worktreeBusyChanging {
+			t.Fatalf("res = %+v, want busy changing", res)
+		}
+		assertNotSnapshotted(t, fx, res, path)
+	})
+}
+
+// A declared file that was the root's copy when the files to save were listed is
+// in no snapshot, so no status would show a later edit of it.
+func TestSnapshotIsBusyWhenAnUnchangedDeclaredFileIsEditedLate(t *testing.T) {
+	beforeTheLastLook := func(t *testing.T, path string, edit func(worktree string)) {
+		prev := worktreeRemoveBeforeCheck
+		worktreeRemoveBeforeCheck = func(check string) {
+			if check == "folder_not_in_use_before_delete" {
+				edit(path)
+			}
+		}
+		t.Cleanup(func() { worktreeRemoveBeforeCheck = prev })
+	}
+	afterTheRename := func(t *testing.T, _ string, edit func(worktree string)) { onTrashRename(t, edit) }
+	for _, tc := range []struct {
+		name string
+		env  string // what `.env` holds before the removal; "" leaves the root's copy
+		late func(t *testing.T, path string, edit func(worktree string))
+	}{
+		{"beside a file that is saved", "TOKEN=edited\n", beforeTheLastLook},
+		{"in a tree with nothing to save", "", beforeTheLastLook},
+		{"after the rename, beside a file that is saved", "TOKEN=edited\n", afterTheRename},
+		{"after the rename, in a tree with nothing to save", "", afterTheRename},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, path, req := includeRemoval(t, "feature/snapshot-late-edit")
+			if tc.env != "" {
+				wtWrite(t, filepath.Join(path, ".env"), tc.env)
+			}
+			ran := false
+			tc.late(t, path, func(worktree string) {
+				if !ran {
+					ran = true
+					wtWrite(t, filepath.Join(worktree, "config", "local.json"), "{\"late\":true}\n")
+				}
+			})
+			res := mustRemove(t, req)
+			if !ran {
+				t.Fatal("the premise never ran")
+			}
+			assertRemoveBusy(t, res, worktreeBusyChanging)
+			assertNotSnapshotted(t, fx, res, path)
+			assertBody(t, filepath.Join(path, "config", "local.json"), "{\"late\":true}\n")
+
+			res = mustRemove(t, req) // the next one saves it
+			assertSnapshotted(t, fx, res, path)
+			if !slices.Contains(res.SnapshotPaths, "config/local.json") {
+				t.Fatalf("snapshotPaths = %q", res.SnapshotPaths)
+			}
+		})
+	}
+}
+
+// The only work of a tree with a submodule, which the check after the rename
+// reads at its new path.
+func TestSnapshotOfADeclaredFileBesideASubmodule(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/snapshot-env-sub")
+	wtWrite(t, filepath.Join(sw.fx.MainRepo, ".git", "info", "exclude"), "*.env\n")
+	wtWrite(t, filepath.Join(sw.path, "a.env"), "mine\n")
+	req := sw.fx.snapshotReq()
+	req.IncludeFiles = []string{"a.env", "sub/b.env"}
+
+	res := mustRemove(t, req)
+
+	assertSnapshotted(t, sw.fx, res, sw.path)
+	if !slices.Equal(res.SnapshotPaths, []string{"a.env"}) {
+		t.Fatalf("snapshotPaths = %q", res.SnapshotPaths)
+	}
+}
+
+// Saving a declared file is no reason to delete a repository made over tracked
+// files, whose history no snapshot holds.
+func TestSnapshotOfADeclaredFileKeepsARepositoryOverTrackedFiles(t *testing.T) {
+	fx, path := snapshotFixture(t, "feature/snapshot-env-nested", map[string]string{"lib/a.txt": "a\n"}, nil)
+	wtWrite(t, filepath.Join(fx.MainRepo, ".git", "info", "exclude"), "*.env\n")
+	wtMustGit(t, filepath.Join(path, "lib"), "init", "-q")
+	wtWrite(t, filepath.Join(path, "lib", "b.env"), "mine\n")
+	req := fx.snapshotReq()
+	req.IncludeFiles = []string{"lib/b.env"}
+
+	assertSnapshotKept(t, fx, mustRemove(t, req), path, keptCodeNestedRepository)
+}
+
+// The owner was told that ignored files go too. So no kind of discard reads, saves
+// or waits for a declared one, and its answer is the one it gives without them.
+func TestDiscardsNeverLookAtDeclaredFiles(t *testing.T) {
+	sources := map[string]any{"includeFiles": []string{".env"}, "useWorktreeInclude": true}
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, path string)
+		ask     map[string]any
+		review  bool
+	}{
+		"uncommitted": {func(t *testing.T, path string) { wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n") },
+			map[string]any{"discardUncommitted": true}, true},
+		"unregistered": {func(t *testing.T, path string) { mustDo(t, os.Remove(filepath.Join(path, ".git"))) },
+			map[string]any{"discardUnregistered": true}, false},
+		"changes": {func(t *testing.T, path string) { wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n") },
+			map[string]any{"discardChanges": true}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			discard := func(extra map[string]any) map[string]any {
+				fx, path, _ := includeRemoval(t, "feature/discard-declared")
+				tc.prepare(t, path)
+				wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited\n")
+				ask := maps.Clone(tc.ask)
+				maps.Copy(ask, extra)
+				if tc.review {
+					review := maps.Clone(extra)
+					if review == nil {
+						review = map[string]any{}
+					}
+					review["reportOnly"] = true
+					answer, err := wireRemove(t, fx, fx.wtPath("demo"), review)
+					mustDo(t, err)
+					report := answer["report"].(map[string]any)
+					if fmt.Sprint(report["digest"]) != reviewOf(t, fx, fx.wtPath("demo")).Digest {
+						t.Fatal("the review's digest depends on the declared files")
+					}
+					ask["expectDigest"], ask["expectHead"] = report["digest"], report["head"]
+					wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited again\n") // no change since the review
+				}
+				late := false
+				onTrashRename(t, func(entry string) {
+					late = true
+					wtWrite(t, filepath.Join(entry, ".env"), "TOKEN=late\n")
+				})
+				answer, err := wireRemove(t, fx, fx.wtPath("demo"), ask)
+				mustDo(t, err)
+				assertAbsent(t, path)
+				if refs := snapshotRefsOf(t, fx); answer["removed"] != true || len(refs) != 0 || !late && name != "unregistered" {
+					t.Fatalf("answer = %v, refs = %v, want removed and nothing saved", answer, refs)
+				}
+				reapWorktreeTrash(fx.Root)
+				if left := trashEntryNames(t, fx.Root); len(left) != 0 {
+					t.Fatalf("the reaper left %v", left)
+				}
+				return answer
+			}
+			without, with := discard(nil), discard(sources)
+			if !slices.Equal(slices.Sorted(maps.Keys(without)), slices.Sorted(maps.Keys(with))) ||
+				fmt.Sprint(without["checksPassed"]) != fmt.Sprint(with["checksPassed"]) || fmt.Sprint(without["dirtyPaths"]) != fmt.Sprint(with["dirtyPaths"]) {
+				t.Fatalf("the answer changed:\n%v\n%v", without, with)
+			}
+		})
+	}
+}
+
+// git answers for no path in a submodule: that names no work, and stops nothing.
+func TestIgnoredFilesToSaveSkipsASubmodulesFile(t *testing.T) {
+	fx, path, _ := includeRemoval(t, "feature/snapshot-in-submodule")
+	wtMustGit(t, path, "update-index", "--add", "--cacheinfo", "160000,"+wtMustGit(t, path, "rev-parse", "HEAD")+",sub")
+	wtWrite(t, filepath.Join(path, "sub", "a.env"), "x\n")
+	wtWrite(t, filepath.Join(path, "secrets", "key"), "k\n")
+	wt, err := resolveWorktreePath(fx.Root, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save, err := ignoredFilesToSave(context.Background(), fx.MainRepo, wt, worktreeRemoveRequest{IncludeFiles: []string{"sub/a.env", "secrets/key"}})
+	if err != nil || !slices.Equal(save, []string{"secrets/key"}) {
+		t.Fatalf("save = %q, %v, want secrets/key alone", save, err)
+	}
+}
+
+// Not knowing whether a declared file holds work keeps the folder.
+func TestSnapshotKeepsAFolderWhoseDeclaredFilesCannotBeListed(t *testing.T) {
+	gitFails := func(timedOut bool) error {
+		return &wtGitError{Args: []string{"test"}, Stderr: "fatal: no", Err: errors.New("exit status 128"), TimedOut: timedOut}
+	}
+	fx, path, req := includeRemoval(t, "feature/snapshot-unlisted")
+	req.IncludeFiles = []string{".env"}
+	wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited\n")
+	for _, tc := range []struct {
+		name, when, out string
+		err             error
+		code            string // "" is a command error
+	}{
+		{"git fails", "ls-files", "", gitFails(false), keptCodeSnapshotFailed},
+		{"too many", "--exclude-standard", strings.Repeat("a.env\x00", maxIncludeCandidatesAtRemoval+1), nil, keptCodeSnapshotTooLarge},
+		{"out of time", "ls-files", "", gitFails(true), ""},
+		{"the ignore check fails", "check-ignore", "", gitFails(false), keptCodeSnapshotFailed},
+		{"the ignore check runs out of time", "check-ignore", "", gitFails(true), ""},
+		{"the add fails", "update-index", "", gitFails(false), keptCodeSnapshotFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubSnapshotGit(t, func(args []string, run func() (string, string, error)) (string, string, error) {
+				if slices.Contains(args, tc.when) {
+					return tc.out, "", tc.err
+				}
+				return run()
+			})
+			res, err := removeWorktree(context.Background(), req)
+			if tc.code == "" {
+				if !wtGitTimedOut(err) {
+					t.Fatalf("res = %+v, err = %v, want the timeout", res, err)
+				}
+				assertNotSnapshotted(t, fx, worktreeRemoveResult{}, path)
+				return
+			}
+			if err != nil {
+				t.Fatalf("removeWorktree: %v", err)
+			}
+			assertSnapshotKept(t, fx, res, path, tc.code)
+		})
+	}
+}
+
+// A `.worktreeinclude` no creation reads names nothing at a removal either, and
+// a folder of somebody else's that git ignores stops neither.
+func TestSnapshotIsNotStoppedByWhatNamesNoFile(t *testing.T) {
+	t.Run("a directory for a pattern file", func(t *testing.T) {
+		fx, path, req := includeRemoval(t, "feature/snapshot-dir-include")
+		include := filepath.Join(fx.MainRepo, worktreeIncludeFile)
+		if err := errors.Join(os.Remove(include), os.Mkdir(include, 0o755)); err != nil {
+			t.Fatal(err)
+		}
+		assertRemoved(t, mustRemove(t, req), path)
+	})
+	t.Run("an ignored folder nobody may read", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("every folder is readable here")
+		}
+		_, path, req := includeRemoval(t, "feature/snapshot-unreadable")
+		data := filepath.Join(path, "build")
+		if err := os.Mkdir(data, 0); err != nil {
+			t.Fatal(err)
+		}
+		res := mustRemove(t, req)
+		t.Cleanup(func() {
+			// Wherever the removal moved it.
+			_ = filepath.WalkDir(filepath.Dir(filepath.Dir(filepath.Dir(path))), func(p string, d os.DirEntry, err error) error {
+				if d != nil && d.IsDir() && d.Name() == "build" {
+					_ = os.Chmod(p, 0o755)
+				}
+				return nil
+			})
+		})
+		if !res.Removed {
+			t.Fatalf("res = %+v, want removed", res)
+		}
+	})
+}
+
+// ─── the wire ───────────────────────────────────────────────────────────────
+
+// Through the device command, as terminal-service sends and reads it (T6.3).
+// The names and words are stored by terminal-service: the literals ARE the
+// assertion.
+func TestWorktreeIncludeOnTheWire(t *testing.T) {
+	fx := envFixture(t)
+	send := func(command string, extra map[string]any) map[string]any {
+		t.Helper()
+		args := map[string]any{"root": fx.Root, "mainRepo": fx.MainRepo, "path": fx.wtPath("demo"), "remote": "origin", "defaultBranch": fx.Default}
+		maps.Copy(args, extra)
+		raw, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runWorktreeDeviceCommand(context.Background(), commandMsg{Command: command, Args: []string{string(raw)}})
+		if err != nil {
+			t.Fatalf("%s: %v", command, err)
+		}
+		var answer map[string]any
+		if err := json.Unmarshal([]byte(out), &answer); err != nil {
+			t.Fatalf("answer %q: %v", out, err)
+		}
+		return answer
+	}
+
+	created := send(worktreeEnsureCommand, map[string]any{"branch": "feature/wire", "fetch": false,
+		"copyUntracked": []string{".env.local", "config/local.json"}, "useWorktreeInclude": true})
+	for field, want := range map[string]string{
+		"seededNow":   `["config/local.json",".env"]`,
+		"seedSources": `{".env":"worktreeinclude","config/local.json":"owner"}`,
+		"seedSkipped": `[{"file":".env.local","reason":"not_ignored_in_worktree","source":"owner"}]`,
+	} {
+		if got, err := json.Marshal(created[field]); err != nil || string(got) != want {
+			t.Errorf("%s = %s, %v, want %s", field, got, err, want)
+		}
+	}
+
+	path, _ := created["path"].(string)
+	wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited\n")
+	wtWrite(t, filepath.Join(path, "secrets", "key"), "k\n")
+	removed := send(worktreeRemoveCommand, map[string]any{"snapshotUncommitted": true, "useWorktreeInclude": true, "includeFiles": []string{"secrets/key"}})
+	if removed["removed"] != true || fmt.Sprint(removed["snapshotPaths"]) != "[.env secrets/key]" {
+		t.Fatalf("answer = %v, want both files saved", removed)
+	}
+}

@@ -825,6 +825,7 @@ func TestSpaceThatTheTrashStillHoldsIsNoFinalRefusal(t *testing.T) {
 // An ensure that failed after its command had answered did nothing that is still true.
 func TestOnlyAnEarlierEnsureThatSucceededIsToldOf(t *testing.T) {
 	fx := newWorktreeFixture(t)
+	wtWrite(t, filepath.Join(fx.MainRepo, ".git", "info", "exclude"), ".env.local\n")
 	wtWrite(t, filepath.Join(fx.MainRepo, ".env.local"), "SECRET=1\n")
 	req := fx.ensureReq("feature/x")
 	req.CopyUntracked = []string{".env.local"}

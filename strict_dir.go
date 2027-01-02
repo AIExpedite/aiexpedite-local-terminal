@@ -266,16 +266,31 @@ func (d *strictDir) readFile(name string, limit int64) ([]byte, fs.FileInfo, err
 	if err != nil {
 		return nil, nil, err
 	}
+	return readOpen(f, info, limit)
+}
+
+// readRegular is readFile, and it also takes a file with a second name, as openRegular
+// does.
+func (d *strictDir) readRegular(name string, limit int64) ([]byte, fs.FileInfo, error) {
+	f, info, err := d.openRegular(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	return readOpen(f, info, limit)
+}
+
+// readOpen reads f, the file info is about, and closes it.
+func readOpen(f *os.File, info fs.FileInfo, limit int64) ([]byte, fs.FileInfo, error) {
 	defer f.Close()
 	if info.Size() > limit {
-		return nil, info, &strictTooLargeError{path: d.at(name), size: info.Size(), limit: limit}
+		return nil, info, &strictTooLargeError{path: f.Name(), size: info.Size(), limit: limit}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, info, err
 	}
 	if int64(len(raw)) > limit {
-		return nil, info, &strictTooLargeError{path: d.at(name), size: int64(len(raw)), limit: limit}
+		return nil, info, &strictTooLargeError{path: f.Name(), size: int64(len(raw)), limit: limit}
 	}
 	return raw, info, nil
 }

@@ -624,6 +624,7 @@ func TestEnsureWorktreeRefusesABadPath(t *testing.T) {
 func TestEnsureSeedsAllowlistedFilesOnlyAtCreation(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	ctx := context.Background()
+	wtWrite(t, filepath.Join(fx.MainRepo, ".git", "info", "exclude"), ".env.local\n")
 	wtWrite(t, filepath.Join(fx.MainRepo, ".env.local"), "ROOT=1\n")
 
 	req := fx.ensureReq("feature/seeded")

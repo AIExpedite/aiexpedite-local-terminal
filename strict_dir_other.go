@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -217,6 +218,14 @@ func (d *strictDir) makeOwnerWritable() error {
 		return nil
 	}
 	return d.f.Chmod(info.Mode().Perm() | 0o700)
+}
+
+// setModTime gives f, the open file that is called name in d, the modification time t.
+func (d *strictDir) setModTime(_ *os.File, name string, t time.Time) error {
+	at := unix.NsecToTimespec(t.UnixNano())
+	return d.onHandle("chtimes", name, func(fd int) error {
+		return unix.UtimesNanoAt(fd, name, []unix.Timespec{at, at}, unix.AT_SYMLINK_NOFOLLOW)
+	})
 }
 
 // fileLinkCount is how many names the open file f has.

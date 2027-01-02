@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -432,6 +433,20 @@ func (d *strictDir) readEntries() ([]strictEntry, error) {
 // makeOwnerWritable does nothing on Windows: a folder's read-only attribute never
 // keeps what is in it from being removed.
 func (d *strictDir) makeOwnerWritable() error { return nil }
+
+// setModTime gives f, the open file that is called name in d, the modification time t.
+func (d *strictDir) setModTime(f *os.File, _ string, t time.Time) error {
+	conn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var timeErr error
+	at := windows.NsecToFiletime(t.UnixNano())
+	if err := conn.Control(func(h uintptr) { timeErr = windows.SetFileTime(windows.Handle(h), nil, nil, &at) }); err != nil {
+		return err
+	}
+	return timeErr
+}
 
 // fileLinkCount is how many names the open file f has.
 func fileLinkCount(f *os.File) (uint64, error) {
