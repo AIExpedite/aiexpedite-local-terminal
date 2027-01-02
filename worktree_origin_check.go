@@ -47,8 +47,9 @@ type worktreeFetchOutcome struct {
 	Skipped bool
 	// Err is the plain fetch's failure, nil when it succeeded or was skipped.
 	Err error
-	// SomeBranches: the clone's settings fetch only some of the remote's branches. named
-	// is then what the remote said about those asked for by name (worktree_fetch_by_name.go).
+	// SomeBranches: the clone's settings fetch only some of the remote's branches. Then,
+	// and after a plain fetch that failed, named is what the remote said about those asked
+	// for by name (worktree_fetch_by_name.go).
 	SomeBranches bool
 	refspecs     []string
 	named        map[string]namedBranch

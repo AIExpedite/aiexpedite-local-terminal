@@ -1,6 +1,7 @@
 // File: worktree_fetch_by_name.go
 // -----------------------------------------------------------------------------
-// What a remote has, in a clone whose own settings fetch only some of its branches
+// What a remote has, in a clone whose own settings fetch only some of its branches, or
+// whose ordinary fetch failed
 // (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md §4.4 step 1).
 //
 // A clone made with --depth 1 or --single-branch fetches the one branch it was made
