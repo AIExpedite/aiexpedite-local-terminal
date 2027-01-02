@@ -344,6 +344,12 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		return res, nil
 	}
 	defer release()
+	// Before the folder is looked at: a git that is ended may take it away.
+	for _, suffix := range []string{makingMarkSuffix, resetMarkSuffix} {
+		if mark, marked := readWorktreeMark(wt, suffix); marked {
+			mark.endOverdueGit()
+		}
+	}
 	// The folder was there when the path was resolved, before the fence. A
 	// second copy of this removal (a redelivery; the desktop app runs several
 	// commands at once) that held the fence meanwhile may have moved it into
@@ -365,11 +371,6 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	case err != nil:
 		res.Kept, res.KeptReason, res.Detail = true, keptReasonNotRegistered, err.Error()
 		return res, nil
-	}
-	for _, suffix := range []string{makingMarkSuffix, resetMarkSuffix} {
-		if mark, marked := readWorktreeMark(wt, suffix); marked {
-			mark.endOverdueGit()
-		}
 	}
 	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
 		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)

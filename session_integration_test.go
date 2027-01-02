@@ -134,6 +134,11 @@ const grokMaintenanceSmokeMarker = "AIEXPEDITE_GROK_SMOKE_MARKER_7F3C2A"
 // runs the test suite normally. This is the standard "test binary as helper
 // subprocess" pattern (see `go test` docs and stdlib os/exec tests).
 func TestMain(m *testing.M) {
+	// First: git runs it, with the environment of a helper of its own.
+	if len(os.Args) == 3 && os.Args[1] == checkoutGateArg {
+		runCheckoutGate(os.Args[2])
+		return
+	}
 	if mode := os.Getenv(mockCLIEnvVar); mode != "" {
 		recordMockChild(mode)
 		runMockCLI(mode)

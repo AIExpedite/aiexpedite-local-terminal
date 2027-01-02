@@ -12,6 +12,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -38,9 +40,12 @@ func newCheckoutGate(t *testing.T, fx wtFixture) checkoutGate {
 	if err := os.MkdirAll(g.dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.ToSlash(g.dir)
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	wtMustGit(t, fx.Base, "config", "--global", "filter.gate.smudge",
-		`touch "`+dir+`/reached"; while [ -e "`+dir+`/closed" ]; do sleep 0.1; done; cat`)
+		fmt.Sprintf("%q %s %q", filepath.ToSlash(program), checkoutGateArg, filepath.ToSlash(g.dir)))
 	wtMustGit(t, fx.Base, "config", "--global", "filter.gate.clean", "cat")
 	t.Cleanup(func() {
 		g.open()
@@ -57,6 +62,27 @@ func newCheckoutGate(t *testing.T, fx wtFixture) checkoutGate {
 	wtMustGit(t, seed, "push", "origin", "main")
 	wtMustGit(t, fx.MainRepo, "fetch", "origin")
 	return g
+}
+
+// checkoutGateArg makes this test binary the gate's filter (TestMain).
+const checkoutGateArg = "aix-test-checkout-gate"
+
+// runCheckoutGate is the gate's filter: it says that git came to a file, and hands that on
+// once the gate is open. It is not a shell: one that waits starts a process at every look,
+// and killed in the middle of that, Windows can keep a copy of it that sits in the folder
+// for ever.
+func runCheckoutGate(dir string) {
+	_ = os.WriteFile(filepath.Join(dir, "reached"), nil, 0o644)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "closed")); err != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := io.Copy(os.Stdout, os.Stdin); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
 
 var gatedFiles = []string{"before.txt", "m1.slow", "m2.slow", "zlast.txt"}
