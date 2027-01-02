@@ -796,14 +796,10 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		}
 	}
 
-	// Step 3 / 5: report state. Read strictly when the branch decides anything:
-	// a branch read that ran out of time is not a detached HEAD.
+	// Step 3 / 5: report state. Read strictly: a branch read that ran out of time is
+	// not a detached HEAD.
 	branchDecides := onBranch && (req.RefuseOtherBranch || resetting)
-	readState := wtReadState
-	if branchDecides {
-		readState = readBranchState
-	}
-	state, serr := readState(ctx, wt.Abs)
+	state, serr := readBranchState(ctx, wt.Abs)
 	if serr != nil {
 		return res, serr
 	}
@@ -853,7 +849,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		}
 		restored, detail, rerr := restoreParkedSnapshot(ctx, mainRepo, wt, req, state, turn)
 		if rerr == nil && restored.Outcome == snapshotRestoreRestored {
-			state, rerr = readState(ctx, wt.Abs)
+			state, rerr = readBranchState(ctx, wt.Abs)
 		}
 		if rerr != nil {
 			return res, rerr

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -74,6 +75,21 @@ func TestKeptAnswerCountsOnlyWhatWasRead(t *testing.T) {
 	t.Cleanup(func() { removeWorktreeReadState = prev })
 	if res := mustRemove(t, fx.removeReq(fx.wtPath("demo"))); res.KeptReason != keptReasonStateUnreadable || res.DirtyCount != nil || res.Head != "" {
 		t.Errorf("res = %+v, want no number and no commit", res)
+	}
+}
+
+// Another repository in a submodule's place, at the same commit, is no change that git lists. It counts in the
+// review, so it does in the answer that keeps the folder.
+func TestKeptAnswerCountsARepositoryInASubmodulesPlace(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/foreign")
+	other := filepath.Join(sw.fx.Base, "other")
+	wtMustGit(t, sw.fx.Base, "clone", "-q", sw.subRemote, other)
+	pointGitAt(t, sw.sub, filepath.Join(other, ".git"))
+	rel := sw.fx.wtPath("demo")
+	seen := reviewOf(t, sw.fx, rel)
+	res := mustRemove(t, sw.fx.removeReq(rel))
+	if seen.DirtyCount == nil || *seen.DirtyCount != 1 || res.KeptReason != keptReasonUncommittedWork || res.DirtyCount == nil || *res.DirtyCount != 1 {
+		t.Errorf("res = %+v, want 1 as its review, %+v", res, seen)
 	}
 }
 
@@ -166,6 +182,25 @@ func breakGit(t *testing.T) (mend func()) {
 	return mend
 }
 
+// gitLauncher is a copy of the git.exe that Git for Windows puts on PATH, alone in its
+// folder: it starts, and the real git does not.
+func gitLauncher(t *testing.T) string {
+	t.Helper()
+	found, err := exec.LookPath("git")
+	if err != nil || runtime.GOOS != "windows" {
+		t.Skip("only Git for Windows has one")
+	}
+	var program []byte
+	for dir := filepath.Dir(found); program == nil; dir = filepath.Dir(dir) {
+		if program, err = os.ReadFile(filepath.Join(dir, "cmd", "git.exe")); err != nil && dir == filepath.Dir(dir) {
+			t.Skipf("no cmd\\git.exe above %s", found)
+		}
+	}
+	launcher := filepath.Join(t.TempDir(), "cmd", "git.exe")
+	wtWrite(t, launcher, string(program))
+	return launcher
+}
+
 // A git that never started said nothing, whatever it was to be asked. One that is not
 // installed is another matter, and so is a folder that git does not find.
 func TestAGitThatCannotStartIsNoAnswer(t *testing.T) {
@@ -182,6 +217,15 @@ func TestAGitThatCannotStartIsNoAnswer(t *testing.T) {
 		if _, _, err := runGitCall(ctx, created.Path, wtGitTimeout, gitCall{}, "", "rev-parse", "HEAD"); err == nil || wtGitTimedOut(err) ||
 			!strings.Contains(err.Error(), "git is not on PATH") {
 			t.Errorf("err = %v, want it said that git is missing", err)
+		}
+	})
+	t.Run("the git.exe that starts the real one", func(t *testing.T) {
+		launcher := gitLauncher(t)
+		t.Setenv("PATH", filepath.Dir(launcher))
+		t.Setenv("LC_ALL", "C")
+		_, _, err := runGitCall(ctx, created.Path, wtGitTimeout, gitCall{}, "", "rev-parse", "HEAD")
+		if !wtGitTimedOut(err) || gitSaidNo(err) || gitConfigKeyAbsent(err) || !strings.Contains(err.Error(), "could not be started just now: error launching git") {
+			t.Errorf("err = %v, want a git that could not be started, and no \"no\"", err)
 		}
 	})
 	mend := breakGit(t)
@@ -319,23 +363,27 @@ func failStateRead(t *testing.T, sub string) (failed *int) {
 	return failed
 }
 
-// "wrong_branch" ends a run. An ensure says it only when git named another branch, or said
-// that there is none.
+// "wrong_branch" ends a run, and so does a folder without a commit. An ensure says either
+// only when git did.
 func TestEnsureAsksAgainWhenTheBranchCannotBeRead(t *testing.T) {
 	fx, created := busyFixture(t, "feature/misread")
 	req := fx.ensureReq("feature/misread")
 	req.RefuseOtherBranch = true
 	for _, sub := range []string{"rev-parse", "symbolic-ref"} {
-		t.Run(sub, func(t *testing.T) {
-			failed := failStateRead(t, sub)
-			res, err := ensureWorktree(context.Background(), req)
-			if *failed == 0 {
-				t.Fatal("the premise never ran")
-			}
-			if err == nil || worktreePolicyRuleOf(err) != "" || !strings.Contains(err.Error(), "could not be read") {
-				t.Errorf("res = %+v, err = %v, want an error without a rule", res, err)
-			}
-		})
+		for _, refuses := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, refuseOtherBranch %v", sub, refuses), func(t *testing.T) {
+				failed := failStateRead(t, sub)
+				req := req
+				req.RefuseOtherBranch = refuses
+				res, err := ensureWorktree(context.Background(), req)
+				if *failed == 0 {
+					t.Fatal("the premise never ran")
+				}
+				if err == nil || worktreePolicyRuleOf(err) != "" || !strings.Contains(err.Error(), "could not be read") {
+					t.Errorf("res = %+v, err = %v, want an error without a rule", res, err)
+				}
+			})
+		}
 	}
 	if res, err := ensureWorktree(context.Background(), req); err != nil || res.Branch != "feature/misread" {
 		t.Fatalf("the next ensure = %+v, %v", res, err)
@@ -343,6 +391,12 @@ func TestEnsureAsksAgainWhenTheBranchCannotBeRead(t *testing.T) {
 	wtMustGit(t, created.Path, "checkout", "-q", "--detach")
 	_, err := ensureWorktree(context.Background(), req)
 	assertEnsureRule(t, err, ruleWrongBranch)
+	// A branch that git says has no commit is an answer.
+	wtMustGit(t, created.Path, "symbolic-ref", "HEAD", "refs/heads/feature/empty")
+	req.RefuseOtherBranch = false
+	if res, err := ensureWorktree(context.Background(), req); err != nil || res.Head != "" || res.Branch != "feature/empty" {
+		t.Errorf("res = %+v, err = %v, want the branch and no commit", res, err)
+	}
 }
 
 // The same between two looks of a reset: what could not be read has not moved.

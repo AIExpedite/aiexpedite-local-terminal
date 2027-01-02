@@ -194,7 +194,7 @@ func (e *snapshotNotNowError) why() string {
 	why := "git did not finish in time (timed out)"
 	var ge *wtGitError
 	if errors.As(e.err, &ge) && ge.NotStarted {
-		why = gitNotStartedText(ge.Err)
+		why = ge.notStartedText()
 	}
 	return why
 }

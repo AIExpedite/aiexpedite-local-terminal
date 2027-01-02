@@ -92,7 +92,7 @@ func assertWorktreeRemote(ctx context.Context, mainRepo, remote string) error {
 func gitConfigKeyAbsent(err error) bool {
 	var ge *wtGitError
 	var exit *exec.ExitError
-	return errors.As(err, &ge) && !ge.TimedOut && errors.As(err, &exit) && exit.ExitCode() == 1
+	return errors.As(err, &ge) && !wtGitTimedOut(err) && errors.As(err, &exit) && exit.ExitCode() == 1
 }
 
 // assertWorktreeBaseRef refuses a creation whose base ref is not in the
@@ -180,7 +180,7 @@ func worktreeGitDetail(mainRepo string, err error) string {
 			text = ge.Err.Error()
 		}
 		if ge.NotStarted {
-			text, timedOut = gitNotStartedText(ge.Err), false
+			text, timedOut = ge.notStartedText(), false
 		}
 	}
 	for _, path := range checkoutPathSpellings(mainRepo) {

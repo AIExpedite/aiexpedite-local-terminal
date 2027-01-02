@@ -84,7 +84,7 @@ func (e *wtGitError) Error() string {
 		msg = e.Err.Error()
 	}
 	if e.NotStarted {
-		msg = gitNotStartedText(e.Err)
+		msg = e.notStartedText()
 	}
 	if e.TimedOut {
 		msg += " (timed out)"
@@ -98,7 +98,9 @@ func (e *wtGitError) Unwrap() error { return e.Err }
 // could not be started, for checks that answer with a sentence and not with the error.
 type gitNotStartedKey struct{}
 
-func gitNotStartedText(err error) string { return "git could not be started just now: " + err.Error() }
+func (e *wtGitError) notStartedText() string {
+	return "git could not be started just now: " + cmp.Or(strings.TrimSpace(e.Stderr), e.Err.Error())
+}
 
 // wtGitTimedOut reports whether err is, or wraps, a git call that came to no answer:
 // it ran out of time (wtGitError.TimedOut) or never started (NotStarted), or a bare
@@ -115,15 +117,20 @@ func wtGitTimedOut(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
-// gitDidNotStart reports whether err, of a finished cmd, means that git never ran. One
-// that is not there is not that: git is not installed.
-func gitDidNotStart(cmd *exec.Cmd, err error) bool {
+// gitDidNotStart reports whether err, of a finished cmd that wrote errOut, means that git
+// never ran. One that is not there is not that: git is not installed.
+func gitDidNotStart(cmd *exec.Cmd, err error, errOut string) bool {
 	if cmd.Process == nil {
 		return !errors.Is(err, fs.ErrNotExist)
 	}
 	var exit *exec.ExitError
 	if runtime.GOOS != "windows" || !errors.As(err, &exit) {
 		return false
+	}
+	// The git.exe that Git for Windows puts on PATH only starts the real one. When it
+	// cannot, it ends with 1, which is also git's "no".
+	if exit.ExitCode() == 1 && strings.HasPrefix(errOut, "error launching git:") {
+		return true
 	}
 	// Windows started the process and gave it up before git's first line.
 	switch uint32(exit.ExitCode()) {
@@ -258,7 +265,7 @@ func runGitCall(ctx context.Context, dir string, timeout time.Duration, call git
 		// Read before the deferred cancel runs, so it says only whether the
 		// deadline passed or the caller's context ended.
 		timedOut := cctx.Err() != nil
-		notStarted := !timedOut && gitDidNotStart(cmd, err)
+		notStarted := !timedOut && gitDidNotStart(cmd, err, stderr.String())
 		if noted, ok := ctx.Value(gitNotStartedKey{}).(*atomic.Bool); ok && notStarted {
 			noted.Store(true)
 		}
@@ -572,7 +579,7 @@ type wtWorktreeState struct {
 	// porcelain lines as git wrote them, the first one's leading space
 	// included, and those of submodules in the same form (worktreeStatus).
 	DirtyPaths []string `json:"dirtyPaths,omitempty"`
-	// dirtyCount is how many there are, before the sample is cut.
+	// dirtyCount is how many there are, before the sample is cut, and those of foreign.
 	dirtyCount int
 	// dirtyFiles is up to wtMaxParsedDirtyPaths of the dirty PATHS, parsed out
 	// of those lines (parsePorcelainStatusPath): relative to the
@@ -599,9 +606,8 @@ const wtMaxDirtySample = 10
 // and says so (plan §9.2.4).
 const wtMaxParsedDirtyPaths = 200
 
-// wtReadState reads a worktree's branch, head, dirtiness and ahead/behind, for
-// ensure (right after `git worktree add`, and on reuse), a companion's update,
-// the inventory and the root restore.
+// wtReadState reads a worktree's branch, head, dirtiness and ahead/behind, for a
+// companion's update, the inventory and the root restore.
 //
 // "Dirty" includes UNTRACKED files: §4.8 condition 1 is "no uncommitted or
 // untracked changes", and an untracked file is precisely the content git cannot
@@ -616,9 +622,8 @@ const wtMaxParsedDirtyPaths = 200
 // leaves Head empty, a branch that cannot be read sets Detached, and a count
 // that cannot be read leaves no counts (HasUpstream false, as for a branch
 // with no upstream), a call that ran out of time included: these callers
-// report what they could read, and a worktree ensure has just created is not
-// failed for a count it could not take. A removal reads more strictly
-// (wtReadStateStrict).
+// report what they could read. A removal reads more strictly (wtReadStateStrict),
+// and so does an ensure (readBranchState).
 func wtReadState(ctx context.Context, path string) (wtWorktreeState, error) {
 	return readWorktreeState(ctx, path, false)
 }
@@ -669,8 +674,9 @@ func readWorktreeHead(ctx context.Context, path string, failOnTimeout bool) (wtW
 	return st, nil
 }
 
-// readBranchState is wtReadStateStrict for an ensure that decides by the branch: what git
-// could not tell about HEAD is an error, which is asked again, and never another branch.
+// readBranchState is wtReadStateStrict for an ensure: what git could not tell about HEAD is
+// an error, which is asked again. The server ends a run for good on another branch and on
+// a branch without a commit. A count that cannot be read fails nothing here either.
 func readBranchState(ctx context.Context, path string) (wtWorktreeState, error) {
 	st, err := wtReadStateStrict(ctx, path)
 	if err == nil {
@@ -703,6 +709,7 @@ func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wt
 	for _, e := range entries {
 		if e.foreign {
 			st.foreign = append(st.foreign, e.path)
+			st.dirtyCount++ // as the review of this folder counts it
 			continue
 		}
 		st.addDirty(e.line, e.path)

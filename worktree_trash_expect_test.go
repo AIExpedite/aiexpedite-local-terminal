@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -217,6 +218,14 @@ func TestAFolderThatStaysIsNotExpectedInTheTrash(t *testing.T) {
 func TestADamagedNoteOfWhatTheTrashMustMatchIsNotUsed(t *testing.T) {
 	for name, damage := range map[string]func(t *testing.T, record string){
 		"cut short": func(t *testing.T, record string) { wtWrite(t, filepath.Join(record, trashExpectFile), `{"entry":"`) },
+		"about another entry": func(t *testing.T, record string) {
+			note := filepath.Join(record, trashExpectFile)
+			raw, err := os.ReadFile(note)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wtWrite(t, note, strings.Replace(string(raw), `{"entry":"`, `{"entry":"0`, 1))
+		},
 		"without index": func(t *testing.T, record string) {
 			if err := os.Remove(filepath.Join(record, trashExpectIndex)); err != nil {
 				t.Fatal(err)
