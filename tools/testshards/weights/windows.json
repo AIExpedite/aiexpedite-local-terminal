@@ -624,7 +624,7 @@
     "TestRestoreThatFailsLeavesNoNewWorktree": 7.01,
     "TestRestoreThatFailsPutsTheFolderBack": 19.28,
     "TestRestoreThatFailsToFinishCanBeFinishedLater": 8.39,
-    "TestRestoreThatWasKilledCanBeDiscarded": 5.0,
+    "TestRestoreThatWasKilledCanBeDiscarded": 13.4,
     "TestRestoreThatWasKilledIsNotSavedAgain": 11.1,
     "TestRestoreWaitsForARemoval": 4.46,
     "TestRestoreWithAResetThatMovesNothing": 5.02,

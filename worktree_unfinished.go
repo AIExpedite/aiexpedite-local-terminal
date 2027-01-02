@@ -912,8 +912,12 @@ func (u *unfinishedWorktree) holds(ctx context.Context) (unfinishedFinding, erro
 		return unfinishedFinding{what: why}, nil
 	}
 	if u.mark != nil && u.mark.Restoring != "" {
+		next := "which an ensure that asks for that work goes on with"
+		if !hasIndex(u.adminDir) { // see goOnRestoring
+			next = "which cannot be finished any more, because git's record of this folder is damaged. Once the folder is discarded, the next run puts the saved work into a new one"
+		}
 		return unfinishedFinding{
-			what:       fmt.Sprintf("saved work that was being put back into it (commit %s), which an ensure that asks for that work goes on with", shortCommit(u.mark.Restoring)),
+			what:       fmt.Sprintf("saved work that was being put back into it (commit %s), %s", shortCommit(u.mark.Restoring), next),
 			keptReason: keptReasonUncommittedWork, keptCode: keptCodeOperationInProgress,
 		}, nil
 	}

@@ -379,7 +379,8 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use")
 	worktreeRemoveAfterBusyCheck()
 	if mainErr == nil {
-		discards := req.DiscardChanges && !req.SnapshotUncommitted || req.discardsUncommitted()
+		discards := req.DiscardChanges && !req.SnapshotUncommitted || req.discardsUncommitted() ||
+			req.discardsUnregistered() && worktreeRecordOf(mainRepo, wt.Abs) == ""
 		if out, done, uerr := removeUnfinished(ctx, mainRepo, wt, proved, discards, res); done {
 			return out, uerr
 		}

@@ -374,23 +374,48 @@ func TestRestoreGoesOnPastTheLockOfAGitThatWasStopped(t *testing.T) {
 	}
 }
 
-// The owner's Discard is the way out of a worktree that nobody asks the saved work for.
+// The owner's Discard is the way out of a worktree that nobody asks the saved work for, and
+// of one that no ensure can finish any more, which then says so.
 func TestRestoreThatWasKilledCanBeDiscarded(t *testing.T) {
-	patientRenames(t)
-	fx, path, saved := parked(t, map[string]string{"a.txt": "a\n"}, nil, func(worktree string) {
-		wtWrite(t, filepath.Join(worktree, "a.txt"), "edited\n")
-	})
-	req := fx.restoreSnapshotReq(saved)
-	wt := resolvedReq(t, req)
-	cutRestore(t, req, "creating")
-	if res := mustRemove(t, fx.discardReq(wt.Rel, reviewOf(t, fx, wt.Rel))); !res.Removed {
-		t.Fatalf("the discard answered %+v", res)
+	for _, tc := range []struct {
+		name       string
+		harm       func(t *testing.T, adminDir string)
+		registered bool
+	}{
+		{"as it was left", nil, true},
+		{"whose index is gone", func(t *testing.T, adminDir string) { mustDo(t, os.Remove(filepath.Join(adminDir, "index"))) }, true},
+		{"whose record is gone", func(t *testing.T, adminDir string) { mustDo(t, os.RemoveAll(adminDir)) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patientRenames(t)
+			fx, path, saved := parked(t, map[string]string{"a.txt": "a\n"}, nil, func(worktree string) {
+				wtWrite(t, filepath.Join(worktree, "a.txt"), "edited\n")
+			})
+			req := fx.restoreSnapshotReq(saved)
+			wt := resolvedReq(t, req)
+			cutRestore(t, req, "creating")
+			if tc.harm != nil {
+				tc.harm(t, adminDirOf(t, fx, path))
+				_, err := ensureWorktree(context.Background(), req)
+				assertEnsureRule(t, err, ruleIncompleteKeepsWork)
+				if !strings.Contains(err.Error(), "cannot be finished any more") || strings.Contains(err.Error(), "goes on with") {
+					t.Fatalf("the refusal does not say that no run can finish it: %v", err)
+				}
+			}
+			discard := fx.deleteFolderReq(wt.Rel)
+			if tc.registered {
+				discard = fx.discardReq(wt.Rel, reviewOf(t, fx, wt.Rel))
+			}
+			if res := mustRemove(t, discard); !res.Removed {
+				t.Fatalf("the discard answered %+v", res)
+			}
+			assertAbsent(t, path)
+			if _, marked := readWorktreeMark(wt, makingMarkSuffix); marked {
+				t.Fatal("the mark of a folder that is gone is still there")
+			}
+			assertRestored(t, mustEnsure(t, req), saved, false)
+		})
 	}
-	assertAbsent(t, path)
-	if _, marked := readWorktreeMark(wt, makingMarkSuffix); marked {
-		t.Fatal("the mark of a folder that is gone is still there")
-	}
-	assertRestored(t, mustEnsure(t, req), saved, false)
 }
 
 func TestTellEarlierCarriesARestore(t *testing.T) {
