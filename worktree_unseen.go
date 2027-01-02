@@ -228,7 +228,8 @@ type unseenWork struct {
 	state    wtWorktreeState
 	pins     submodulePinSource
 	inner    []innerWorktree
-	listed   bool // the inner worktrees are noted in the record (noteInner)
+	known    map[string]bool // the record of every worktree that the look before the move found
+	listed   bool            // the inner worktrees are noted in the record (noteInner)
 }
 
 func (u *unseenWork) givesUpFiles() bool { return u.discards || u.reviewed != nil }
@@ -321,6 +322,9 @@ func (u *unseenWork) changedInTrash(ctx context.Context, entry string) string {
 				return not + found.detail
 			}
 		}
+	}
+	if why := u.newInner(); why != "" {
+		return not + why
 	}
 	for i := range u.inner {
 		if why := u.innerChangedInTrash(ctx, &u.inner[i], entry); why != "" {

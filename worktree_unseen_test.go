@@ -53,6 +53,25 @@ func TestEveryRemovalSeesARepositoryOverItsFiles(t *testing.T) {
 	}
 }
 
+// One that is made there during the move brings the folder back.
+func TestARepositoryMadeOverItsFilesDuringTheMove(t *testing.T) {
+	for _, kind := range []string{"removal", "snapshot", "reviewed discard"} {
+		t.Run(kind, func(t *testing.T) {
+			fx, created := busyFixture(t, "feature/over-files-late")
+			wtWrite(t, filepath.Join(created.Path, "lib", "own.txt"), "own\n")
+			commitIn(t, created.Path, "beside.txt")
+			wtMustGit(t, created.Path, "push", "-q", "origin", "HEAD")
+			req := unseenKinds[kind](t, fx, created.Path)
+			onTrashRename(t, func(entry string) { ownRepository(t, filepath.Join(entry, "lib"), false) })
+			res := mustRemove(t, req)
+			if res.Removed || !strings.Contains(res.Detail, "lib") {
+				t.Fatalf("res = %+v, want the folder back, and lib named", res)
+			}
+			assertStillRegistered(t, fx, created.Path)
+		})
+	}
+}
+
 // A confirmed delete gives up the files, and not a commit that only a new folder in there
 // has.
 func TestAConfirmedDeleteSeesANewRepository(t *testing.T) {
@@ -215,7 +234,7 @@ func TestTheLastLookRunsNoGitForACleanFolder(t *testing.T) {
 	u := &unseenWork{mainRepo: fx.MainRepo, adminDir: adminDir, wt: wt, head: headTextOf(ctx, fx.MainRepo, adminDir), state: state}
 	var res worktreeRemoveResult
 	mustDo(t, state.addUnseen(ctx, created.Path))
-	if u.look(ctx, nil, "aix/rescue/x", &res) || u.noteInner(ctx) != nil || u.changedInTrash(ctx, created.Path) != "" {
+	if u.look(ctx, nil, "aix/rescue/x", &res) || u.noteInner() != nil || u.changedInTrash(ctx, created.Path) != "" {
 		t.Fatalf("res = %+v, want nothing found", res)
 	}
 	if calls, err := os.ReadFile(trace); err == nil {

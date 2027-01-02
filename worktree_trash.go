@@ -559,12 +559,8 @@ func releaseKeptTrashEntry(entry string) {
 func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved folderIdentity, adminDir string, checkClean bool,
 	snap *worktreeSnapshot, declaredUnchanged func(at, gitDir string) error, reviewed *reviewedDiscard, unfinished *unfinishedWorktree,
 	unseen *unseenWork, res worktreeRemoveResult) (worktreeRemoveResult, error) {
-	if err := unseen.noteInner(ctx); err != nil {
+	if err := unseen.noteInner(); err != nil {
 		snap.undoRef(ctx)
-		if wtGitTimedOut(err) {
-			res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
-			return res, nil
-		}
 		return res, fmt.Errorf("%s was not removed: the worktrees in it could not be noted: %w", wt.Abs, err)
 	}
 	entry, busyErr, err := renameWorktreeIntoTrash(wt)

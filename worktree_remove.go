@@ -802,7 +802,10 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 	if reviewed != nil {
 		worktreeRemoveBeforeCheck(checkUncommittedDiscarded)
-		why, rerr := reviewed.holdsNow(ctx, wt, adminDir)
+		why, rerr := "", unseen.readInnerBefore(ctx)
+		if rerr == nil {
+			why, rerr = reviewed.holdsNow(ctx, wt, adminDir)
+		}
 		if rerr != nil {
 			res.setBusy(worktreeBusyStatusTimeout, 0, rerr.Error())
 			return res, nil

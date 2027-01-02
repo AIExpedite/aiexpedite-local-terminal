@@ -423,3 +423,92 @@ func TestOtherFoldersWithAWorktreeInsideStay(t *testing.T) {
 		}
 	})
 }
+
+// The records of worktrees whose folders are gone never keep the folder, however many there
+// are. Only so many of them are looked at, and the rest stay.
+func TestManyRecordsOfWorktreesInsideThatAreGone(t *testing.T) {
+	fx, created, inner := innerFixture(t, "helper")
+	setForTest(t, &maxInnerWorktrees, 1)
+	for _, name := range []string{"lost1", "lost2"} {
+		mustDo(t, os.RemoveAll(addInnerWorktree(t, fx, created.Path, name, name)))
+	}
+	wtWrite(t, filepath.Join(inner, "mine.txt"), "mine\n")
+	report := reviewOf(t, fx, fx.wtPath("demo"))
+	wtWrite(t, filepath.Join(inner, "mine.txt"), "MINE\n")
+	assertChangedSinceReview(t, fx, mustRemove(t, fx.discardReq(fx.wtPath("demo"), report)), created.Path, keptReasonUncommittedWork)
+	mustDo(t, os.Remove(filepath.Join(inner, "mine.txt")))
+	assertRemoved(t, mustRemove(t, fx.removeReq(fx.wtPath("demo"))), created.Path)
+	if n := worktreesLeft(t, fx); n != 1 {
+		t.Errorf("%d records are left, want the one that was not looked at", n)
+	}
+}
+
+// One that is made after the look before the move brings the folder back.
+func TestAWorktreeThatIsMadeInsideDuringTheRemoval(t *testing.T) {
+	for kind, request := range unseenKinds {
+		t.Run(kind, func(t *testing.T) {
+			fx, created := busyFixture(t, "feature/outer")
+			ignoredPlace(t, fx)
+			req := request(t, fx, created.Path)
+			inner := ""
+			onRemoveCheck(t, "folder_not_in_use_before_delete", func() {
+				inner = addInnerWorktree(t, fx, created.Path, "late", "late")
+				wtWrite(t, filepath.Join(inner, "mine.txt"), "mine\n")
+			})
+			res := mustRemove(t, req)
+			if res.Removed || !strings.Contains(res.Detail, ".claude/worktrees/late") && kind != "reviewed discard" {
+				t.Fatalf("res = %+v, want the folder back, and the worktree named", res)
+			}
+			assertStillRegistered(t, fx, created.Path)
+			if raw, err := os.ReadFile(filepath.Join(inner, "mine.txt")); err != nil || string(raw) != "mine\n" {
+				t.Errorf("the file in it is gone: %q, %v", raw, err)
+			}
+			if refs := snapshotRefsOf(t, fx); len(refs) != 0 {
+				t.Errorf("a folder that stayed left the snapshots %v", refs)
+			}
+		})
+	}
+}
+
+// A file that comes into it while an owner's discard looks for the last time.
+func TestAFileThatComesInAtTheLastLookOfADiscard(t *testing.T) {
+	fx, created, inner := innerFixture(t, "helper")
+	wtWrite(t, filepath.Join(inner, "before.txt"), "before\n")
+	req := fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
+	status, late := trashEntryStatus, filepath.Join(inner, "late.txt")
+	setForTest(t, &trashEntryStatus, func(ctx context.Context, dir string, args ...string) (string, error) {
+		if sameFolder(dir, inner) {
+			wtWrite(t, late, "late\n")
+		}
+		return status(ctx, dir, args...)
+	})
+	res := mustRemove(t, req)
+	if res.Removed {
+		t.Fatalf("res = %+v, and nobody had seen %s", res, late)
+	}
+	assertStillRegistered(t, fx, created.Path)
+	if _, err := os.Lstat(late); err != nil {
+		t.Error(err)
+	}
+}
+
+// A removal that answered busy after it saved the commit names the branch again when it is
+// asked again.
+func TestTheBranchOfAWorktreeInsideIsNamedAgain(t *testing.T) {
+	fx, created, inner := innerFixture(t, "")
+	ownCommit(t, inner)
+	ownCommit(t, inner)
+	ctx, cancel := context.WithCancel(context.Background())
+	onRemoveCheck(t, "folder_not_in_use_before_delete", cancel)
+	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
+	mustDo(t, err)
+	if !res.Busy || len(rescueBranchesOf(t, fx)) != 1 {
+		t.Fatalf("premise: res = %+v, want busy with the branch made", res)
+	}
+	res = mustRemove(t, fx.removeReq(fx.wtPath("demo")))
+	assertRemoved(t, res, created.Path)
+	if branches := rescueBranchesOf(t, fx); len(branches) != 1 || res.RescueBranch != branches[0] ||
+		res.RescueOutcome != rescueOutcomeBranchCreated || res.RescueCommits != 2 {
+		t.Errorf("res = %+v, want it to name %v with 2 commits", res, branches)
+	}
+}

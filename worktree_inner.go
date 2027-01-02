@@ -28,7 +28,8 @@ import (
 	"strings"
 )
 
-// maxInnerWorktrees is how many of them one removal judges. A folder with more is kept.
+// maxInnerWorktrees is how many of them one removal judges. A folder with more is kept. Of
+// those whose own folder is gone it looks at as many, and leaves the records of the rest.
 var maxInnerWorktrees = 20
 
 // innerListFile, in the outer worktree's git record, names the inner ones while the folder
@@ -139,10 +140,15 @@ func (u *unseenWork) findInner(ctx context.Context) *foundWork {
 	if err != nil {
 		return &foundWork{reason: keptReasonStateUnreadable, detail: err.Error()}
 	}
-	if found := tooManyInner(inner); found != nil {
+	u.known = map[string]bool{}
+	for _, in := range inner {
+		u.known[in.adminDir] = true
+	}
+	there, gone := partInner(inner)
+	if found := tooManyInner(there); found != nil {
 		return found
 	}
-	u.inner = withoutKeptRecords(ctx, inner)
+	u.inner = append(there, goneWithNothingInTheirRecord(ctx, gone)...)
 	for i := range u.inner {
 		if u.inner[i].gone {
 			continue
@@ -154,14 +160,23 @@ func (u *unseenWork) findInner(ctx context.Context) *foundWork {
 	return nil
 }
 
-// withoutKeptRecords is inner without those whose folder is gone while their record still
-// holds something, or is locked. Such a record stays as it is: nothing of it is in the
-// folder.
-func withoutKeptRecords(ctx context.Context, inner []innerWorktree) []innerWorktree {
-	return slices.DeleteFunc(inner, func(in innerWorktree) bool {
-		if !in.gone {
-			return false
+// partInner is the worktrees of inner whose folders are there, and those whose are gone.
+func partInner(inner []innerWorktree) (there, gone []innerWorktree) {
+	for _, in := range inner {
+		if in.gone {
+			gone = append(gone, in)
+		} else {
+			there = append(there, in)
 		}
+	}
+	return there, gone
+}
+
+// goneWithNothingInTheirRecord is the first of gone, worktrees whose folders are gone,
+// without those whose record still holds something, or is locked. Such a record stays as it
+// is: nothing of it is in the folder.
+func goneWithNothingInTheirRecord(ctx context.Context, gone []innerWorktree) []innerWorktree {
+	return slices.DeleteFunc(gone[:min(len(gone), maxInnerWorktrees)], func(in innerWorktree) bool {
 		if _, locked := ownerLock(in.adminDir); locked {
 			return true
 		}
@@ -264,12 +279,8 @@ func (u *unseenWork) rescueInner(ctx context.Context, in innerWorktree, rescueRe
 	if in.gone || !in.state.Detached || in.state.Head == "" {
 		return nil
 	}
-	out, err := wtGitRead(ctx, u.mainRepo, "rev-list", "-n", "1", "--ignore-missing", in.state.Head, "--not", "--branches", "--remotes", "--tags")
-	branch := ""
-	if err == nil && strings.TrimSpace(out) != "" {
-		name := strings.Trim(nameOutsideRefs.ReplaceAllString(filepath.Base(in.rel), "-"), "-")
-		branch, err = createLocalRescueBranch(ctx, u.mainRepo, rescueRef+"-in-"+name, in.state.Head)
-	}
+	name := strings.Trim(nameOutsideRefs.ReplaceAllString(filepath.Base(in.rel), "-"), "-")
+	branch, commits, err := rescueSetAside(ctx, u.mainRepo, "", []string{in.state.Head}, rescueRef+"-in-"+name)
 	if wtGitTimedOut(err) {
 		return unseenTimeout(err.Error())
 	}
@@ -281,7 +292,7 @@ func (u *unseenWork) rescueInner(ctx context.Context, in innerWorktree, rescueRe
 	}
 	logLocalOnly("[worktree-rescue] %s: the commit %s of the worktree at %s is saved on %s", u.mainRepo, in.state.Head, in.path, branch)
 	if res.RescueOutcome == "" {
-		res.RescueBranch, res.RescueOutcome, res.RescueCommits = branch, rescueOutcomeBranchCreated, 1
+		res.RescueBranch, res.RescueOutcome, res.RescueCommits = branch, rescueOutcomeBranchCreated, commits
 	}
 	return nil
 }
@@ -295,10 +306,26 @@ type innerRecord struct {
 	Gone   bool   `json:"gone,omitempty"`
 }
 
+// readInnerBefore reads what git shows in each inner worktree, for an owner's discard. It
+// comes before the last look at the review (holdsNow), so a write between the two shows in
+// one of them.
+func (u *unseenWork) readInnerBefore(ctx context.Context) error {
+	for i := range u.inner {
+		in := &u.inner[i]
+		if in.gone {
+			continue
+		}
+		in.before, in.beforeErr = trashEntryStatus(ctx, in.path, trashEntryStatusArgs(in.adminDir, in.path)...)
+		if wtGitTimedOut(in.beforeErr) {
+			return in.beforeErr
+		}
+	}
+	return nil
+}
+
 // noteInner is the last step before the move: it lists the inner worktrees in the outer
-// one's record, and for an owner's discard reads what git shows in each. Without that
-// list the folder does not move.
-func (u *unseenWork) noteInner(ctx context.Context) error {
+// one's record. Without that list the folder does not move.
+func (u *unseenWork) noteInner() error {
 	if u == nil {
 		return nil
 	}
@@ -310,15 +337,8 @@ func (u *unseenWork) noteInner(ctx context.Context) error {
 		return nil
 	}
 	var records []innerRecord
-	for i := range u.inner {
-		in := &u.inner[i]
+	for _, in := range u.inner {
 		records = append(records, innerRecord{Record: filepath.Base(in.adminDir), Path: filepath.ToSlash(in.rel), Gone: in.gone})
-		if u.reviewed != nil && !in.gone {
-			in.before, in.beforeErr = trashEntryStatus(ctx, in.path, trashEntryStatusArgs(in.adminDir, in.path)...)
-			if wtGitTimedOut(in.beforeErr) {
-				return in.beforeErr
-			}
-		}
 	}
 	raw, err := json.Marshal(records)
 	if err == nil {
@@ -359,6 +379,21 @@ func listedInner(adminDir, outer string) []innerWorktree {
 		}
 	}
 	return inner
+}
+
+// newInner names a worktree that was made in the folder after the look before the move, ""
+// when none was.
+func (u *unseenWork) newInner() string {
+	inner, err := innerWorktreesIn(filepath.Dir(u.adminDir), u.wt.Abs)
+	if err != nil {
+		return err.Error()
+	}
+	for _, in := range inner {
+		if !u.known[in.adminDir] {
+			return "another worktree of this repository, " + filepath.ToSlash(in.rel) + ", was made in it while it was being removed"
+		}
+	}
+	return ""
 }
 
 // innerChangedInTrash says what changed in the inner worktree in since it was judged, now
@@ -462,8 +497,8 @@ func removeRecordAndInner(adminDir, path string) error {
 func removeGoneInnerRecords(ctx context.Context, adminDir, outer string) {
 	inner, err := innerWorktreesIn(filepath.Dir(adminDir), outer)
 	if err == nil {
-		inner = slices.DeleteFunc(inner, func(in innerWorktree) bool { return !in.gone })
-		err = removeInnerRecords(withoutKeptRecords(ctx, inner))
+		_, gone := partInner(inner)
+		err = removeInnerRecords(goneWithNothingInTheirRecord(ctx, gone))
 	}
 	if err != nil {
 		logLocalOnly("[worktree-trash] the records of the worktrees that were in %s are not all removed: %v", outer, err)
@@ -510,10 +545,8 @@ func (r *worktreeReview) readInner(ctx context.Context, path string) error {
 	if err != nil {
 		return nil // what removes the folder finds the same, and keeps it
 	}
-	for _, in := range inner[:min(len(inner), maxInnerWorktrees+1)] {
-		if in.gone {
-			continue
-		}
+	there, _ := partInner(inner)
+	for _, in := range there[:min(len(there), maxInnerWorktrees+1)] {
 		review := innerReview{rel: in.rel, adminDir: in.adminDir}
 		if review.worktreeReview, err = readOneReview(ctx, in.path); err != nil {
 			return err
