@@ -316,8 +316,6 @@ func listGitProcesses(ctx context.Context, limit time.Time) ([]gitProcess, error
 	return found, ctx.Err()
 }
 
-func isGitProgramName(name string) bool { return cliSessionProcessName(name) == "git" }
-
 // ─── a lock that a fetch names ──────────────────────────────────────────────
 
 // lockNamedByGit finds the lock file in an error text of git's, in any language.

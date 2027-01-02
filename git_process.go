@@ -7,7 +7,8 @@
 
 package main
 
-import "strings"
+// isGitProgramName reports whether a process with the program name is a git.
+func isGitProgramName(name string) bool { return cliSessionProcessName(name) == "git" }
 
 // gitProbe is what a live recorded process, whose program is called name, is to us: ours
 // when that is git, and not ours, like one that is gone, when it is anything else. One
@@ -16,7 +17,7 @@ func gitProbe(name string, err error) processProbeResult {
 	switch {
 	case err != nil || name == "":
 		return processUnknown
-	case strings.EqualFold(name, "git") || strings.EqualFold(name, "git.exe"):
+	case isGitProgramName(name):
 		return processOurs
 	}
 	return processGone
