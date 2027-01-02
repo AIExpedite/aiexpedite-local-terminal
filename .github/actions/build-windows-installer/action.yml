@@ -73,6 +73,10 @@ runs:
         # which carries the fix for GHSA-hfvc-g4fc-pqhx / GHSA-9h8m-3fm2-qjrq
         # (PATH hijacking); downgrading would reintroduce those CVEs.
         go-version: "1.26"
+        # Build with the newest 1.26 patch. Without this, setup-go takes any
+        # 1.26 it finds on the runner's disk, and the self-hosted runner keeps
+        # old ones. If the lookup fails, setup-go falls back to the disk.
+        check-latest: true
         # GitHub-hosted runners cache GOMODCACHE + GOCACHE (fresh VM every
         # run). The self-hosted YubiKey runner passes false: it keeps both on
         # its own disk between runs (`go mod download` = 9s warm), so the
