@@ -689,6 +689,28 @@ func declaredFilesToSave(ctx context.Context, mainRepo string, here checkoutFile
 	return save, nil
 }
 
+// declaredFileOnlyIn is the first file of ignoredFilesToSave in the worktree at inner, a
+// folder in wt, that is not wt's own copy either, or "". A .gitignore that is there for
+// another file is none.
+func declaredFileOnlyIn(ctx context.Context, mainRepo, inner string, wt resolvedWorktreePath, req worktreeRemoveRequest) (string, error) {
+	there := checkoutFiles{base: wt.Root, dir: inner}
+	files, err := ignoredFilesToSaveIn(ctx, mainRepo, there, wt, req)
+	if err != nil {
+		return "", err
+	}
+	for _, rel := range files {
+		if path.Base(rel) == ".gitignore" {
+			continue
+		}
+		have, _, err := there.read(rel, maxSeedFileBytes)
+		outer, _, oerr := filesOf(wt).read(rel, maxSeedFileBytes)
+		if err != nil || oerr != nil || !bytes.Equal(have, outer) {
+			return rel, nil
+		}
+	}
+	return "", nil
+}
+
 // saysPathIsInSubmodule reports whether err, of a git call under LC_ALL=C, is
 // check-ignore's refusal of a path inside a submodule. It answers for none of
 // those, and the submodule's own proof decides.

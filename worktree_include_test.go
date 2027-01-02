@@ -1202,3 +1202,41 @@ func TestSnapshotKeepsAFolderForADeclaredFileThatGitRefuses(t *testing.T) {
 		t.Errorf("a folder that stayed left the snapshots %v", refs)
 	}
 }
+
+// The snapshot of a worktree holds no file of another one inside it.
+func TestADeclaredFileOfAWorktreeInside(t *testing.T) {
+	for _, c := range []struct {
+		name, outer, inner string // what each .env holds, "" for the root's
+		kept               bool
+	}{
+		{name: "its own", inner: "TOKEN=only here\n", kept: true},
+		{name: "the root's"},
+		{name: "the outer one's", outer: "TOKEN=edited\n", inner: "TOKEN=edited\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			isolateTrashRoots(t)
+			fx, path, req := includeRemoval(t, "feature/inside")
+			ignoredPlace(t, fx)
+			inner := addInnerWorktree(t, fx, path, "helper", "helper")
+			roots, err := os.ReadFile(filepath.Join(fx.MainRepo, ".env"))
+			mustDo(t, err)
+			for dir, body := range map[string]string{path: c.outer, inner: c.inner} {
+				if body == "" {
+					body = string(roots)
+				}
+				wtWrite(t, filepath.Join(dir, ".env"), body)
+			}
+
+			res := mustRemove(t, req)
+
+			if !c.kept {
+				assertRemoved(t, res, path)
+				return
+			}
+			assertKept(t, res, keptReasonUncommittedWork, keptCodeNestedRepository, path)
+			if !strings.Contains(res.Detail, ".env") || !strings.Contains(res.Detail, "helper") {
+				t.Errorf("detail = %s", res.Detail)
+			}
+		})
+	}
+}

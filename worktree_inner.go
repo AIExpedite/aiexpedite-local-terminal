@@ -247,6 +247,15 @@ func (u *unseenWork) judgeInner(ctx context.Context, in *innerWorktree) *foundWo
 		}
 		return kept(fmt.Sprintf("with %d uncommitted file(s)", n), "Commit or remove that one ("+remove+")")
 	}
+	if u.declared != nil && !u.givesUpFiles() {
+		name, err := u.declared(ctx, in.path)
+		if err != nil {
+			return unread(err)
+		}
+		if name != "" {
+			return kept("where "+name+", which git ignores, has changes that nothing else holds", "Copy what you need out of it and remove it ("+remove+")")
+		}
+	}
 	if len(in.state.foreign) > 0 || len(in.state.ownGit) > 0 || in.state.Dirty {
 		if found := nestedWorkIn(ctx, in.path, in.adminDir, in.state.foreign); found != nil {
 			found.detail = fmt.Sprintf("In %s: %s", in.name(), found.detail)

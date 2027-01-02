@@ -765,6 +765,11 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 
 	unseen.reviewed, unseen.saved, unseen.state, unseen.pins = reviewed, snap != nil, state, pins
+	if req.SnapshotUncommitted {
+		unseen.declared = func(ctx context.Context, inner string) (string, error) {
+			return declaredFileOnlyIn(ctx, mainRepo, inner, wt, req)
+		}
+	}
 	if unseen.look(ctx, stateErr, rescueRef, &res) {
 		return res, nil
 	}

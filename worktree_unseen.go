@@ -219,6 +219,8 @@ type unseenWork struct {
 	reviewed *reviewedDiscard
 	discards bool
 	saved    bool // in a snapshot, which has a check of its own for the files
+	// declared is declaredFileOnlyIn of a removal that saves such files, nil for any other.
+	declared func(ctx context.Context, inner string) (string, error)
 	state    wtWorktreeState
 	pins     submodulePinSource
 	inner    []innerWorktree
