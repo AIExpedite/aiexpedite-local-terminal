@@ -18,7 +18,9 @@ import (
 var platformCommands = []string{"runWorktreeDeviceCommand", "ensureWorktree", "ensureCompanion", "listWorktrees",
 	"removeWorktree", "evictWorktreeDeps", "deleteWorktreeSnapshot", "restoreRootCheckout",
 	// and what the app does by itself
-	"sweepTrashPointers", "reapWorktreeTrash"}
+	"sweepTrashPointers", "reapWorktreeTrash",
+	// and what goes on after an ensure has answered
+	"(*worktreeTurn)"}
 
 // allowDirectGitCalls lets a test call one worktree function on its own, without the
 // context that a command gives it: git then finds its repository as it always does, and

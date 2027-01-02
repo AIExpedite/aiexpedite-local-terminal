@@ -1,6 +1,6 @@
 // File: worktree_ensure_refusals.go
 // -----------------------------------------------------------------------------
-// The rules an ensure refuses by for the BRANCH its worktree is on
+// The rules an ensure refuses by for its worktree's folder, and for the BRANCH it is on
 // (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md §4.4 steps 2 and 3, and "After
 // a stage regeneration resets the remote branch").
 //
@@ -15,6 +15,16 @@
 package main
 
 const (
+	// A folder stands at the worktree's path, and git has no worktree there.
+	rulePathNotRegistered = "path_not_registered"
+	// This computer is still making the worktree or resetting its branch. The work
+	// goes on after the answer: the next ensure waits for it, or finds it done
+	// (worktree_ensure_turn.go).
+	ruleStillInProgress = "still_in_progress"
+	// The worktree was never finished, and something in it is somebody's
+	// (worktree_unfinished.go).
+	ruleIncompleteKeepsWork = "incomplete_keeps_work"
+
 	// The root checkout has the branch checked out.
 	ruleBranchHeldByRoot = "branch_held_by_root"
 	// The worktree is on another branch, or on a detached HEAD.

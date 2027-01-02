@@ -573,7 +573,7 @@ func (p *submoduleReset) repositoryOf(ctx context.Context, checkout, label strin
 }
 
 func (p *submoduleReset) repositoryAt(dir string) (submoduleGitDir, bool) {
-	i := slices.IndexFunc(p.dirs, func(d submoduleGitDir) bool { return pathIdentityKey(d.Dir) == pathIdentityKey(dir) })
+	i := slices.IndexFunc(p.dirs, func(d submoduleGitDir) bool { return sameFolder(d.Dir, dir) })
 	if i < 0 {
 		return submoduleGitDir{}, false
 	}

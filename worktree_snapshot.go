@@ -347,6 +347,13 @@ func headUnreadableError(wt resolvedWorktreePath) error {
 		detail: fmt.Sprintf("the HEAD of %s could not be read, so its uncommitted work cannot be saved", wt.Abs)}
 }
 
+// snapshotTempPrefix starts the name of every folder that snapshotTempDir makes.
+const snapshotTempPrefix = "worktree-snapshot-"
+
+// snapshotTempLeftAfter is how old such a folder is when the app that made it was
+// killed: no work on a worktree goes on for so long.
+const snapshotTempLeftAfter = 24 * time.Hour
+
 // snapshotTempDir makes the folder of the index copies, beside the app's other
 // state and never inside the worktree, where `git add` would save it.
 func snapshotTempDir(wt resolvedWorktreePath) (string, error) {
@@ -360,7 +367,24 @@ func snapshotTempDir(wt resolvedWorktreePath) (string, error) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		return "", err
 	}
-	return os.MkdirTemp(base, "worktree-snapshot-")
+	removeLeftSnapshotTempDirs(base)
+	return os.MkdirTemp(base, snapshotTempPrefix)
+}
+
+// removeLeftSnapshotTempDirs removes from base what an app that was killed left there.
+func removeLeftSnapshotTempDirs(base string) {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), snapshotTempPrefix) {
+			continue
+		}
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > snapshotTempLeftAfter {
+			_, _ = linkSafeRemoveBelow(base, e.Name(), nil)
+		}
+	}
 }
 
 // copyIndexKeepingTime copies a git index WITH its modification time. git
@@ -390,10 +414,11 @@ func copyIndexKeepingTime(src, dst string) error {
 // skip-worktree), so an edit behind one is saved too. A skip-worktree file that
 // is not on disk keeps its mark: a sparse checkout left it out, nobody deleted
 // it. Those are returned, because git would go on saying nothing of one that
-// appears later.
-func showHiddenEdits(ctx context.Context, worktree, index string) (leftOut []string, err error) {
+// appears later. env is added to git's own, for a repository that the worktree's `.git`
+// does not lead to.
+func showHiddenEdits(ctx context.Context, worktree, index string, env ...string) (leftOut []string, err error) {
 	const step = "reading the index"
-	call := snapshotGitCall{dir: worktree, index: index}
+	call := snapshotGitCall{dir: worktree, index: index, env: env}
 	out, err := call.run(ctx, "ls-files", "-v", "-z")
 	if err != nil {
 		return nil, snapshotFailure(step, err)

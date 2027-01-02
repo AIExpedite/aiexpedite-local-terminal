@@ -391,7 +391,7 @@ func reportWorktreeOnly(ctx context.Context, mainRepo string, mainErr error, wt 
 		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 		return res
 	}
-	res.Report = report
+	res.Report, res.Detail = report, unfinishedForReview(ctx, mainRepo, wt, report)
 	return res
 }
 
@@ -864,7 +864,7 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 	// record it names: that record can be another worktree's, so only this
 	// path's own is marked.
 	res.Removed, res.ChangesDiscarded = true, true
-	if named, ok := entryPointerRecord(entry); ok && record != "" && pathIdentityKey(named) == pathIdentityKey(record) {
+	if named, ok := entryPointerRecord(entry); ok && record != "" && sameFolder(named, record) {
 		markTrashEntrySettled(entry, record)
 	} else {
 		trashSettled.add(entry)

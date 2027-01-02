@@ -199,7 +199,7 @@ func resolveGitDirs(checkout string) (gitDir, commonDir string, ok bool) {
 		}
 		target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(checkout, target)
+			target = joinFromFolder(checkout, target)
 		}
 		gitDir = filepath.Clean(target)
 	}
@@ -208,7 +208,7 @@ func resolveGitDirs(checkout string) (gitDir, commonDir string, ok bool) {
 		c := strings.TrimSpace(string(raw))
 		if c != "" {
 			if !filepath.IsAbs(c) {
-				c = filepath.Join(gitDir, c)
+				c = joinFromFolder(gitDir, c)
 			}
 			commonDir = filepath.Clean(c)
 		}

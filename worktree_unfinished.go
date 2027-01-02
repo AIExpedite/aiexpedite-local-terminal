@@ -1,0 +1,1481 @@
+// File: worktree_unfinished.go
+// -----------------------------------------------------------------------------
+// A worktree is complete, or it is marked as unfinished.
+//
+// Making one is several steps: git's checkout, the approved files, the submodules.
+// This app or its git can be killed in any of them, and git then lists the folder
+// like a finished one. So a mark is written BEFORE git starts and removed as the
+// LAST step (worktreeTurn.startMaking, finishMaking), and nothing takes a folder
+// with a mark for a worktree:
+//
+//   - a making that fails is taken away by the ensure that made it: the folder
+//     through the trash, then git's one record. The branch stays;
+//   - one that was cut off is made again from the start by the next ensure. It is
+//     never completed in place;
+//   - neither happens while something in the folder is somebody's. That is refused
+//     with incomplete_keeps_work, and a person decides.
+//
+// What is somebody's is one rule, for an ensure, a removal and a review alike
+// (unfinishedWorktree.holds). git writes the index of a checkout last. Without one it
+// was still writing, and a file that is cut short is its own. With one it had ended,
+// so the folder is judged like any other worktree, and so is each submodule by its own
+// index. A power cut can leave files that read as zeros although the index is there:
+// such a folder is refused too, and a person looks at it. Rather ask than delete.
+//
+// The mark is a file of ours, `<root>/aixwt/.aix-unfinished/<feature>~<repo>.making`,
+// and not a lock on git's record (`git worktree add --lock`): it is there before
+// git has made a record, it is the same with every version of git, git is called as
+// before, and it can hold what the next start of the app needs, which is the git
+// that was at work and the files that this app puts in.
+//
+// An app older than the mark left none. What tells its unfinished folder is that
+// git's record of the worktree has no index, which git writes last in a checkout.
+// Such a folder may have been given to a coding agent, so it is only made again
+// when it holds exact files of its commit and nothing else.
+// -----------------------------------------------------------------------------
+
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	worktreeMarksSegment = ".aix-unfinished"
+	makingMarkSuffix     = ".making"
+	// resetMarkSuffix names the git that resets the branch of a finished worktree.
+	// It is there only while that git runs.
+	resetMarkSuffix = ".reset"
+)
+
+// worktreeQuietAfter is how long a checkout that no mark tells about must have
+// written nothing before it counts as cut off. A var for the tests.
+var worktreeQuietAfter = 2 * time.Minute
+
+// worktreeMarkPatience is how long a turn tries to write or remove a mark that
+// something holds open, as a virus scanner can: a whole checkout hangs on it. Only the
+// turn waits. A var for the tests.
+var worktreeMarkPatience = 10 * time.Second
+
+// worktreeMakingStep is called after each step of a making. A test seam: a test
+// stops the app there.
+var worktreeMakingStep = func(step string) {}
+
+// worktreeMark is what a mark says. One that holds nothing readable says nothing, and
+// is a mark all the same.
+type worktreeMark struct {
+	Since time.Time `json:"since"`
+	// At is what git makes the worktree at, as git is told it: a branch, or a ref.
+	At string `json:"at,omitempty"`
+	// Git is the git process at work. GitStarting: one was about to start, and
+	// which one it is was not written down yet. GitSince and GitBoot are when that
+	// was, by the clock and by the start of the computer.
+	Git         *ledgerProcess `json:"git,omitempty"`
+	GitStarting bool           `json:"gitStarting,omitempty"`
+	GitSince    time.Time      `json:"gitSince,omitzero"`
+	GitBoot     osBootStamp    `json:"gitBoot,omitzero"`
+	// Files are the files this app puts into the new worktree, each named here
+	// before it is written. Digests has the sha256 of each that is copied to its end.
+	Files   []string          `json:"files,omitempty"`
+	Digests map[string]string `json:"digests,omitempty"`
+	// Reset is where the git that this mark names was moving the branch.
+	Reset *worktreeResetNote `json:"reset,omitempty"`
+
+	// unreadable is set when there may be a mark and reading it failed.
+	unreadable error
+}
+
+// worktreeResetNote is a reset of a worktree's branch, for the ensure that finds it cut
+// off.
+type worktreeResetNote struct {
+	From   string `json:"from"`
+	To     string `json:"to"`
+	Target string `json:"target"`
+	// OldTip says where the commit it moves away from is still held.
+	OldTip string `json:"oldTip"`
+}
+
+func worktreeMarkPath(wt resolvedWorktreePath, suffix string) string {
+	return filepath.Join(wt.Root, worktreeRootSegment, worktreeMarksSegment, wt.FeatureFolder+"~"+wt.RepoFolder+suffix)
+}
+
+// tryWorktreeMark runs do until it succeeds: a few times, or, while something holds the
+// file, for as long as patience says.
+func tryWorktreeMark(patience time.Duration, do func() error) error {
+	began := time.Now()
+	for try := 1; ; try++ {
+		err := do()
+		if err == nil || try >= 4 && !(isRenameBusyError(err) && time.Since(began) < patience) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// worktreeMarkLimit is more than a mark with every file that an ensure may copy takes.
+const worktreeMarkLimit = 4 << 20
+
+// readWorktreeMark returns wt's mark, and whether there is one. Only "not found" says
+// that there is none. After any other error that stays the mark is unreadable, and its
+// reader refuses, for now, to say what the folder is.
+func readWorktreeMark(wt resolvedWorktreePath, suffix string) (worktreeMark, bool) {
+	var raw []byte
+	marked := true
+	err := tryWorktreeMark(0, func() error {
+		marks, name, err := openStrictParentOf(wt.Root, worktreeMarkPath(wt, suffix))
+		if err == nil {
+			raw, _, err = marks.readFile(name, worktreeMarkLimit)
+			marks.Close()
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			marked, err = false, nil
+		}
+		return err
+	})
+	if err != nil {
+		return worktreeMark{unreadable: err}, true
+	}
+	var mark worktreeMark
+	_ = json.Unmarshal(raw, &mark)
+	return mark, marked
+}
+
+// writeWorktreeMark writes wt's mark. The marks' folder stays when its last mark goes:
+// on Windows the marks of other worktrees cannot be read while it is being removed.
+func writeWorktreeMark(wt resolvedWorktreePath, suffix string, mark worktreeMark) error {
+	raw, err := json.MarshalIndent(mark, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := worktreeMarkPath(wt, suffix)
+	marks, err := makeDirsWithin(wt.Root, filepath.Dir(path), 0o755)
+	if err != nil {
+		return err
+	}
+	defer marks.Close()
+	return tryWorktreeMark(worktreeMarkPatience, func() error { return marks.replaceFile(filepath.Base(path), raw, 0o600) })
+}
+
+// removeWorktreeMark removes wt's mark, when it has one.
+func removeWorktreeMark(wt resolvedWorktreePath, suffix string, patience time.Duration) error {
+	return tryWorktreeMark(patience, func() error { return removeOneWithin(wt.Root, worktreeMarkPath(wt, suffix)) })
+}
+
+// forgetRemovedWorktree drops what this app keeps of a worktree that a removal found
+// gone or took away: its marks, and what its last ensure did and told nobody. An ensure
+// that follows the removal makes the worktree again and writes a mark of its own, which
+// must stay. So this takes the fence, which that ensure's work excludes, and looks that no
+// folder stands there. A mark that is left behind is about nothing, and the next making
+// replaces it.
+func forgetRemovedWorktree(wt resolvedWorktreePath) {
+	release, _, fenced := fenceFeatureFolder(filepath.Dir(wt.Abs))
+	if !fenced {
+		return
+	}
+	defer release()
+	if _, err := os.Lstat(wt.Abs); !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	for _, suffix := range []string{makingMarkSuffix, resetMarkSuffix} {
+		_ = removeWorktreeMark(wt, suffix, 0) // a few tries
+	}
+	_, _ = takeUntoldOutcome(wt)
+}
+
+// gitRuns is what is known of the git a mark names.
+func (m worktreeMark) gitRuns() processProbeResult {
+	switch {
+	case m.Git != nil:
+		return probeRecordedProcess(*m.Git)
+	case m.GitStarting:
+		return processUnknown
+	}
+	return processGone
+}
+
+// gitMayRun is gitRuns as one answer. A process that cannot be looked up counts as
+// running for as long as the work could have taken, and one that the mark does not name
+// for two minutes. A start that this clock has not reached yet, or from before the
+// computer last started, is over.
+func (m worktreeMark) gitMayRun() bool {
+	if m.unreadable != nil {
+		return true
+	}
+	switch m.gitRuns() {
+	case processOurs:
+		return true
+	case processUnknown:
+		limit := worktreeWorkLimit
+		if m.Git == nil {
+			limit = worktreeQuietAfter
+		}
+		age := time.Since(m.GitSince)
+		return age >= 0 && age < limit && !osBootRebootProven(m.GitBoot, readOSBootStamp())
+	}
+	return false
+}
+
+// endOverdueGit ends the git a mark names once it has had the time that the work may
+// take: this app was restarted since, and nothing else would.
+func (m worktreeMark) endOverdueGit() {
+	if m.Git != nil && time.Since(m.Since) > worktreeWorkLimit {
+		endRecordedProcess(*m.Git, wtGitWaitDelay*5)
+	}
+}
+
+// ─── the making ─────────────────────────────────────────────────────────────
+
+// worktreeMaking is a worktree that a turn is making and has not finished.
+type worktreeMaking struct {
+	mainRepo string
+	mark     worktreeMark
+}
+
+// runWorktreeAdd runs `git worktree add` with options, for the turn whose work runs on
+// ctx. It makes wt at at, which is a branch or a ref. The worktree counts as unfinished
+// from before git starts.
+func runWorktreeAdd(ctx context.Context, mainRepo string, wt resolvedWorktreePath, at string, options ...string) error {
+	if t := worktreeTurnOf(ctx); t != nil {
+		if err := t.startMaking(mainRepo, at); err != nil {
+			return err
+		}
+	}
+	_, err := wtRunGitIn(notingGit(ctx), mainRepo, worktreeWorkLimit,
+		slices.Concat([]string{"worktree", "add"}, options, []string{"--", wt.Abs, at})...)
+	if err == nil {
+		worktreeMakingStep("added")
+	}
+	return err
+}
+
+// startMaking marks the turn's worktree as unfinished.
+func (t *worktreeTurn) startMaking(mainRepo, at string) error {
+	t.does("checking out its files")
+	// One that is left is about a folder that stood here before.
+	if err := removeWorktreeMark(t.wt, resetMarkSuffix, worktreeMarkPatience); err != nil {
+		return fmt.Errorf("not creating the worktree %s: an old mark of it could not be removed: %w", t.wt.Abs, err)
+	}
+	mark := worktreeMark{Since: time.Now(), At: at}
+	if err := writeWorktreeMark(t.wt, makingMarkSuffix, mark); err != nil {
+		return fmt.Errorf("not creating the worktree %s: its mark could not be written: %w", t.wt.Abs, err)
+	}
+	t.making = &worktreeMaking{mainRepo: mainRepo, mark: mark}
+	return nil
+}
+
+// willPutInto names the files, relative to the worktree, that a step of the making
+// is about to write into it. Every step that writes files calls it first: a file
+// in an unfinished worktree that is neither git's nor named here is somebody's, and
+// then the worktree is neither taken away nor made again.
+func (t *worktreeTurn) willPutInto(files []string) error {
+	if t.making == nil || len(files) == 0 {
+		return nil
+	}
+	for _, file := range files {
+		t.making.mark.Files = append(t.making.mark.Files, markedFile(file))
+	}
+	if err := writeWorktreeMark(t.wt, makingMarkSuffix, t.making.mark); err != nil {
+		return fmt.Errorf("the files to copy into the new worktree could not be noted: %w", err)
+	}
+	return nil
+}
+
+func markedFile(file string) string {
+	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(file)))
+}
+
+// sumInWorktree is the sha256 of file, a path in the folder at wt, or "" when it cannot
+// be read.
+func sumInWorktree(wt resolvedWorktreePath, file string) string {
+	rel, err := filepath.Rel(wt.Root, filepath.Join(wt.Abs, filepath.FromSlash(file)))
+	if err != nil {
+		return ""
+	}
+	contents := contentReader{root: wt.Root}
+	defer contents.close()
+	return contents.sum(rel)
+}
+
+// didPutInto follows willPutInto once that step has written its files. Each one in
+// written is noted with what it holds, so that a later change of it is somebody's. Of
+// the others, one that stands there was copied in part, and is ours without a digest. One
+// that does not is no longer named.
+func (t *worktreeTurn) didPutInto(files, written []string) error {
+	if t.making == nil || len(files) == 0 {
+		return nil
+	}
+	mark := &t.making.mark
+	if mark.Digests == nil {
+		mark.Digests = map[string]string{}
+	}
+	for _, file := range written {
+		mark.Digests[markedFile(file)] = sumInWorktree(t.wt, file)
+	}
+	for _, file := range files {
+		if there, err := isOnDisk(t.wt.Abs, file); err == nil && !there {
+			mark.Files = slices.DeleteFunc(mark.Files, func(f string) bool { return f == markedFile(file) })
+		}
+	}
+	if err := writeWorktreeMark(t.wt, makingMarkSuffix, *mark); err != nil {
+		return fmt.Errorf("the files that were copied into the new worktree could not be noted: %w", err)
+	}
+	return nil
+}
+
+// finishMaking is the last step of a making: from here on the worktree is finished.
+func (t *worktreeTurn) finishMaking() error {
+	if t.making == nil {
+		return nil
+	}
+	worktreeMakingStep("done")
+	if err := removeWorktreeMark(t.wt, makingMarkSuffix, worktreeMarkPatience); err != nil {
+		return fmt.Errorf("the new worktree is complete, but its mark as unfinished could not be removed: %w", err)
+	}
+	t.making = nil
+	return nil
+}
+
+// takeAwayUnfinished takes away what the turn began to make and did not finish. What
+// it cannot take away keeps its mark, for the next ensure.
+func (t *worktreeTurn) takeAwayUnfinished() {
+	if t.making == nil {
+		return
+	}
+	mainRepo := t.making.mainRepo
+	t.making = nil
+	t.does("taking away what was made of it")
+	// Not ended by the work's own limit, which may be why it did not finish.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.workCtx), wtGitNetworkTimeout)
+	defer cancel()
+	if err := takeUnfinishedAway(ctx, mainRepo, t.wt); err != nil {
+		logLocalOnly("[worktree-ensure] %s was not finished, and was left as it is: %v", t.wt.Abs, err)
+		return
+	}
+	if err := removeWorktreeMark(t.wt, makingMarkSuffix, worktreeMarkPatience); err != nil {
+		logLocalOnly("[worktree-ensure] the mark of %s, which was taken away, could not be removed: %v", t.wt.Abs, err)
+	}
+}
+
+// takeUnfinishedAway removes the unfinished worktree at wt and git's record of it.
+// An error means that something of it is still there.
+func takeUnfinishedAway(ctx context.Context, mainRepo string, wt resolvedWorktreePath) error {
+	if _, err := os.Lstat(wt.Abs); errors.Is(err, fs.ErrNotExist) {
+		// git takes its own failure away, but not when it was stopped first.
+		adminDir, err := findAdminDirForPath(mainRepo, wt.Abs)
+		if err == nil && adminDir != "" {
+			err = clearStaleAdminRecord(ctx, mainRepo, adminDir, wt.Abs)
+		}
+		pruneEmptyFeatureDir(wt)
+		return err
+	}
+	u, _ := unfinishedWorktreeAt(mainRepo, wt)
+	return u.makeRoom(ctx)
+}
+
+// worktreeGitNote writes the git a turn runs into its worktree's mark.
+type worktreeGitNote struct {
+	wt     resolvedWorktreePath
+	suffix string
+	mark   *worktreeMark
+}
+
+// noteForGit is where the turn notes its git: in the mark of the worktree it
+// makes, or, for a finished worktree whose branch it resets, in one of its own.
+func (t *worktreeTurn) noteForGit() *worktreeGitNote {
+	if t.making != nil {
+		return &worktreeGitNote{wt: t.wt, suffix: makingMarkSuffix, mark: &t.making.mark}
+	}
+	return &worktreeGitNote{wt: t.wt, suffix: resetMarkSuffix, mark: &worktreeMark{Since: time.Now(), Reset: t.resetting}}
+}
+
+func (n *worktreeGitNote) write() {
+	if err := writeWorktreeMark(n.wt, n.suffix, *n.mark); err != nil {
+		logLocalOnly("[worktree-ensure] which git works on %s could not be noted: %v", n.wt.Abs, err)
+	}
+}
+
+func (n *worktreeGitNote) starting() {
+	n.mark.GitStarting, n.mark.GitSince, n.mark.GitBoot = true, time.Now(), readOSBootStamp()
+	n.write()
+}
+
+func (n *worktreeGitNote) started(proc *os.Process) {
+	token, err := processStartToken(proc.Pid)
+	if err != nil {
+		return
+	}
+	n.mark.GitStarting = false
+	n.mark.Git = &ledgerProcess{PID: proc.Pid, StartTime: token, PGID: processGroupOf(proc)}
+	n.write()
+}
+
+func (n *worktreeGitNote) ended() {
+	n.mark.GitStarting, n.mark.Git, n.mark.GitSince, n.mark.GitBoot = false, nil, time.Time{}, osBootStamp{}
+	if n.suffix == makingMarkSuffix {
+		n.write()
+		return
+	}
+	if err := removeWorktreeMark(n.wt, n.suffix, worktreeMarkPatience); err != nil {
+		logLocalOnly("[worktree-ensure] the note of the git that worked on %s could not be removed: %v", n.wt.Abs, err)
+	}
+}
+
+// ─── an unfinished folder ───────────────────────────────────────────────────
+
+// unfinishedWorktree is a folder at a worktree's path that was never finished.
+type unfinishedWorktree struct {
+	wt       resolvedWorktreePath
+	mainRepo string
+	// mark is nil for a folder that an older version of this app left.
+	mark *worktreeMark
+	// adminDir is git's record of it, "" when git has none yet.
+	adminDir string
+	// proved is the folder that is looked at, and the only one that may be taken away.
+	proved folderIdentity
+}
+
+// unfinishedWorktreeAt looks at the folder at wt. unfinished is false when what
+// stands there is a finished worktree, or none of ours. It runs no git.
+//
+// A finished worktree whose index somebody deleted by hand looks the same as an older
+// version's unfinished one. Made again, it has the files back that were deleted in it on
+// purpose. That is accepted: no content is lost.
+func unfinishedWorktreeAt(mainRepo string, wt resolvedWorktreePath) (u *unfinishedWorktree, unfinished bool) {
+	u = &unfinishedWorktree{wt: wt, mainRepo: mainRepo, adminDir: worktreeRecordOf(mainRepo, wt.Abs)}
+	if mark, marked := readWorktreeMark(wt, makingMarkSuffix); marked {
+		u.mark = &mark
+		return u, true
+	}
+	return u, u.adminDir != "" && !hasIndex(u.adminDir)
+}
+
+// hasIndex reports whether the checkout of the repository at gitDir came to its end:
+// git writes the index last.
+func hasIndex(gitDir string) bool {
+	if gitDir == "" {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(gitDir, "index"))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// worktreeRecordOf is the record mainRepo keeps of the worktree at path, or "":
+// the one its pointer names, when that record names it back, or, for a folder with
+// no pointer, the one that names the folder.
+func worktreeRecordOf(mainRepo, path string) string {
+	_, common, ok := resolveGitDirs(mainRepo)
+	if !ok {
+		return ""
+	}
+	if gitDir, _, ok := resolveGitDirs(path); ok {
+		adminDir := filepath.Join(common, "worktrees", filepath.Base(gitDir))
+		if !sameFolder(gitDir, adminDir) {
+			return ""
+		}
+		if back, err := adminRecordBackPointer(adminDir); err != nil || !sameFolder(back, filepath.Join(path, ".git")) {
+			return ""
+		}
+		return adminDir
+	}
+	adminDir, err := findAdminDirForPath(mainRepo, path)
+	if err != nil {
+		return ""
+	}
+	return adminDir
+}
+
+// leftoverAddLock reports whether the lock on a record is the one git itself holds
+// while it adds the worktree, left behind: no owner locked that worktree. The text
+// is translated, so while the record has no index the order of the files counts too:
+// git writes its lock before the back-pointer.
+func leftoverAddLock(adminDir string) bool {
+	text, err := readAdminRecordFile(adminDir, "locked")
+	if err != nil {
+		return false
+	}
+	if text == "initializing" {
+		return true
+	}
+	if hasIndex(adminDir) {
+		return false
+	}
+	locked, lerr := os.Lstat(filepath.Join(adminDir, "locked"))
+	named, nerr := os.Lstat(filepath.Join(adminDir, "gitdir"))
+	return lerr == nil && nerr == nil && !locked.ModTime().After(named.ModTime())
+}
+
+// staleRecordKeepsWorkError is adminRecordKeepsWorkError for the record of the
+// worktree at path, whose folder is gone. What the record of an unfinished one keeps of
+// its submodules is git's own work, except for what somebody added: a change staged in
+// an index, or a commit that no remote has. err is a mark that cannot be read now.
+func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why, err error) {
+	wt, ok := worktreePathOfRecord(path)
+	if ok {
+		var mark worktreeMark
+		if mark, ok = readWorktreeMark(wt, makingMarkSuffix); mark.unreadable != nil {
+			return nil, fmt.Errorf("whether the worktree at %s was ever finished cannot be read now, so git's record of it was left alone: %w", path, mark.unreadable)
+		}
+	}
+	if !ok {
+		return adminRecordKeepsWorkError(ctx, adminDir), nil
+	}
+	if why := adminRecordOperationStateError(adminDir); why != nil {
+		return why, nil
+	}
+	if why, err := unfinishedRecordRefsError(ctx, adminDir); why != nil || err != nil {
+		return why, err
+	}
+	if hasIndex(adminDir) {
+		if why := recordSubmoduleWorkError(ctx, adminDir); why != nil {
+			return why, nil
+		}
+	}
+	return adminRecordDetachedCommitError(ctx, adminDir), nil
+}
+
+// unfinishedRecordRefsError is adminRecordWorktreeRefsError for the record of an
+// unfinished worktree. Where refs are kept in reftable, git makes the tables with every
+// worktree, and a file where the folder refs/heads would be. Neither is anybody's: what
+// counts is a ref in the tables, other than HEAD. err is a read that ran out of time.
+func unfinishedRecordRefsError(ctx context.Context, adminDir string) (why, err error) {
+	if adminRecordRefTableError(adminDir) == nil {
+		return adminRecordWorktreeRefsError(adminDir), nil
+	}
+	refs, err := refTableRefs(ctx, adminDir, setAsideTableRefs...)
+	if wtGitTimedOut(err) {
+		return nil, err
+	}
+	if err != nil {
+		return fmt.Errorf("which refs of its own it keeps in reftable cannot be read (%v)", err), nil
+	}
+	for _, ref := range refs {
+		if ref.name != "HEAD" {
+			return fmt.Errorf("it keeps %s, a ref of its own, in reftable, which may name a commit found nowhere else", ref.name), nil
+		}
+	}
+	return nil, nil
+}
+
+// recordSubmoduleWorkError says what the record of an unfinished worktree, whose folder
+// is gone, still holds of somebody's in an index or in a submodule's repository.
+func recordSubmoduleWorkError(ctx context.Context, adminDir string) error {
+	if why := adminRecordStagedChangesError(ctx, adminDir); why != nil {
+		return why
+	}
+	submodules, _, err := findSubmoduleGitDirs(adminDir)
+	for _, sub := range submodules {
+		if why := adminRecordStagedChangesError(ctx, sub.Dir); why != nil {
+			return fmt.Errorf("in its submodule %s, %w", sub.Name, why)
+		}
+	}
+	var made, commit string
+	if err == nil {
+		made, err = firstReflogCommit(ctx, adminDir)
+	}
+	if err == nil {
+		commit, err = submoduleCommitNowhereElse(ctx, adminDir, adminDir, made)
+	}
+	if err != nil {
+		return fmt.Errorf("whether its submodules hold commits found nowhere else cannot be read (%v)", err)
+	}
+	if commit != "" {
+		return errors.New(commit)
+	}
+	return nil
+}
+
+// gitWorks says why something may still be making the folder, or "". A mark that cannot
+// be read now says nothing else either.
+func (u *unfinishedWorktree) gitWorks() string {
+	if u.mark != nil {
+		if u.mark.unreadable != nil {
+			return fmt.Sprintf("whether it was ever finished cannot be read now (%v)", u.mark.unreadable)
+		}
+		if u.mark.gitMayRun() {
+			return fmt.Sprintf("the git that makes it has been at it for %s", sinceForPeople(u.mark.GitSince))
+		}
+		if !u.mark.GitStarting || u.adminDir == "" {
+			return ""
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(u.adminDir, "index.lock")); err != nil {
+		return ""
+	}
+	if quiet := time.Since(u.lastWrite()); quiet < worktreeQuietAfter {
+		return fmt.Sprintf("a checkout of it that this app does not know wrote a file %s ago", max(quiet, 0).Round(time.Second))
+	}
+	return ""
+}
+
+// sinceForPeople is the time since then, and 0 when the clock was set back meanwhile.
+func sinceForPeople(then time.Time) time.Duration {
+	return max(time.Since(then), 0).Round(time.Second)
+}
+
+// lastWrite is when something was last written in the folder.
+func (u *unfinishedWorktree) lastWrite() time.Time {
+	var last time.Time
+	for _, root := range []string{u.adminDir, u.wt.Abs} {
+		_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if info, ierr := d.Info(); ierr == nil && info.ModTime().After(last) {
+				last = info.ModTime()
+			}
+			return nil
+		})
+	}
+	return last
+}
+
+// untrackedEntry is how `git status` starts the entry of a file it does not track.
+const untrackedEntry = "?? "
+
+// unfinishedFinding is what in an unfinished folder is somebody's.
+type unfinishedFinding struct {
+	// what is "" when nothing is.
+	what string
+	// entries are the files in question, when what is about files, each as
+	// `git status` lists it: two letters, a space and the path.
+	entries []string
+	// keptReason and keptCode are a removal's answer to what no later check of a
+	// removal sees.
+	keptReason, keptCode string
+}
+
+func (f unfinishedFinding) text() string {
+	if len(f.entries) == 0 {
+		return f.what
+	}
+	var sample []string
+	for _, e := range f.entries[:min(len(f.entries), wtMaxDirtySample)] {
+		sample = append(sample, e[len(untrackedEntry):])
+	}
+	if len(f.entries) > wtMaxDirtySample {
+		sample = append(sample, "...")
+	}
+	return fmt.Sprintf("%s (%d): %s", f.what, len(f.entries), strings.Join(sample, ", "))
+}
+
+// holds looks for anything in the folder that is not git's or this app's. Where git was
+// still writing, which a repository without an index says, a file of the commit that is
+// cut short or differs is git's own. Anywhere else, and in a folder without a mark, each
+// file must be exactly the commit's. The files that the mark names are ours, for as long
+// as they hold what was copied. It writes nothing into the folder or its record.
+func (u *unfinishedWorktree) holds(ctx context.Context) (unfinishedFinding, error) {
+	if why := u.pointerFinding(); why != "" {
+		return unfinishedFinding{what: why}, nil
+	}
+	if u.adminDir == "" {
+		return u.holdsWithoutRecord(ctx)
+	}
+	why := adminRecordOperationStateError(u.adminDir)
+	if why == nil && u.mark == nil {
+		why = adminRecordSubmoduleReposError(u.adminDir)
+	}
+	if why == nil {
+		var err error
+		if why, err = unfinishedRecordRefsError(ctx, u.adminDir); err != nil {
+			return unfinishedFinding{}, err
+		}
+	}
+	if why != nil {
+		return unfinishedFinding{what: "in git's record of it: " + why.Error()}, nil
+	}
+	head, err := commitOf(ctx, u.adminDir, u.wt.Abs, "HEAD")
+	if err != nil {
+		return unfinishedFinding{}, err
+	}
+	if head == "" {
+		return filesOtherThanGit(u.wt.Root, u.wt.Abs)
+	}
+	made, err := firstReflogCommit(ctx, u.adminDir)
+	if err != nil {
+		return unfinishedFinding{}, err
+	}
+	if head != made {
+		made = ""
+		out, err := wtGitRead(ctx, u.adminDir, "--git-dir="+u.adminDir, "rev-list", "-n", "1", head, "--not", "--remotes")
+		if err != nil {
+			return unfinishedFinding{}, err
+		}
+		if out != "" {
+			return unfinishedFinding{what: "a commit that was made in it, " + shortCommit(head)}, nil
+		}
+	}
+	if what, err := submoduleCommitNowhereElse(ctx, u.adminDir, u.wt.Abs, made); err != nil || what != "" {
+		return unfinishedFinding{what: what}, err
+	}
+	return u.filesNotOf(ctx, u.adminDir, head)
+}
+
+// holdsWithoutRecord is holds for a folder that git has no record of: git had not got
+// as far as one, or a `worktree add` that failed took it away, which it does before it
+// takes the folder. The mark still says what git was putting there.
+func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinishedFinding, error) {
+	finding, err := filesOtherThanGit(u.wt.Root, u.wt.Abs)
+	if err != nil || finding.what == "" || u.mark == nil || !isGitName(u.mark.At) {
+		return finding, err
+	}
+	_, common, ok := resolveGitDirs(u.mainRepo)
+	if !ok {
+		return finding, nil
+	}
+	commit, err := commitOf(ctx, common, u.wt.Abs, u.mark.At)
+	if err != nil || commit == "" {
+		return finding, err
+	}
+	return u.filesNotOf(ctx, common, commit)
+}
+
+// filesNotOf is the finding of the files in the folder that are not commit's. gitDir is
+// its record, or, for a folder without one, the repository it was made from.
+func (u *unfinishedWorktree) filesNotOf(ctx context.Context, gitDir, commit string) (unfinishedFinding, error) {
+	scratch, err := snapshotTempDir(u.wt)
+	if err != nil {
+		return unfinishedFinding{}, err
+	}
+	defer func() { _, _ = linkSafeRemoveAll(scratch) }()
+	look := unfinishedLook{root: u.wt.Root, scratch: scratch, modules: filepath.Join(u.adminDir, "modules"), exact: u.mark == nil}
+	if u.adminDir == "" {
+		look.elsewhere = gitDir
+	}
+	entries, err := look.foreign(ctx, gitDir, u.wt.Abs, commit, "", 0)
+	if unopened := (*unopenedFolderError)(nil); errors.As(err, &unopened) {
+		return unfinishedFinding{what: unopened.Error(), keptReason: keptReasonStateUnreadable}, nil
+	}
+	if err != nil {
+		return unfinishedFinding{}, err
+	}
+	entries = slices.DeleteFunc(entries, u.isOurs)
+	if len(entries) > 0 {
+		what := "files that neither git nor this app put there"
+		if u.mark == nil {
+			what = "files that are not exactly the commit's"
+		} else if hasIndex(u.adminDir) {
+			what = "files that were added, changed or deleted after git had checked it out"
+		}
+		return unfinishedFinding{what: what, entries: entries}, nil
+	}
+	nested, err := wtNestedWork(ctx, u.wt.Abs, gitDir)
+	if nested != "" && err == nil {
+		return unfinishedFinding{what: "work of its own: " + nested, keptReason: keptReasonUncommittedWork, keptCode: keptCodeNestedRepository}, nil
+	}
+	return unfinishedFinding{}, err
+}
+
+// isOurs reports whether entry is a file that this app put there and nobody changed
+// since. One without a digest was perhaps only half copied, so it is ours too.
+func (u *unfinishedWorktree) isOurs(entry string) bool {
+	path, untracked := strings.CutPrefix(entry, untrackedEntry)
+	if u.mark == nil || !untracked {
+		return false
+	}
+	i := slices.IndexFunc(u.mark.Files, func(f string) bool { return pathIdentityKey(f) == pathIdentityKey(path) })
+	if i < 0 {
+		return false
+	}
+	digest := u.mark.Digests[u.mark.Files[i]]
+	return digest == "" || digest == sumInWorktree(u.wt, path)
+}
+
+// submoduleCommitNowhereElse names a commit, a stash included, that only a submodule's
+// repository in adminDir holds, or "". It is a removal's proof
+// (submoduleUnpublishedCommit) with other pins: made is the commit that the worktree was
+// made at, and what that records for a submodule came from its remote when the making
+// fetched it, also when only a tag there reaches it. "" when HEAD has moved since. files
+// is a folder that exists, for a git that would else enter the one that the submodule's
+// settings name.
+func submoduleCommitNowhereElse(ctx context.Context, adminDir, files, made string) (string, error) {
+	submodules, overflow, err := findSubmoduleGitDirs(adminDir)
+	if err == nil && overflow {
+		err = fmt.Errorf("more than %d submodules, or nested too deep", maxSubmoduleGitDirs)
+	}
+	if err != nil {
+		return "", err
+	}
+	parents := map[string]string{}
+	for _, sub := range submodules {
+		parents[sub.Dir] = sub.ParentDir
+	}
+	var pinsOf func(dir string) ([]string, error)
+	pinsOf = func(dir string) (pins []string, err error) {
+		parent, nested := parents[dir]
+		if !nested {
+			return []string{made}, nil
+		}
+		commits, err := pinsOf(parent)
+		for _, commit := range commits {
+			tree, terr := lookGit(ctx, cmp.Or(parent, adminDir), files, nil, "ls-tree", "-r", "-z", commit)
+			if terr != nil {
+				return nil, terr
+			}
+			for _, e := range tree {
+				link, _, _ := strings.Cut(strings.TrimPrefix(e, "160000 commit "), "\t")
+				if len(link) == len(e) || !gitShaPattern.MatchString(link) {
+					continue
+				}
+				has, herr := commitOf(ctx, dir, files, link)
+				if herr != nil {
+					return nil, herr
+				}
+				if has != "" {
+					pins = append(pins, link)
+				}
+			}
+		}
+		return pins, err
+	}
+	for _, sub := range submodules {
+		commit, err := submoduleUnpublishedCommitIn(ctx, sub.Dir, files)
+		if err == nil && commit != "" && made != "" {
+			var pins []string
+			if pins, err = pinsOf(sub.Dir); err == nil && len(pins) > 0 {
+				commit, err = submoduleUnpublishedCommitIn(ctx, sub.Dir, files, pins...)
+			}
+		}
+		if err != nil || commit != "" {
+			return fmt.Sprintf("a commit or a stash in its submodule %s that no remote of it has (%s)", sub.Name, shortCommit(commit)), err
+		}
+	}
+	return "", nil
+}
+
+// pointerFinding says what the folder's `.git` is when it is not the pointer to its
+// record, or one that git had not finished writing.
+func (u *unfinishedWorktree) pointerFinding() string {
+	pointer := filepath.Join(u.wt.Abs, ".git")
+	info, err := os.Lstat(pointer)
+	if errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	if err != nil || !info.Mode().IsRegular() || isWorktreeLink(info, pointer) {
+		return "a .git that is not a worktree's"
+	}
+	gitDir, _, ok := resolveGitDirs(u.wt.Abs)
+	if !ok || u.adminDir != "" && sameFolder(gitDir, u.adminDir) || u.adminDir == "" && u.recordTakenAway(gitDir) {
+		return ""
+	}
+	return "a .git that belongs to another repository"
+}
+
+// recordTakenAway reports whether gitDir, which the folder's `.git` names, was a
+// record of the worktree's repository and is not there any more.
+func (u *unfinishedWorktree) recordTakenAway(gitDir string) bool {
+	if _, err := os.Lstat(gitDir); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	_, common, ok := resolveGitDirs(u.mainRepo)
+	return ok && sameFolder(filepath.Dir(gitDir), filepath.Join(common, "worktrees"))
+}
+
+// filesOtherThanGit is the finding of a folder of which git has checked nothing out
+// yet: everything in it but its `.git`.
+func filesOtherThanGit(root, dir string) (unfinishedFinding, error) {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return unfinishedFinding{}, err
+	}
+	folder, err := openStrictBelow(root, rel)
+	if err != nil {
+		return unfinishedFinding{}, err
+	}
+	defer folder.Close()
+	entries, err := folder.list()
+	if err != nil {
+		return unfinishedFinding{}, err
+	}
+	var found []string
+	for _, e := range entries {
+		if e.name != ".git" {
+			found = append(found, untrackedEntry+e.name)
+		}
+	}
+	if len(found) == 0 {
+		return unfinishedFinding{}, nil
+	}
+	return unfinishedFinding{what: "files in a folder that git has not checked out", entries: found}, nil
+}
+
+// commitOf is the commit rev names in the repository at gitDir, "" when git says that it
+// names none, as HEAD does until git has set it. Any other failure is an error, never an
+// answer. workTree is where its files are now: a submodule's own core.worktree names the
+// place before a move into the trash, and git ends when it cannot enter that.
+func commitOf(ctx context.Context, gitDir, workTree, rev string) (string, error) {
+	if _, err := os.Lstat(filepath.Join(gitDir, "HEAD")); errors.Is(err, fs.ErrNotExist) {
+		return "", nil // git had not got that far
+	}
+	out, err := wtGitRead(ctx, gitDir, "--git-dir="+gitDir, "--work-tree="+workTree, "rev-parse", "--verify", "-q", rev+"^{commit}")
+	var ge *wtGitError
+	if gitConfigKeyAbsent(err) && errors.As(err, &ge) && out == "" && strings.TrimSpace(ge.Stderr) == "" {
+		return "", nil
+	}
+	return out, err
+}
+
+// firstReflogCommit is the commit a worktree was made at: the first its HEAD had. "" when
+// that is not known. An error is a read that ran out of time.
+func firstReflogCommit(ctx context.Context, adminDir string) (string, error) {
+	if adminRecordRefTableError(adminDir) != nil {
+		// The log is in the tables too. git lists its last entry first.
+		out, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "rev-list", "--walk-reflogs", "HEAD", "--")
+		if log := nonEmptyLines(out); err == nil && len(log) > 0 {
+			return log[len(log)-1], nil
+		}
+		return "", wtTimeoutOnly(err)
+	}
+	record, err := openAdminRecord(adminDir)
+	if err != nil {
+		return "", nil
+	}
+	defer record.Close()
+	logs, err := record.dir("logs")
+	if err != nil {
+		return "", nil
+	}
+	defer logs.Close()
+	file, _, err := logs.openFile("HEAD")
+	if err != nil {
+		return "", nil
+	}
+	defer file.Close()
+	// Its first line: "<before> <after> <who> ...".
+	line, _ := io.ReadAll(io.LimitReader(file, gitPointerLimit))
+	if fields := strings.Fields(string(line)); len(fields) > 1 && gitShaPattern.MatchString(fields[1]) {
+		return fields[1], nil
+	}
+	return "", nil
+}
+
+// unopenedFolderError is a folder that git could not open. git leaves it out with a
+// warning and exits 0, so what is in there is not known.
+type unopenedFolderError struct{ folder string }
+
+func (e *unopenedFolderError) Error() string {
+	return fmt.Sprintf("a folder that git cannot open, so what is in it is not known: %s", e.folder)
+}
+
+// lookGit runs a git that reads the repository at gitDir with its files at workTree, and
+// splits what it prints at each NUL. LC_ALL=C, because one of its warnings is read.
+func lookGit(ctx context.Context, gitDir, workTree string, env []string, args ...string) ([]string, error) {
+	out, errOut, err := wtRunGitFull(ctx, workTree, worktreeWorkLimit, slices.Concat(wtReadOnlyGitEnv, []string{"LC_ALL=C"}, env), "",
+		append([]string{"--git-dir=" + gitDir, "--work-tree=" + workTree}, args...)...)
+	if _, warned, found := strings.Cut(errOut, "could not open directory '"); err == nil && found {
+		folder, _, _ := strings.Cut(warned, "':")
+		err = &unopenedFolderError{folder}
+	}
+	return splitNul(out), err
+}
+
+// unfinishedLook compares a folder with a commit: through the index of its repository,
+// or, where a checkout had not written that yet, through one of its own in a scratch
+// folder.
+type unfinishedLook struct {
+	root    string
+	scratch string
+	modules string
+	// elsewhere is a repository whose own files are in another folder, so its index says
+	// nothing of this one.
+	elsewhere string
+	// exact: also without an index, a file that differs from the commit's is listed.
+	exact bool
+	n     int
+}
+
+// foreign lists what in workTree is not commit's, as entries of `git status`, and
+// goes on into the submodules that are checked out there. at is where workTree is in
+// the worktree, "" or ending in a slash.
+func (l *unfinishedLook) foreign(ctx context.Context, gitDir, workTree, commit, at string, depth int) ([]string, error) {
+	var env []string
+	git := func(args ...string) ([]string, error) {
+		out, err := lookGit(ctx, gitDir, workTree, env, args...)
+		if unopened := (*unopenedFolderError)(nil); errors.As(err, &unopened) {
+			unopened.folder = at + unopened.folder
+		}
+		return out, err
+	}
+	ended := gitDir != l.elsewhere && hasIndex(gitDir)
+	if !ended {
+		l.n++
+		env = []string{"GIT_INDEX_FILE=" + filepath.Join(l.scratch, fmt.Sprintf("index-%d", l.n))}
+		if _, err := git("read-tree", commit); err != nil {
+			return nil, err
+		}
+	}
+	var found []string
+	others, err := git("ls-files", "-z", "--others")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range others {
+		found = append(found, untrackedEntry+at+p)
+	}
+	// git looks into no folder that the commit has for a submodule.
+	tracked, err := git("ls-files", "-z", "--stage", "-v")
+	if err != nil {
+		return nil, err
+	}
+	notCheckedOut, hidden := map[string]bool{}, false
+	for _, e := range tracked {
+		tag, rest, _ := strings.Cut(e, " ")
+		mode, rest, _ := strings.Cut(rest, " ")
+		// Somebody told git to overlook changes of it.
+		hidden = hidden || tag == "S" || tag != strings.ToUpper(tag)
+		pin, _, _ := strings.Cut(rest, " ")
+		_, path, _ := strings.Cut(rest, "\t")
+		if mode != "160000" {
+			continue
+		}
+		dir := filepath.Join(workTree, filepath.FromSlash(path))
+		if subGitDir, _, ok := resolveGitDirs(dir); !ok || !hasIndex(subGitDir) {
+			notCheckedOut[path] = true
+		}
+		inside, err := l.inSubmodule(ctx, dir, pin, at+path+"/", depth+1)
+		if err != nil {
+			return nil, err
+		}
+		found = append(found, inside...)
+	}
+	if !ended && !l.exact {
+		return found, nil
+	}
+	if ended && hidden {
+		l.n++
+		index := filepath.Join(l.scratch, fmt.Sprintf("index-%d", l.n))
+		err := copyIndexKeepingTime(filepath.Join(gitDir, "index"), index)
+		if err == nil {
+			_, err = showHiddenEdits(ctx, workTree, index, "GIT_DIR="+gitDir, "GIT_WORK_TREE="+workTree)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("looking at the files whose changes git was told to overlook: %w", err)
+		}
+		env = []string{"GIT_INDEX_FILE=" + index}
+	}
+	// `dirty`: a submodule's own files are looked at above, and at another commit it is
+	// listed here. Until its checkout ended, that is git's own doing.
+	changed, err := git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no", "--ignore-submodules=dirty")
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range changed {
+		if len(e) > 3 && !notCheckedOut[e[3:]] && (ended || !strings.HasPrefix(e, " D ")) {
+			found = append(found, e[:3]+at+e[3:])
+		}
+	}
+	return found, nil
+}
+
+// inSubmodule is foreign for the folder of a submodule that the commit has at pin.
+func (l *unfinishedLook) inSubmodule(ctx context.Context, dir, pin, at string, depth int) ([]string, error) {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	gitDir, _, ok := resolveGitDirs(dir)
+	switch {
+	case !info.IsDir() || isWorktreeLink(info, dir):
+		return []string{untrackedEntry + strings.TrimSuffix(at, "/")}, nil
+	case ok && (!isPathWithin(l.modules, resolvedUnder(l.modules, gitDir)) || depth > maxSubmoduleNesting):
+		return []string{untrackedEntry + at}, nil
+	case ok && hasIndex(gitDir):
+		return l.foreign(ctx, gitDir, dir, pin, at, depth)
+	case ok:
+		if has, err := commitOf(ctx, gitDir, dir, pin); err != nil {
+			return nil, err
+		} else if has != "" {
+			return l.foreign(ctx, gitDir, dir, pin, at, depth)
+		}
+	}
+	// Nothing of it is checked out yet.
+	files, err := filesOtherThanGit(l.root, dir)
+	for i, e := range files.entries {
+		files.entries[i] = e[:3] + at + e[3:]
+	}
+	return files.entries, err
+}
+
+// resolvedUnder is p as it is spelled under base, or p.
+func resolvedUnder(base, p string) string {
+	if inside, ok := pathInside(base, p); ok {
+		return inside
+	}
+	return p
+}
+
+// ─── what becomes of it ─────────────────────────────────────────────────────
+
+// clearUnfinished looks at the folder that stands at the turn's worktree before an
+// ensure reuses it. cleared is true when it was an unfinished worktree with nothing
+// of anybody's in it: it is in the trash, and the worktree is to be made. git that
+// an earlier run of this app left at work there is waited for, or ended.
+func (t *worktreeTurn) clearUnfinished(ctx context.Context, mainRepo string, res *worktreeEnsureResult) (cleared bool, err error) {
+	if err := t.waitForLeftReset(ctx); err != nil {
+		return false, err
+	}
+	u, unfinished := unfinishedWorktreeAt(mainRepo, t.wt)
+	if !unfinished {
+		if u.adminDir != "" && leftoverAddLock(u.adminDir) {
+			res.Notes = append(res.Notes, "git's record of this worktree still has the lock that git takes while it adds one; somebody has worked in it since, so it is used as it is")
+		}
+		return false, nil
+	}
+	ctx, err = t.work(ctx, "looking at what a making that was cut off left")
+	if err != nil {
+		return false, err
+	}
+	if u.mark != nil && u.mark.Git != nil && u.mark.gitMayRun() {
+		endRecordedProcess(*u.mark.Git, wtGitWaitDelay*5)
+	}
+	if why := u.gitWorks(); why != "" {
+		return false, policyRefusal(ruleStillInProgress, why+"; ensure it again in a moment")
+	}
+	if err := u.makeRoom(ctx); err != nil {
+		return false, err
+	}
+	res.Notes = append(res.Notes, "an earlier making of this worktree was cut off and nothing in it was anybody's, so it was made again from the start")
+	return true, nil
+}
+
+// waitForLeftReset waits for a git that an earlier run of this app left resetting
+// the branch of the turn's worktree, and ends one that has had its time. The mark goes
+// once the folder is clean. Until then the reset was cut off, and every ensure says so.
+func (t *worktreeTurn) waitForLeftReset(ctx context.Context) error {
+	for {
+		mark, marked := readWorktreeMark(t.wt, resetMarkSuffix)
+		if !marked {
+			return nil
+		}
+		if mark.unreadable != nil {
+			return policyRefusal(ruleStillInProgress, fmt.Sprintf(
+				"whether a reset of its branch still runs cannot be read now (%v); ensure it again in a moment", mark.unreadable))
+		}
+		mark.endOverdueGit()
+		if !mark.gitMayRun() {
+			if err := t.cutOffResetError(ctx, mark.Reset); err != nil {
+				return err
+			}
+			if err := removeWorktreeMark(t.wt, resetMarkSuffix, worktreeMarkPatience); err != nil {
+				logLocalOnly("[worktree-ensure] the note of a git that worked on %s could not be removed: %v", t.wt.Abs, err)
+			}
+			return nil
+		}
+		t.does(fmt.Sprintf("waiting for a reset of its branch that this app began %s ago, before it was restarted", sinceForPeople(mark.Since)))
+		select {
+		case <-ctx.Done():
+			return t.stillInProgress()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// cutOffResetError is the refusal of a worktree that a reset of this app left unclean,
+// because the app or the computer stopped with it. The tree was clean before. But what
+// git had half written cannot be told from what somebody wrote since, so the reset is
+// not finished here. Submodules do not count: a later reset brings those along
+// (finishEarlierReset).
+func (t *worktreeTurn) cutOffResetError(ctx context.Context, reset *worktreeResetNote) error {
+	if reset == nil {
+		return nil
+	}
+	out, err := wtGitReadRaw(ctx, t.wt.Abs, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=all")
+	if err != nil {
+		return fmt.Errorf("a reset of this worktree's branch was cut off, and what it left could not be read: %w", err)
+	}
+	entries := splitNul(out)
+	if len(entries) == 0 {
+		return nil
+	}
+	files := unfinishedFinding{what: "these files differ", entries: entries}
+	remedy := "run git reset --hard in the folder, and delete the new files that are left"
+	if adminDir, _, ok := resolveGitDirs(t.wt.Abs); ok {
+		if _, err := os.Lstat(filepath.Join(adminDir, "index.lock")); err == nil {
+			remedy = fmt.Sprintf("delete %s, which that git left, then %s", filepath.Join(adminDir, "index.lock"), remedy)
+		}
+	}
+	return policyRefusal(ruleResetIncomplete, fmt.Sprintf(
+		"this app was moving the branch from %s to %s (%s) when the app or the computer stopped, and %s. "+
+			"They can be that reset's own, half written, or somebody's since, so nothing was changed. About the old commit: %s. "+
+			"Save what is wanted of the files, %s, and ensure it again",
+		reset.From, reset.To, reset.Target, files.text(), reset.OldTip, remedy))
+}
+
+// makeRoom takes the unfinished folder away, unless something in it is somebody's,
+// which is refused with incomplete_keeps_work, or something is using it. The caller
+// has the folder's turn, and holds its feature folder.
+func (u *unfinishedWorktree) makeRoom(ctx context.Context) error {
+	if u.mark != nil && u.mark.unreadable != nil {
+		return fmt.Errorf("the worktree %s was left as it is: %s", u.wt.Abs, u.gitWorks())
+	}
+	var err error
+	if u.proved, err = worktreeIdentity(u.wt); err != nil {
+		return fmt.Errorf("the worktree %s was never finished, and its folder could not be opened: %w", u.wt.Abs, err)
+	}
+	finding, err := u.holds(ctx)
+	if err != nil {
+		return fmt.Errorf("the worktree %s was never finished, and what is in it could not be read: %w", u.wt.Abs, err)
+	}
+	if finding.what != "" {
+		return policyRefusal(ruleIncompleteKeepsWork, fmt.Sprintf(
+			"this worktree was never finished, and it holds %s. Nothing was changed: save what is wanted, remove the folder, and ensure it again",
+			finding.text()))
+	}
+	release, _, free := fenceFeatureFolder(u.wt.Abs)
+	if !free {
+		return fmt.Errorf("the worktree %s was never finished, and a command or a session is running in it; ensure it again once that has ended", u.wt.Abs)
+	}
+	defer release()
+	forms, _ := workDirFormsOf(u.wt.Abs)
+	hits, err := processCwdsWithinFn(ctx, forms.list())
+	if err != nil && !errors.Is(err, errProcessScanUnsupported) {
+		return fmt.Errorf("the worktree %s was never finished, and which programs use it could not be read: %w", u.wt.Abs, err)
+	}
+	if len(hits) > 0 {
+		return fmt.Errorf("the worktree %s was never finished, and a program is running in it; ensure it again once that has ended", u.wt.Abs)
+	}
+	res, err := u.putAway(ctx, worktreeRemoveResult{})
+	if err == nil && !res.Removed {
+		err = errors.New(res.Detail)
+	}
+	return err
+}
+
+// putAway moves the folder into the trash and removes git's record of it. Its caller
+// has found nothing of anybody's in it, and has made sure that nothing starts there.
+// The mark stays: it is the creation's, or the removal's, to remove.
+func (u *unfinishedWorktree) putAway(ctx context.Context, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	if u.adminDir != "" {
+		return removeThroughTrash(ctx, u.wt, u.proved, u.adminDir, false, nil, nil, u, res)
+	}
+	files, err := filesOtherThanGit(u.wt.Root, u.wt.Abs)
+	if err != nil {
+		return res, err
+	}
+	if files.what != "" {
+		return u.putAwayWithoutRecord(ctx, res)
+	}
+	// It holds a `.git` at most, so it goes where it stands. An empty folder takes
+	// nothing with it that came in meanwhile.
+	if err := u.removeEmptyFolder(); err != nil {
+		res.setBusy(worktreeBusyRenameDenied, 0, fmt.Sprintf(
+			"the empty folder %s could not be removed: something came into it or has it open (%v)", u.wt.Abs, err))
+		return res, nil
+	}
+	res.Removed = true
+	res.FeatureDirRemoved = pruneEmptyFeatureDir(u.wt)
+	return res, nil
+}
+
+// removeEmptyFolder removes the folder that was looked at, and the `.git` in it. That
+// goes by one name after the other, so a folder that is not empty stays.
+func (u *unfinishedWorktree) removeEmptyFolder() error {
+	feature, name, err := openStrictParent(u.wt.Root, u.wt.Rel)
+	if err != nil {
+		return err
+	}
+	defer feature.Close()
+	folder, err := feature.dir(name)
+	if err != nil {
+		return err
+	}
+	is, err := folder.identity()
+	if err == nil && !is.is(u.proved) {
+		err = errors.New("another folder stands there now")
+	}
+	if err == nil {
+		err = folder.remove(".git")
+	}
+	folder.Close()
+	if err != nil {
+		return err
+	}
+	return feature.remove(name)
+}
+
+// putAwayWithoutRecord is putAway for a folder with files that git has no record of. In
+// the trash nothing would say that it is still to be looked at, so until it was, the
+// reaper must keep it, also after a restart of the app.
+func (u *unfinishedWorktree) putAwayWithoutRecord(ctx context.Context, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	entry, busyErr, err := renameWorktreeIntoTrash(u.wt)
+	if err != nil {
+		return res, err
+	}
+	if busyErr != nil {
+		res.setBusy(worktreeBusyRenameDenied, 0, renameDeniedDetail(u.wt, busyErr))
+		return res, nil
+	}
+	why := ""
+	if err := keepTrashEntryInPlace(entry); err != nil {
+		why = fmt.Sprintf("%s was not removed: that it is still to be looked at could not be noted in the trash: %v", u.wt.Abs, err)
+	}
+	worktreeRemoveAfterTrashRename(entry)
+	if why == "" {
+		derr := realDirectoryError(entry)
+		if derr == nil && !u.proved.isAt(entry) {
+			derr = errors.New("it is another folder")
+		}
+		if derr != nil {
+			why = fmt.Sprintf("%s was not removed: what was moved into the trash is not the folder its checks read (%v)", u.wt.Abs, derr)
+		}
+	}
+	if why == "" {
+		why = u.changedInTrash(ctx, entry)
+	}
+	if why != "" {
+		out, err := putTrashEntryBack(u.wt, entry, why, res)
+		if err == nil {
+			releaseKeptTrashEntry(entry)
+		}
+		return out, err
+	}
+	releaseKeptTrashEntry(entry)
+	err = unlinkEntryPointer(entry, entry)
+	releaseTrashEntryActive(entry)
+	kickTrashReaper(u.wt.Root)
+	if err != nil {
+		return res, err
+	}
+	res.Removed, res.Reclaim, res.TrashEntry = true, trashReclaimDeferred, filepath.Base(entry)
+	res.FeatureDirRemoved = pruneEmptyFeatureDir(u.wt)
+	return res, nil
+}
+
+// unfinishedInTrash is the worktree that stood at oldAbs, as adminDir, its record, has
+// it, when it was never finished, or nil. The sweep of the trash meets one when the app
+// was killed between the move into the trash and the look that follows it.
+func unfinishedInTrash(adminDir, oldAbs string) (*unfinishedWorktree, error) {
+	wt, ok := worktreePathOfRecord(oldAbs)
+	if !ok {
+		return nil, nil
+	}
+	u := &unfinishedWorktree{wt: wt, adminDir: adminDir}
+	mark, marked := readWorktreeMark(wt, makingMarkSuffix)
+	switch {
+	case mark.unreadable != nil:
+		return nil, mark.unreadable
+	case marked:
+		u.mark = &mark
+	case hasIndex(adminDir):
+		return nil, nil
+	}
+	return u, nil
+}
+
+// changedInTrash looks once more at the folder where the rename put it, because a
+// file can have come after the look before. "" says that nothing did.
+func (u *unfinishedWorktree) changedInTrash(ctx context.Context, entry string) string {
+	moved := *u
+	moved.wt.Abs = entry
+	finding, err := moved.holds(ctx)
+	if err != nil {
+		return fmt.Sprintf("%s was not removed: what is in it could not be read again after the move into the trash: %v", u.wt.Abs, err)
+	}
+	if finding.what != "" {
+		return fmt.Sprintf("%s was not removed: it holds %s", u.wt.Abs, finding.text())
+	}
+	return ""
+}
+
+// removeUnfinished is a removal's look at a folder that may be unfinished, with the
+// fence of its feature folder held. done is false when the removal goes on as for any
+// worktree: it is a finished one, or something in it is somebody's. What its checks would
+// not see keeps the folder here, unless the request discards what is in it. proved is the
+// folder that the removal opened.
+func removeUnfinished(ctx context.Context, mainRepo string, wt resolvedWorktreePath, proved folderIdentity, discards bool, res worktreeRemoveResult) (out worktreeRemoveResult, done bool, err error) {
+	if mark, marked := readWorktreeMark(wt, resetMarkSuffix); marked && mark.gitMayRun() {
+		why := "a git that this app started before it was restarted is resetting the branch of " + wt.Abs
+		if mark.unreadable != nil {
+			why = fmt.Sprintf("whether a reset of the branch of %s still runs cannot be read now (%v)", wt.Abs, mark.unreadable)
+		}
+		res.setBusy(worktreeBusyCommand, 0, why)
+		return res, true, nil
+	}
+	u, unfinished := unfinishedWorktreeAt(mainRepo, wt)
+	if !unfinished {
+		return res, false, nil
+	}
+	u.proved = proved
+	if why := u.gitWorks(); why != "" {
+		res.setBusy(worktreeBusyCommand, 0, why)
+		return res, true, nil
+	}
+	finding, err := u.holds(ctx)
+	if wtGitTimedOut(err) {
+		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
+		return res, true, nil
+	}
+	if finding.keptReason != "" && !discards {
+		res.Kept, res.KeptReason, res.KeptCode = true, finding.keptReason, finding.keptCode
+		res.Detail = fmt.Sprintf("%s was not removed: it holds %s", wt.Abs, finding.text())
+		return res, true, nil
+	}
+	if err != nil || finding.what != "" {
+		return res, false, nil
+	}
+	if busy := featureFolderBusy(ctx, wt, 0); busy != nil {
+		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
+		return res, true, nil
+	}
+	res.AdminDir = u.adminDir
+	res.ChecksPassed = append(res.ChecksPassed, "unfinished_worktree_holds_nothing")
+	out, err = u.putAway(ctx, res)
+	return out, true, err
+}
+
+// unfinishedForReview corrects an owner's review of a worktree that may be
+// unfinished, and returns a sentence for it. While git has not checked everything out,
+// its status lists the files that are missing as deleted, which no one did.
+func unfinishedForReview(ctx context.Context, mainRepo string, wt resolvedWorktreePath, report *worktreeRemoveReport) string {
+	u, unfinished := unfinishedWorktreeAt(mainRepo, wt)
+	if !unfinished {
+		return ""
+	}
+	if u.mark != nil && u.mark.unreadable != nil {
+		return "this worktree: " + u.gitWorks()
+	}
+	seen := report.DirtyCount != nil && *report.DirtyCount > 0 && hasIndex(u.adminDir)
+	count, sample := report.DirtyCount, report.DirtySample
+	report.DirtyCount, report.DirtySample = nil, nil
+	if worktreeAtWork(wt) {
+		return "this computer is making this worktree now"
+	}
+	if why := u.gitWorks(); why != "" {
+		return "this worktree is not finished: " + why
+	}
+	finding, err := u.holds(ctx)
+	if err != nil {
+		return "this worktree was never finished, and what is in it could not be read: " + err.Error()
+	}
+	if seen && finding.what != "" {
+		// What any other worktree's review says of its files is true of this one too.
+		report.DirtyCount, report.DirtySample = count, sample
+		return "the making of this worktree was cut off after git had checked it out, and it holds " + finding.text()
+	}
+	n := len(finding.entries)
+	report.DirtyCount = &n
+	for _, e := range finding.entries[:min(n, maxReportSample)] {
+		report.DirtySample = append(report.DirtySample, boundedUTF16(e, maxReportSampleLength))
+	}
+	if finding.what == "" {
+		report.KeptReason, report.KeptCode = "", ""
+		return "this worktree was never finished, and it holds nothing of anybody's"
+	}
+	if report.KeptReason == "" {
+		report.KeptReason, report.KeptCode = finding.keptReason, finding.keptCode
+	}
+	return "this worktree was never finished, and it holds " + finding.text()
+}

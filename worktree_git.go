@@ -143,6 +143,7 @@ func wtRunGitFull(ctx context.Context, dir string, timeout time.Duration, env []
 		return "", "", err
 	}
 	call.env = slices.Concat(env, call.env)
+	call.notedBy, _ = ctx.Value(worktreeGitNoteKey{}).(*worktreeTurn)
 	return runGitCall(ctx, dir, timeout, call, stdin, args...)
 }
 
@@ -182,6 +183,21 @@ func runGitCall(ctx context.Context, dir string, timeout time.Duration, call git
 	}
 	cmd.WaitDelay = wtGitWaitDelay
 	hideWindow(cmd)
+	run := cmd.Run
+	if call.notedBy != nil {
+		// As a group of its own on Unix, where the kill above reaches git alone and
+		// the git that it started for the checkout would go on.
+		ownProcessGroup(cmd)
+		killOne := cmd.Cancel
+		cmd.Cancel = func() error {
+			err := killOne()
+			if cmd.Process != nil {
+				_ = killProcessGroup(cmd.Process.Pid)
+			}
+			return err
+		}
+		run = func() error { return call.notedBy.runNotedGit(cmd) }
+	}
 	// The headless overlay is appended last so it always wins: git must never
 	// reach for a terminal prompt or an editor on this path. The caller's
 	// entries sit between the two (os/exec keeps the last value of a key).
@@ -192,7 +208,7 @@ func runGitCall(ctx context.Context, dir string, timeout time.Duration, call git
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := run(); err != nil {
 		// Read before the deferred cancel runs, so it says only whether the
 		// deadline passed or the caller's context ended.
 		timedOut := cctx.Err() != nil
@@ -333,10 +349,16 @@ func wtListWorktreesWith(ctx context.Context, run wtGitRunner, mainRepo string) 
 }
 
 // wtFindWorktree returns the registered entry whose path is the same directory
-// as want (comparing the way the file system does).
+// as want (sameFolder). Nothing is looked up on disk while a text matches, nor
+// for an entry with another name.
 func wtFindWorktree(entries []gitWorktreeEntry, want string) (gitWorktreeEntry, bool) {
 	for _, e := range entries {
 		if pathIdentityKey(e.Path) == pathIdentityKey(want) {
+			return e, true
+		}
+	}
+	for _, e := range entries {
+		if sameName(e.Path, want) && sameFolder(e.Path, want) {
 			return e, true
 		}
 	}
@@ -428,19 +450,23 @@ func wtAdminDir(ctx context.Context, mainRepo, path string) (string, error) {
 	if err != nil || !dirInfo.IsDir() {
 		return refuse(keptCodeNoGitPointer, "%s points its git dir at %s, which does not exist", path, gitDir)
 	}
-	if pathIdentityKey(commonDir) != pathIdentityKey(mainCommonDir) {
+	if !sameFolder(commonDir, mainCommonDir) {
 		return refuse(keptCodeOtherRepository, "%s belongs to %s, not to %s", path, commonDir, mainCommonDir)
 	}
 	mainWorktreesDir := filepath.Join(mainCommonDir, "worktrees")
-	if pathIdentityKey(filepath.Dir(gitDir)) != pathIdentityKey(mainWorktreesDir) {
+	if !sameFolder(filepath.Dir(gitDir), mainWorktreesDir) {
 		return refuse(keptCodePointerOutsideMainRepository,
 			"%s points its git dir at %s, which is not one worktree's admin directory under %s", path, gitDir, mainWorktreesDir)
+	}
+	if pathIdentityKey(filepath.Dir(gitDir)) != pathIdentityKey(mainWorktreesDir) {
+		// The record is removed by this path, so it never goes through the pointer's link.
+		gitDir = filepath.Join(mainWorktreesDir, filepath.Base(gitDir))
 	}
 	back, err := adminRecordBackPointer(gitDir)
 	if err != nil {
 		return refuse(keptCodeBackPointerMismatch, "reading the back-pointer of the admin directory %s: %v", gitDir, err)
 	}
-	if pathIdentityKey(back) != pathIdentityKey(dotGit) {
+	if !sameFolder(back, dotGit) {
 		return refuse(keptCodeBackPointerMismatch, "admin directory %s points back at %s, not at %s", gitDir, back, dotGit)
 	}
 	entries, err := wtRegisteredWorktrees(ctx, mainRepo)

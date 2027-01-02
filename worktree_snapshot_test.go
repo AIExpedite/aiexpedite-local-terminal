@@ -119,7 +119,7 @@ func assertSnapshotKept(t *testing.T, fx wtFixture, res worktreeRemoveResult, pa
 // assertNoSnapshotLeftovers checks that no index copy outlives its removal.
 func assertNoSnapshotLeftovers(t *testing.T) {
 	t.Helper()
-	left, err := filepath.Glob(filepath.Join(GetConfigDir(), "worktree-snapshot-*"))
+	left, err := filepath.Glob(filepath.Join(GetConfigDir(), snapshotTempPrefix+"*"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,6 +488,33 @@ func TestSnapshotWinsOverDiscardChanges(t *testing.T) {
 	assertSnapshotted(t, fx, res, path)
 	if res.ChangesDiscarded || !hasCheck(res, "unchanged_after_rename") {
 		t.Fatalf("res = %+v, want the snapshot's path and nothing discarded", res)
+	}
+}
+
+// An app that is killed leaves the folder of its index copies behind. A later one
+// removes it once nothing can be at work with it any more, and never before.
+func TestSnapshotRemovesWhatAKilledAppLeft(t *testing.T) {
+	fx, path := snapshotFixture(t, "feature/snapshot-left", nil, nil)
+	wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n")
+	folder := func(name string, age time.Duration) string {
+		dir := filepath.Join(GetConfigDir(), snapshotTempPrefix+name)
+		t.Cleanup(func() { _, _ = linkSafeRemoveAll(dir) })
+		wtWrite(t, filepath.Join(dir, "index"), "a copy")
+		at := time.Now().Add(-age)
+		if err := os.Chtimes(dir, at, at); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	left, used := folder("left", snapshotTempLeftAfter+time.Hour), folder("used", snapshotTempLeftAfter-time.Hour)
+
+	assertRemoved(t, mustRemove(t, fx.snapshotReq()), path)
+
+	if _, err := os.Stat(left); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("what the killed app left is still there (%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(used, "index")); err != nil {
+		t.Errorf("a folder that may be in use was removed: %v", err)
 	}
 }
 

@@ -528,8 +528,11 @@ type worktreeEnsureResult struct {
 // seam: a test lets a removal of the same path move the folder back there.
 var worktreeEnsureBeforeCreationHold = func() {}
 
-// ensureWorktree is §4.4 steps 1–5.
-func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEnsureResult, error) {
+// ensureWorktreeInTurn is §4.4 steps 1–5, for the ensure that has the worktree's
+// turn (ensureWorktree, worktree_ensure_turn.go). ctx ends with the command; the
+// making and the reset run on the turn's own.
+func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *worktreeTurn) (worktreeEnsureResult, error) {
+	command := ctx
 	branch, defaultBranch := strings.TrimSpace(req.Branch), strings.TrimSpace(req.DefaultBranch)
 	onBranch := branch != "" && !req.Detach
 	resetting := req.ResetBranchToRemote && onBranch
@@ -554,11 +557,21 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	if err := checkGitNames(remote, branch, defaultBranch); err != nil {
 		return res, err
 	}
+	turn.does("opening its repository, which a person at this computer may first have to allow")
 	ctx, mainRepo, err := openMainRepository(ctx, req.MainRepo, true)
 	if err != nil {
 		return res, err
 	}
+	turn.does("preparing it")
 	res.Path, res.Rel = wt.Abs, wt.Rel
+
+	if wt.Exists {
+		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &res)
+		if cerr != nil {
+			return res, cerr
+		}
+		wt.Exists = !cleared
+	}
 
 	// A NEW worktree needs the remote: without one its branch could never be
 	// pushed, even when that branch already exists here. A worktree that stands
@@ -634,7 +647,8 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	case wt.Exists && !registered:
 		// Never clobber a directory git does not know about: it may be a
 		// person's folder that happens to sit at this path.
-		return res, fmt.Errorf("%s exists but git has no worktree registered there; refusing to touch it", wt.Abs)
+		return res, policyRefusal(rulePathNotRegistered,
+			fmt.Sprintf("%s exists but git has no worktree registered there; refusing to touch it", wt.Abs))
 	case !wt.Exists:
 		if parentErr != nil {
 			return res, parentErr
@@ -661,15 +675,13 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		// Not while a removal holds this feature folder (worktree_trash.go),
 		// also BEFORE the stale admin record is cleared: a removal that has
 		// moved this very path into the trash still reads that record, and
-		// may put the folder back. Held until the creation returns, so no
+		// may put the folder back. Held until the turn's work ends, so no
 		// removal takes the folder while the record is cleared and the
-		// worktree added.
+		// worktree made.
 		worktreeEnsureBeforeCreationHold()
-		releaseCreation, ferr := holdWorktreeCreation(wt)
-		if ferr != nil {
-			return res, ferr
+		if ctx, err = turn.work(ctx, "checking git's records"); err != nil {
+			return res, err
 		}
-		defer releaseCreation()
 		// What was read before the hold may be stale by now: a removal of this
 		// path that had it in the trash (so it read as absent, and git still
 		// listed it) may have found a write there and moved it back, then let
@@ -680,7 +692,6 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		// worktree that is back on disk, with a write in it, and
 		// `git worktree add` would then fail on the path that exists.
 		if _, lerr := os.Lstat(wt.Abs); !errors.Is(lerr, fs.ErrNotExist) {
-			releaseCreation()
 			if lerr != nil {
 				return res, fmt.Errorf("not creating the worktree %s: whether something stands at its path cannot be read (%v); nothing was changed", wt.Abs, lerr)
 			}
@@ -737,7 +748,6 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if cerr := createWorktree(ctx, mainRepo, wt, req, remote, entries, &res); cerr != nil {
 			return res, cerr
 		}
-		releaseCreation()
 		res.Created = true
 		res.Registered = true
 	}
@@ -761,6 +771,9 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		if resetTarget.Sha == "" {
 			return res, noWorktreeResetTargetError(remote, branch, defaultBranch)
 		}
+		if ctx, err = turn.work(ctx, "resetting its branch to "+resetTarget.Ref); err != nil {
+			return res, err
+		}
 		if state, err = resetWorktreeBranchToRemote(ctx, mainRepo, wt, req, resetTarget, state, &res); err != nil {
 			return res, err
 		}
@@ -780,22 +793,45 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 		res.Notes = append(res.Notes, parentInsideRepositoryNote())
 	}
 
-	// Step 4: seeding — ONCE, at creation only.
+	// Step 4: seeding — ONCE, at creation only. Every further step of a making
+	// belongs in this block, before its last line: until finishMaking the worktree
+	// counts as unfinished, and an error from here takes it away again. A step that
+	// writes files names them first (willPutInto), and says when they are whole
+	// (didPutInto).
 	if res.Created {
+		turn.does("copying the approved files")
+		if err := turn.willPutInto(req.CopyUntracked); err != nil {
+			return res, err
+		}
 		res.SeededNow, res.Notes = seedAllowlistedFiles(mainRepo, wt, req.CopyUntracked, res.Notes)
+		if err := turn.didPutInto(req.CopyUntracked, res.SeededNow); err != nil {
+			return res, err
+		}
+		worktreeMakingStep("seeded")
+		turn.does("checking out its submodules")
 		_, unpatched := submoduleGitVersion()
 		res.Submodules = initSubmodules(ctx, wt, req.Submodules, unpatched && req.EnforceGitFloor)
 		if res.Submodules.attempted() {
 			noteUnpatchedSubmoduleGit(&res)
 		}
+		if err := turn.finishMaking(); err != nil {
+			return res, err
+		}
+	} else {
+		res.Submodules = submodulesNow(ctx, wt, req)
 	}
 	res.SeedReports = reportSeededFiles(mainRepo, wt, req.Seeded)
 
 	// Step 4: companions.
 	for _, c := range req.Companions {
+		if own, cerr := resolveWorktreePath(req.Root, c.Path); cerr == nil && sameWorktreePath(own, wt) {
+			res.Notes = append(res.Notes, "a companion was skipped: its path is this worktree's own")
+			continue
+		}
 		// The same switch the top-level fetch above honours (a reset overrides
 		// it there only), and the same git floor.
-		companion := ensureCompanion(ctx, req.Root, c, !fetchDisabled, req.EnforceGitFloor)
+		turn.does("the companion worktree " + filepath.ToSlash(c.Path))
+		companion := ensureCompanion(command, req.Root, c, turn, !fetchDisabled, req.EnforceGitFloor)
 		// The note is about this computer's git, not about one worktree, so an
 		// ensure that created several below the floor carries it once.
 		if companion.gitFloorNote != "" && !slices.Contains(res.Notes, companion.gitFloorNote) {
@@ -845,7 +881,7 @@ func branchHeldByRootError(mainRepo, branch, defaultBranch string) error {
 // push aim there, and commits already on <remote>/<branch> read as unpushed.
 // The ahead/behind report then tells the run what to reconcile.
 //
-// Its one caller, ensureWorktree, has already refused the creation while a
+// Its one caller, ensureWorktreeInTurn, has already refused the creation while a
 // removal holds the feature folder (holdWorktreeCreation, which it holds until
 // this returns, so no removal takes the folder meanwhile) or a `.git` pointer
 // in the trash could not be unlinked (trashPointersPendingError,
@@ -878,10 +914,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 			return errors.New("a companion needs defaultBranch to detach at")
 		}
 		target := remote + "/" + defaultBranch
-		if _, err := wtGit(ctx, mainRepo, "worktree", "add", "--detach", "--", wt.Abs, target); err != nil {
-			return err
-		}
-		return nil
+		return runWorktreeAdd(ctx, mainRepo, wt, target, "--detach")
 	}
 	if branch == "" {
 		return errors.New("branch is required unless detach is set")
@@ -893,7 +926,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 		if e.Branch != branch {
 			continue
 		}
-		if pathIdentityKey(e.Path) == pathIdentityKey(mainRepo) {
+		if sameFolder(e.Path, mainRepo) {
 			return branchHeldByRootError(mainRepo, branch, defaultBranch)
 		}
 		return branchHeldByLiveWorktreeError(branch, e.Path)
@@ -905,22 +938,19 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 	}
 	if localExists {
 		// Attach it UNCHANGED. No -b, no -B, no reset.
-		_, err = wtGit(ctx, mainRepo, "worktree", "add", "--", wt.Abs, branch)
-		return err
+		return runWorktreeAdd(ctx, mainRepo, wt, branch)
 	}
 	remoteExists, err := wtRemoteBranchExists(ctx, mainRepo, remote, branch)
 	if err != nil {
 		return err
 	}
 	if remoteExists {
-		_, err = wtGit(ctx, mainRepo, "worktree", "add", "--track", "-b", branch, "--", wt.Abs, remote+"/"+branch)
-		return err
+		return runWorktreeAdd(ctx, mainRepo, wt, remote+"/"+branch, "--track", "-b", branch)
 	}
 	if defaultBranch == "" {
 		return fmt.Errorf("neither %q nor %s/%s exists and no defaultBranch was given to branch from", branch, remote, branch)
 	}
-	_, err = wtGit(ctx, mainRepo, "worktree", "add", "--no-track", "-b", branch, "--", wt.Abs, remote+"/"+defaultBranch)
-	return err
+	return runWorktreeAdd(ctx, mainRepo, wt, remote+"/"+defaultBranch, "--no-track", "-b", branch)
 }
 
 // makeFeatureFolder makes `<root>/aixwt/<feature>` when it is absent. Below the
@@ -949,10 +979,13 @@ func makeFeatureFolder(wt resolvedWorktreePath) error {
 // (worktreeGitFloorGate): with enforceGitFloor, a git below it refuses the
 // companion with its rule as the Reason and nothing created; without it, the
 // companion is created and the note goes to the ensure's notes.
+//
+// holding is the turn of the worktree whose companion it is.
 func ensureCompanion(
 	ctx context.Context,
 	root string,
 	c worktreeCompanionSpec,
+	holding *worktreeTurn,
 	fetchRemotes bool,
 	enforceGitFloor bool,
 ) worktreeCompanionResult {
@@ -974,6 +1007,27 @@ func ensureCompanion(
 		out.Error = err.Error()
 		out.Reason = worktreePolicyRuleOf(err)
 		return out
+	}
+	// A companion is a worktree like any other: one ensure at a time, and complete
+	// or not there (worktree_ensure_turn.go, worktree_unfinished.go).
+	turn, err := takeWorktreeTurn(ctx, wt, holding)
+	if err != nil {
+		out.Error = err.Error()
+		out.Reason = worktreePolicyRuleOf(err)
+		return out
+	}
+	defer turn.giveBack()
+	defer turn.stop()
+	// Read again: the turn may have been waited for.
+	_, lerr := os.Lstat(wt.Abs)
+	if wt.Exists = lerr == nil; wt.Exists {
+		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &worktreeEnsureResult{})
+		if cerr != nil {
+			out.Error = cerr.Error()
+			out.Reason = worktreePolicyRuleOf(cerr)
+			return out
+		}
+		wt.Exists = !cleared
 	}
 	if defaultBranch == "" {
 		out.Error = "companion has no defaultBranch"
@@ -1046,12 +1100,10 @@ func ensureCompanion(
 		// No new companion while a removal holds its feature folder, or while
 		// a pointer in the trash cannot be unlinked (worktree_trash.go), as for
 		// the worktree itself; and no removal of the folder while it is added.
-		releaseCreation, ferr := holdWorktreeCreation(wt)
-		if ferr != nil {
-			out.Error = ferr.Error()
+		if ctx, err = turn.work(ctx, "checking git's records"); err != nil {
+			out.Error = err.Error()
 			return out
 		}
-		defer releaseCreation()
 		if perr := trashPointersPendingError(ctx, wt.Root); perr != nil {
 			out.Error = perr.Error()
 			return out
@@ -1060,7 +1112,11 @@ func ensureCompanion(
 			out.Error = err.Error()
 			return out
 		}
-		if _, aerr := wtGit(ctx, mainRepo, "worktree", "add", "--detach", "--", wt.Abs, target); aerr != nil {
+		aerr := runWorktreeAdd(ctx, mainRepo, wt, target, "--detach")
+		if aerr == nil {
+			aerr = turn.finishMaking()
+		}
+		if aerr != nil {
 			out.Error = aerr.Error()
 			out.Reason = "add_failed"
 			return out
@@ -1098,9 +1154,14 @@ func ensureCompanion(
 		out.Reason = "left_alone_diverged"
 		return out
 	}
+	// Work, like a reset: a git stopped in the middle leaves it half moved.
+	if ctx, err = turn.work(ctx, "moving it to "+remote+"/"+defaultBranch); err != nil {
+		out.Error = err.Error()
+		return out
+	}
 	// --quiet: git ends a checkout with a list of what is changed, and looks into every
 	// submodule for it (git_submodules.go).
-	if _, cerr := wtGit(ctx, wt.Abs, "checkout", "--quiet", "--detach", target); cerr != nil {
+	if _, cerr := wtRunGitIn(notingGit(ctx), wt.Abs, worktreeWorkLimit, "checkout", "--quiet", "--detach", target); cerr != nil {
 		out.Error = cerr.Error()
 		out.Reason = "advance_failed"
 		return out
@@ -1371,8 +1432,12 @@ type worktreeListEntry struct {
 	// Missing is a registered worktree whose directory is gone. Reported, never
 	// pruned: `git worktree prune` would drop EVERY such record, including a
 	// person's own worktree on an unmounted drive.
-	Missing bool   `json:"missing,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Missing bool `json:"missing,omitempty"`
+	// Unfinished is a worktree that is being made, or whose making was cut off
+	// (worktree_unfinished.go). Its files are not looked at: git reads every one
+	// that is not there yet as a deletion.
+	Unfinished bool   `json:"unfinished,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 type worktreeListResult struct {
@@ -1409,11 +1474,11 @@ func listWorktrees(ctx context.Context, req worktreeListRequest) (worktreeListRe
 			res.Errors = append(res.Errors, lerr.Error())
 			continue
 		}
-		for _, e := range entries {
-			if pathIdentityKey(e.Path) == pathIdentityKey(mainRepo) {
+		for i, e := range entries {
+			if (i == 0 || sameName(e.Path, mainRepo)) && sameFolder(e.Path, mainRepo) {
 				continue // the root checkout itself
 			}
-			wt, perr := resolveWorktreePath(res.Root, e.Path)
+			wt, perr := resolveWorktreePath(res.Root, worktreeUnderRoot(res.Root, e.Path))
 			if perr != nil {
 				res.OtherWorktreeCount++
 				continue
@@ -1436,6 +1501,15 @@ func listWorktrees(ctx context.Context, req worktreeListRequest) (worktreeListRe
 			}
 			if !wt.Exists {
 				row.Missing = true
+				res.Worktrees = append(res.Worktrees, row)
+				continue
+			}
+			if u, unfinished := unfinishedWorktreeAt(mainRepo, wt); unfinished {
+				if u.mark != nil && u.mark.unreadable != nil {
+					row.Error = u.gitWorks()
+				} else {
+					row.Unfinished = true
+				}
 				res.Worktrees = append(res.Worktrees, row)
 				continue
 			}

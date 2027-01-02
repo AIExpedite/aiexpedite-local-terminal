@@ -28,7 +28,7 @@ import (
 // inlined at compile time). The default value here is what nonprod builds
 // ship with; bump it before pushing to main when you want nonprod's
 // `--version` and the auto-update comparison to reflect the new release.
-var Version = "v1.1.75"
+var Version = "v1.1.76"
 
 var (
 	shutdownChan = make(chan struct{})
@@ -456,6 +456,10 @@ func StartAgent(cfg *Config) {
 	browserResultPoster := newHTTPBrowserPoster(cfg)
 	browserPosterFor = func() browserPoster { return browserResultPoster }
 	registerDrainWorkSource(globalBrowserDispatcher.ActiveCount)
+
+	// A worktree whose making or reset goes on after its command answered holds an
+	// update's drain open too (each is bounded, worktreeWorkLimit).
+	registerDrainWorkSource(worktreeTurnsUnanswered)
 
 	// If the user disconnected from cloud in a previous session, skip the
 	// Pub/Sub loop entirely on boot. The tray "Reconnect to cloud" handler

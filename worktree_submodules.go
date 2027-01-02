@@ -47,8 +47,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -132,7 +134,7 @@ func initSubmodules(ctx context.Context, wt resolvedWorktreePath, enabled *bool,
 	// `--checkout` pins the update MODE instead of taking it from configuration:
 	// a new worktree has nothing to rebase or merge onto. See the file header for
 	// why this is NOT the security control it first looked like.
-	if _, uerr := wtRunGitIn(ctx, wt.Abs, wtSubmoduleTimeout,
+	if _, uerr := wtRunGitIn(notingGit(ctx), wt.Abs, wtSubmoduleTimeout,
 		"submodule", "update", "--init", "--recursive", "--checkout"); uerr != nil {
 		out.Reason = "failed"
 		if ctx.Err() != nil || strings.Contains(uerr.Error(), "signal: killed") ||
@@ -143,19 +145,106 @@ func initSubmodules(ctx context.Context, wt resolvedWorktreePath, enabled *bool,
 		// Fall through: a partial init is still worth COUNTING, because the
 		// brief then says how much is left rather than "submodules failed".
 	}
+	out.countCheckedOut(ctx, wt)
+	return out
+}
 
-	populated, total := countSubmodules(ctx, wt)
-	out.Count = populated
-	if out.Reason == "" && total > 0 && populated == total {
-		out.Initialised = true
+// countCheckedOut says how many of the worktree's submodules are checked out now, and
+// gives the reason when that is not all of them and there is none yet.
+func (r *worktreeSubmoduleResult) countCheckedOut(ctx context.Context, wt resolvedWorktreePath) {
+	there, all, err := checkedOutSubmodules(ctx, wt.Abs, wt.Abs, 0)
+	r.Count = there
+	switch {
+	case r.Reason != "":
+	case err != nil:
+		r.Reason = "failed"
+		r.Error = fmt.Sprintf("whether its submodules are checked out cannot be read: %v", err)
+	case all == 0:
+		// `.gitmodules` exists but names no submodule that the worktree has.
+		// Not a failure, and not a success either: reported as it is.
+		r.Reason = "none_registered"
+	case there < all:
+		r.Reason = "failed"
+		r.Error = fmt.Sprintf("%d of %d submodules are not checked out", all-there, all)
+	default:
+		r.Initialised = true
 	}
-	if out.Reason == "" && total == 0 {
-		// `.gitmodules` exists but git reports no submodule paths — an
-		// unregistered or commented-out declaration. Not a failure, and not a
-		// success either: reported as it is.
-		out.Reason = "none_registered"
+}
+
+// submodulesNow is the submodules object of an ensure that made nothing: what is
+// true of the worktree now, so that a creating ensure whose answer was lost loses
+// nothing. nil when the worktree declares none. Nothing is checked out here.
+func submodulesNow(ctx context.Context, wt resolvedWorktreePath, req worktreeEnsureRequest) *worktreeSubmoduleResult {
+	modules := filepath.Join(wt.Abs, ".gitmodules")
+	info, err := os.Lstat(modules)
+	if err != nil {
+		return nil
+	}
+	out := &worktreeSubmoduleResult{Present: true}
+	if isWorktreeLink(info, modules) || !info.Mode().IsRegular() {
+		out.Reason = submoduleReasonNotAFile
+		return out
+	}
+	out.countCheckedOut(ctx, wt)
+	if out.Initialised {
+		return out
+	}
+	// Why this app would not check out what is missing says more than that it is.
+	if req.Submodules != nil && !*req.Submodules {
+		return &worktreeSubmoduleResult{Present: true, Reason: submoduleReasonDisabled}
+	}
+	if _, unpatched := submoduleGitVersion(); unpatched && req.EnforceGitFloor {
+		return &worktreeSubmoduleResult{Present: true, Reason: submoduleReasonGitUnpatched}
 	}
 	return out
+}
+
+// checkedOutSubmodules counts the submodules that dir's `.gitmodules` names, nested
+// ones included, and how many of them are checked out. One is not when it has no
+// repository, or one without the index that a checkout writes last. What is nested in
+// that one is not known, and not counted.
+func checkedOutSubmodules(ctx context.Context, runIn, dir string, depth int) (there, all int, err error) {
+	if depth > maxSubmoduleNesting {
+		return 0, 0, fmt.Errorf("its submodules are nested more than %d deep", maxSubmoduleNesting)
+	}
+	declared, err := declaredSubmodules(ctx, runIn, dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	var missing []string
+	for _, path := range slices.Sorted(maps.Keys(declared)) {
+		local := filepath.FromSlash(path)
+		checkout := filepath.Join(dir, local)
+		gitDir, _, ok := "", "", false
+		if filepath.IsLocal(local) && refuseLinkedComponents(dir, local) == nil {
+			gitDir, _, ok = resolveGitDirs(checkout)
+		}
+		if !ok || !hasIndex(gitDir) {
+			missing = append(missing, path)
+			continue
+		}
+		nestedThere, nestedAll, err := checkedOutSubmodules(ctx, runIn, checkout, depth+1)
+		there, all = there+1+nestedThere, all+1+nestedAll
+		if err != nil {
+			return there, all, err
+		}
+	}
+	if len(missing) == 0 {
+		return there, all, nil
+	}
+	// A name that the checkout has no submodule for is not one that is missing.
+	tracked, err := wtGitReadRaw(ctx, dir, "ls-files", "-z", "--stage")
+	if err != nil {
+		return there, all, err
+	}
+	for _, e := range splitNul(tracked) {
+		mode, path, _ := strings.Cut(e, "\t")
+		if i := slices.Index(missing, path); i >= 0 && strings.HasPrefix(mode, gitlinkMode) {
+			missing = slices.Delete(missing, i, i+1)
+			all++
+		}
+	}
+	return there, all, nil
 }
 
 // attempted reports whether the submodule checkout ran, whatever came of it.
@@ -168,25 +257,4 @@ func (r *worktreeSubmoduleResult) attempted() bool {
 		return false
 	}
 	return true
-}
-
-// countSubmodules reports how many submodule paths are populated and how many
-// git knows about, read from `git submodule status --recursive`.
-//
-// git's prefix vocabulary: `-` not initialised, `+` checked out at a different
-// commit than the superproject records, `U` has merge conflicts, a space in
-// sync. Only `-` means "not there", so `+` counts as populated: a submodule the
-// run will reconcile is still a submodule the build can see.
-func countSubmodules(ctx context.Context, wt resolvedWorktreePath) (populated, total int) {
-	out, err := wtGit(ctx, wt.Abs, "submodule", "status", "--recursive")
-	if err != nil {
-		return 0, 0
-	}
-	for _, line := range nonEmptyLines(out) {
-		total++
-		if !strings.HasPrefix(line, "-") {
-			populated++
-		}
-	}
-	return populated, total
 }

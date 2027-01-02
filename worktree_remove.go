@@ -246,12 +246,17 @@ type worktreeRemoveResult struct {
 	FeatureDirRemoved bool `json:"featureDirRemoved,omitempty"`
 }
 
-func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRemoveResult, error) {
+func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktreeRemoveResult, err error) {
 	var res worktreeRemoveResult
 	wt, err := resolveWorktreePath(req.Root, req.Path)
 	if err != nil {
 		return res, err
 	}
+	defer func() {
+		if out.Removed {
+			forgetRemovedWorktree(wt)
+		}
+	}()
 	res.Path, res.Rel = wt.Abs, wt.Rel
 	res.ChecksPassed = append(res.ChecksPassed, "path_policy")
 
@@ -350,12 +355,23 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		res.Kept, res.KeptReason, res.Detail = true, keptReasonNotRegistered, err.Error()
 		return res, nil
 	}
+	for _, suffix := range []string{makingMarkSuffix, resetMarkSuffix} {
+		if mark, marked := readWorktreeMark(wt, suffix); marked {
+			mark.endOverdueGit()
+		}
+	}
 	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
 		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
 		return res, nil
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use")
 	worktreeRemoveAfterBusyCheck()
+	if mainErr == nil {
+		discards := req.DiscardChanges && !req.SnapshotUncommitted || req.discardsUncommitted()
+		if out, done, uerr := removeUnfinished(ctx, mainRepo, wt, proved, discards, res); done {
+			return out, uerr
+		}
+	}
 
 	// Step 0: the admin directory name, read WHILE the worktree exists.
 	adminDir, err := "", mainErr
@@ -736,14 +752,14 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			return res, nil
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "nested_repositories_pushed")
-		out, err := removeThroughTrash(ctx, wt, proved, adminDir, false, nil, reviewed, res)
+		out, err := removeThroughTrash(ctx, wt, proved, adminDir, false, nil, reviewed, nil, res)
 		if err == nil && out.Removed {
 			out.ChangesDiscarded = true
 			out.ChecksPassed = append(out.ChecksPassed, checkUncommittedDiscarded)
 		}
 		return out, err
 	}
-	return removeThroughTrash(ctx, wt, proved, adminDir, !discard, snap, nil, res)
+	return removeThroughTrash(ctx, wt, proved, adminDir, !discard, snap, nil, nil, res)
 }
 
 // worktreeIdentity is which folder wt is, reached from its root through no link.
@@ -922,7 +938,7 @@ func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath
 		switch {
 		case p.Unreadable && pathIdentityKey(p.Root) == pathIdentityKey(wt.Root):
 			unreadable = append(unreadable, p.Entry)
-		case p.Record != "" && pathIdentityKey(p.Record) == pathIdentityKey(adminDir):
+		case p.Record != "" && sameFolder(p.Record, adminDir):
 			naming = append(naming, p.Entry)
 		}
 	}
@@ -1064,7 +1080,8 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 		}
 		return "", err
 	}
-	want := pathIdentityKey(filepath.Join(path, ".git"))
+	want := filepath.Join(path, ".git")
+	var others []string
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -1074,7 +1091,15 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 		if rerr != nil {
 			continue
 		}
-		if pathIdentityKey(back) == want {
+		if pathIdentityKey(back) == pathIdentityKey(want) {
+			return admin, nil
+		}
+		if sameName(filepath.Dir(back), path) {
+			others = append(others, admin)
+		}
+	}
+	for _, admin := range others {
+		if back, rerr := adminRecordBackPointer(admin); rerr == nil && sameFolder(back, want) {
 			return admin, nil
 		}
 	}
@@ -1096,7 +1121,11 @@ func clearStaleAdminRecord(ctx context.Context, mainRepo, adminDir, path string)
 	if why := adminRecordNotOursError(adminDir, path); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
 	}
-	if why := adminRecordKeepsWorkError(ctx, adminDir); why != nil {
+	why, err := staleRecordKeepsWorkError(ctx, adminDir, path)
+	if err != nil {
+		return err
+	}
+	if why != nil {
 		return policyRefusal(ruleStaleRecordKeepsWork, fmt.Sprintf(
 			"the worktree at %s is gone from disk, but git's admin record of it at %s was left alone because %v; recover or push that work from the record, then run git worktree prune in %s and prepare again; nothing was changed",
 			path, adminDir, why, mainRepo))
@@ -1218,7 +1247,10 @@ func adminRecordOperationStateError(adminDir string) error {
 // without a work tree (`diff-index --cached`, which reads neither the folder
 // nor file stat data):
 //
-//	git --git-dir=<adminDir> diff-index --cached --quiet HEAD --
+//	git --git-dir=<adminDir> --work-tree=<adminDir> diff-index --cached --quiet HEAD --
+//
+// It is asked of a submodule's repository too, whose own core.worktree names a folder
+// that is gone; git would end there, so the record itself is named instead.
 //
 // nil when the record keeps no index (nothing was ever checked out) or its
 // index matches HEAD; an index that differs, or a comparison that fails, counts
@@ -1230,7 +1262,7 @@ func adminRecordStagedChangesError(ctx context.Context, adminDir string) error {
 	} else if err != nil {
 		return fmt.Errorf("whether its index %s keeps staged changes cannot be read (%v)", index, err)
 	}
-	_, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "diff-index", "--cached", "--quiet", "HEAD", "--")
+	_, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "--work-tree="+adminDir, "diff-index", "--cached", "--quiet", "HEAD", "--")
 	if err == nil {
 		return nil
 	}
@@ -1270,10 +1302,11 @@ func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
 // a repository that stores its refs in reftable: git keeps that worktree's own
 // refs (its HEAD, refs/worktree/*, a bisect's refs/bisect/*) in tables under
 // `<adminDir>/reftable/`, not as files under `<adminDir>/refs/` or `HEAD`, so
-// adminRecordWorktreeRefsError and adminRecordDetachedCommitError cannot see a
-// commit only those tables name. Such a record is never cleared here; a person
-// runs git worktree prune. nil when the record has no `reftable/`; one that
-// cannot be read counts as keeping refs.
+// adminRecordWorktreeRefsError cannot see a commit only those tables name. Such
+// a record is never cleared here, except for the one of an unfinished worktree,
+// whose tables are read (unfinishedRecordRefsError); a person runs git worktree
+// prune. nil when the record has no `reftable/`; one that cannot be read counts
+// as keeping refs.
 func adminRecordRefTableError(adminDir string) error {
 	tables := filepath.Join(adminDir, "reftable")
 	if _, err := os.Lstat(tables); errors.Is(err, fs.ErrNotExist) {
@@ -1315,9 +1348,9 @@ func adminRecordWorktreeRefsError(adminDir string) error {
 }
 
 // adminRecordDetachedCommitError says why adminDir is not just stale
-// bookkeeping: its HEAD (`<adminDir>/HEAD`) is detached at a commit that no
-// branch, remote-tracking branch or tag reaches, so the commits made there are
-// reachable only through this record:
+// bookkeeping: its HEAD (`<adminDir>/HEAD`, or the one in its reftable) is
+// detached at a commit that no branch, remote-tracking branch or tag reaches, so
+// the commits made there are reachable only through this record:
 //
 //	git --git-dir=<adminDir> rev-list --ignore-missing --max-count=1 <HEAD> --not --branches --remotes --tags
 //
@@ -1332,6 +1365,9 @@ func adminRecordDetachedCommitError(ctx context.Context, adminDir string) error 
 	head, err := readAdminRecordFile(adminDir, "HEAD")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	if err == nil && adminRecordRefTableError(adminDir) != nil {
+		head, _, err = refTableHead(ctx, adminDir, false)
 	}
 	if err != nil {
 		return fmt.Errorf("whether its HEAD is detached at an unsaved commit cannot be read (%v)", err)
@@ -1387,8 +1423,9 @@ func worktreeFeatureKeyOf(wt resolvedWorktreePath) string {
 // A record is cleared only when ALL of these hold, for every holder, before
 // any is touched:
 //   - its folder is gone (Lstat says so; anything else, or an error, refuses);
-//   - git has not locked it (the owner's way of protecting a worktree on an
-//     unmounted drive);
+//   - no owner has locked it (the way to protect a worktree on an unmounted
+//     drive). The lock that git itself takes while it adds a worktree, left behind
+//     by one that was cut off, is no owner's (leftoverAddLock);
 //   - its path is a platform worktree path under its own root
 //     (resolveWorktreePath on the root three levels up), so a person's own
 //     worktree, or another tool's, is never cleared;
@@ -1441,7 +1478,7 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 		if e.Branch != branch {
 			continue
 		}
-		if pathIdentityKey(e.Path) == pathIdentityKey(mainRepo) {
+		if sameFolder(e.Path, mainRepo) {
 			return false, nil, nil // createWorktree refuses: branch_held_by_root
 		}
 		if _, lerr := os.Lstat(e.Path); !errors.Is(lerr, fs.ErrNotExist) {
@@ -1454,7 +1491,13 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 		}
 		holderRoot := filepath.Dir(filepath.Dir(filepath.Dir(e.Path)))
 		holderWt, perr := resolveWorktreePath(holderRoot, e.Path)
-		if e.Locked || perr != nil {
+		locked := e.Locked
+		if locked {
+			if adminDir, aerr := findAdminDirForPath(mainRepo, e.Path); aerr == nil && adminDir != "" && leftoverAddLock(adminDir) {
+				locked = false
+			}
+		}
+		if locked || perr != nil {
 			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
 				"git still records %q in a worktree at %s that is gone from disk; it is not a platform worktree (or it is locked), so it was left alone: run git worktree prune in %s (or unlock it) and prepare again",
 				branch, e.Path, mainRepo))
@@ -1473,7 +1516,7 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 	for i := range holders {
 		h := &holders[i]
 		// wt's own feature folder is already held by the ensure.
-		if pathIdentityKey(filepath.Dir(h.wt.Abs)) != pathIdentityKey(filepath.Dir(wt.Abs)) {
+		if !sameFolder(filepath.Dir(h.wt.Abs), filepath.Dir(wt.Abs)) {
 			release, herr := holdWorktreeCreation(h.wt)
 			if herr != nil {
 				return false, nil, herr
@@ -1482,7 +1525,7 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 		}
 		// The ensure already swept wt's root; a holder under another root may
 		// not be one the reaper persists.
-		if pathIdentityKey(h.wt.Root) != pathIdentityKey(wt.Root) {
+		if !sameFolder(h.wt.Root, wt.Root) {
 			if perr := trashPointersPendingError(ctx, h.wt.Root); perr != nil {
 				return false, nil, perr
 			}
@@ -1496,7 +1539,11 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 				"git still records %q in a worktree at %s that is gone from disk, and its record could not be found to clear: run git worktree prune in %s and prepare again",
 				branch, h.path, mainRepo))
 		}
-		if why := adminRecordKeepsWorkError(ctx, adminDir); why != nil {
+		why, merr := staleRecordKeepsWorkError(ctx, adminDir, h.path)
+		if merr != nil {
+			return false, nil, merr
+		}
+		if why != nil {
 			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
 				"git still records %q in a worktree at %s that is gone from disk, but its record %s was left alone because %v: recover or push that work, then run git worktree prune in %s and prepare again",
 				branch, h.path, adminDir, why, mainRepo))
@@ -1544,7 +1591,7 @@ func adminRecordBackPointer(adminDir string) (string, error) {
 		return "", errors.New("its back-pointer is empty")
 	}
 	if !filepath.IsAbs(back) {
-		back = filepath.Join(adminDir, back)
+		back = joinFromFolder(adminDir, back)
 	}
 	return filepath.Clean(back), nil
 }

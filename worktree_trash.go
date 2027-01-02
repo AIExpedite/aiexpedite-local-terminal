@@ -522,6 +522,17 @@ func keepTrashEntryInPlace(entry string) error {
 	return cerr
 }
 
+// releaseKeptTrashEntry takes keepTrashEntryInPlace back, for an entry that was looked at
+// after it. An entry whose marker cannot be removed stays kept.
+func releaseKeptTrashEntry(entry string) {
+	root := filepath.Dir(filepath.Dir(filepath.Dir(entry))) // <root>/aixwt/.aix-trash/<entry>
+	if err := removeOneWithin(root, entry+trashHeldSuffix); err != nil {
+		logLocalOnly("[worktree-trash] the marker beside %s could not be removed: %v", entry, err)
+		return
+	}
+	trashKept.remove(entry)
+}
+
 // ─── the removal ────────────────────────────────────────────────────────────
 
 // removeThroughTrash is steps 10 to 12 of a removal, from the rename on (plan
@@ -539,7 +550,7 @@ func keepTrashEntryInPlace(entry string) error {
 // nil for any other removal. The check after the rename then compares the tree
 // with that review instead of with a clean one.
 func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved folderIdentity, adminDir string, checkClean bool,
-	snap *worktreeSnapshot, reviewed *reviewedDiscard, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	snap *worktreeSnapshot, reviewed *reviewedDiscard, unfinished *unfinishedWorktree, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	entry, busyErr, err := renameWorktreeIntoTrash(wt)
 	if err != nil {
 		snap.undoRef(ctx)
@@ -611,6 +622,12 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 			return reviewed.keepChanged(ctx, wt, adminDir, why, out), nil
 		}
 		moved = found
+		res.ChecksPassed = append(res.ChecksPassed, "unchanged_after_rename")
+	}
+	if unfinished != nil {
+		if why := unfinished.changedInTrash(ctx, entry); why != "" {
+			return putBack(why)
+		}
 		res.ChecksPassed = append(res.ChecksPassed, "unchanged_after_rename")
 	}
 	// From here on the entry needs no check: it passed, or a discard has none.
@@ -815,7 +832,7 @@ func adminRecordNotOursError(adminDir, path string) error {
 	if err != nil {
 		return fmt.Errorf("its back-pointer cannot be read: %w", err)
 	}
-	if pathIdentityKey(back) != pathIdentityKey(filepath.Join(path, ".git")) {
+	if !sameFolder(back, filepath.Join(path, ".git")) {
 		return fmt.Errorf("it now names %s, another worktree's", back)
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
@@ -990,10 +1007,11 @@ func movedSubmoduleWorkTree(ctx context.Context, sub submoduleGitDir, oldWorktre
 	if err != nil || !set {
 		return "", false, err
 	}
-	if !isPathWithin(oldWorktree, old) || pathIdentityKey(old) == pathIdentityKey(oldWorktree) {
+	inside, ok := pathInside(oldWorktree, old)
+	if !ok || pathIdentityKey(inside) == pathIdentityKey(oldWorktree) {
 		return "", false, fmt.Errorf("its work tree %s is not inside the worktree %s", old, oldWorktree)
 	}
-	rel, err := filepath.Rel(oldWorktree, old)
+	rel, err := filepath.Rel(oldWorktree, inside)
 	if err != nil {
 		return "", false, err
 	}
@@ -1038,7 +1056,7 @@ func movedSubmoduleWorkTreeSetting(ctx context.Context, sub submoduleGitDir, run
 		return "", false, nil
 	}
 	if !filepath.IsAbs(workTree) {
-		workTree = filepath.Join(sub.Dir, workTree)
+		workTree = joinFromFolder(sub.Dir, workTree)
 	}
 	return filepath.Clean(workTree), true, nil
 }
@@ -1395,7 +1413,9 @@ func trashEntryHeldOnDisk(entry string) (bool, error) {
 // the rename has passed: a `.held` or kept entry keeps its files and is never
 // checked; a removal that recorded the entry settled (trashSettledMarker, a
 // discard included) is not checked again; any other runs the check against the
-// record and the worktree path the record names. Clean, its pointers go and
+// record and the worktree path the record names, or, for a worktree that was
+// never finished, the look its removal stopped before (unfinishedInTrash):
+// files that git had not checked out are no write. Clean, its pointers go and
 // the reaper may delete it. A write, or a check that cannot run, keeps the
 // entry as `<entry>.held` (or in place, by a marker, when that rename fails),
 // and then its pointers go; a check cut short by the caller's context keeps
@@ -1437,9 +1457,20 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 	checked := false
 	if !held && !settled {
 		why, changed := "", false
-		if foreign != nil {
+		var unfinished *unfinishedWorktree
+		if foreign == nil {
+			var uerr error
+			if unfinished, uerr = unfinishedInTrash(adminDir, oldAbs); uerr != nil {
+				return adminDir, fmt.Errorf("whether it was ever finished cannot be read now: %w", uerr)
+			}
+		}
+		switch {
+		case foreign != nil:
 			why, changed = fmt.Sprintf("%s was not deleted: its pointer does not lead to the record of the worktree it was (%v)", entry, foreign), true
-		} else {
+		case unfinished != nil:
+			why = unfinished.changedInTrash(ctx, entry)
+			changed = why != ""
+		default:
 			why, changed, moved = trashEntryChanged(ctx, trashEntryStatus, oldAbs, adminDir, entry)
 		}
 		if changed {
@@ -1453,7 +1484,7 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 			logLocalOnly("[worktree-trash] %s; it is kept as %s", why, kept)
 			entry, held = kept, true
 		} else {
-			checked = true
+			checked = unfinished == nil
 		}
 	}
 	if held && foreign == nil {
@@ -2154,6 +2185,27 @@ func afterTrashReapPass(root string, st trashReapStats) {
 	trashReapRetryAfter(trashReapRetryDelay, func() { enqueueTrashReap(root) })
 }
 
+// trashStillEmptying reports whether the reaper is going to free more space in root's
+// trash: an entry is there that is its to delete, now or once its pointer is settled,
+// and it has not given the root up (afterTrashReapPass).
+func trashStillEmptying(root string) bool {
+	root = filepath.Clean(root)
+	key := pathIdentityKey(root)
+	trashReaper.mu.Lock()
+	_, waiting := trashReaper.pending[key]
+	givenUp := !waiting && trashReaper.retries[key] >= trashReapMaxRetries
+	trashReaper.mu.Unlock()
+	if givenUp {
+		return false
+	}
+	trash := trashDirOf(root)
+	entries, err := os.ReadDir(trash)
+	return err == nil && slices.ContainsFunc(entries, func(e fs.DirEntry) bool {
+		why := trashEntryDeletableError(root, filepath.Join(trash, e.Name()))
+		return why == nil || errors.Is(why, errTrashEntryNotYet)
+	})
+}
+
 // enqueueTrashReap adds root to the reaper's pending set and starts the one
 // reaper goroutine when it is not running; the goroutine drains the set.
 func enqueueTrashReap(root string) {
@@ -2499,7 +2551,7 @@ func trashPointerNamesRecord(root, record string) bool {
 		if lerr != nil || isWorktreeLink(info, entry) || !info.IsDir() {
 			continue
 		}
-		if named, ok := entryPointerRecord(entry); ok && pathIdentityKey(named) == pathIdentityKey(record) {
+		if named, ok := entryPointerRecord(entry); ok && sameFolder(named, record) {
 			return true
 		}
 	}
