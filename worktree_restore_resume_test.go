@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,8 @@ func killedRestore(t *testing.T, req worktreeEnsureRequest, stop func(t *testing
 	t.Helper()
 	before, create, git := worktreeRestoreBeforeWrite, worktreeRestoreBeforeCreate, snapshotRunGit
 	killed := false
+	var res worktreeEnsureResult
+	var err error
 	func() {
 		defer func() {
 			worktreeRestoreBeforeWrite, worktreeRestoreBeforeCreate, snapshotRunGit = before, create, git
@@ -25,10 +28,10 @@ func killedRestore(t *testing.T, req worktreeEnsureRequest, stop func(t *testing
 			killed = true
 			panic("killed")
 		})
-		_, _ = ensureWorktree(context.Background(), req)
+		res, err = ensureWorktree(context.Background(), req)
 	}()
 	if !killed {
-		t.Fatal("the restore never came to where it is killed")
+		t.Fatalf("the restore never came to where it is killed: %+v, %v", res, err)
 	}
 }
 
@@ -120,6 +123,37 @@ func TestRestoreFinishesOneThatWasKilled(t *testing.T) {
 			assertRestored(t, mustEnsure(t, fx.restoreSnapshotReq(saved)), saved, true)
 		})
 	}
+}
+
+// A snapshot of a half restored worktree would be the newest, and hold half of the work.
+func TestRestoreThatWasKilledIsNotSavedAgain(t *testing.T) {
+	fx, path, saved := parked(t, everyShapeFiles, nil, func(worktree string) { everyShape(t, worktree) })
+	cut := func(t *testing.T) {
+		t.Helper()
+		fx.freshWorktree(t, path)
+		killedRestore(t, fx.restoreSnapshotReq(saved), killBeforeCreating)
+	}
+
+	t.Run("it is kept, and the next ensure finishes it", func(t *testing.T) {
+		cut(t)
+		before := treeOnDisk(t, path)
+		res := mustRemove(t, fx.snapshotReq())
+		if !res.Kept || res.KeptReason != keptReasonUncommittedWork || res.KeptCode != keptCodeOperationInProgress || res.SnapshotRef != "" {
+			t.Fatalf("removal = %+v, want the folder kept and no snapshot", res)
+		}
+		if now := treeOnDisk(t, path); !maps.Equal(before, now) {
+			t.Fatalf("the folder holds\n%v\nwant\n%v", now, before)
+		}
+		assertRestored(t, mustEnsure(t, fx.restoreSnapshotReq(saved)), saved, false)
+		saved = mustRemove(t, fx.snapshotReq())
+		assertSnapshotted(t, fx, saved, path)
+	})
+	t.Run("a commit made in it ends that", func(t *testing.T) {
+		cut(t)
+		wtMustGit(t, path, "commit", "--quiet", "--all", "-m", "went on without it")
+		wtWrite(t, filepath.Join(path, "later.txt"), "later\n")
+		assertSnapshotted(t, fx, mustRemove(t, fx.snapshotReq()), path)
+	})
 }
 
 // The root's copy of `.env` is gone when the restore is killed, and no copy of the

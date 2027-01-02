@@ -275,6 +275,25 @@ func (r *snapshotRestore) removePending() {
 	}
 }
 
+// halfRestored is the snapshot commit that a restore which was cut off had begun to put
+// into the finished worktree of adminDir, or "". It is none any more once the worktree
+// is at another commit than head, where the snapshot cannot go, or the snapshot is gone.
+// The only error is git's time running out.
+func halfRestored(ctx context.Context, mainRepo, adminDir, head string) (string, error) {
+	commit, err := readAdminRecordFile(adminDir, restorePendingFile)
+	if err != nil || !gitShaPattern.MatchString(commit) {
+		return "", nil
+	}
+	parent, err := snapshotGitCall{dir: mainRepo}.value(ctx, "rev-parse", "--verify", "--quiet", commit+"^1")
+	if wtGitTimedOut(err) {
+		return "", err
+	}
+	if err != nil || parent != head {
+		return "", nil
+	}
+	return commit, nil
+}
+
 // restoreReadFailure is the error of a step before anything was written. Out of
 // time stays a command error, like every read of an ensure.
 func restoreReadFailure(wt resolvedWorktreePath, what string, err error) error {
