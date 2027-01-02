@@ -25,6 +25,17 @@ import (
 // without an index. git has taken its lock off the record already.
 func (fx wtFixture) cutInCheckout(t *testing.T, feature string) (req worktreeEnsureRequest, wt resolvedWorktreePath, record string) {
 	t.Helper()
+	req, wt, record = fx.cutAfterCheckout(t, feature)
+	mustDo(t, os.Remove(filepath.Join(record, "index")))
+	wtWrite(t, filepath.Join(wt.Abs, "before.txt"), "the con")
+	mustDo(t, os.Remove(filepath.Join(wt.Abs, "zlast.txt")))
+	return req, wt, record
+}
+
+// cutAfterCheckout is cutInCheckout for an app that was killed when git had just written
+// every file and the index.
+func (fx wtFixture) cutAfterCheckout(t *testing.T, feature string) (req worktreeEnsureRequest, wt resolvedWorktreePath, record string) {
+	t.Helper()
 	branch := "feature/" + feature
 	req = fx.featureReq(feature+"-a1b2c3d4e5f6", branch)
 	wt = resolvedReq(t, req)
@@ -33,11 +44,7 @@ func (fx wtFixture) cutInCheckout(t *testing.T, feature string) (req worktreeEns
 	turn.making.mark.Commit = wtMustGit(t, fx.MainRepo, "rev-parse", "origin/main")
 	mustDo(t, writeWorktreeMark(wt, makingMarkSuffix, turn.making.mark))
 	wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "--no-track", "-B", branch, "--", wt.Abs, "origin/main")
-	record = unfinishedRecord(t, fx, wt)
-	mustDo(t, os.Remove(filepath.Join(record, "index")))
-	wtWrite(t, filepath.Join(wt.Abs, "before.txt"), "the con")
-	mustDo(t, os.Remove(filepath.Join(wt.Abs, "zlast.txt")))
-	return req, wt, record
+	return req, wt, unfinishedRecord(t, fx, wt)
 }
 
 // takeOff deletes names from dir.
@@ -148,11 +155,87 @@ func TestAMakingInRefTablesThatGitWasTakingBackIsMadeAgain(t *testing.T) {
 	inRefTables(t, fx)
 	states := []undoneState{{name: "without the tables", leave: func(t *testing.T, _ wtFixture, _ resolvedWorktreePath, record string) {
 		takeOff(t, record, "reftable")
+	}}, {name: "before its first table", leave: func(t *testing.T, _ wtFixture, _ resolvedWorktreePath, record string) {
+		takeOff(t, record, "reftable")
+		mustDo(t, os.Mkdir(filepath.Join(record, "reftable"), 0o755))
+		wtWrite(t, filepath.Join(record, "locked"), "initializing")
 	}}}
 	for _, name := range []string{"without the way to the repository", "without HEAD either", "only without HEAD"} {
 		states = append(states, undoneStates[slices.IndexFunc(undoneStates, func(s undoneState) bool { return s.name == name })])
 	}
 	assertUndoneStates(t, fx, states)
+}
+
+// git goes on for a moment when every file and the index are there. The repository's own
+// HEAD is at another commit here, which says nothing of a worktree.
+func TestAWholeCheckoutThatGitWasTakingBackIsMadeAgain(t *testing.T) {
+	type state struct {
+		name  string
+		leave func(t *testing.T, record string)
+	}
+	gone := func(names ...string) func(*testing.T, string) {
+		return func(t *testing.T, record string) { takeOff(t, record, names...) }
+	}
+	// git's record of a worktree has one table when the worktree is new.
+	table := func(t *testing.T, record string) string {
+		list, err := os.ReadFile(filepath.Join(record, "reftable", "tables.list"))
+		mustDo(t, err)
+		return filepath.Join("reftable", strings.Fields(string(list))[0])
+	}
+	for kind, states := range map[string][]state{
+		"files": {
+			{"without the way to the repository", gone("commondir")},
+			{"without HEAD", gone("commondir", "gitdir", "HEAD")},
+		},
+		"tables": {
+			{"without the way to the repository", gone("commondir")},
+			{"without the list of its tables", gone("reftable/tables.list")},
+			{"without a table that is listed", func(t *testing.T, record string) { takeOff(t, record, table(t, record)) }},
+			{"without its tables while it is locked", func(t *testing.T, record string) {
+				takeOff(t, record, "reftable")
+				wtWrite(t, filepath.Join(record, "locked"), "initializing")
+			}},
+		},
+	} {
+		t.Run(kind, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			cleanTrashLinkSafely(t, fx.Root)
+			newCheckoutGate(t, fx)
+			if kind == "tables" {
+				inRefTables(t, fx)
+			}
+			if wtMustGit(t, fx.MainRepo, "rev-parse", "HEAD") == wtMustGit(t, fx.MainRepo, "rev-parse", "origin/main") {
+				t.Fatal("premise: the repository's own HEAD is where the worktree is made")
+			}
+			for i, state := range states {
+				t.Run(state.name, func(t *testing.T) {
+					req, wt, record := fx.cutAfterCheckout(t, "whole-"+string(rune('a'+i)))
+					state.leave(t, record)
+					assertKeepsOnly(t, fx, req, wt)
+					edited := filepath.Join(wt.Abs, "before.txt")
+					was, err := os.ReadFile(edited)
+					mustDo(t, err)
+					wtWrite(t, edited, "mine\n")
+					_, err = ensureWorktree(context.Background(), req)
+					assertEnsureRule(t, err, ruleIncompleteKeepsWork)
+					if !strings.Contains(err.Error(), "(1): before.txt.") {
+						t.Fatalf("the refusal does not name before.txt, and only that: %v", err)
+					}
+					wtWrite(t, edited, string(was))
+					res, err := ensureWorktree(context.Background(), req)
+					if err != nil || !res.Created || res.Dirty {
+						t.Fatalf("res = %+v, err = %v, want it made again", res, err)
+					}
+					assertComplete(t, fx, res.Path)
+
+					_, wt, record = fx.cutAfterCheckout(t, "whole-removed-"+string(rune('a'+i)))
+					state.leave(t, record)
+					assertRemoved(t, mustRemove(t, fx.removeReq(wt.Rel)), wt.Abs)
+					assertNothingLeft(t, fx, wt)
+				})
+			}
+		})
+	}
 }
 
 // assertUndoneStates checks for each state that a file of somebody's keeps the folder, and

@@ -511,13 +511,34 @@ func recordIsGoing(adminDir string) bool {
 		}
 		return strings.Trim(text, "\x00") // all that a power cut can leave of it
 	}
-	isGone := func(name string) bool {
-		_, err := os.Lstat(filepath.Join(adminDir, name))
+	head := line("HEAD")
+	return head == "" || line("commondir") == "" || head == refTableStubHead && lacksRefTables(adminDir)
+}
+
+// lacksRefTables reports whether the record at adminDir, whose refs are in reftable, has
+// no list of its tables yet, or any more, or lacks one that the list names. git replaces
+// the list as a whole, when the tables that it names are there.
+func lacksRefTables(adminDir string) bool {
+	var list []byte
+	var entries []strictEntry
+	record, err := openAdminRecord(adminDir)
+	if err == nil {
+		defer record.Close()
+		var tables *strictDir
+		if tables, err = record.dir("reftable"); err == nil {
+			defer tables.Close()
+			if list, _, err = tables.readFile("tables.list", gitPointerLimit); err == nil {
+				entries, err = tables.list()
+			}
+		}
+	}
+	if err != nil {
 		return errors.Is(err, fs.ErrNotExist)
 	}
-	head := line("HEAD")
-	// Which of its tables a record in reftable lacks is not seen by looking at it.
-	return head == "" || line("commondir") == "" || head == refTableStubHead && isGone("locked") && isGone("index")
+	names := strings.Fields(strings.Trim(string(list), "\x00"))
+	return len(names) == 0 || slices.ContainsFunc(names, func(name string) bool {
+		return !slices.ContainsFunc(entries, func(e strictEntry) bool { return e.name == name })
+	})
 }
 
 // refTableStubHead is the HEAD file of a repository, or a record, whose HEAD is in reftable.
@@ -1200,6 +1221,12 @@ func (l *unfinishedLook) foreign(ctx context.Context, gitDir, workTree, commit, 
 		return nil, err
 	}
 	for _, e := range changed {
+		if len(e) > 3 && gitDir == l.elsewhere {
+			// The first letter compares the commit with that other folder's HEAD.
+			if e = " " + e[1:]; e[1] == ' ' {
+				continue
+			}
+		}
 		if len(e) > 3 && !notCheckedOut[e[3:]] && (ended || !strings.HasPrefix(e, " D ")) {
 			found = append(found, e[:3]+at+e[3:])
 		}
