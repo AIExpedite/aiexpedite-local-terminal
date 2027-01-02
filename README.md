@@ -500,7 +500,7 @@ parts by measured durations instead of by count. To run what one Windows job
 runs:
 
 ```
-go run ./tools/testshards -shards 2 -part 1/2 -weights tools/testshards/weights/windows.json
+go run ./tools/testshards -shards 2 -part 1/3 -weights tools/testshards/weights/windows.json
 ```
 
 A test the weights file does not name gets its default weight, so new tests need

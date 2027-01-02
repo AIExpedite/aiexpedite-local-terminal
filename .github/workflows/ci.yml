@@ -15,7 +15,7 @@ name: ci
 #
 #   test/ubuntu-latest (i/5)    root package under -race, with coverage
 #   test-tools/ubuntu-latest    gofmt, vet, build, ./tools/..., WhatsApp on one CPU
-#   test/windows-latest (i/2)   root package in two processes; ./tools/... in shard 1
+#   test/windows-latest (i/3)   root package in two processes; ./tools/... in shard 1
 #   test/macos-latest           everything, as one job
 #   test-report                 combines the shards' coverage and results
 #
@@ -333,7 +333,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2]
+        part: [1, 2, 3]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
