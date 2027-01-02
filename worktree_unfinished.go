@@ -264,6 +264,8 @@ type worktreeMaking struct {
 	mark     worktreeMark
 	// resumed: an earlier turn began it, and was cut off in its restore.
 	resumed bool
+	// restored is the files of the saved work that was put back.
+	restored []string
 }
 
 // runWorktreeAdd runs `git worktree add` with options, for the turn whose work runs on

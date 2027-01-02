@@ -25,10 +25,12 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -262,6 +264,13 @@ func (c checkoutFiles) ignores(ctx context.Context, rel string) (bool, error) {
 	})
 }
 
+// ignoringFiles is ignoringFiles of worktree_git.go, in the checkout.
+func (c checkoutFiles) ignoringFiles(ctx context.Context, names []string) (map[string]string, error) {
+	return ignoringFiles(names, func(stdin string, args ...string) (string, error) {
+		return c.run(ctx, snapshotGitCall{dir: c.dir, stdin: stdin}, args...)
+	})
+}
+
 func (c checkoutFiles) run(ctx context.Context, call snapshotGitCall, args ...string) (string, error) {
 	if c.gitDir != "" {
 		args = append([]string{"--git-dir=" + c.gitDir, "--work-tree=" + c.dir}, args...)
@@ -354,7 +363,11 @@ func seedNewWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	if err := turn.willPutInto(paths); err != nil {
 		return err
 	}
-	seedAllowlistedFiles(ctx, mainRepo, wt, files, res)
+	rulesHold, err := turn.restoredStayIgnored(ctx, files)
+	if err != nil {
+		return err
+	}
+	seedAllowlistedFiles(ctx, mainRepo, wt, files, rulesHold, res)
 	if err := turn.didPutInto(paths, res.SeededNow); err != nil {
 		return err
 	}
@@ -365,6 +378,37 @@ func seedNewWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 		res.Notes = append(res.Notes, fmt.Sprintf("not seeded: %d more files, past the limit of %d", len(rest), maxSeedFiles))
 	}
 	return nil
+}
+
+// seedRulesCheck says, after the .gitignore rel was copied, why it must go out again.
+type seedRulesCheck func(rel string) (reason string, err error)
+
+// restoredStayIgnored is the check for the files that this making put back from saved
+// work and that git ignores. A rule of a .gitignore that is copied beside them can take
+// one out of what is ignored, and the next `git add -A` would commit it. nil when files,
+// those to be copied, hold no such rules.
+func (t *worktreeTurn) restoredStayIgnored(ctx context.Context, files []worktreeSeedFile) (seedRulesCheck, error) {
+	if t.making == nil || !slices.ContainsFunc(files, func(f worktreeSeedFile) bool { return isGitignore(filepath.ToSlash(f.File)) }) {
+		return nil, nil
+	}
+	here := filesOf(t.wt)
+	before, err := here.ignoringFiles(ctx, t.making.restored)
+	if err != nil {
+		return nil, restoreReadFailure(t.wt, "which of the files that were put back git ignores could not be read", err)
+	}
+	ignored := slices.Sorted(maps.Keys(before))
+	return func(rel string) (string, error) {
+		now, err := here.ignoringFiles(ctx, ignored)
+		if err != nil {
+			return seedSkipIgnoreCheckFailed, fmt.Errorf("whether git still ignores the files that were put back, beside %s, could not be read: %s", rel, worktreeGitDetail(t.wt.Abs, err))
+		}
+		for _, name := range ignored {
+			if _, still := now[name]; !still {
+				return seedSkipNotIgnored, fmt.Errorf("with %s in the worktree git would no longer ignore %s, which was put back from the saved work", rel, name)
+			}
+		}
+		return "", nil
+	}, nil
 }
 
 // skipSeed records a file that was not copied, and adds detail, when there is
@@ -409,7 +453,8 @@ func seedPathOf(file string) (string, error) {
 // those the request or the root's `.worktreeinclude` names, when they are not
 // the root checkout's copy. At most maxSeedFiles, each at most
 // maxSeedFileBytes; whatever is past those bounds goes with the folder, as every
-// other ignored file does. An ignored .gitignore above one of them comes with it.
+// other ignored file does. An ignored file with the rules that ignore one of them comes
+// with it, and when that cannot be saved the folder stays (rulesComeBack).
 //
 // An error means it is not known whether there is such work, so nothing may be
 // removed: a snapshotRefusedError, or a git call that ran out of time.
@@ -420,30 +465,141 @@ func ignoredFilesToSave(ctx context.Context, mainRepo string, wt resolvedWorktre
 // ignoredFilesToSaveIn is ignoredFilesToSave of the worktree wt whose files are at
 // here: where it was, or where the rename to trash has moved them.
 func ignoredFilesToSaveIn(ctx context.Context, mainRepo string, here checkoutFiles, wt resolvedWorktreePath, req worktreeRemoveRequest) ([]string, error) {
-	const step = "listing the ignored files to save"
+	save, err := declaredFilesToSave(ctx, mainRepo, here, wt, req)
+	if err == nil {
+		err = here.rulesComeBack(ctx, save)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return save, nil
+}
+
+const savingIgnoredStep = "listing the ignored files to save"
+
+// rulesComeBack refuses a snapshot of save when git ignores one of these files by a rule
+// that would be gone when they are put back: its file is ignored itself, and is not one
+// of save. The restored file, which may be a secret, would then be an ordinary new one,
+// for the next `git add -A` to commit.
+func (c checkoutFiles) rulesComeBack(ctx context.Context, save []string) error {
+	rules, err := c.ignoringFiles(ctx, save)
+	if err != nil {
+		return snapshotFailure(savingIgnoredStep, err)
+	}
+	saved, asked := map[string]bool{}, map[string]bool{}
+	for _, name := range save {
+		saved[pathIdentityKey(name)] = true
+	}
+	for _, name := range save {
+		file := filepath.FromSlash(rules[name])
+		absolute := filepath.IsAbs(file)
+		if inside, ok := pathInside(c.dir, file); ok && absolute {
+			file, _ = filepath.Rel(c.dir, inside)
+		}
+		key := pathIdentityKey(filepath.ToSlash(file))
+		if !filepath.IsLocal(file) || saved[key] || asked[key] {
+			continue // git reads it from outside the checkout, or it comes back too
+		}
+		asked[key] = true
+		code, why, err := c.goesWithFolder(ctx, filepath.ToSlash(file))
+		if err != nil {
+			return snapshotFailure(savingIgnoredStep, err)
+		}
+		if code == "" {
+			continue
+		}
+		if absolute && why == "" {
+			why = "the settings of git name it by its full path"
+		}
+		return &snapshotRefusedError{code: code, detail: fmt.Sprintf(
+			"%s is kept out of commits only by a rule in %s, and that file cannot be saved with it: %s. Put back alone, %s would be taken into the next commit, so nothing was removed. "+
+				"Move the rule into a .gitignore that is committed, or keep a copy of %s somewhere else and delete it here",
+			name, filepath.ToSlash(file), cmp.Or(why, "it could not be read"), name, name)}
+	}
+	return nil
+}
+
+// goesWithFolder is the code to keep the folder with when git ignores the file rel, which
+// no snapshot holds, and why it holds none. No code: the file comes back with the folder.
+func (c checkoutFiles) goesWithFolder(ctx context.Context, rel string) (code, why string, err error) {
+	var info fs.FileInfo
+	at := ""
+	for _, name := range strings.Split(rel, "/") {
+		at = path.Join(at, name)
+		full := filepath.Join(c.dir, filepath.FromSlash(at))
+		if info, err = os.Lstat(full); err != nil {
+			return "", "", err
+		}
+		if isWorktreeLink(info, full) { // git answers for nothing behind it
+			why = "it is a link, or behind one"
+			break
+		}
+	}
+	ignored, err := c.ignores(ctx, at)
+	if err != nil && !saysPathIsInSubmodule(err) {
+		return "", "", err
+	}
+	if !ignored {
+		return "", "", nil
+	}
+	if why == "" && info.Size() > maxSeedFileBytes {
+		return keptCodeSnapshotTooLarge, fmt.Sprintf("it is %d bytes, and a file of this kind is saved up to %d", info.Size(), maxSeedFileBytes), nil
+	}
+	return keptCodeSnapshotFailed, why, nil
+}
+
+// declaredFilesToSave is ignoredFilesToSaveIn without the check of their rules.
+func declaredFilesToSave(ctx context.Context, mainRepo string, here checkoutFiles, wt resolvedWorktreePath, req worktreeRemoveRequest) ([]string, error) {
+	const step = savingIgnoredStep
 	var save []string
 	seen := map[string]bool{}
-	// saveRules adds the .gitignore files above rel that git ignores themselves,
-	// such as the `*` a tool writes into a folder of its own. They are in no commit,
-	// and without them a restore would bring rel back as a file git does not ignore.
-	saveRules := func(rel string) error {
+	// saveRules adds the files with ignore rules for rel that git ignores themselves: the
+	// .gitignore files above it, such as the `*` a tool writes into a folder of its own,
+	// and a core.excludesFile inside the checkout. They are in no commit, and without
+	// them a restore would bring rel back as a file git does not ignore.
+	var excludes *excludesFile
+	saveRule := func(name string) error {
+		info, err := os.Lstat(filepath.Join(here.dir, filepath.FromSlash(name)))
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxSeedFileBytes ||
+			slices.Contains(save, name) || refuseLinkedComponents(here.dir, name) != nil {
+			return nil
+		}
+		ignored, err := here.ignores(ctx, name)
+		if err != nil && !saysPathIsInSubmodule(err) {
+			return snapshotFailure(step, err)
+		}
+		if ignored {
+			seen[name] = true
+			save = append(save, name)
+		}
+		return nil
+	}
+	saveRulesAbove := func(rel string) error {
 		for dir := path.Dir(rel); ; dir = path.Dir(dir) {
-			name := path.Join(dir, ".gitignore")
-			info, err := os.Lstat(filepath.Join(here.dir, filepath.FromSlash(name)))
-			if err == nil && info.Mode().IsRegular() && info.Size() <= maxSeedFileBytes && !slices.Contains(save, name) {
-				ignored, err := here.ignores(ctx, name)
-				if err != nil {
-					return snapshotFailure(step, err)
-				}
-				if ignored {
-					seen[name] = true
-					save = append(save, name)
-				}
-			}
-			if dir == "." {
-				return nil
+			if err := saveRule(path.Join(dir, ".gitignore")); err != nil || dir == "." {
+				return err
 			}
 		}
+	}
+	saveRules := func(rel string) error {
+		if err := saveRulesAbove(rel); err != nil {
+			return err
+		}
+		if excludes == nil {
+			file, err := excludesFileIn(ctx, here.git, here.dir)
+			if err != nil {
+				return snapshotFailure(step, err)
+			}
+			excludes = &file
+			// One by an absolute path is this folder's alone: a new folder has none of it.
+			if file.in != "" && file.relative {
+				if err := saveRule(file.in); err != nil {
+					return err
+				}
+				return saveRulesAbove(file.in)
+			}
+		}
+		return nil
 	}
 	consider := func(rel string, ignored bool) error {
 		if seen[rel] || len(save) >= maxSeedFiles {

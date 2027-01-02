@@ -244,6 +244,7 @@ func (r *snapshotRestore) settled() error {
 		r.removePending()
 		return nil
 	}
+	r.turn.making.restored = r.holds
 	if err := r.turn.didPutInto(r.holds, r.holds); err != nil {
 		return err
 	}

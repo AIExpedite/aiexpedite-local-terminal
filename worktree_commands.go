@@ -1255,8 +1255,9 @@ func ensureCompanion(
 //
 // A file is copied only when git ignores it in the NEW worktree, whose branch
 // has a `.gitignore` of its own: one it does not ignore is an ordinary untracked
-// file there, which a coding agent's `git add -A` commits and pushes.
-func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreePath, files []worktreeSeedFile, res *worktreeEnsureResult) {
+// file there, which a coding agent's `git add -A` commits and pushes. rulesHold is what
+// a copied .gitignore must leave true (restoredStayIgnored).
+func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreePath, files []worktreeSeedFile, rulesHold seedRulesCheck, res *worktreeEnsureResult) {
 	// A .gitignore that is copied counts for what is below it. So those go first, and the one
 	// of a folder before those further down: each file is checked against the rules that it
 	// will have here. core.excludesFile needs no such place, because every other rule goes
@@ -1269,7 +1270,7 @@ func seedAllowlistedFiles(ctx context.Context, mainRepo string, wt resolvedWorkt
 			res.skipSeed(f, seedSkipUnsafePath, err.Error())
 			continue
 		}
-		if reason, err := copySeedFile(ctx, mainRepo, wt, rel); err != nil {
+		if reason, err := copySeedFile(ctx, mainRepo, wt, rel, rulesHold); err != nil {
 			res.skipSeed(f, reason, err.Error())
 			continue
 		}
@@ -1298,7 +1299,7 @@ func seedRank(file string) int {
 // reached through a link, nor is a hard link read: `config` -> `/etc` would copy a
 // file from outside the checkout into the agent's hands, and a link in the worktree
 // would write one outside it. Both are refused by the open itself (strict_dir.go).
-func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath, rel string) (reason string, err error) {
+func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath, rel string, rulesHold seedRulesCheck) (reason string, err error) {
 	const inRoot, inWorktree = "in the root checkout", "in the worktree"
 	// git answers for no path behind a link, so a link there is said first.
 	if refuseLinkedComponents(wt.Abs, rel) != nil {
@@ -1352,7 +1353,9 @@ func copySeedFile(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
 		return "", nil
 	}
 	// Its rules count now, for itself too: `*` and then `!.gitignore` leaves it in the open.
-	reason, err = mustBeIgnored()
+	if reason, err = mustBeIgnored(); err == nil && rulesHold != nil {
+		reason, err = rulesHold(rel)
+	}
 	if err != nil {
 		if left := tryWorktreeMark(worktreeMarkPatience, func() error { return removeOneWithin(wt.Root, dst) }); left != nil {
 			err = fmt.Errorf("%w, and it could not be taken out again: %s", err, withoutPaths(left))

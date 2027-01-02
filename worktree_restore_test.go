@@ -786,6 +786,165 @@ func TestRestoredIgnoredFileStaysIgnored(t *testing.T) {
 	}
 }
 
+// The root checkout has a .gitignore of its own that takes a file out of what is ignored.
+// Copied beside that file, which was put back, it would leave it in the open. So it goes
+// out again and is reported, also when the app is ended in between.
+func TestRestoredIgnoredFileStaysIgnoredBesideACopiedGitignore(t *testing.T) {
+	patientRenames(t)
+	const rules, secret, other = "config/.gitignore", "config/secret.env", "config/local.json"
+	for name, tc := range map[string]struct {
+		rules           string
+		seeded, skipped []string
+	}{
+		"its rule is about the file":    {"!secret.env\n", []string{other}, []string{rules + ": not_ignored_in_worktree"}},
+		"its rule is about another one": {"!public.txt\n", []string{rules, other}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const ignored = "config/*\n"
+			fx := includeFixture(t, ignored, ignored, map[string]string{rules: tc.rules, other: "{}\n"})
+			since := time.Now()
+			path := mustEnsure(t, fx.ensureReq(restoreTestBranch)).Path
+			wtWrite(t, filepath.Join(path, filepath.FromSlash(secret)), "only here\n")
+			wtWrite(t, filepath.Join(path, "new.txt"), "new\n")
+			remove := fx.snapshotReq()
+			remove.IncludeFiles = []string{secret}
+			saved := mustRemove(t, remove)
+			assertSnapshotted(t, fx, saved, path)
+
+			for how, req := range map[string]worktreeEnsureRequest{"named": fx.restoreSnapshotReq(saved), "looked for": fx.sinceReq(since)} {
+				for _, step := range []string{"", "restoring", "seeded"} {
+					wt := resolvedReq(t, req)
+					fx.takeWorktreeAway(t, wt)
+					req.CopyUntracked = []string{rules, other}
+					if step != "" {
+						cutRestore(t, req, step)
+					}
+					res := mustEnsure(t, req)
+					assertRestored(t, res, saved, false)
+					assertBody(t, filepath.Join(path, filepath.FromSlash(secret)), "only here\n")
+					if got := rawStatus(t, path); got != "?? new.txt\x00" {
+						t.Errorf("%s, ended at %q: git add -A would commit %q", how, step, got)
+					}
+					if !slices.Equal(res.SeededNow, tc.seeded) || !slices.Equal(skipsOf(res), tc.skipped) {
+						t.Errorf("%s, ended at %q: seeded %q, skipped %q, want %q and %q", how, step, res.SeededNow, skipsOf(res), tc.seeded, tc.skipped)
+					}
+					if said := slices.ContainsFunc(res.Notes, func(n string) bool { return strings.Contains(n, rules) && strings.Contains(n, secret) }); said != (tc.skipped != nil) {
+						t.Errorf("%s, ended at %q: notes = %q", how, step, res.Notes)
+					}
+				}
+			}
+		})
+	}
+}
+
+// git can read what it ignores from a file that core.excludesFile names inside the
+// checkout. One that git ignores itself is in no commit, so it is saved and comes back
+// with the file it is about.
+func TestRestoredIgnoredFileStaysIgnoredByAnExcludesFile(t *testing.T) {
+	for name, tc := range map[string]struct {
+		excludes string
+		files    map[string]string
+		saved    []string
+	}{
+		"that ignores itself": {"local.ignore", map[string]string{"local.ignore": "secret.env\n/local.ignore\n"},
+			[]string{"conf/secret.env", "local.ignore"}},
+		"that another one ignores": {"tools/rules", map[string]string{"tools/rules": "secret.env\n", "tools/.gitignore": "*\n"},
+			[]string{"conf/secret.env", "tools/.gitignore", "tools/rules"}},
+		"that git shows": {"local.ignore", map[string]string{"local.ignore": "secret.env\n"},
+			[]string{"conf/secret.env", "local.ignore"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := includeFixture(t, ".env\n", ".env\n", nil)
+			wtMustGit(t, fx.MainRepo, "config", "core.excludesFile", tc.excludes)
+			path := mustEnsure(t, fx.ensureReq(restoreTestBranch)).Path
+			for file, body := range tc.files {
+				wtWrite(t, filepath.Join(path, filepath.FromSlash(file)), body)
+			}
+			wtWrite(t, filepath.Join(path, "conf", "secret.env"), "only here\n")
+			status := rawStatus(t, path)
+			if strings.Contains(status, "secret") {
+				t.Fatalf("status = %q, so this test proves nothing", status)
+			}
+			remove := fx.snapshotReq()
+			remove.IncludeFiles = []string{"conf/secret.env"}
+			saved := mustRemove(t, remove)
+			assertSnapshotted(t, fx, saved, path)
+			if !slices.Equal(saved.SnapshotPaths, tc.saved) {
+				t.Fatalf("snapshotPaths = %q, want %q", saved.SnapshotPaths, tc.saved)
+			}
+
+			assertRestored(t, mustEnsure(t, fx.restoreSnapshotReq(saved)), saved, false)
+			assertBody(t, filepath.Join(path, "conf", "secret.env"), "only here\n")
+			if got := rawStatus(t, path); got != status {
+				t.Fatalf("status = %q, want %q", got, status)
+			}
+		})
+	}
+}
+
+// A file with the only rule that ignores a saved one, which cannot be saved itself: put
+// back without it, the saved file would be in the open. The folder stays, and the answer
+// says what to do. Where another rule ignores the file too, nothing keeps the folder.
+func TestSnapshotKeepsAFolderWhoseIgnoreRulesCannotBeSaved(t *testing.T) {
+	const secret = "conf/secret.env"
+	large := "secret.env\n" + strings.Repeat("# a long list\n", maxSeedFileBytes/14+1)
+	write := func(name, body string) func(t *testing.T, fx wtFixture, path string) {
+		return func(t *testing.T, _ wtFixture, path string) {
+			wtWrite(t, filepath.Join(path, filepath.FromSlash(name)), body)
+		}
+	}
+	for _, tc := range []struct {
+		name, committed, excludes string
+		rules                     func(t *testing.T, fx wtFixture, path string)
+		code, file                string // "" for a folder that goes
+	}{
+		{"an excludes file that is too large", "", "local.ignore", write("local.ignore", large+"/local.ignore\n"), keptCodeSnapshotTooLarge, "local.ignore"},
+		{"a .gitignore that is too large", "", "", write("conf/.gitignore", large+".gitignore\n"), keptCodeSnapshotTooLarge, "conf/.gitignore"},
+		{"an excludes file that is a link", "", "local.ignore", func(t *testing.T, fx wtFixture, path string) {
+			target := filepath.Join(fx.Base, "rules")
+			wtWrite(t, target, "secret.env\n/local.ignore\n")
+			if err := os.Symlink(target, filepath.Join(path, "local.ignore")); err != nil {
+				t.Skipf("no links here: %v", err)
+			}
+		}, keptCodeSnapshotFailed, "local.ignore"},
+		{"an excludes file behind a linked folder", "", "tools/rules", func(t *testing.T, fx wtFixture, path string) {
+			target := filepath.Join(fx.Base, "shared")
+			wtWrite(t, filepath.Join(target, "rules"), "secret.env\n/tools\n")
+			makeAbsDirLink(t, filepath.Join(path, "tools"), target)
+		}, keptCodeSnapshotFailed, "tools/rules"},
+		{"one that is too large, beside a committed rule", "secret.env\n", "local.ignore", write("local.ignore", large+"/local.ignore\n"), "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := includeFixture(t, ".env\n"+tc.committed, ".env\n"+tc.committed, nil)
+			if tc.excludes != "" {
+				wtMustGit(t, fx.MainRepo, "config", "core.excludesFile", tc.excludes)
+			}
+			path := mustEnsure(t, fx.ensureReq(restoreTestBranch)).Path
+			tc.rules(t, fx, path)
+			wtWrite(t, filepath.Join(path, filepath.FromSlash(secret)), "only here\n")
+			if got := rawStatus(t, path); got != "" {
+				t.Fatalf("status = %q, so this test proves nothing", got)
+			}
+			remove := fx.snapshotReq()
+			remove.IncludeFiles = []string{secret}
+			res := mustRemove(t, remove)
+			if tc.code == "" {
+				assertSnapshotted(t, fx, res, path)
+				assertRestored(t, mustEnsure(t, fx.restoreSnapshotReq(res)), res, false)
+				if got := rawStatus(t, path); got != "" {
+					t.Fatalf("status = %q, want the file ignored", got)
+				}
+				return
+			}
+			assertSnapshotKept(t, fx, res, path, tc.code)
+			if !strings.Contains(res.Detail, secret) || !strings.Contains(res.Detail, tc.file) || !strings.Contains(res.Detail, "Move the rule") {
+				t.Fatalf("detail = %q, want both files named and what to do", res.Detail)
+			}
+			assertBody(t, filepath.Join(path, filepath.FromSlash(secret)), "only here\n")
+		})
+	}
+}
+
 // ─── with a branch reset ────────────────────────────────────────────────────
 
 func TestRestoreAfterAResetThatMovedTheBranch(t *testing.T) {

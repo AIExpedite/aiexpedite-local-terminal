@@ -150,12 +150,19 @@ func (p *exposedFiles) why(err error) string {
 type excludesFile struct {
 	path string // absolute, "" for none
 	in   string // its name in the worktree, with slashes, or "" when it is not in there
+	// relative: every checkout has its own, and one that is moved takes it along.
+	relative bool
 }
 
 // excludesFileOf reads it. git looks for a relative one from the root of the checkout
 // it works in, so every worktree has its own, which a commit can track.
 func excludesFileOf(ctx context.Context, worktree string) (excludesFile, error) {
-	set, err := wtGitReadRaw(ctx, worktree, "config", "-z", "--type=path", "--get", "core.excludesFile")
+	return excludesFileIn(ctx, wtGitReadRaw, worktree)
+}
+
+// excludesFileIn is excludesFileOf through git.
+func excludesFileIn(ctx context.Context, git wtGitRunner, worktree string) (excludesFile, error) {
+	set, err := git(ctx, worktree, "config", "-z", "--type=path", "--get", "core.excludesFile")
 	if gitConfigKeyAbsent(err) {
 		return excludesFile{}, nil
 	}
@@ -164,7 +171,7 @@ func excludesFileOf(ctx context.Context, worktree string) (excludesFile, error) 
 		return excludesFile{}, err
 	}
 	if !filepath.IsAbs(file.path) {
-		file.path = joinFromFolder(worktree, file.path)
+		file.path, file.relative = joinFromFolder(worktree, file.path), true
 	}
 	if inside, ok := pathInside(worktree, file.path); ok {
 		file.in, err = filepath.Rel(worktree, inside)
