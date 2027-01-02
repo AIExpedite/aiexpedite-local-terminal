@@ -990,7 +990,7 @@ func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinished
 	return u.filesNotOf(ctx, common, commit)
 }
 
-// refsInRest is unfinishedRecordRefsError, and adminRecordDetachedCommitError, for a record
+// refsInRest is recordOwnRefsError, and adminRecordDetachedCommitError, for a record
 // that git cannot read any more. made is the commit that git itself put there. err is a
 // check that ran out of time.
 func refsInRest(ctx context.Context, adminDir, made string) (why, err error) {
