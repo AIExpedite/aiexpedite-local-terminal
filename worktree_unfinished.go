@@ -1184,7 +1184,8 @@ type unfinishedLook struct {
 	scratch string
 	modules string
 	// elsewhere is a repository whose own files are in another folder, so its index says
-	// nothing of this one. ended says instead that git had finished the checkout here.
+	// nothing of this one. ended says instead that git had finished the checkout here, and
+	// has deleted no file of it: that it does once the whole record is gone.
 	elsewhere string
 	ended     bool
 	// exact: also without an index, a file that differs from the commit's is listed.
@@ -1246,7 +1247,8 @@ func (l *unfinishedLook) foreign(ctx context.Context, gitDir, workTree, commit, 
 		}
 		found = append(found, inside...)
 	}
-	if !ended && !l.exact && !(gitDir == l.elsewhere && l.ended) {
+	finished := ended || gitDir == l.elsewhere && l.ended
+	if !finished && !l.exact {
 		return found, nil
 	}
 	if ended && hidden {
@@ -1274,7 +1276,7 @@ func (l *unfinishedLook) foreign(ctx context.Context, gitDir, workTree, commit, 
 				continue
 			}
 		}
-		if len(e) > 3 && !notCheckedOut[e[3:]] && (ended || !strings.HasPrefix(e, " D ")) {
+		if len(e) > 3 && !notCheckedOut[e[3:]] && (finished || !strings.HasPrefix(e, " D ")) {
 			found = append(found, e[:3]+at+e[3:])
 		}
 	}

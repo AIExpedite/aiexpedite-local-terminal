@@ -212,16 +212,21 @@ func TestAWholeCheckoutThatGitWasTakingBackIsMadeAgain(t *testing.T) {
 					req, wt, record := fx.cutAfterCheckout(t, "whole-"+string(rune('a'+i)))
 					state.leave(t, record)
 					assertKeepsOnly(t, fx, req, wt)
-					edited := filepath.Join(wt.Abs, "before.txt")
-					was, err := os.ReadFile(edited)
-					mustDo(t, err)
-					wtWrite(t, edited, "mine\n")
-					_, err = ensureWorktree(context.Background(), req)
-					assertEnsureRule(t, err, ruleIncompleteKeepsWork)
-					if !strings.Contains(err.Error(), "(1): before.txt.") {
-						t.Fatalf("the refusal does not name before.txt, and only that: %v", err)
+					for name, change := range map[string]func(file string){
+						"before.txt": func(file string) { wtWrite(t, file, "mine\n") },
+						"zlast.txt":  func(file string) { mustDo(t, os.Remove(file)) },
+					} {
+						file := filepath.Join(wt.Abs, name)
+						was, err := os.ReadFile(file)
+						mustDo(t, err)
+						change(file)
+						_, err = ensureWorktree(context.Background(), req)
+						assertEnsureRule(t, err, ruleIncompleteKeepsWork)
+						if !strings.Contains(err.Error(), "(1): "+name+".") {
+							t.Fatalf("the refusal does not name %s, and only that: %v", name, err)
+						}
+						wtWrite(t, file, string(was))
 					}
-					wtWrite(t, edited, string(was))
 					res, err := ensureWorktree(context.Background(), req)
 					if err != nil || !res.Created || res.Dirty {
 						t.Fatalf("res = %+v, err = %v, want it made again", res, err)
