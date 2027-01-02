@@ -622,6 +622,13 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		}
 		wt.Exists = !cleared
 	}
+	if wt.Exists {
+		notes, lerr := clearLeftLocks(ctx, worktreeRecordOf(mainRepo, wt.Abs), gitLockPatience)
+		res.Notes = append(res.Notes, notes...)
+		if lerr != nil {
+			return res, lerr
+		}
+	}
 
 	// A NEW worktree needs the remote: without one its branch could never be
 	// pushed, even when that branch already exists here. A worktree that stands
@@ -648,7 +655,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		}
 		if ferr != nil {
 			fetch.Err = ferr
-			res.Notes = append(res.Notes, "fetch failed: "+ferr.Error())
+			res.Notes = append(res.Notes, "fetch failed: "+ferr.Error()+lockInTheWayOf(ferr, gitRepositoryOf(ctx).shared))
 		} else {
 			res.Fetched = true
 		}
@@ -1189,6 +1196,11 @@ func ensureCompanion(
 			return out
 		}
 		wt.Exists = !cleared
+	}
+	if wt.Exists {
+		// Only a companion that has to move needs its locks, and git says so then.
+		notes, _ := clearLeftLocks(ctx, worktreeRecordOf(mainRepo, wt.Abs), 0)
+		out.notes = append(out.notes, notes...)
 	}
 	if defaultBranch == "" {
 		err := defaultBranchUnknownError(false)

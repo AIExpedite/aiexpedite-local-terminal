@@ -379,7 +379,8 @@ func (d *strictDir) lstat(name string) (strictEntry, error) {
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
 		return refuse(err)
 	}
-	e := strictEntry{name: name, size: int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)}
+	e := strictEntry{name: name, size: int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow),
+		modified: time.Unix(0, info.LastWriteTime.Nanoseconds())}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		e.kind = strictFolder
 	}
@@ -421,7 +422,7 @@ func (d *strictDir) readEntries() ([]strictEntry, error) {
 			entries = append(entries, entry)
 			continue
 		}
-		entry := strictEntry{name: e.Name(), size: info.Size()}
+		entry := strictEntry{name: e.Name(), size: info.Size(), modified: info.ModTime()}
 		if attrs.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 			entry.kind = strictFolder
 		}
