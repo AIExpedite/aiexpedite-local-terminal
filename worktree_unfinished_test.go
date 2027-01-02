@@ -184,6 +184,14 @@ func runWorktreeEnsureHelper() {
 // step "", until reached holds, and kills that process and nothing else.
 func killAppAt(t *testing.T, req worktreeEnsureRequest, step string, reached func()) {
 	t.Helper()
+	// What it kept git's output in stays behind, and a later test takes that for a
+	// removal's.
+	t.Cleanup(func() {
+		left, _ := filepath.Glob(filepath.Join(GetConfigDir(), snapshotTempPrefix+"*"))
+		for _, dir := range left {
+			mustComeTrue(t, dir+" can be removed", func() bool { _, err := linkSafeRemoveAll(dir); return err == nil })
+		}
+	})
 	raw, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
