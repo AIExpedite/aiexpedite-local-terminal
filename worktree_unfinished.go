@@ -1634,8 +1634,12 @@ func (t *worktreeTurn) cutOffResetError(ctx context.Context, reset *worktreeRese
 	if len(entries) == 0 {
 		return nil
 	}
-	files := unfinishedFinding{what: "these files differ", entries: entries}
+	links := newLinksIn(t.wt.Abs)
+	files := unfinishedFinding{what: "these files differ", entries: links.foldLines(entries)}
 	remedy := "run git reset --hard in the folder, and delete the new files that are left"
+	if len(links.links) > 0 {
+		remedy += " (of a link, only the link and not the folder that it leads to)"
+	}
 	if adminDir, _, ok := resolveGitDirs(t.wt.Abs); ok {
 		if _, err := os.Lstat(filepath.Join(adminDir, "index.lock")); err == nil {
 			remedy = fmt.Sprintf("delete %s, which that git left, then %s", filepath.Join(adminDir, "index.lock"), remedy)

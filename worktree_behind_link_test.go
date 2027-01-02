@@ -258,15 +258,73 @@ func TestLinksAreLookedForOncePerFolder(t *testing.T) {
 	}
 }
 
+// A link can lead to another folder of the worktree. What is behind it is deleted then,
+// and the person is told so.
+func TestALinkToAFolderInsideIsSaidToGoWithIt(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("git knows the link as one here, and nothing is said of it")
+	}
+	fx, path := snapshotFixture(t, "feature/links", map[string]string{".gitignore": "cache/\n"}, nil)
+	mine := filepath.Join(fx.Base, "mine")
+	wtWrite(t, filepath.Join(mine, "a.txt"), "a\n")
+	wtWrite(t, filepath.Join(path, "cache", "data", "x.txt"), "x\n")
+	makeAbsDirLink(t, filepath.Join(path, "data"), filepath.Join(path, "cache", "data"))
+	makeAbsDirLink(t, filepath.Join(path, "documents"), mine)
+	req := fx.removeReq(fx.wtPath("demo"))
+	req.ReportOnly = true
+	res := mustRemove(t, req)
+	if want := []string{"?? data", "?? documents"}; !slices.Equal(res.Report.DirtySample, want) {
+		t.Errorf("the review lists %q, want %q", res.Report.DirtySample, want)
+	}
+	want := "documents is a link to a folder somewhere else. Only the link is deleted with this folder, and nothing behind it; " +
+		"data is a link to another folder inside this one, which is deleted with it"
+	if res.Detail != want {
+		t.Errorf("the review says %q, want %q", res.Detail, want)
+	}
+}
+
+// The refusal after a reset that was cut off says which new files to delete. It names a
+// link, and not the person's files behind it.
+func TestACutOffResetNamesTheLinkAndNotTheFilesBehindIt(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("git shows nothing of what is behind a link here")
+	}
+	fx, path := snapshotFixture(t, "feature/links", nil, nil)
+	mine := filepath.Join(fx.Base, "mine")
+	wtWrite(t, filepath.Join(mine, "precious.txt"), "mine\n")
+	makeAbsDirLink(t, filepath.Join(path, "documents"), mine)
+	turn := &worktreeTurn{wt: resolvedReq(t, fx.ensureReq("feature/links"))}
+	err := turn.cutOffResetError(inRepository(t, context.Background(), path), &worktreeResetNote{})
+	assertEnsureRule(t, err, ruleResetIncomplete)
+	if text := err.Error(); strings.Contains(text, "precious.txt") || !strings.Contains(text, "these files differ (1): documents") ||
+		!strings.Contains(text, "only the link and not the folder that it leads to") {
+		t.Errorf("the refusal says %q", text)
+	}
+}
+
 // What was moved behind a link is still said to be gone from its own place.
 func TestAFileMovedBehindALink(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("nothing is looked for here")
 	}
+	fx, path := snapshotFixture(t, "feature/links", nil, nil)
+	mine := filepath.Join(fx.Base, "mine")
+	mustDo(t, os.Mkdir(mine, 0o755))
+	makeAbsDirLink(t, filepath.Join(path, "documents"), mine)
+	wtMustGit(t, path, "mv", "README.md", "documents/README.md")
+	lists := []string{"D  README.md", "?? documents"}
+	if kept := mustRemove(t, fx.removeReq(fx.wtPath("demo"))); !slices.Equal(kept.DirtyPaths, lists) {
+		t.Errorf("the kept answer lists %q, want %q", kept.DirtyPaths, lists)
+	}
+	if report := reviewOf(t, fx, fx.wtPath("demo")); !slices.Equal(report.DirtySample, lists) {
+		t.Errorf("the review lists %q, want %q", report.DirtySample, lists)
+	}
+
 	setForTest(t, &gitReadsThrough, func(path string) bool { return filepath.Base(path) == "linked" })
 	folded := newLinksIn("nowhere").foldEntries([]statusEntry{
 		{line: "R  linked/new.txt", path: "linked/new.txt", from: "old.txt"},
 		{line: "R  linked/b.txt", path: "linked/b.txt", from: "linked/a.txt"},
+		{line: "C  linked/c.txt", path: "linked/c.txt", from: "kept.txt"},
 	})
 	want := []statusEntry{{line: "D  old.txt", path: "old.txt"}, {line: "?? linked", path: "linked"}}
 	if !slices.Equal(folded, want) {

@@ -37,7 +37,7 @@ import (
 type statusEntry struct {
 	line string // as git writes it: two columns, a space, the path
 	path string // the path, a rename's new one; "" when it did not parse
-	from string // a rename's old path, where git writes it apart (splitStatusZ)
+	from string // a rename's or a copy's old path
 	// foreign: git shows nothing there, and it is a repository the main one does not know.
 	foreign bool
 }
@@ -66,8 +66,14 @@ func worktreeStatus(ctx context.Context, dir string, untracked, asConfigured boo
 	var entries []statusEntry
 	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
 		if strings.TrimSpace(line) != "" {
-			path, _ := parsePorcelainStatusPath(line)
-			entries = append(entries, statusEntry{line: line, path: path})
+			e := statusEntry{line: line}
+			if path, ok := parsePorcelainStatusPath(line); ok {
+				e.path = path
+				if first, _, _ := splitPorcelainPathToken(line[3:]); first != path {
+					e.from = first
+				}
+			}
+			entries = append(entries, e)
 		}
 	}
 	entries, err = withSubmoduleChanges(ctx, dir, entries, untracked, asConfigured)

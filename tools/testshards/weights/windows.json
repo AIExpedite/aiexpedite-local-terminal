@@ -64,7 +64,7 @@
     "TestAReadThatRanOutOfTimeIsNoLostBranch": 1.85,
     "TestARefOfItsOwnKeepsAFolderWhoseRecordIsGoing": 14.4,
     "TestARefTableRecordFreesItsBranch": 2.93,
-    "TestARefTableRecordIsClearedUnlessItHoldsWork": 19.2,
+    "TestARefTableRecordIsClearedUnlessItHoldsWork": 20.9,
     "TestARemovalConnectsAMovedFolderFirst": 5.18,
     "TestARemovalCutOffWithAWorktreeInside": 7.13,
     "TestARemovalEndsAGitThatHadItsTime": 3.31,

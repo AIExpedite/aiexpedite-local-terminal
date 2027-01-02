@@ -32,6 +32,7 @@ var gitReadsThrough = func(path string) bool {
 type linksIn struct {
 	root  string
 	links []string          // those found, in the order they were met
+	inner []string          // those of links that lead to a folder below root itself
 	above map[string]string // of a folder: the link that it is, or is behind; "" for none
 }
 
@@ -52,10 +53,20 @@ func (l *linksIn) to(rel string) string {
 		if link = l.to(folder); link == "" && gitReadsThrough(filepath.Join(l.root, filepath.FromSlash(folder))) {
 			link = folder
 			l.links = append(l.links, link)
+			if l.leadsInside(link) {
+				l.inner = append(l.inner, link)
+			}
 		}
 		l.above[folder] = link
 	}
 	return link
+}
+
+// leadsInside reports whether what is behind link is deleted with root.
+func (l *linksIn) leadsInside(link string) bool {
+	root, rerr := linkRealPath(l.root)
+	target, terr := linkRealPath(filepath.Join(l.root, filepath.FromSlash(link)))
+	return rerr == nil && terr == nil && isPathWithin(root, target)
 }
 
 // foldEntries is entries with one for each link in place of those of the files behind it.
@@ -68,7 +79,8 @@ func (l *linksIn) foldEntries(entries []statusEntry) []statusEntry {
 			folded = append(folded, e)
 			continue
 		}
-		if e.from != "" && l.to(e.from) == "" { // moved there from a place of the worktree's own
+		// Moved there from a place of the worktree's own. A copy left that as it is.
+		if e.from != "" && strings.Contains(e.line[:2], "R") && l.to(e.from) == "" {
 			folded = append(folded, statusEntry{line: "D  " + e.from, path: e.from})
 		}
 		if !named[link] {
@@ -89,11 +101,14 @@ func (l *linksIn) foldLines(lines []string) []string {
 		}
 		entries = append(entries, e)
 	}
-	var folded []string
-	for _, e := range l.foldEntries(entries) {
-		folded = append(folded, e.line)
+	return linesOf(l.foldEntries(entries))
+}
+
+func linesOf(entries []statusEntry) (lines []string) {
+	for _, e := range entries {
+		lines = append(lines, e.line)
 	}
-	return folded
+	return lines
 }
 
 // without is paths without those behind a link.
@@ -101,7 +116,24 @@ func (l *linksIn) without(paths []string) []string {
 	return slices.DeleteFunc(paths, func(p string) bool { return l.to(p) != "" })
 }
 
-// linksNote tells a person what becomes of links, "" when there are none.
+// notes tell a person what becomes of the links that were found.
+func (l *linksIn) notes() (notes []string) {
+	outside := slices.DeleteFunc(slices.Clone(l.links), func(link string) bool { return slices.Contains(l.inner, link) })
+	if note := linksNote(outside); note != "" {
+		notes = append(notes, note)
+	}
+	switch len(l.inner) {
+	case 0:
+	case 1:
+		notes = append(notes, l.inner[0]+" is a link to another folder inside this one, which is deleted with it")
+	default:
+		notes = append(notes, someNames(l.inner)+" are links to other folders inside this one, which are deleted with it")
+	}
+	return notes
+}
+
+// linksNote tells a person what becomes of links that lead out of the folder, "" when
+// there are none.
 func linksNote(links []string) string {
 	switch len(links) {
 	case 0:

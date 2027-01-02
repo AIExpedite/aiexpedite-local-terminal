@@ -38,13 +38,6 @@ type hiddenEdit struct {
 // line is the edit as git's status would list it.
 func (e hiddenEdit) line() string { return " M " + e.path }
 
-func hiddenLines(edits []hiddenEdit) (lines []string) {
-	for _, e := range edits {
-		lines = append(lines, e.line())
-	}
-	return lines
-}
-
 // hiddenEditsNote tells a person about them, "" when there are none.
 func hiddenEditsNote(edits []hiddenEdit) string {
 	if len(edits) == 0 {

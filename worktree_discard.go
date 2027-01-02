@@ -228,22 +228,26 @@ func (r worktreeReview) digest() string {
 // entries is the status' entries, without the old path of a rename or a copy, and the
 // edits it leaves out.
 func (r worktreeReview) entries() []string {
+	return linesOf(r.statusEntries())
+}
+
+func (r worktreeReview) statusEntries() []statusEntry {
 	if r.statusErr != nil {
 		return nil
 	}
-	var entries []string
-	for _, e := range splitStatusZ(r.status) {
-		entries = append(entries, e.line)
+	entries := splitStatusZ(r.status)
+	for _, e := range r.hidden {
+		entries = append(entries, statusEntry{line: e.line(), path: e.path})
 	}
-	return append(entries, hiddenLines(r.hidden)...)
+	return entries
 }
 
 // shown is entries for a person, of the worktree at root: a link in place of the files
 // behind it, and the links. The digest and the mark go by entries, so that they say the
 // same as before of a folder that did not change.
-func (r worktreeReview) shown(root string) (entries, links []string) {
-	in := newLinksIn(root)
-	return in.foldLines(r.entries()), in.links
+func (r worktreeReview) shown(root string) (entries []string, links *linksIn) {
+	links = newLinksIn(root)
+	return linesOf(links.foldEntries(r.statusEntries())), links
 }
 
 // contentPaths is where the review's mark looks: each listed path relative to the
@@ -487,13 +491,15 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		}
 		keep(work.KeptReason, keptCodeSubmoduleWork)
 	}
+	var linkNotes []string
 	if review.statusErr != nil {
 		report.StatusError = boundedUTF16(review.statusErr.Error(), maxReportSampleLength)
 		keep(keptReasonStateUnreadable, "")
 	} else {
 		entries, links := review.shown(wt.Abs)
 		n := len(entries)
-		report.DirtyCount, report.links = &n, links
+		report.DirtyCount, report.links = &n, links.links
+		linkNotes = links.notes()
 		for _, e := range entries[:min(n, maxReportSample)] {
 			report.DirtySample = append(report.DirtySample, boundedUTF16(e, maxReportSampleLength))
 		}
@@ -521,9 +527,7 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	if note := hiddenEditsNote(review.hidden); note != "" {
 		report.notes = append(report.notes, note)
 	}
-	if note := linksNote(report.links); note != "" {
-		report.notes = append(report.notes, note)
-	}
+	report.notes = append(report.notes, linkNotes...)
 	if _, locked := ownerLock(adminDir); locked {
 		keep(keptReasonUncommittedWork, keptCodeWorktreeLocked)
 	}

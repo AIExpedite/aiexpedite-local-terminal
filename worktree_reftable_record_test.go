@@ -48,6 +48,10 @@ func TestARefTableRecordIsClearedUnlessItHoldsWork(t *testing.T) {
 		want string
 	}{
 		{name: "on its branch"},
+		{name: "on its branch after a reset and a merge", before: func(t *testing.T, path string) {
+			wtMustGit(t, path, "reset", "-q", "--hard", "HEAD~1") // git keeps ORIG_HEAD in the tables too
+			wtMustGit(t, path, "merge", "-q", "ORIG_HEAD")
+		}},
 		{name: "detached at a commit that the remote has", before: func(t *testing.T, path string) {
 			wtMustGit(t, path, "checkout", "-q", "--detach", "origin/main")
 		}},
