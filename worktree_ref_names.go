@@ -446,7 +446,7 @@ func withLostBranchBack(ctx context.Context, mainRepo string, wt resolvedWorktre
 	case err != nil:
 		return state, "", policyRefusal(ruleBranchWithoutCommit, fmt.Sprintf(
 			"The branch %q in this folder lost its commits, and the app could not put them back (%s). "+
-				"The files are all still there. Look at git log --all in the folder, or ask for help before you change anything.",
+				"The files are all still there. Look at git log --reflog in the folder, or ask for help before you change anything.",
 			state.Branch, worktreeGitDetail(mainRepo, err)))
 	case note == "":
 		return state, "", nil
@@ -463,7 +463,7 @@ func branchWithoutCommitError(branch string) error {
 		subject = fmt.Sprintf("The branch %q in this folder has no commit any more", branch)
 	}
 	return policyRefusal(ruleBranchWithoutCommit, subject+", and the app could not find out where its work went. "+
-		"The files are all still there. Look at git log --all in the folder, or ask for help before you change anything.")
+		"The files are all still there. Look at git log --reflog in the folder, or ask for help before you change anything.")
 }
 
 // headMove is one line of the log of a HEAD.
