@@ -152,6 +152,52 @@ func TestEnsureFindsTheWorkOfARemovalNobodyHeardOf(t *testing.T) {
 	}
 }
 
+// The app was ended after the folder was taken, before git's record of it went. What is
+// staged is in that record too, and the copy has it. Where the copy has not, the record stays.
+func TestEnsureFindsTheWorkOfARemovalThatWasCutOff(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		seam  *func(string)
+		later bool // something else was staged in the record since
+	}{
+		{"after the move", &worktreeRemoveAfterTrashRename, false},
+		{"before the record went", &worktreeRemoveBeforeRecordRemoval, false},
+		{"and the record holds more", &worktreeRemoveBeforeRecordRemoval, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			since := time.Now()
+			fx, path := snapshotFixture(t, restoreTestBranch, runsWorkFiles, map[string]string{"core.autocrlf": "false"})
+			runsWork(t, path)
+			adminDir := adminDirOf(t, fx, path)
+			prev := *tc.seam
+			*tc.seam = func(string) { panic("the app stops here") }
+			func() {
+				defer func() {
+					*tc.seam = prev
+					if recover() == nil {
+						t.Fatal("the removal never came to where it is cut off")
+					}
+				}()
+				_, _ = removeWorktree(context.Background(), fx.snapshotReq())
+			}()
+			name, commit, _ := strings.Cut(snapshotRefsOf(t, fx)[0], " ")
+			saved := worktreeRemoveResult{SnapshotRef: name, SnapshotCommit: commit}
+			if tc.later {
+				wtMustGit(t, fx.MainRepo, "--git-dir="+adminDir, "update-index", "--force-remove", "a.txt")
+				_, err := ensureWorktree(context.Background(), fx.sinceReq(since))
+				assertEnsureRule(t, err, ruleStaleRecordKeepsWork)
+				if _, err := os.Stat(filepath.Join(adminDir, "index")); err != nil {
+					t.Fatalf("the record was not left alone: %v", err)
+				}
+				return
+			}
+			assertRestored(t, mustEnsure(t, fx.sinceReq(since)), saved, false)
+			assertRunsWork(t, path)
+			assertRestored(t, mustEnsure(t, fx.sinceReq(since)), saved, true)
+		})
+	}
+}
+
 // What was saved since the removal counts, and nothing else does.
 func TestEnsureTakesOnlyACopyThatRemovalCanHaveSaved(t *testing.T) {
 	t.Run("no copy", func(t *testing.T) {

@@ -219,6 +219,7 @@
     "TestEnsureDoesNotWalkAnIgnoredFolder": 3.6,
     "TestEnsureFetchesTheBaseBranchASingleBranchCloneLacks": 1.44,
     "TestEnsureFindsTheWorkOfARemovalNobodyHeardOf": 10.21,
+    "TestEnsureFindsTheWorkOfARemovalThatWasCutOff": 14.5,
     "TestEnsureFinishesACutOffRestoreOfFoundWork": 51.16,
     "TestEnsureFinishesTheSubmodulesOfAStoppedReset": 37.82,
     "TestEnsureHoldsItsFeatureFolderWhileItCreates": 1.62,

@@ -95,6 +95,34 @@ func stoodBefore(ctx context.Context, mainRepo string, wt resolvedWorktreePath, 
 	return !made.IsZero() && made.Before(claimedSince(since)), err
 }
 
+// clearRecordOfSavedWork clears git's record of the folder that stood at wt, when the copy
+// saved since then holds what is staged in it, and nothing else in it is somebody's. A
+// removal that was cut off after it took the folder leaves such a record, and its staged
+// changes would keep the folder from being made again. false: the record is as it was.
+func clearRecordOfSavedWork(ctx context.Context, mainRepo string, wt resolvedWorktreePath, adminDir string, since int64) (bool, error) {
+	found, err := lookForSnapshotSince(ctx, mainRepo, wt, since)
+	if err != nil || found == nil || !found.staged {
+		return false, err
+	}
+	if _, marked := readWorktreeMark(wt, makingMarkSuffix); marked {
+		return false, nil
+	}
+	if _, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "--work-tree="+adminDir, "diff-index", "--cached", "--quiet", found.commit+"^2", "--"); err != nil {
+		return false, wtTimeoutOnly(err)
+	}
+	// Every other check of adminRecordKeepsWorkError.
+	for _, why := range []error{adminRecordSubmoduleReposError(adminDir), adminRecordOperationStateError(adminDir), adminRecordRefTableError(adminDir),
+		adminRecordWorktreeRefsError(adminDir), adminRecordDetachedCommitError(ctx, adminDir), adminRecordNotOursError(adminDir, wt.Abs)} {
+		if why != nil {
+			return false, nil
+		}
+	}
+	if err := removeAdminRecord(adminDir); err != nil {
+		return false, fmt.Errorf("clearing the stale admin record %s of %s: %w", adminDir, wt.Abs, err)
+	}
+	return true, nil
+}
+
 // lookForSnapshotSince is the newest copy of wt's work saved since then, or nil. Every
 // error is for the ensure to answer with: what was not read may be that copy.
 func lookForSnapshotSince(ctx context.Context, mainRepo string, wt resolvedWorktreePath, since int64) (*savedSnapshot, error) {

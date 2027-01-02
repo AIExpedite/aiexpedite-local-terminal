@@ -747,8 +747,16 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 					wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
 			}
 			if adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs); aerr == nil && adminDir != "" {
-				if cerr := clearStaleAdminRecord(ctx, mainRepo, adminDir, wt.Abs); cerr != nil {
-					return res, cerr
+				cleared := false
+				if since := req.RestoreSnapshotSince; since != nil {
+					if cleared, err = clearRecordOfSavedWork(ctx, mainRepo, wt, adminDir, *since); err != nil {
+						return res, err
+					}
+				}
+				if !cleared {
+					if cerr := clearStaleAdminRecord(ctx, mainRepo, adminDir, wt.Abs); cerr != nil {
+						return res, cerr
+					}
 				}
 			}
 		}
