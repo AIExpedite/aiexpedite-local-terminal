@@ -670,6 +670,7 @@
     "TestTheSettingsOfAWorktreeCountToo": 5.71,
     "TestTwoWorktreesThatAreEachOthersCompanionBothAnswer": 2.05,
     "TestVolumeSampleLeavesOutAMountThatDoesNotAnswer": 2,
+    "TestWhatWasStagedKeepsAFolderWhoseRecordIsGoing": 17.4,
     "TestWhatsAppOutboxReportsAWriteInFlight": 0.86,
     "TestWhatsAppShutdownDisconnectsAtItsDeadlineAndExitWaitsForTheChunk": 0.57,
     "TestWhatsAppShutdownKeepsItsDeadlineAndExitWaitsForTheChunk": 0.58,
