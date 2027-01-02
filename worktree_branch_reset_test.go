@@ -495,7 +495,7 @@ func TestRemoteFetchesEveryBranch(t *testing.T) {
 		for _, r := range tc.refspecs {
 			wtMustGit(t, fx.MainRepo, "config", "--add", "remote.origin.fetch", r)
 		}
-		if got, err := remoteFetchesEveryBranch(context.Background(), fx.MainRepo, "origin"); err != nil || got != tc.want {
+		if got, err := readRemoteSettings(context.Background(), fx.MainRepo, "origin"); err != nil || got.fetchesEveryBranch("origin") != tc.want {
 			t.Errorf("%q: %v, %v; want %v", tc.refspecs, got, err, tc.want)
 		}
 	}

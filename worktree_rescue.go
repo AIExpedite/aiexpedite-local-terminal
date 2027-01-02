@@ -187,6 +187,11 @@ type rescuePushError struct{ err error }
 func (e *rescuePushError) Error() string { return e.err.Error() }
 func (e *rescuePushError) Unwrap() error { return e.err }
 
+// rescueRefOf is the rescue branch of a worktree, when the request names none.
+func rescueRefOf(wt resolvedWorktreePath) (string, error) {
+	return validateRescueRef("aix/rescue/" + refComponentFromFolder(wt.FeatureFolder) + "/" + refComponentFromFolder(wt.RepoFolder))
+}
+
 // createLocalRescueBranch creates `ref` at `head`, and returns the name it
 // actually used.
 //

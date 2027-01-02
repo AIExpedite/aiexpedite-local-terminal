@@ -3000,22 +3000,6 @@ func TestEnsureOfflineWithoutTheBaseRefIsFetchFailed(t *testing.T) {
 	assertNothingCreatedAt(t, fx, fx.wtPath("demo"), "feature/x")
 }
 
-func TestEnsureOfflineWithTheBaseRefCreatesWithANote(t *testing.T) {
-	fx := newWorktreeFixture(t)
-	fx.takeOriginOffline(t, true)
-
-	res, err := ensureWorktree(context.Background(), fx.fetchingReq("feature/x"))
-	if err != nil {
-		t.Fatalf("ensure: %v", err)
-	}
-	if !res.Created || res.Fetched {
-		t.Fatalf("res = %+v, want created and not fetched", res)
-	}
-	if !slices.ContainsFunc(res.Notes, func(n string) bool { return strings.HasPrefix(n, "fetch failed: ") }) {
-		t.Fatalf("notes = %v, want the failed fetch", res.Notes)
-	}
-}
-
 func TestEnsureRefusesABaseBranchTheRemoteDoesNotHave(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	req := fx.fetchingReq("feature/x")

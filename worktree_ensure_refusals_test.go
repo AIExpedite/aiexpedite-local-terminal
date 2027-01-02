@@ -110,8 +110,8 @@ func TestEveryPlatformFetchTurnsMaintenanceOff(t *testing.T) {
 		t.Skipf("git %q has no --no-auto-maintenance", v)
 	}
 	fx := newWorktreeFixture(t)
-	// A single-branch clone without the base branch: the ensure's own fetch does
-	// not bring it, so the base ref's fetch runs too.
+	// A single-branch clone without the base branch: the plain fetch does not
+	// bring it, so it is fetched by name too.
 	wtMustGit(t, filepath.Join(fx.Base, "seed"), "push", "origin", "main:refs/heads/dev")
 	wtMustGit(t, fx.MainRepo, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
 	req := fx.fetchingReq("feature/x")
@@ -124,8 +124,8 @@ func TestEveryPlatformFetchTurnsMaintenanceOff(t *testing.T) {
 			t.Fatalf("ensure = %+v, %v", res, err)
 		}
 	})
-	if len(fetches) != 3 {
-		t.Fatalf("fetches = %q, want the ensure's, the base ref's and the companion's", fetches)
+	if len(fetches) != 4 {
+		t.Fatalf("fetches = %q, want the ensure's two and the companion's two", fetches)
 	}
 	for _, f := range fetches {
 		if !slices.Contains(strings.Fields(f), "--no-auto-maintenance") {

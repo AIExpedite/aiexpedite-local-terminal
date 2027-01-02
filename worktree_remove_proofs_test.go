@@ -383,6 +383,20 @@ func TestRemoveWorktreeRemovesATagPinnedSubmoduleTheDefaultBranchRecords(t *test
 	}
 }
 
+// A default branch is named as a team likes, and its record counts all the same.
+func TestRemoveWorktreeReadsThePinOfADefaultBranchOfAnyName(t *testing.T) {
+	branch := "feature/sub-tag-pinned"
+	sw := newSubmoduleWorktree(t, branch)
+	sw.tagPinnedSubmodule(t, branch, true)
+	wtMustGit(t, sw.fx.Remote, "update-ref", "refs/heads/größe+x", "refs/heads/"+sw.fx.Default)
+	wtMustGit(t, sw.fx.MainRepo, "fetch", "--no-recurse-submodules", "origin")
+	req := sw.fx.removeReq(sw.fx.wtPath("demo"))
+	req.DefaultBranch = "größe+x"
+	if res := mustRemove(t, req); !res.Removed {
+		t.Fatalf("res = %+v, want removed", res)
+	}
+}
+
 // ...and while only the pushed feature branch records it, the same folder is
 // kept: a tag inside the submodule's repository is no proof of a push, and a
 // feature branch can record any commit. It is removable once the pin reaches

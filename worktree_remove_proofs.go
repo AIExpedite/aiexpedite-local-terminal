@@ -746,7 +746,7 @@ func submoduleParentOf(ctx context.Context, sub submoduleGitDir, wtAbs string, s
 	if sub.ParentDir == "" {
 		remote := remoteOrDefault(src.Remote)
 		branch := strings.TrimSpace(src.DefaultBranch)
-		if src.MainRepo == "" || branch == "" || !plainRefName(remote) || !plainRefName(branch) {
+		if src.MainRepo == "" || branch == "" || !plainRefName(remote) || !isSafeBranchName(branch) {
 			return p, false, nil
 		}
 		p.dir, checkout = src.MainRepo, wtAbs

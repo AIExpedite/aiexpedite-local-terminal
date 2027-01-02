@@ -51,66 +51,39 @@ type worktreeResetTarget struct {
 }
 
 // freshWorktreeResetTarget is the remote's own branch, or else its default
-// branch, as this call's fetch left it. ensureWorktree calls it after its general
-// fetch succeeded and before it changes anything.
+// branch, as this call's fetches left it. ensureWorktree calls it before it
+// changes anything.
 //
-// That fetch brings only what the clone's refspec names, and a single-branch
-// clone can hold an old tracking ref of any other branch
-// (fetchWorktreeBaseBranch makes one). So unless the clone fetches every branch,
-// each candidate is fetched by name, and one the remote no longer has is no
-// target, whatever is left of it here.
-func freshWorktreeResetTarget(ctx context.Context, mainRepo, remote, branch, defaultBranch string) (worktreeResetTarget, error) {
-	fetchesAll, err := remoteFetchesEveryBranch(ctx, mainRepo, remote)
-	if err != nil {
-		return worktreeResetTarget{}, err
-	}
+// A plain fetch brings only what the clone's refspec names, and a single-branch
+// clone can hold an old tracking ref of any other branch. So there each candidate
+// was fetched by name, and one the remote no longer has is no target, whatever is
+// left of it here (worktree_fetch_by_name.go).
+func freshWorktreeResetTarget(ctx context.Context, mainRepo, remote, branch, defaultBranch string, fetch worktreeFetchOutcome) (worktreeResetTarget, error) {
 	for _, name := range []string{branch, defaultBranch} {
 		if name == "" {
 			continue
 		}
-		ref := remote + "/" + name
-		if !fetchesAll {
-			ferr := fetchWorktreeBaseBranch(ctx, mainRepo, remote, name, ref+" may be out of date in this checkout")
-			var refused *worktreePolicyError
-			switch {
-			case ferr == nil:
-			case !errors.As(ferr, &refused):
-				return worktreeResetTarget{}, ferr
-			case refused.Rule == ruleBaseBranchMissing:
-				continue
-			default:
-				return worktreeResetTarget{}, policyRefusal(ruleResetBlockedFetchFailed, refused.Detail)
-			}
+		if err := fetch.failureOf(name); err != nil {
+			return worktreeResetTarget{}, policyRefusal(ruleResetBlockedFetchFailed, fmt.Sprintf("fetching from %s failed: %s",
+				remote, worktreeGitDetail(mainRepo, err)))
 		}
-		sha, rerr := wtRevParse(ctx, mainRepo, "refs/remotes/"+ref)
-		if rerr != nil {
-			return worktreeResetTarget{}, rerr
+		if fetch.named[name].answer == branchAbsent {
+			continue
+		}
+		ref := remote + "/" + name
+		sha, err := wtRevParse(ctx, mainRepo, "refs/remotes/"+ref)
+		if err != nil {
+			return worktreeResetTarget{}, err
 		}
 		if sha != "" {
 			target := worktreeResetTarget{Ref: ref, Sha: sha}
-			if fetchesAll {
+			if !fetch.SomeBranches {
 				target.Remote = remote
 			}
 			return target, nil
 		}
 	}
 	return worktreeResetTarget{}, nil
-}
-
-// remoteFetchesEveryBranch reports whether a plain fetch of remote refreshes,
-// and with --prune drops, every one of its branches: git's default refspec, and
-// no negative one taking a branch out.
-func remoteFetchesEveryBranch(ctx context.Context, mainRepo, remote string) (bool, error) {
-	out, err := wtGit(ctx, mainRepo, "config", "--get-all", "remote."+remote+".fetch")
-	if err != nil {
-		if gitConfigKeyAbsent(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	refspecs := nonEmptyLines(out)
-	return slices.Contains(refspecs, "+refs/heads/*:refs/remotes/"+remote+"/*") &&
-		!slices.ContainsFunc(refspecs, func(r string) bool { return strings.HasPrefix(r, "^") }), nil
 }
 
 // noWorktreeResetTargetError is the refusal of a reset with nothing to reset to.
@@ -216,8 +189,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	}
 	oldTip := "a remote branch still holds that commit"
 	if unsaved != "" {
-		ref, rerr := validateRescueRef("aix/rescue/" + refComponentFromFolder(wt.FeatureFolder) +
-			"/" + refComponentFromFolder(wt.RepoFolder))
+		ref, rerr := rescueRefOf(wt)
 		if rerr == nil {
 			ref, rerr = createLocalRescueBranch(ctx, mainRepo, ref, state.Head)
 		}
@@ -261,6 +233,10 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = time.Until(deadline)
 	}
+	// --keep takes a file for edited when its time is not the one in the index, even
+	// with the same content, and the looks above read past that without writing it
+	// down. What is really edited stays so, and the reset refuses it.
+	_, _ = wtRunGitIn(notingGit(moving), wt.Abs, limit, "update-index", "-q", "--ignore-submodules", "--refresh")
 	_, resetErr := wtRunGitIn(notingGit(moving), wt.Abs, limit, "reset", "--keep", "--no-recurse-submodules", target.Sha)
 	var left []string
 	if head, err := wtRevParse(moving, wt.Abs, "HEAD"); err == nil && head == target.Sha {
