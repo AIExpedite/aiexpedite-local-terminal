@@ -13,6 +13,16 @@
 // for the one entry it is about, and settleTrashEntryPointer runs the removal's own check
 // with it. A clean removal writes nothing. When the file cannot be written the removal
 // goes on, and a folder that was cut off is compared with its commit.
+//
+// One thing is not looked at again here. A removal that saves work compares the ignored
+// files that the owner declared (`.env` and the like) once more after the move
+// (declaredUnchanged in worktree_remove.go). The next start does not. Those that differed
+// from the root checkout's were saved before the move, and are compared with the saved copy
+// like the rest. What can be lost is an edit of one that was still the root's copy, made in
+// the moment between the last look before the move and the move, when the app then stops
+// before the look after it. That is accepted: a clean removal would have to leave a note
+// too, and the root's copy may have changed since then, so only the time of the file would
+// say who changed what, which a copied file or a set-back clock gets wrong.
 // -----------------------------------------------------------------------------
 
 package main
