@@ -394,9 +394,8 @@ func TestEnsureAsksAgainWhenTheBranchCannotBeRead(t *testing.T) {
 	// A branch that git says has no commit is an answer.
 	wtMustGit(t, created.Path, "symbolic-ref", "HEAD", "refs/heads/feature/empty")
 	req.RefuseOtherBranch = false
-	if res, err := ensureWorktree(context.Background(), req); err != nil || res.Head != "" || res.Branch != "feature/empty" {
-		t.Errorf("res = %+v, err = %v, want the branch and no commit", res, err)
-	}
+	_, err = ensureWorktree(context.Background(), req)
+	assertEnsureRule(t, err, ruleBranchWithoutCommit)
 }
 
 // The same between two looks of a reset: what could not be read has not moved.

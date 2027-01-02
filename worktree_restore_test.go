@@ -1158,8 +1158,15 @@ func TestRestoreStopsAtAHeldIndex(t *testing.T) {
 	})
 	mustEnsure(t, fx.ensureReq(restoreTestBranch))
 	lock := filepath.Join(wtMustGit(t, path, "rev-parse", "--absolute-git-dir"), "index.lock")
-	wtWrite(t, lock, "")
 	onRestoreWrite(t, func(string) { t.Error("the restore went on to write") })
+	// One that is there from the start is waited for (worktree_stale_lock.go). This git
+	// takes it while the snapshot is read.
+	stubSnapshotGit(t, func(args []string, run func() (string, string, error)) (string, string, error) {
+		if slices.Contains(args, "for-each-ref") {
+			wtWrite(t, lock, "")
+		}
+		return run()
+	})
 	_, err := ensureWorktree(context.Background(), fx.restoreSnapshotReq(saved))
 	assertEnsureRule(t, err, ruleSnapshotRestoreFailed)
 	assertBody(t, filepath.Join(path, "a.txt"), "a\n")

@@ -359,8 +359,9 @@ func TestRestoreGoesOnPastTheLockOfAGitThatWasStopped(t *testing.T) {
 	req := fx.restoreSnapshotReq(saved)
 	cutRestore(t, req, "creating")
 	wtWrite(t, filepath.Join(adminDirOf(t, fx, path), "index.lock"), "")
+	setForTest(t, &gitLockPatience, 0)
 	_, err := ensureWorktree(context.Background(), req)
-	assertEnsureRule(t, err, ruleSnapshotRestoreFailed) // whose lock it is, nothing says
+	assertEnsureRule(t, err, ruleStillInProgress) // whose lock it is, nothing says
 
 	wt := resolvedReq(t, req)
 	mark := assertRestoreMarked(t, wt, saved.SnapshotCommit)
