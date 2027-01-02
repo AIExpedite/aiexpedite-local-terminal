@@ -40,7 +40,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -86,6 +88,9 @@ const (
 	rulePathPathspecMagic     = "pathspec_magic"
 	rulePathEscapesRootByLink = "escapes_root_by_link"
 	rulePathRootUnreadable    = "root_unreadable"
+	// The root does not exist, and the drive it was on is connected: its owner moved or
+	// deleted it, and it does not come back by itself (worktree_moved_folder.go).
+	rulePathRootGone = "root_gone"
 	// A root INSIDE a git checkout. Refused on creation, reported on a worktree
 	// that already exists — see assertWorktreeParentOutsideRepository.
 	ruleParentInsideRepository = "parent_inside_repository"
@@ -352,6 +357,9 @@ func resolveWorktreePath(root, path string) (resolvedWorktreePath, error) {
 func checkWorktreePathLinkFree(root string, segments []string) error {
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
+		if gone := rootGoneError(root); gone != nil && errors.Is(err, fs.ErrNotExist) {
+			return gone
+		}
 		// A root that cannot be resolved is not a root we delete under.
 		return policyRefusal(rulePathRootUnreadable,
 			fmt.Sprintf("root %q cannot be resolved: %v", root, err))

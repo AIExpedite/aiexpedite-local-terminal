@@ -405,6 +405,16 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use")
 	worktreeRemoveAfterBusyCheck()
+	if mainErr == nil && !req.discardsUnregistered() {
+		note, jerr := joinMovedForRemoval(ctx, mainRepo, wt, req.Branch)
+		if jerr != nil {
+			res.setBusy(worktreeBusyStatusTimeout, 0, jerr.Error())
+			return res, nil
+		}
+		if note != "" {
+			res.Notes = append(res.Notes, note)
+		}
+	}
 	if mainErr == nil {
 		discards := req.DiscardChanges && !req.SnapshotUncommitted || req.discardsUncommitted() ||
 			req.discardsUnregistered() && worktreeRecordOf(mainRepo, wt.Abs) == ""

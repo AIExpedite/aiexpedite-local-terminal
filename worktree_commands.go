@@ -495,6 +495,8 @@ type worktreeCompanionResult struct {
 	// wire: ensureWorktree moves it into the ensure's own notes, once per
 	// ensure, beside the one the worktree's own creation adds.
 	gitFloorNote string
+	// notes go the same way.
+	notes []string
 }
 
 // worktreeSubmoduleResult is what a NEW worktree's submodules did. Absent
@@ -609,6 +611,11 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	res.Path, res.Rel = wt.Abs, wt.Rel
 
 	if wt.Exists {
+		notes, jerr := turn.joinMoved(ctx, mainRepo, branch, req.Detach)
+		if jerr != nil {
+			return res, jerr
+		}
+		res.Notes = append(res.Notes, notes...)
 		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &req, &res)
 		if cerr != nil {
 			return res, cerr
@@ -961,6 +968,9 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		if companion.gitFloorNote != "" && !slices.Contains(res.Notes, companion.gitFloorNote) {
 			res.Notes = append(res.Notes, companion.gitFloorNote)
 		}
+		for _, note := range companion.notes {
+			res.Notes = append(res.Notes, "companion "+filepath.ToSlash(c.Path)+": "+note)
+		}
 		res.Companions = append(res.Companions, companion)
 	}
 
@@ -1167,6 +1177,11 @@ func ensureCompanion(
 	// Read again: the turn may have been waited for.
 	_, lerr := os.Lstat(wt.Abs)
 	if wt.Exists = lerr == nil; wt.Exists {
+		if out.notes, err = turn.joinMoved(ctx, mainRepo, "", true); err != nil {
+			out.Error = err.Error()
+			out.Reason = worktreePolicyRuleOf(err)
+			return out
+		}
 		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &worktreeEnsureRequest{}, &worktreeEnsureResult{})
 		if cerr != nil {
 			out.Error = cerr.Error()
