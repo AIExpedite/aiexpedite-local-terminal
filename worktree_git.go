@@ -514,6 +514,10 @@ type wtWorktreeState struct {
 	Ahead       int  `json:"ahead"`
 	Behind      int  `json:"behind"`
 	HasUpstream bool `json:"hasUpstream"`
+	// hidden and ownGit are what the status leaves out. Only a removal looks for them
+	// (addUnseen).
+	hidden []hiddenEdit
+	ownGit []string
 	// DirtyPaths is a bounded sample, so a refusal can say WHAT was dirty: the
 	// porcelain lines as git wrote them, the first one's leading space
 	// included, and those of submodules in the same form (worktreeStatus).

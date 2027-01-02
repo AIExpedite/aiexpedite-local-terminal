@@ -553,15 +553,28 @@ func releaseKeptTrashEntry(entry string) {
 // reviewed is the review an owner's Discard is bound to (worktree_discard.go),
 // nil for any other removal. The check after the rename then compares the tree
 // with that review instead of with a clean one.
+//
+// unseen is what the removal found that no status shows, and looks for it once more
+// (worktree_unseen.go).
 func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved folderIdentity, adminDir string, checkClean bool,
 	snap *worktreeSnapshot, declaredUnchanged func(at, gitDir string) error, reviewed *reviewedDiscard, unfinished *unfinishedWorktree,
-	res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	unseen *unseenWork, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+	if err := unseen.noteInner(ctx); err != nil {
+		snap.undoRef(ctx)
+		if wtGitTimedOut(err) {
+			res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
+			return res, nil
+		}
+		return res, fmt.Errorf("%s was not removed: the worktrees in it could not be noted: %w", wt.Abs, err)
+	}
 	entry, busyErr, err := renameWorktreeIntoTrash(wt)
 	if err != nil {
+		unseen.forgetInner()
 		snap.undoRef(ctx)
 		return res, err
 	}
 	if busyErr != nil {
+		unseen.forgetInner()
 		snap.undoRef(ctx)
 		res.setBusy(worktreeBusyRenameDenied, 0, renameDeniedDetail(wt, busyErr))
 		return res, nil
@@ -573,8 +586,9 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 		out, err := putTrashEntryBack(wt, entry, why, res)
 		if err == nil {
 			// Only once the folder is back: one that stays in the trash as
-			// `.held` keeps its snapshot too.
+			// `.held` keeps its snapshot too, and the list of the worktrees in it.
 			snap.undoRef(ctx)
+			unseen.forgetInner()
 		}
 		return out, err
 	}
@@ -640,6 +654,9 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "unchanged_after_rename")
 	}
+	if why := unseen.changedInTrash(ctx, entry); why != "" {
+		return putBack(why)
+	}
 	// From here on the entry needs no check: it passed, or a discard has none.
 	// Recorded before the pointers are unlinked, so a sweep that finds a
 	// pointer this removal left does not check it again, which for a discard
@@ -665,6 +682,9 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 		perr = unlinkMovedSubmodulePointers(entry, moved)
 	} else {
 		perr = unlinkEntrySubmodulePointers(ctx, adminDir, wt.Abs, entry)
+	}
+	if perr == nil && unseen != nil {
+		perr = unlinkInnerPointers(entry, unseen.inner)
 	}
 	if perr == nil {
 		perr = unlinkEntryPointer(entry, entry)
@@ -716,7 +736,7 @@ func freeRecordOfTrashed(wt resolvedWorktreePath, adminDir, entry string, answer
 
 	// Exactly ONE admin record, by path. NOT `git worktree prune`.
 	worktreeRemoveBeforeRecordRemoval(adminDir)
-	if aerr := removeAdminRecord(adminDir); aerr != nil {
+	if aerr := removeRecordAndInner(adminDir, wt.Abs); aerr != nil {
 		releaseTrashEntryActive(entry)
 		kickTrashReaper(wt.Root)
 		if !answerRemoved {
@@ -1185,29 +1205,39 @@ func trashLocalReadContext(ctx context.Context) (context.Context, context.Cancel
 // and nothing more unlinked, when they cannot all be found or one cannot be
 // unlinked.
 func unlinkEntrySubmodulePointers(ctx context.Context, adminDir, oldAbs, entry string) error {
+	moved, err := submodulesMovedWith(ctx, adminDir, oldAbs, entry)
+	if err != nil {
+		return err
+	}
+	return unlinkMovedSubmodulePointers(entry, moved)
+}
+
+// submodulesMovedWith is the checked-out submodules of the worktree whose record is
+// adminDir, which stood at oldAbs and is now at newAbs.
+func submodulesMovedWith(ctx context.Context, adminDir, oldAbs, newAbs string) ([]trashMovedSubmodule, error) {
 	subs, overflow, err := findSubmoduleGitDirs(adminDir)
 	if err != nil {
-		return fmt.Errorf("listing its submodules: %w", err)
+		return nil, fmt.Errorf("listing its submodules: %w", err)
 	}
 	if overflow {
-		return errors.New("it has more submodule repositories than can be listed")
+		return nil, errors.New("it has more submodule repositories than can be listed")
 	}
 	if len(subs) == 0 {
-		return nil
+		return nil, nil
 	}
 	rctx, cancel := trashLocalReadContext(ctx)
 	defer cancel()
 	var moved []trashMovedSubmodule
 	for _, sub := range subs {
-		files, ok, serr := movedSubmoduleWorkTree(rctx, sub, oldAbs, entry)
+		files, ok, serr := movedSubmoduleWorkTree(rctx, sub, oldAbs, newAbs)
 		if serr != nil {
-			return fmt.Errorf("finding its submodule %s: %w", sub.Name, serr)
+			return nil, fmt.Errorf("finding its submodule %s: %w", sub.Name, serr)
 		}
 		if ok {
 			moved = append(moved, trashMovedSubmodule{sub: sub, files: files})
 		}
 	}
-	return unlinkMovedSubmodulePointers(entry, moved)
+	return moved, nil
 }
 
 // unlinkMovedSubmodulePointers unlinks the `.git` pointer of each submodule
@@ -1482,6 +1512,11 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 			changed = why != ""
 		default:
 			why, changed, moved = trashEntryChanged(ctx, trashEntryStatus, oldAbs, adminDir, entry)
+			for _, in := range listedInner(adminDir, oldAbs) {
+				if !changed && !in.gone {
+					why, changed, _ = trashEntryChanged(ctx, trashEntryStatus, in.path, in.adminDir, filepath.Join(entry, in.rel))
+				}
+			}
 		}
 		if changed {
 			if cerr := ctx.Err(); cerr != nil {
@@ -1511,6 +1546,11 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 	}
 	if perr != nil {
 		return adminDir, fmt.Errorf("its submodules' pointers: %w", perr)
+	}
+	if foreign == nil {
+		if err := settleInnerPointers(ctx, entry, listedInner(adminDir, oldAbs), held); err != nil {
+			return adminDir, err
+		}
 	}
 	if !held && foreign == nil {
 		noteTrashOrphanRecord(adminDir, oldAbs, entry)
@@ -1569,9 +1609,13 @@ func trashEntryOrigin(ctx context.Context, entry, adminDir string) (context.Cont
 // reach whichever worktree git gives the record's name to next. A
 // submodule's own git directory, under the record's `modules/`, is not
 // copied.
-func preserveKeptEntryGitState(entry, adminDir string) {
+func preserveKeptEntryGitState(entry, adminDir string) { preserveKeptGitState(entry, entry, adminDir) }
+
+// preserveKeptGitState is preserveKeptEntryGitState for the worktree whose files are at
+// files: the entry, or a worktree that stood inside it.
+func preserveKeptGitState(entry, files, adminDir string) {
 	notKept := func(err error) {
-		logLocalOnly("[worktree-trash] could not keep the git state of %s (%v); its pointer is unlinked all the same", entry, err)
+		logLocalOnly("[worktree-trash] could not keep the git state of %s (%v); its pointer is unlinked all the same", files, err)
 	}
 	record, err := openAdminRecord(adminDir)
 	if err != nil {
@@ -1580,7 +1624,7 @@ func preserveKeptEntryGitState(entry, adminDir string) {
 	}
 	defer record.Close()
 	root := filepath.Dir(filepath.Dir(filepath.Dir(entry))) // <root>/aixwt/.aix-trash/<entry>
-	rel, err := filepath.Rel(root, entry)
+	rel, err := filepath.Rel(root, files)
 	if err != nil {
 		notKept(err)
 		return
@@ -1621,7 +1665,7 @@ func preserveKeptEntryGitState(entry, adminDir string) {
 		failed = append(failed, fmt.Sprintf("README.txt: %v", err))
 	}
 	if len(failed) > 0 {
-		logLocalOnly("[worktree-trash] could not keep all the git state of %s (%s); its pointer is unlinked all the same", entry, strings.Join(failed, "; "))
+		logLocalOnly("[worktree-trash] could not keep all the git state of %s (%s); its pointer is unlinked all the same", files, strings.Join(failed, "; "))
 	}
 }
 
@@ -2527,7 +2571,7 @@ func reclaimTrashOrphanRecord(o trashOrphanRecord) (done, removed bool) {
 	if trashPointerNamesRecord(o.wt.Root, o.Record) {
 		return false, false
 	}
-	if err := removeAdminRecord(o.Record); err != nil {
+	if err := removeRecordAndInner(o.Record, o.Path); err != nil {
 		logLocalOnly("[worktree-trash] could not remove the admin record %s: %v", o.Record, err)
 		return false, false
 	}

@@ -392,6 +392,14 @@ func submoduleWorkOf(ctx context.Context, sub submoduleGitDir, wtAbs string, pin
 		return &submoduleWork{KeptReason: keptReasonUncommittedWork,
 			Detail: fmt.Sprintf("submodule %s has %d uncommitted or untracked path(s)", sub.Name, len(dirty))}
 	}
+	hidden, _, herr := lookBehindStatus(ctx, worktreePathAt(workTree), workTree, sub.Dir)
+	if herr != nil {
+		return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(herr),
+			Detail: fmt.Sprintf("could not read the files of submodule %s: %v", sub.Name, herr)}
+	}
+	if note := hiddenEditsNote(hidden); note != "" {
+		return &submoduleWork{KeptReason: keptReasonUncommittedWork, Detail: fmt.Sprintf("in submodule %s, %s", sub.Name, note)}
+	}
 	return nil
 }
 
@@ -414,6 +422,7 @@ func wtNestedWork(ctx context.Context, wtAbs, adminDir string, recorded ...strin
 		read        gitReader
 	}
 	checkouts, found := []checkout{{wtAbs, adminDir, knownRepository(adminDir)}}, 0
+	records := filepath.Dir(adminDir)
 	named := func(dir string) string {
 		if rel, err := filepath.Rel(wtAbs, dir); err == nil {
 			return filepath.ToSlash(rel)
@@ -474,7 +483,7 @@ func wtNestedWork(ctx context.Context, wtAbs, adminDir string, recorded ...strin
 			}
 			defer done() // what is in it is looked at too, in a later round
 			checkouts = append(checkouts, checkout{dir, gitDir, read})
-			if dirWithin(filepath.Join(at.gitDir, "modules"), gitDir) {
+			if dirWithin(filepath.Join(at.gitDir, "modules"), gitDir) || isInnerWorktree(records, gitDir, named(dir)) {
 				continue
 			}
 			if why, err := lost(dir, gitDir, commonDir, read); why != "" {
@@ -491,9 +500,8 @@ func wtNestedWork(ctx context.Context, wtAbs, adminDir string, recorded ...strin
 //
 // A repository whose git directory is in the folder goes with it, so it gets a
 // submodule's proof, with no pins: each commit must be on a remote of its own. Any
-// other keeps its commits where its git directory is. That is a worktree somebody
-// made in this one, and only its detached HEAD can hold a commit that nothing there
-// names.
+// other keeps its commits where its git directory is. That is a worktree of another
+// repository, and only its detached HEAD can hold a commit that nothing there names.
 func nestedRepositoryCommit(ctx context.Context, wtAbs, dir, gitDir, commonDir string, read gitReader) (string, error) {
 	if !dirWithin(wtAbs, commonDir) {
 		if gitDir == commonDir {

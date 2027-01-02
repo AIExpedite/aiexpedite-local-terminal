@@ -159,6 +159,9 @@ type worktreeRemoveReport struct {
 	// nothing in it was read.
 	KeptReason string `json:"keptReason,omitempty"`
 	KeptCode   string `json:"keptCode,omitempty"`
+	// notes are what the answer's detail says beside it: an edit that git was told to
+	// hide, and the worktrees inside the folder.
+	notes []string
 }
 
 // worktreeReview is what a review of a worktree covers.
@@ -168,12 +171,23 @@ type worktreeReview struct {
 	statusErr error
 	foreign   []string // the folders in it that are another repository's
 	aside     setAside
-	mark      string // workMark
+	mark      string       // workMark
+	hidden    []hiddenEdit // what the status leaves out
+	inner     []innerReview
 }
 
-// readWorktreeReview reads the worktree at path. An error is a read that ran out
-// of time, and nothing else.
+// readWorktreeReview reads the worktree at path, and those inside it. An error is a read
+// that ran out of time, and nothing else.
 func readWorktreeReview(ctx context.Context, path string) (worktreeReview, error) {
+	r, err := readOneReview(ctx, path)
+	if err == nil {
+		err = r.readInner(ctx, path)
+	}
+	return r, err
+}
+
+// readOneReview is readWorktreeReview without the worktrees inside it.
+func readOneReview(ctx context.Context, path string) (worktreeReview, error) {
 	var r worktreeReview
 	head, err := wtGitRead(ctx, path, "rev-parse", "--verify", "-q", "HEAD")
 	if err == nil {
@@ -182,6 +196,9 @@ func readWorktreeReview(ctx context.Context, path string) (worktreeReview, error
 		return r, err
 	}
 	r.status, r.foreign, r.statusErr = worktreeStatusZ(ctx, path)
+	if gitDir, _, ok := resolveGitDirs(path); ok && r.statusErr == nil {
+		r.hidden, _, r.statusErr = lookBehindStatus(ctx, worktreePathAt(path), path, gitDir)
+	}
 	if err = wtTimeoutOnly(r.statusErr); err != nil {
 		return r, err
 	}
@@ -195,11 +212,19 @@ func (r worktreeReview) digest() string {
 	if r.statusErr != nil {
 		status = "status_unreadable\n"
 	}
-	sum := sha256.Sum256([]byte(r.head + "\n" + status + "\n" + r.mark))
+	all := r.head + "\n" + status + "\n" + r.mark
+	for _, e := range r.hidden {
+		all += "\nhidden\x00" + e.path
+	}
+	for _, in := range r.inner {
+		all += "\nworktree\x00" + filepath.ToSlash(in.rel) + "\x00" + in.digest()
+	}
+	sum := sha256.Sum256([]byte(all))
 	return hex.EncodeToString(sum[:])
 }
 
-// entries is the status' entries, without the old path of a rename or a copy.
+// entries is the status' entries, without the old path of a rename or a copy, and the
+// edits it leaves out.
 func (r worktreeReview) entries() []string {
 	if r.statusErr != nil {
 		return nil
@@ -208,7 +233,7 @@ func (r worktreeReview) entries() []string {
 	for _, e := range splitStatusZ(r.status) {
 		entries = append(entries, e.line)
 	}
-	return entries
+	return append(entries, hiddenLines(r.hidden)...)
 }
 
 // contentPaths is where the review's mark looks: each listed path relative to the
@@ -400,6 +425,9 @@ func reportWorktreeOnly(ctx context.Context, mainRepo string, mainErr error, wt 
 		return res
 	}
 	res.Report, res.Detail = report, unfinishedForReview(ctx, mainRepo, wt, report)
+	for _, note := range report.notes {
+		res.addDetail(note)
+	}
 	if reason, locked := ownerLock(adminDir); locked && !strings.Contains(res.Detail, lockedBy(reason)) {
 		res.addDetail("somebody locked this folder with " + lockedBy(reason) + "; a discard removes it all the same")
 	}
@@ -474,6 +502,14 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	}
 	if err != nil || unmerged {
 		keep(keptReasonUncommittedWork, keptCodeOperationInProgress)
+	}
+	if len(review.inner) > 0 {
+		if err := report.addInner(ctx, wt, adminDir, pins, keep); err != nil {
+			return nil, err
+		}
+	}
+	if note := hiddenEditsNote(review.hidden); note != "" {
+		report.notes = append(report.notes, note)
 	}
 	if _, locked := ownerLock(adminDir); locked {
 		keep(keptReasonUncommittedWork, keptCodeWorktreeLocked)
@@ -792,6 +828,9 @@ func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePa
 	}
 	res.DirtyPaths = report.DirtySample[:min(len(report.DirtySample), wtMaxDirtySample)]
 	res.Detail = "changed since it was reviewed, so nothing was removed: " + why
+	for _, note := range report.notes {
+		res.addDetail(note)
+	}
 	res.Report = report
 	return res
 }
@@ -814,6 +853,10 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 		return res, err
 	}
 	res.AdminDir = record
+	if found := innerOfUnregistered(mainRepo, wt); found != nil {
+		found.keep(&res)
+		return res, nil
+	}
 	if record != "" {
 		if kept := saveRecordOfUnregistered(ctx, wt, mainRepo, record, req, &res); kept {
 			return res, nil

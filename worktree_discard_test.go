@@ -1215,11 +1215,6 @@ func TestDiscardUncommittedKeepsARepositoryWithACommitOfItsOwn(t *testing.T) {
 			since := wtMustGit(t, dir, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "since")
 			wtMustGit(t, dir, "update-ref", "HEAD", since)
 		},
-		"a worktree with a detached HEAD": func(t *testing.T, fx wtFixture, path string) {
-			dir := filepath.Join(path, "side")
-			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "--detach", dir)
-			commit(t, dir)
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Cleanup(func() { emptyOfRepositories(t, created.Path, start) })

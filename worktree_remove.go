@@ -413,6 +413,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 	discard := req.DiscardChanges && !req.SnapshotUncommitted && !discardReviewed
 
+	unseen := &unseenWork{mainRepo: mainRepo, adminDir: adminDir, wt: wt, discards: discard, head: headTextOf(ctx, mainRepo, adminDir)}
 	// A status that cannot be read stops every removal that needs it. A discard
 	// does not: HEAD and the branch were read before it, and are in state.
 	state, stateErr := removeWorktreeReadState(ctx, wt.Abs)
@@ -567,6 +568,9 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 				res.Kept, res.KeptReason = true, keptReasonUncommittedWork
 				res.DirtyPaths = state.DirtyPaths
 				res.Detail = fmt.Sprintf("%d uncommitted or untracked path(s)", len(state.DirtyPaths))
+				if note := hiddenEditsNote(state.hidden); note != "" {
+					res.addDetail(note)
+				}
 				return res, nil
 			}
 			if state.Dirty && state.Head == "" {
@@ -728,6 +732,11 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		}
 	}
 
+	unseen.reviewed, unseen.saved, unseen.state, unseen.pins = reviewed, snap != nil, state, pins
+	if unseen.look(ctx, stateErr, rescueRef, &res) {
+		return res, nil
+	}
+
 	// The busy check again, immediately before the rename to trash and with
 	// the fence still held (plan §9.2.5 step 10): the proofs above took time,
 	// and a person's terminal or a git command could have arrived in it. (The
@@ -819,14 +828,14 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 			return res, nil
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "nested_repositories_pushed")
-		out, err := removeThroughTrash(ctx, wt, proved, adminDir, false, nil, nil, reviewed, nil, res)
+		out, err := removeThroughTrash(ctx, wt, proved, adminDir, false, nil, nil, reviewed, nil, unseen, res)
 		if err == nil && out.Removed {
 			out.ChangesDiscarded = true
 			out.ChecksPassed = append(out.ChecksPassed, checkUncommittedDiscarded)
 		}
 		return out, err
 	}
-	return removeThroughTrash(ctx, wt, proved, adminDir, !discard, snap, declaredUnchanged, nil, nil, res)
+	return removeThroughTrash(ctx, wt, proved, adminDir, !discard, snap, declaredUnchanged, nil, nil, unseen, res)
 }
 
 // worktreeIdentity is which folder wt is, reached from its root through no link.
@@ -1046,6 +1055,7 @@ func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath
 	}
 	res.reportLostSnapshot(req, saved)
 	worktreeRemoveBeforeRecordRemoval(adminDir)
+	removeGoneInnerRecords(ctx, adminDir, wt.Abs)
 	if derr := removeAdminRecord(adminDir); derr != nil {
 		return res, fmt.Errorf("removing the admin record %s: %w", adminDir, derr)
 	}
@@ -1100,15 +1110,9 @@ var worktreeRemoveBeforeFence = func() {}
 var worktreeRemoveBeforeCheck = func(check string) {}
 
 // removeWorktreeReadState is the state read of a removal: the strict one,
-// because a removal decides from HEAD and the branch (wtReadStateStrict). A
+// because a removal decides from HEAD and the branch (readRemovalState). A
 // test seam: a test makes it time out, or fail otherwise.
-var removeWorktreeReadState = func(ctx context.Context, path string) (wtWorktreeState, error) {
-	state, err := wtReadStateStrict(ctx, path)
-	if err == nil && state.unopened != nil {
-		err = state.unopened
-	}
-	return state, err
-}
+var removeWorktreeReadState = readRemovalState
 
 // removeWorktreeUnpushedCommits is the unpushed read of a removal: the proof,
 // and a confirmed delete's report. A test seam: a test makes it time out while
