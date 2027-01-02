@@ -1238,7 +1238,7 @@ func findSavedSnapshot(ctx context.Context, mainRepo string, wt resolvedWorktree
 // or it names no commit, as a branch whose ref file is broken does; an error
 // when it cannot be read.
 func recordHead(ctx context.Context, mainRepo, adminDir string, resolveBranch bool) (head string, detached bool, err error) {
-	if adminRecordRefTableError(adminDir) != nil {
+	if hasRefTables(adminDir) {
 		return refTableHead(ctx, adminDir, resolveBranch)
 	}
 	text, err := readAdminRecordFile(adminDir, "HEAD")

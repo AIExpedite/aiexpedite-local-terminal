@@ -725,7 +725,8 @@ func leftoverAddLock(adminDir string) bool {
 // staleRecordKeepsWorkError is adminRecordKeepsWorkError for the record of the
 // worktree at path, whose folder is gone. What the record of an unfinished one keeps of
 // its submodules is git's own work, except for what somebody added: a change staged in
-// an index, or a commit that no remote has. err is a mark that cannot be read now.
+// an index, or a commit that no remote has. err is a mark that cannot be read now, or a
+// read that ran out of time.
 func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why, err error) {
 	var mark worktreeMark
 	wt, ok := worktreePathOfRecord(path)
@@ -735,7 +736,7 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 		}
 	}
 	if !ok {
-		return adminRecordKeepsWorkError(ctx, adminDir), nil
+		return adminRecordKeepsWorkError(ctx, adminDir)
 	}
 	if why := adminRecordOperationStateError(adminDir); why != nil {
 		return why, nil
@@ -758,7 +759,7 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 		}
 		return nil, nil
 	}
-	if why, err := unfinishedRecordRefsError(ctx, adminDir); why != nil || err != nil {
+	if why, err := recordOwnRefsError(ctx, adminDir); why != nil || err != nil {
 		return why, err
 	}
 	if hasIndex(adminDir) {
@@ -767,29 +768,6 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 		}
 	}
 	return adminRecordDetachedCommitError(ctx, adminDir), nil
-}
-
-// unfinishedRecordRefsError is adminRecordWorktreeRefsError for the record of an
-// unfinished worktree. Where refs are kept in reftable, git makes the tables with every
-// worktree, and a file where the folder refs/heads would be. Neither is anybody's: what
-// counts is a ref in the tables, other than HEAD. err is a read that ran out of time.
-func unfinishedRecordRefsError(ctx context.Context, adminDir string) (why, err error) {
-	if adminRecordRefTableError(adminDir) == nil {
-		return adminRecordWorktreeRefsError(adminDir), nil
-	}
-	refs, err := refTableRefs(ctx, adminDir, setAsideTableRefs...)
-	if wtGitTimedOut(err) {
-		return nil, err
-	}
-	if err != nil {
-		return fmt.Errorf("which refs of its own it keeps in reftable cannot be read (%v)", err), nil
-	}
-	for _, ref := range refs {
-		if ref.name != "HEAD" {
-			return fmt.Errorf("it keeps %s, a ref of its own, in reftable, which may name a commit found nowhere else", ref.name), nil
-		}
-	}
-	return nil, nil
 }
 
 // recordSubmoduleWorkError says what the record of an unfinished worktree, whose folder
@@ -931,7 +909,7 @@ func (u *unfinishedWorktree) holds(ctx context.Context) (unfinishedFinding, erro
 	}
 	if why == nil {
 		var err error
-		if why, err = unfinishedRecordRefsError(ctx, u.adminDir); err != nil {
+		if why, err = recordOwnRefsError(ctx, u.adminDir); err != nil {
 			return unfinishedFinding{}, err
 		}
 	}
@@ -1329,7 +1307,7 @@ func commitOf(ctx context.Context, gitDir, workTree, rev string) (string, error)
 // firstReflogCommit is the commit a worktree was made at: the first its HEAD had. "" when
 // that is not known. An error is a read that ran out of time.
 func firstReflogCommit(ctx context.Context, adminDir string) (string, error) {
-	if adminRecordRefTableError(adminDir) != nil {
+	if hasRefTables(adminDir) {
 		// The log is in the tables too. git lists its last entry first.
 		out, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "rev-list", "--walk-reflogs", "HEAD", "--")
 		if log := nonEmptyLines(out); err == nil && len(log) > 0 {

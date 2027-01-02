@@ -1246,10 +1246,8 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 // of the same repository folder name, so a record read earlier may be another
 // worktree's by now. The one clear an ensure runs, for its own path's stale
 // record and for a vanished holder of its branch alike. A record that keeps
-// submodule repositories (adminRecordSubmoduleReposError), a stopped
-// operation's state (adminRecordOperationStateError) or staged changes
-// (adminRecordStagedChangesError) is never cleared: that is refused with
-// ruleStaleRecordKeepsWork, naming the record and what it holds.
+// something found nowhere else (staleRecordKeepsWorkError) is never cleared: that
+// is refused with ruleStaleRecordKeepsWork, naming the record and what it holds.
 func clearStaleAdminRecord(ctx context.Context, mainRepo, adminDir, path string) error {
 	if why := adminRecordNotOursError(adminDir, path); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
@@ -1411,46 +1409,57 @@ func adminRecordStagedChangesError(ctx context.Context, adminDir string) error {
 
 // adminRecordKeepsWorkError is the first reason adminDir may hold work found
 // nowhere else (adminRecordSubmoduleReposError, adminRecordOperationStateError,
-// adminRecordRefTableError, adminRecordWorktreeRefsError,
-// adminRecordStagedChangesError, adminRecordDetachedCommitError), or nil when clearing it loses nothing but
+// recordOwnRefsError, adminRecordStagedChangesError,
+// adminRecordDetachedCommitError), or nil when clearing it loses nothing but
 // bookkeeping. The file checks run first, so a record already refused never
-// starts git.
-func adminRecordKeepsWorkError(ctx context.Context, adminDir string) error {
+// starts git. err is a read of its refs that ran out of time.
+func adminRecordKeepsWorkError(ctx context.Context, adminDir string) (why, err error) {
 	if why := adminRecordSubmoduleReposError(adminDir); why != nil {
-		return why
+		return why, nil
 	}
 	if why := adminRecordOperationStateError(adminDir); why != nil {
-		return why
+		return why, nil
 	}
-	if why := adminRecordRefTableError(adminDir); why != nil {
-		return why
-	}
-	if why := adminRecordWorktreeRefsError(adminDir); why != nil {
-		return why
+	if why, err := recordOwnRefsError(ctx, adminDir); why != nil || err != nil {
+		return why, err
 	}
 	if why := adminRecordStagedChangesError(ctx, adminDir); why != nil {
-		return why
+		return why, nil
 	}
-	return adminRecordDetachedCommitError(ctx, adminDir)
+	return adminRecordDetachedCommitError(ctx, adminDir), nil
 }
 
-// adminRecordRefTableError says why adminDir is not just stale bookkeeping in
-// a repository that stores its refs in reftable: git keeps that worktree's own
-// refs (its HEAD, refs/worktree/*, a bisect's refs/bisect/*) in tables under
-// `<adminDir>/reftable/`, not as files under `<adminDir>/refs/` or `HEAD`, so
-// adminRecordWorktreeRefsError cannot see a commit only those tables name. Such
-// a record is never cleared here, except for the one of an unfinished worktree,
-// whose tables are read (unfinishedRecordRefsError); a person runs git worktree
-// prune. nil when the record has no `reftable/`; one that cannot be read counts
-// as keeping refs.
-func adminRecordRefTableError(adminDir string) error {
-	tables := filepath.Join(adminDir, "reftable")
-	if _, err := os.Lstat(tables); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("whether it keeps refs of its own in reftable under %s cannot be read (%v)", tables, err)
+// hasRefTables says whether adminDir is the record of a worktree in a repository that
+// stores its refs in reftable. git then keeps the worktree's own refs (its HEAD,
+// refs/worktree/*, a bisect's refs/bisect/*) in tables under `<adminDir>/reftable/`, which
+// it makes with every worktree, and not as files: only git reads them (refTableRefs). A
+// `reftable/` that cannot be read counts as there.
+func hasRefTables(adminDir string) bool {
+	_, err := os.Lstat(filepath.Join(adminDir, "reftable"))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// recordOwnRefsError is adminRecordWorktreeRefsError for a record with its refs in files
+// or in reftable. In reftable, HEAD and the file where the folder refs/heads would be are
+// there for every worktree: what counts is another ref in the tables. Tables that git
+// cannot read keep the record too. err is a read that ran out of time.
+func recordOwnRefsError(ctx context.Context, adminDir string) (why, err error) {
+	if !hasRefTables(adminDir) {
+		return adminRecordWorktreeRefsError(adminDir), nil
 	}
-	return fmt.Errorf("it keeps refs of its own in reftable under %s, which may name commits found nowhere else", tables)
+	refs, err := refTableRefs(ctx, adminDir, setAsideTableRefs...)
+	if wtGitTimedOut(err) {
+		return nil, err
+	}
+	if err != nil {
+		return fmt.Errorf("git cannot read the refs of its own under %s (%v), and one of them may name a commit found nowhere else", filepath.Join(adminDir, "reftable"), err), nil
+	}
+	for _, ref := range refs {
+		if ref.name != "HEAD" {
+			return fmt.Errorf("it keeps a ref of its own, %s, which may name a commit found nowhere else", ref.name), nil
+		}
+	}
+	return nil, nil
 }
 
 // adminRecordWorktreeRefsError says why adminDir is not just stale
@@ -1503,7 +1512,7 @@ func adminRecordDetachedCommitError(ctx context.Context, adminDir string) error 
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if err == nil && adminRecordRefTableError(adminDir) != nil {
+	if err == nil && hasRefTables(adminDir) {
 		head, _, err = refTableHead(ctx, adminDir, false)
 	}
 	if err != nil {
@@ -1581,7 +1590,7 @@ func worktreeFeatureKeyOf(wt resolvedWorktreePath) string {
 //     (adminRecordSubmoduleReposError), whose unpushed commits clearing it
 //     would lose, no state of a stopped operation, such as a merge's
 //     autostash (adminRecordOperationStateError), no refs of its own
-//     (adminRecordRefTableError, adminRecordWorktreeRefsError), no staged changes in its index
+//     (recordOwnRefsError), no staged changes in its index
 //     (adminRecordStagedChangesError), and no HEAD detached at a commit
 //     nothing else holds (adminRecordDetachedCommitError).
 //

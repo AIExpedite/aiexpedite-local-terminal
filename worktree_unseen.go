@@ -232,7 +232,7 @@ func (u *unseenWork) givesUpFiles() bool { return u.discards || u.reviewed != ni
 // headTextOf is what the HEAD in a worktree's git record says: a commit, or the branch
 // that has it. "" stands for one that cannot be read.
 func headTextOf(ctx context.Context, mainRepo, adminDir string) string {
-	if adminRecordRefTableError(adminDir) != nil {
+	if hasRefTables(adminDir) {
 		if head, detached, err := recordHead(ctx, mainRepo, adminDir, false); err == nil && detached {
 			return head
 		}

@@ -685,7 +685,7 @@ type tableRef struct{ name, commit, target string }
 // A branch without a commit is left out. The list is empty for a repository that
 // keeps its refs as files: git is not asked about one.
 func refTableRefs(ctx context.Context, gitDir string, names ...string) (refs []tableRef, err error) {
-	if adminRecordRefTableError(gitDir) == nil {
+	if !hasRefTables(gitDir) {
 		return nil, nil
 	}
 	out, err := wtGitRead(ctx, gitDir, append([]string{"--git-dir=" + gitDir, "for-each-ref",

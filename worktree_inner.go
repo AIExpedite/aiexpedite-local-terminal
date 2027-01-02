@@ -16,6 +16,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -176,8 +177,8 @@ func goneWithNothingInTheirRecord(ctx context.Context, gone []innerWorktree) []i
 		if _, locked := ownerLock(in.adminDir); locked {
 			return true
 		}
-		why := adminRecordKeepsWorkError(ctx, in.adminDir)
-		if why != nil {
+		why, err := adminRecordKeepsWorkError(ctx, in.adminDir)
+		if why = cmp.Or(why, err); why != nil {
 			logLocalOnly("[worktree-trash] the admin record %s of %s, which is gone, is left alone: %v", in.adminDir, in.path, why)
 		}
 		return why != nil

@@ -2711,9 +2711,9 @@ func TestEnsureRecreationKeepsARecordWithItsOwnRefs(t *testing.T) {
 }
 
 // In a reftable repository a worktree's own refs live in tables under
-// `<adminDir>/reftable/`, not as files under `refs/`, so a commit only
-// refs/worktree/* names there is invisible to the file checks. Such a record
-// is never cleared.
+// `<adminDir>/reftable/`, not as files under `refs/`, and git makes the tables
+// with every worktree. A record is refused for the ref in them, and for nothing
+// once that ref is gone.
 func TestAdminRecordKeepsWorkRefusesAReftableRecord(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
@@ -2743,23 +2743,26 @@ func TestAdminRecordKeepsWorkRefusesAReftableRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	why := adminRecordKeepsWorkError(ctx, admin)
-	if why == nil || !strings.Contains(why.Error(), "reftable") {
-		t.Fatalf("adminRecordKeepsWorkError = %v, want a refusal naming the reftable refs", why)
+	why, err := adminRecordKeepsWorkError(inRepository(t, ctx, repo), admin)
+	if err != nil || why == nil || !strings.Contains(why.Error(), "refs/worktree/keep") {
+		t.Fatalf("adminRecordKeepsWorkError = %v, %v, want a refusal naming refs/worktree/keep", why, err)
+	}
+	wtMustGit(t, repo, "--git-dir="+admin, "update-ref", "-d", "refs/worktree/keep")
+	if why, err := adminRecordKeepsWorkError(inRepository(t, ctx, repo), admin); why != nil || err != nil {
+		t.Fatalf("adminRecordKeepsWorkError = %v, %v, want nothing without that ref", why, err)
 	}
 }
 
-// A record with no reftable/ is not refused by the reftable check.
-func TestAdminRecordRefTableErrorIgnoresAFilesRecord(t *testing.T) {
+func TestHasRefTables(t *testing.T) {
 	admin := t.TempDir()
-	if why := adminRecordRefTableError(admin); why != nil {
-		t.Fatalf("adminRecordRefTableError = %v, want nil", why)
+	if hasRefTables(admin) {
+		t.Fatal("a record without reftable/ has tables")
 	}
 	if err := os.Mkdir(filepath.Join(admin, "reftable"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if why := adminRecordRefTableError(admin); why == nil {
-		t.Fatal("adminRecordRefTableError = nil, want a refusal for a reftable/ store")
+	if !hasRefTables(admin) {
+		t.Fatal("a record with reftable/ has no tables")
 	}
 }
 
