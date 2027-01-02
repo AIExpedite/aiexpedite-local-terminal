@@ -22,7 +22,7 @@ func lockWorktree(t *testing.T, fx wtFixture, path, reason string) {
 // that it names.
 func runToldCommand(t *testing.T, detail, command, dir string) {
 	t.Helper()
-	m := regexp.MustCompile(`run (git ` + command + `(?: "[^"]+")?) in (\S+?)[ .,;]`).FindStringSubmatch(strings.ReplaceAll(detail, "Run git", "run git"))
+	m := regexp.MustCompile(`run (git ` + command + `(?: "[^"]+")?) in (\S+?)[.,;]?(?: |$)`).FindStringSubmatch(strings.ReplaceAll(detail, "Run git", "run git"))
 	if m == nil || !sameFolder(m[2], dir) {
 		t.Fatalf("the detail names no %q for %s: %s", command, dir, detail)
 	}

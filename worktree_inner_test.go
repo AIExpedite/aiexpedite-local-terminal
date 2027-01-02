@@ -67,7 +67,7 @@ func TestRemovalKeepsAFolderForAWorktreeInsideIt(t *testing.T) {
 		"in a stopped merge": {says: "merge", work: func(t *testing.T, _ wtFixture, inner string) {
 			ownCommit(t, inner)
 			wtMustGit(t, inner, "checkout", "-q", "-b", "other", "HEAD~1")
-			ownCommit(t, inner)
+			commitIn(t, inner, "other.txt")
 			wtMustGit(t, inner, "merge", "-q", "--no-commit", "--no-ff", "helper")
 		}},
 		"that somebody locked": {says: "my database", always: true,
