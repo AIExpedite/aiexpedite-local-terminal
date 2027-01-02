@@ -67,7 +67,11 @@ func planExposedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreeP
 	if len(req.CopyUntracked) == 0 && !req.UseWorktreeInclude {
 		return p, nil
 	}
-	changed, err := changedGitignores(ctx, wt.Abs, head, target.Sha)
+	excludes, err := excludesFileOf(ctx, wt.Abs)
+	if err != nil {
+		return p, p.unread(err)
+	}
+	changed, err := changedIgnoreRules(ctx, wt.Abs, excludes, head, target.Sha)
 	if err != nil || len(changed) == 0 {
 		return p, p.unread(err)
 	}
@@ -79,11 +83,12 @@ func planExposedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreeP
 	for _, f := range declared {
 		names = append(names, f.File)
 	}
-	ignoredThere, err := ignoredByCommit(ctx, mainRepo, wt, target.Sha, changed, names)
+	ignoredThere, err := ignoredByCommit(ctx, mainRepo, wt, target.Sha, excludes, changed, names)
 	if err != nil {
 		return p, p.unread(err)
 	}
 	var onlyHere []string
+	var withRules []*exposedFile
 	for _, f := range declared {
 		if ignoredThere[f.File] {
 			continue
@@ -106,10 +111,14 @@ func planExposedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreeP
 			onlyHere = append(onlyHere, f.File+" ("+p.why(err)+")")
 		case !same:
 			onlyHere = append(onlyHere, f.File)
+		case excludes.holdsRules(f.File):
+			withRules = append(withRules, file)
 		default:
 			p.files = append(p.files, file)
 		}
 	}
+	// Out last and back first: the others can be ignored by them alone.
+	p.files = append(p.files, withRules...)
 	if len(onlyHere) > 0 {
 		return p, policyRefusal(ruleResetBlockedDirty, fmt.Sprintf(
 			"%s does not ignore files that are ignored here and are not the root checkout's copy, so a commit could take them: %s",
@@ -136,14 +145,47 @@ func (p *exposedFiles) why(err error) string {
 	return withoutPaths(err)
 }
 
-// changedGitignores is the .gitignore files that differ between two commits. When
-// none does, the move changes nothing about what is ignored.
-func changedGitignores(ctx context.Context, worktree, from, to string) ([]string, error) {
-	out, err := wtGitReadRaw(ctx, worktree, "diff-tree", "-r", "-z", "--name-only", "--no-renames", from, to)
-	return slices.DeleteFunc(splitNul(out), func(name string) bool { return !isGitignore(name) }), err
+// excludesFile is the file core.excludesFile names for a worktree.
+type excludesFile struct {
+	path string // absolute, "" for none
+	in   string // its name in the worktree, with slashes, or "" when it is not in there
 }
 
+// excludesFileOf reads it. git looks for a relative one from the root of the checkout
+// it works in, so every worktree has its own, which a commit can track.
+func excludesFileOf(ctx context.Context, worktree string) (excludesFile, error) {
+	set, err := wtGitReadRaw(ctx, worktree, "config", "-z", "--type=path", "--get", "core.excludesFile")
+	if gitConfigKeyAbsent(err) {
+		return excludesFile{}, nil
+	}
+	file := excludesFile{path: filepath.FromSlash(strings.TrimSuffix(set, "\x00"))}
+	if err != nil || file.path == "" {
+		return excludesFile{}, err
+	}
+	if !filepath.IsAbs(file.path) {
+		file.path = joinFromFolder(worktree, file.path)
+	}
+	if inside, ok := pathInside(worktree, file.path); ok {
+		file.in, err = filepath.Rel(worktree, inside)
+		file.in = filepath.ToSlash(file.in)
+	}
+	return file, err
+}
+
+// holdsRules reports whether git reads what it ignores from the file called name in
+// the worktree.
+func (e excludesFile) holdsRules(name string) bool { return isGitignore(name) || e.is(name) }
+
+func (e excludesFile) is(name string) bool { return e.in != "" && strings.EqualFold(name, e.in) }
+
 func isGitignore(name string) bool { return strings.EqualFold(path.Base(name), ".gitignore") }
+
+// changedIgnoreRules is the files with such rules that differ between two commits.
+// When none does, the move changes nothing about what is ignored.
+func changedIgnoreRules(ctx context.Context, worktree string, excludes excludesFile, from, to string) ([]string, error) {
+	out, err := wtGitReadRaw(ctx, worktree, "diff-tree", "-r", "-z", "--name-only", "--no-renames", from, to)
+	return slices.DeleteFunc(splitNul(out), func(name string) bool { return !excludes.holdsRules(name) }), err
+}
 
 // declared is the files of the worktree that the request or the root checkout's
 // `.worktreeinclude` names. Patterns are matched in both checkouts: git lists a
@@ -223,11 +265,13 @@ func noFileCanHaveName(err error) bool {
 }
 
 // ignoredByCommit is which of names (slash-separated files) git would ignore in the
-// worktree at wt if commit were checked out there. git answers it, from a folder of
-// this app's own that holds only the .gitignore files there would be on the way to
-// names, with the worktree's own git directory, so that its info/exclude and
-// core.excludesFile count. changed is changedGitignores from HEAD to commit.
-func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePath, commit string, changed, names []string) (map[string]bool, error) {
+// worktree at wt if commit were checked out there and those it does not ignore were
+// taken out. git answers it, from a folder of this app's own that holds only the
+// .gitignore files there would be on the way to names, and excludes when it would be
+// in the worktree, with the worktree's own git directory, so that its info/exclude
+// counts. changed is changedIgnoreRules from HEAD to commit.
+func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePath, commit string,
+	excludes excludesFile, changed, names []string) (map[string]bool, error) {
 	gitDir := worktreeRecordOf(mainRepo, wt.Abs)
 	if gitDir == "" {
 		return nil, errors.New("the worktree's git directory could not be read")
@@ -266,11 +310,13 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	}
 	for _, entry := range splitNul(out) {
 		meta, name, _ := strings.Cut(entry, "\t") // <mode> <type> <id>
-		if !isGitignore(name) || onTheWay[strings.ToLower(path.Dir(name))] == "" {
+		if !excludes.is(name) && (!isGitignore(name) || onTheWay[strings.ToLower(path.Dir(name))] == "") {
 			continue
 		}
 		tracked[strings.ToLower(name)] = true
-		// git follows no link for a .gitignore.
+		// git follows no link for a .gitignore. It does for excludes, but what is behind
+		// one is not looked up, and counts for nothing: rather a file taken out than one
+		// left in the open.
 		fields := strings.Fields(meta)
 		if len(fields) != 3 || !regularFileMode(fields[0]) {
 			continue
@@ -285,14 +331,20 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	}
 	// One that neither commit tracks, such as the `*` a tool writes into a folder of
 	// its own, stays where it is and still counts.
+	var onDisk []string
 	for _, dir := range onTheWay {
-		name := path.Join(dir, ".gitignore")
+		onDisk = append(onDisk, path.Join(dir, ".gitignore"))
+	}
+	if excludes.in != "" {
+		onDisk = append(onDisk, excludes.in)
+	}
+	for _, name := range onDisk {
 		if tracked[strings.ToLower(name)] {
 			continue
 		}
 		rules, _, err := filesOf(wt).read(name, maxGitignoreBytes)
 		var refusal *strictRefusal
-		if errors.Is(err, fs.ErrNotExist) || errors.As(err, &refusal) { // git follows no link for it
+		if errors.Is(err, fs.ErrNotExist) || errors.As(err, &refusal) { // or a link, as above
 			continue
 		}
 		if err != nil {
@@ -303,8 +355,16 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 		}
 	}
 
+	args := []string{"-c", "core.longpaths=true", "--git-dir=" + gitDir, "--work-tree=" + scratch}
+	if excludes.path != "" {
+		file := excludes.path
+		if excludes.in != "" {
+			file = filepath.Join(scratch, filepath.FromSlash(excludes.in))
+		}
+		args = append(args, "-c", "core.excludesFile="+filepath.ToSlash(file))
+	}
 	out, _, err = resetIgnoreCheckGit(ctx, scratch, wtGitTimeout, wtReadOnlyGitEnv, stdin.String(),
-		"-c", "core.longpaths=true", "--git-dir="+gitDir, "--work-tree="+scratch, "check-ignore", "--no-index", "-v", "-z", "--stdin")
+		append(args, "check-ignore", "--no-index", "-v", "-z", "--stdin")...)
 	var exit *exec.ExitError
 	if err != nil && (wtGitTimedOut(err) || !errors.As(err, &exit) || exit.ExitCode() != 1) { // 1: no rule matches any
 		return nil, err
@@ -316,6 +376,12 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	}
 	for rule := range slices.Chunk(fields, 4) {
 		ignored[strings.TrimPrefix(rule[3], "./")] = !strings.HasPrefix(rule[2], "!")
+	}
+	// A file with rules that is taken out takes them with it.
+	for _, name := range names {
+		if excludes.holdsRules(name) && !ignored[name] && !tracked[strings.ToLower(name)] {
+			return ignoredByCommit(ctx, mainRepo, wt, commit, excludes, slices.Concat(changed, []string{name}), names)
+		}
 	}
 	return ignored, nil
 }
@@ -400,7 +466,7 @@ func (p *exposedFiles) takeOutOne(ctx context.Context, f *exposedFile) error {
 // where git ignores it.
 func (p *exposedFiles) putBack(ctx context.Context) error {
 	var left []string
-	for _, f := range p.files {
+	for _, f := range slices.Backward(p.files) {
 		if !f.out {
 			continue
 		}

@@ -204,6 +204,131 @@ func TestEnsureResetLeavesAFileThatStaysIgnored(t *testing.T) {
 	})
 }
 
+// git looks for a relative core.excludesFile from the root of the worktree, where the
+// target can bring it, change it, or not have it.
+func TestEnsureResetReadsARelativeExcludesFile(t *testing.T) {
+	const rules = "*.env\nlocal.json\nkey\n"
+	all := []string{".env", "config/local.json", "secrets/key", "keep.env"}
+	setting := func(t *testing.T, fx wtFixture, file string) {
+		wtMustGit(t, fx.MainRepo, "config", "core.excludesFile", file)
+	}
+	for name, tc := range map[string]struct {
+		file    string
+		prepare func(t *testing.T, fx wtFixture, path string)
+		target  func(t *testing.T, seed string)
+		want    []string
+	}{
+		"that no commit tracks": {file: "local.ignore", want: all, prepare: func(t *testing.T, _ wtFixture, path string) {
+			wtWrite(t, filepath.Join(path, "local.ignore"), rules+"/local.ignore\n")
+		}},
+		"beside the worktree": {file: "../my-ignores", want: all, prepare: func(t *testing.T, _ wtFixture, path string) {
+			wtWrite(t, filepath.Join(filepath.Dir(path), "my-ignores"), rules)
+		}},
+		"that the target brings": {file: "tools/ignores", want: all, target: func(t *testing.T, seed string) {
+			wtWrite(t, filepath.Join(seed, "tools", "ignores"), rules)
+		}},
+		"that the target does not have": {file: "tools/ignores", want: nil, prepare: func(t *testing.T, _ wtFixture, path string) {
+			wtWrite(t, filepath.Join(path, "tools", "ignores"), rules)
+			commitIn(t, path, "tools/more.txt")
+		}},
+		"that says less in the target": {file: "tools/ignores", want: []string{"keep.env"}, prepare: func(t *testing.T, _ wtFixture, path string) {
+			wtWrite(t, filepath.Join(path, "tools", "ignores"), rules)
+			commitIn(t, path, "tools/more.txt")
+		}, target: func(t *testing.T, seed string) {
+			wtWrite(t, filepath.Join(seed, "tools", "ignores"), "/keep.env\n")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, path, _, target := exposedFixture(t, "")
+			setting(t, fx, tc.file)
+			if tc.prepare != nil {
+				tc.prepare(t, fx, path)
+			}
+			if tc.target != nil {
+				target = fx.publish(t, func(seed string) {
+					tc.target(t, seed)
+					wtMustGit(t, seed, "add", "-A")
+				})
+			}
+			res, err := ensureWorktree(context.Background(), exposedReq(fx))
+			assertResetTo(t, fx, res, err, target)
+			assertExposedFilesIn(t, fx, path, tc.want...)
+			if len(res.SeedSkipped) != len(exposedTestFiles)-len(tc.want) {
+				t.Fatalf("seedSkipped = %+v, want the files that are not there", res.SeedSkipped)
+			}
+			assertTellsNoSecret(t, res, err)
+		})
+	}
+
+	// It is the only file that differs, so no .gitignore says that anything changed.
+	t.Run("that alone changes", func(t *testing.T) {
+		fx := newWorktreeFixture(t)
+		useLineFeeds(t, fx.MainRepo)
+		setting(t, fx, "ignores")
+		rulesAre := func(text string) string {
+			return fx.publish(t, func(seed string) {
+				wtWrite(t, filepath.Join(seed, "ignores"), text)
+				wtMustGit(t, seed, "add", "-A")
+			})
+		}
+		rulesAre("/.env\n/keep.env\n")
+		wtMustGit(t, fx.MainRepo, "pull", "-q", "origin", "main")
+		req := fx.resetReq()
+		req.ResetBranchToRemote, req.CopyUntracked = false, []string{".env", "keep.env"}
+		for _, name := range req.CopyUntracked {
+			wtWrite(t, filepath.Join(fx.MainRepo, name), exposedTestFiles[name])
+		}
+		path := mustEnsure(t, req).Path
+		commitIn(t, path, "discarded.txt")
+		target := rulesAre("/keep.env\n")
+		req.ResetBranchToRemote = true
+		res, err := ensureWorktree(context.Background(), req)
+		assertResetTo(t, fx, res, err, target)
+		assertAbsent(t, filepath.Join(path, ".env"))
+		assertBody(t, filepath.Join(path, "keep.env"), exposedTestFiles["keep.env"])
+		if !slices.Equal(skipsOf(res), []string{".env: not_ignored_in_worktree"}) {
+			t.Fatalf("seedSkipped = %+v", res.SeedSkipped)
+		}
+	})
+
+	// A copy that is taken out itself ignores nothing any more, and when the branch
+	// did not move it has to be back before a file that it alone ignores.
+	t.Run("that is taken out too", func(t *testing.T) {
+		fx, path, oldTip, target := exposedFixture(t, "")
+		setting(t, fx, "secrets/ignores")
+		for _, checkout := range []string{fx.MainRepo, path} {
+			wtWrite(t, filepath.Join(checkout, "secrets", "ignores"), rules+"notes.txt\n")
+			wtWrite(t, filepath.Join(checkout, "notes.txt"), includeTestSecret)
+		}
+		req := exposedReq(fx)
+		req.CopyUntracked = append(req.CopyUntracked, "secrets/ignores", "notes.txt")
+		before := treeOf(t, path)
+		lock := gitIndexOf(t, path) + ".lock"
+		prev := worktreeResetBeforeMove
+		worktreeResetBeforeMove = func() { wtWrite(t, lock, "") }
+		t.Cleanup(func() { worktreeResetBeforeMove = prev })
+		_, err := ensureWorktree(context.Background(), req)
+		assertEnsureRule(t, err, ruleResetIncomplete)
+		if localBranchSha(t, fx, resetTestBranch) != oldTip {
+			t.Fatal("premise: the branch moved")
+		}
+		assertSameTree(t, "the worktree", before, treeOf(t, path))
+
+		worktreeResetBeforeMove = prev
+		if err := os.Remove(lock); err != nil {
+			t.Fatal(err)
+		}
+		res, err := ensureWorktree(context.Background(), req)
+		assertResetTo(t, fx, res, err, target)
+		assertExposedFilesIn(t, fx, path)
+		assertAbsent(t, filepath.Join(path, "secrets", "ignores"))
+		assertAbsent(t, filepath.Join(path, "notes.txt"))
+		if len(res.SeedSkipped) != len(exposedTestFiles)+2 {
+			t.Fatalf("seedSkipped = %+v, want all six", res.SeedSkipped)
+		}
+	})
+}
+
 // A folder that ignores itself by a file no commit tracks, as tools make them: the
 // reset leaves that file, so nothing in the folder comes into the open.
 func TestEnsureResetKeepsAFileUnderAnUntrackedGitignore(t *testing.T) {

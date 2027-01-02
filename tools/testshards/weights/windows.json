@@ -275,6 +275,7 @@
     "TestEnsureResetPassesAnIncludeFileNoCreationReads": 3.52,
     "TestEnsureResetPutsASubmoduleBackWhenTheBranchDidNotMove": 3.16,
     "TestEnsureResetReadsANegatedPattern": 4.09,
+    "TestEnsureResetReadsARelativeExcludesFile": 38.5,
     "TestEnsureResetRefusesADirtyTree": 2.44,
     "TestEnsureResetRefusesAFileOnlyThisWorktreeHas": 13.51,
     "TestEnsureResetRefusesASubmoduleCommitItCannotHave": 5.95,
