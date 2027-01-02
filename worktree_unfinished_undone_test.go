@@ -227,6 +227,13 @@ func TestAWholeCheckoutThatGitWasTakingBackIsMadeAgain(t *testing.T) {
 						}
 						wtWrite(t, file, string(was))
 					}
+					putBack := emptyFolder(t, wt.Abs)
+					_, err := ensureWorktree(context.Background(), req)
+					assertEnsureRule(t, err, ruleIncompleteKeepsWork)
+					if !strings.Contains(err.Error(), "zlast.txt") {
+						t.Fatalf("the refusal does not name the deleted files: %v", err)
+					}
+					putBack()
 					res, err := ensureWorktree(context.Background(), req)
 					if err != nil || !res.Created || res.Dirty {
 						t.Fatalf("res = %+v, err = %v, want it made again", res, err)
@@ -237,6 +244,75 @@ func TestAWholeCheckoutThatGitWasTakingBackIsMadeAgain(t *testing.T) {
 					state.leave(t, record)
 					assertRemoved(t, mustRemove(t, fx.removeReq(wt.Rel)), wt.Abs)
 					assertNothingLeft(t, fx, wt)
+				})
+			}
+		})
+	}
+}
+
+// emptyFolder takes everything but its `.git` out of dir, until putBack.
+func emptyFolder(t *testing.T, dir string) (putBack func()) {
+	t.Helper()
+	aside := t.TempDir()
+	entries, err := os.ReadDir(dir)
+	mustDo(t, err)
+	entries = slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return e.Name() == ".git" })
+	for _, e := range entries {
+		mustDo(t, os.Rename(filepath.Join(dir, e.Name()), filepath.Join(aside, e.Name())))
+	}
+	return func() {
+		for _, e := range entries {
+			mustDo(t, os.Rename(filepath.Join(aside, e.Name()), filepath.Join(dir, e.Name())))
+		}
+	}
+}
+
+// A ref that only the worktree's own record has can name a commit that is nowhere else.
+func TestARefOfItsOwnKeepsAFolderWhoseRecordIsGoing(t *testing.T) {
+	for kind, refs := range map[string]string{"files": "refs", "tables": "reftable"} {
+		t.Run(kind, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			cleanTrashLinkSafely(t, fx.Root)
+			newCheckoutGate(t, fx)
+			if kind == "tables" {
+				inRefTables(t, fx)
+			}
+			commit := wtMustGit(t, fx.MainRepo, "commit-tree", "-m", "mine", "HEAD^{tree}")
+			for i, state := range []struct {
+				name       string
+				gone       []string
+				folderGone bool
+			}{
+				{name: "without the way to the repository", gone: []string{"commondir"}},
+				{name: "without HEAD", gone: []string{"commondir", "gitdir", "HEAD"}},
+				{name: "without the folder", gone: []string{"commondir"}, folderGone: true},
+			} {
+				t.Run(state.name, func(t *testing.T) {
+					req, wt, record := fx.cutInCheckout(t, "ref-"+string(rune('a'+i)))
+					own, asMade := filepath.Join(record, refs), filepath.Join(t.TempDir(), refs)
+					mustDo(t, os.CopyFS(asMade, os.DirFS(own)))
+					wtMustGit(t, wt.Abs, "update-ref", "refs/worktree/mine", commit)
+					takeOff(t, record, state.gone...)
+					if state.folderGone {
+						takeOff(t, wt.Abs, ".")
+					}
+					_, err := ensureWorktree(context.Background(), req)
+					if err == nil || !strings.Contains(err.Error(), "of its own") {
+						t.Fatalf("err = %v, want the ref named", err)
+					}
+					if !state.folderGone {
+						if res := mustRemove(t, fx.removeReq(wt.Rel)); !res.Kept || res.Removed {
+							t.Fatalf("res = %+v, want the folder kept", res)
+						}
+					}
+
+					takeOff(t, record, refs)
+					mustDo(t, os.CopyFS(own, os.DirFS(asMade)))
+					res, err := ensureWorktree(context.Background(), req)
+					if err != nil || !res.Created || res.Dirty {
+						t.Fatalf("res = %+v, err = %v, want it made again", res, err)
+					}
+					assertComplete(t, fx, res.Path)
 				})
 			}
 		})

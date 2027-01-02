@@ -1366,15 +1366,16 @@ func adminRecordRefTableError(adminDir string) error {
 // bookkeeping: refs private to that worktree (`<adminDir>/refs/`, such as
 // refs/worktree/* or a bisect's refs/bisect/*) live only in its record, and a
 // commit they name may be reachable from nothing else. nil when the record keeps
-// no refs/ or an empty one; a refs/ that cannot be read counts as keeping refs.
+// no refs/ or an empty one; a refs/ that cannot be read counts as keeping refs. A file
+// refs/heads names none: git puts it there where refs are kept in reftable.
 func adminRecordWorktreeRefsError(adminDir string) error {
 	refs := filepath.Join(adminDir, "refs")
 	keeps := false
-	err := filepath.WalkDir(refs, func(_ string, d fs.DirEntry, werr error) error {
+	err := filepath.WalkDir(refs, func(at string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		if !d.IsDir() {
+		if !d.IsDir() && at != filepath.Join(refs, "heads") {
 			keeps = true
 			return fs.SkipAll
 		}

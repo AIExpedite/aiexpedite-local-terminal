@@ -43,6 +43,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -502,8 +503,8 @@ func (u *unfinishedWorktree) commonDir() string {
 // file, and then the folder. Ended in the middle of it, as it is when its checkout is
 // ended first, it leaves a record that git cannot read. In such a one nothing is
 // anybody's, except an operation that was stopped, a submodule's repository, which git
-// puts into none that it makes, and what its index has that is not the commit's
-// (stagedInRest).
+// puts into none that it makes, a ref of its own (refsInRest), and what its index has that
+// is not the commit's (stagedInRest).
 func recordIsGoing(adminDir string) bool {
 	line := func(name string) string {
 		text, err := readAdminRecordFile(adminDir, name)
@@ -678,6 +679,9 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 	}
 	if recordIsGoing(adminDir) {
 		if why := adminRecordSubmoduleReposError(adminDir); why != nil {
+			return why, nil
+		}
+		if why := refsInRest(adminDir); why != nil {
 			return why, nil
 		}
 		staged, err := stagedInRest(ctx, adminDir, mark)
@@ -888,10 +892,14 @@ func (u *unfinishedWorktree) holds(ctx context.Context) (unfinishedFinding, erro
 // holdsWithoutRecord is holds for a folder that git has no record of, or only a part of
 // one (recordIsGoing). The mark still says what git was putting there.
 func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinishedFinding, error) {
-	if record := cmp.Or(u.adminDir, u.rest); record != "" {
+	record := cmp.Or(u.adminDir, u.rest)
+	if record != "" {
 		why := adminRecordOperationStateError(record)
 		if why == nil {
 			why = adminRecordSubmoduleReposError(record)
+		}
+		if why == nil {
+			why = refsInRest(record)
 		}
 		if why != nil {
 			return unfinishedFinding{what: "in what is left of git's record of it: " + why.Error()}, nil
@@ -903,8 +911,8 @@ func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinished
 		}
 	}
 	finding, err := filesOtherThanGit(u.wt.Root, u.wt.Abs)
-	if err != nil || finding.what == "" || u.mark == nil {
-		return finding, err
+	if err != nil || u.mark == nil || finding.what == "" && !hasIndex(record) {
+		return finding, err // with an index, somebody deleted what is not there
 	}
 	rev, common := cmp.Or(u.mark.Commit, u.mark.At), u.commonDir()
 	if common == "" || !isGitName(rev) {
@@ -915,6 +923,40 @@ func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinished
 		return finding, err
 	}
 	return u.filesNotOf(ctx, common, commit)
+}
+
+// refsInRest is unfinishedRecordRefsError for a record that git cannot read any more. In
+// reftable it has files with the names of its refs as they are, the first of those that
+// begin alike in full.
+func refsInRest(adminDir string) error {
+	if why := adminRecordWorktreeRefsError(adminDir); why != nil {
+		return why
+	}
+	var entries []strictEntry
+	record, err := openAdminRecord(adminDir)
+	if err == nil {
+		defer record.Close()
+		var tables *strictDir
+		if tables, err = record.dir("reftable"); err == nil {
+			defer tables.Close()
+			entries, err = tables.list()
+		}
+		for _, e := range entries {
+			var table []byte
+			if table, _, err = tables.readRegular(e.name, setAsideLimit); err != nil {
+				break
+			}
+			for _, name := range setAsideTableRefs {
+				if bytes.Contains(table, []byte(name)) {
+					return fmt.Errorf("it keeps %s, a ref of its own, in reftable, which may name a commit found nowhere else", name)
+				}
+			}
+		}
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("which refs of its own it keeps in reftable cannot be read (%v)", err)
+	}
+	return nil
 }
 
 // stagedInRest is the finding of an index that is still there when git cannot read its
