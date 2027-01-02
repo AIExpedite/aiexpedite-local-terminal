@@ -249,12 +249,12 @@ func (u *unseenWork) judgeInner(ctx context.Context, in *innerWorktree) *foundWo
 		return kept(fmt.Sprintf("with %d uncommitted file(s)", n), "Commit or remove that one ("+remove+")")
 	}
 	if u.declared != nil && !u.givesUpFiles() {
-		name, err := u.declared(ctx, in.path)
+		names, err := u.declared(ctx, in.path)
 		if err != nil {
 			return unread(err)
 		}
-		if name != "" {
-			return kept("where "+name+", which git ignores, has changes that nothing else holds", "Copy what you need out of it and remove it ("+remove+")")
+		if len(names) > 0 {
+			return kept("where "+names[0]+", which git ignores, has changes that nothing else holds", "Copy what you need out of it and remove it ("+remove+")")
 		}
 	}
 	if len(in.state.foreign) > 0 || len(in.state.ownGit) > 0 || in.state.Dirty {
@@ -566,7 +566,7 @@ type innerReview struct {
 
 // readInner reads the worktrees inside the one at path into r. An error is a read that ran
 // out of time.
-func (r *worktreeReview) readInner(ctx context.Context, path string) error {
+func (r *worktreeReview) readInner(ctx context.Context, path string, declared declaredLook) error {
 	gitDir, _, ok := resolveGitDirs(path)
 	if !ok {
 		return nil
@@ -578,7 +578,7 @@ func (r *worktreeReview) readInner(ctx context.Context, path string) error {
 	there, _ := partInner(inner)
 	for _, in := range there[:min(len(there), maxInnerWorktrees+1)] {
 		review := innerReview{rel: in.rel, adminDir: in.adminDir}
-		if review.worktreeReview, err = readOneReview(ctx, in.path); err != nil {
+		if review.worktreeReview, err = readOneReview(ctx, in.path, declared); err != nil {
 			return err
 		}
 		r.inner = append(r.inner, review)
@@ -586,10 +586,10 @@ func (r *worktreeReview) readInner(ctx context.Context, path string) error {
 	return nil
 }
 
-// addInner says in the report what the worktrees inside wt hold: first what keeps the
-// folder from a discard too, else the files that a discard takes.
+// addInner says in the report what the worktrees inside wt hold, which seen has reviewed:
+// first what keeps the folder from a discard too, else the files that a discard takes.
 func (report *worktreeRemoveReport) addInner(ctx context.Context, wt resolvedWorktreePath, adminDir string,
-	pins submodulePinSource, keep func(reason, code string)) error {
+	pins submodulePinSource, seen []innerReview, keep func(reason, code string)) error {
 	u := &unseenWork{mainRepo: pins.MainRepo, adminDir: adminDir, wt: wt, pins: pins, reviewed: &reviewedDiscard{}}
 	if found := u.findInner(ctx); found != nil {
 		if found.timedOut {
@@ -610,6 +610,13 @@ func (report *worktreeRemoveReport) addInner(ctx context.Context, wt resolvedWor
 			if n, err = innerFileCount(ctx, in); wtGitTimedOut(err) {
 				return err
 			}
+		}
+		for _, review := range seen {
+			if filepath.Base(review.adminDir) == filepath.Base(in.adminDir) {
+				n += len(review.declared)
+			}
+		}
+		if in.state.Dirty || n > 0 {
 			keep(keptReasonUncommittedWork, keptCodeNestedRepository)
 		}
 		report.notes = append(report.notes, fmt.Sprintf(

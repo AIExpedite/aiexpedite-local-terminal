@@ -102,6 +102,7 @@ type expectedReview struct {
 	Status       []byte         `json:"status,omitempty"`
 	StatusFailed bool           `json:"statusFailed,omitempty"`
 	Hidden       []expectedEdit `json:"hidden,omitempty"`
+	Declared     [][]byte       `json:"declared,omitempty"`
 	Foreign      [][]byte       `json:"foreign,omitempty"`
 	Mark         string         `json:"mark"`
 }
@@ -396,11 +397,11 @@ func (e expectedStatus) status() (string, error) {
 
 func reviewToExpect(r worktreeReview) expectedReview {
 	return expectedReview{Status: []byte(r.status), StatusFailed: r.statusErr != nil, Hidden: editsToExpect(r.hidden),
-		Foreign: bytesOf(r.foreign), Mark: r.mark}
+		Declared: bytesOf(r.declared), Foreign: bytesOf(r.foreign), Mark: r.mark}
 }
 
 func (e expectedReview) review() worktreeReview {
-	r := worktreeReview{status: string(e.Status), hidden: expectedEdits(e.Hidden), foreign: stringsOf(e.Foreign), mark: e.Mark}
+	r := worktreeReview{status: string(e.Status), hidden: expectedEdits(e.Hidden), declared: stringsOf(e.Declared), foreign: stringsOf(e.Foreign), mark: e.Mark}
 	if e.StatusFailed {
 		r.statusErr = errExpectedStatus
 	}

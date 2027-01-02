@@ -175,21 +175,25 @@ type worktreeReview struct {
 	aside     setAside
 	mark      string       // workMark
 	hidden    []hiddenEdit // what the status leaves out
-	inner     []innerReview
+	// declared are the ignored files that count as work (declaredIn), which no status
+	// shows either. declaredErr is why they are not known.
+	declared    []string
+	declaredErr error
+	inner       []innerReview
 }
 
 // readWorktreeReview reads the worktree at path, and those inside it. An error is a read
 // that ran out of time, and nothing else.
-func readWorktreeReview(ctx context.Context, path string) (worktreeReview, error) {
-	r, err := readOneReview(ctx, path)
+func readWorktreeReview(ctx context.Context, path string, declared declaredLook) (worktreeReview, error) {
+	r, err := readOneReview(ctx, path, declared)
 	if err == nil {
-		err = r.readInner(ctx, path)
+		err = r.readInner(ctx, path, declared)
 	}
 	return r, err
 }
 
 // readOneReview is readWorktreeReview without the worktrees inside it.
-func readOneReview(ctx context.Context, path string) (worktreeReview, error) {
+func readOneReview(ctx context.Context, path string, declared declaredLook) (worktreeReview, error) {
 	var r worktreeReview
 	head, err := wtGitRead(ctx, path, "rev-parse", "--verify", "-q", "HEAD")
 	if err == nil {
@@ -203,6 +207,12 @@ func readOneReview(ctx context.Context, path string) (worktreeReview, error) {
 	}
 	if err = wtTimeoutOnly(r.statusErr); err != nil {
 		return r, err
+	}
+	if declared != nil && r.statusErr == nil {
+		r.declared, r.declaredErr = declared(ctx, path)
+		if err = wtTimeoutOnly(r.declaredErr); err != nil {
+			return r, err
+		}
 	}
 	r.mark, r.aside, err = workMark(ctx, path, r.contentPaths())
 	return r, err
@@ -218,6 +228,12 @@ func (r worktreeReview) digest() string {
 	for _, e := range r.hidden {
 		all += "\nhidden\x00" + e.path
 	}
+	for _, rel := range r.declared {
+		all += "\ndeclared\x00" + rel
+	}
+	if r.declaredErr != nil {
+		all += "\ndeclared_unreadable"
+	}
 	for _, in := range r.inner {
 		all += "\nworktree\x00" + filepath.ToSlash(in.rel) + "\x00" + in.digest()
 	}
@@ -225,8 +241,8 @@ func (r worktreeReview) digest() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// entries is the status' entries, without the old path of a rename or a copy, and the
-// edits it leaves out.
+// entries is the status' entries, without the old path of a rename or a copy, and what
+// it leaves out. The ignored files go first: a long list is cut, and nobody expects them.
 func (r worktreeReview) entries() []string {
 	return linesOf(r.statusEntries())
 }
@@ -235,7 +251,11 @@ func (r worktreeReview) statusEntries() []statusEntry {
 	if r.statusErr != nil {
 		return nil
 	}
-	entries := splitStatusZ(r.status)
+	var entries []statusEntry
+	for _, rel := range r.declared {
+		entries = append(entries, statusEntry{line: ignoredEntry + rel, path: rel})
+	}
+	entries = append(entries, splitStatusZ(r.status)...)
 	for _, e := range r.hidden {
 		entries = append(entries, statusEntry{line: e.line(), path: e.path})
 	}
@@ -433,7 +453,8 @@ func reportWorktreeOnly(ctx context.Context, mainRepo string, mainErr error, wt 
 	}
 	res.AdminDir = adminDir
 	res.ChecksPassed = append(res.ChecksPassed, "registered_admin_dir")
-	report, err := reportWorktree(ctx, wt, adminDir, submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch})
+	report, err := reportWorktree(ctx, wt, adminDir, submodulePinSource{MainRepo: mainRepo, Remote: req.Remote, DefaultBranch: req.DefaultBranch},
+		req.declaredIn(mainRepo, wt))
 	if err != nil {
 		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 		return res
@@ -450,8 +471,8 @@ func reportWorktreeOnly(ctx context.Context, mainRepo string, mainErr error, wt 
 
 // reportWorktree reads what is in the registered worktree wt now. pins needs no
 // Head. An error is a read that ran out of time.
-func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir string, pins submodulePinSource) (*worktreeRemoveReport, error) {
-	review, err := readWorktreeReview(ctx, wt.Abs)
+func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir string, pins submodulePinSource, declared declaredLook) (*worktreeRemoveReport, error) {
+	review, err := readWorktreeReview(ctx, wt.Abs, declared)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +541,7 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 		keep(keptReasonUncommittedWork, keptCodeOperationInProgress)
 	}
 	if len(review.inner) > 0 {
-		if err := report.addInner(ctx, wt, adminDir, pins, keep); err != nil {
+		if err := report.addInner(ctx, wt, adminDir, pins, review.inner, keep); err != nil {
 			return nil, err
 		}
 	}
@@ -530,6 +551,10 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	report.notes = append(report.notes, linkNotes...)
 	if _, locked := ownerLock(adminDir); locked {
 		keep(keptReasonUncommittedWork, keptCodeWorktreeLocked)
+	}
+	if refused := (*snapshotRefusedError)(nil); errors.As(review.declaredErr, &refused) {
+		keep(keptReasonUncommittedWork, refused.code)
+		report.notes = append(report.notes, "whether a file such as .env, which git ignores, was changed is not known: "+refused.detail)
 	}
 	if report.DirtyCount != nil && *report.DirtyCount > 0 {
 		keep(keptReasonUncommittedWork, "")
@@ -727,6 +752,9 @@ func boundedUTF16(s string, n int) string {
 type reviewedDiscard struct {
 	digest, head string
 	pins         submodulePinSource
+	// declared is the review's look for ignored files. After the rename nothing looks for
+	// more of them: one that was still the root's copy until then goes with the folder.
+	declared declaredLook
 	// seen is the last review read at the worktree's own path, and before the
 	// status the check after the rename compares with: the same command, run there.
 	seen      worktreeReview
@@ -749,7 +777,7 @@ func (d *reviewedDiscard) bind(ctx context.Context, path string) (why string, er
 }
 
 func (d *reviewedDiscard) difference(ctx context.Context, path string) (why string, err error) {
-	if d.seen, err = readWorktreeReview(ctx, path); err != nil {
+	if d.seen, err = readWorktreeReview(ctx, path, d.declared); err != nil {
 		return "", err
 	}
 	if d.seen.head != d.head {
@@ -833,7 +861,7 @@ func (d *reviewedDiscard) unchangedInTrash(ctx context.Context, wt resolvedWorkt
 // keepChanged turns res into the answer for a folder that is not what the review
 // saw: the reason it is kept for anyway, and a fresh review.
 func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePath, adminDir, why string, res worktreeRemoveResult) worktreeRemoveResult {
-	report, err := reportWorktree(ctx, wt, adminDir, d.pins)
+	report, err := reportWorktree(ctx, wt, adminDir, d.pins, d.declared)
 	if err != nil {
 		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 		return res

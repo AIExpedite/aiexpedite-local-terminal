@@ -978,21 +978,19 @@ func TestSnapshotOfADeclaredFileKeepsARepositoryOverTrackedFiles(t *testing.T) {
 	assertSnapshotKept(t, fx, mustRemove(t, req), path, keptCodeNestedRepository)
 }
 
-// The owner was told that ignored files go too. So no kind of discard reads, saves
-// or waits for a declared one, and its answer is the one it gives without them.
-func TestDiscardsNeverLookAtDeclaredFiles(t *testing.T) {
+// Whoever deletes a feature, or a folder that git does not know, was told that ignored
+// files go too. So neither reads, saves or waits for a declared one, and the answer is the
+// one without them.
+func TestConfirmedDeletesNeverLookAtDeclaredFiles(t *testing.T) {
 	sources := map[string]any{"includeFiles": []string{".env"}, "useWorktreeInclude": true}
 	for name, tc := range map[string]struct {
 		prepare func(t *testing.T, path string)
 		ask     map[string]any
-		review  bool
 	}{
-		"uncommitted": {func(t *testing.T, path string) { wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n") },
-			map[string]any{"discardUncommitted": true}, true},
 		"unregistered": {func(t *testing.T, path string) { mustDo(t, os.Remove(filepath.Join(path, ".git"))) },
-			map[string]any{"discardUnregistered": true}, false},
+			map[string]any{"discardUnregistered": true}},
 		"changes": {func(t *testing.T, path string) { wtWrite(t, filepath.Join(path, "untracked.txt"), "work\n") },
-			map[string]any{"discardChanges": true}, false},
+			map[string]any{"discardChanges": true}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			discard := func(extra map[string]any) map[string]any {
@@ -1001,21 +999,6 @@ func TestDiscardsNeverLookAtDeclaredFiles(t *testing.T) {
 				wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited\n")
 				ask := maps.Clone(tc.ask)
 				maps.Copy(ask, extra)
-				if tc.review {
-					review := maps.Clone(extra)
-					if review == nil {
-						review = map[string]any{}
-					}
-					review["reportOnly"] = true
-					answer, err := wireRemove(t, fx, fx.wtPath("demo"), review)
-					mustDo(t, err)
-					report := answer["report"].(map[string]any)
-					if fmt.Sprint(report["digest"]) != reviewOf(t, fx, fx.wtPath("demo")).Digest {
-						t.Fatal("the review's digest depends on the declared files")
-					}
-					ask["expectDigest"], ask["expectHead"] = report["digest"], report["head"]
-					wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited again\n") // no change since the review
-				}
 				late := false
 				onTrashRename(t, func(entry string) {
 					late = true
@@ -1040,6 +1023,113 @@ func TestDiscardsNeverLookAtDeclaredFiles(t *testing.T) {
 			}
 		})
 	}
+}
+
+// No status shows a changed `.env`. So its owner is told of it before they give the folder
+// up, and what they give up is what they were told of.
+func TestAReviewNamesAChangedDeclaredFile(t *testing.T) {
+	fx, path, _ := includeRemoval(t, "feature/review-declared")
+	rel, env := fx.wtPath("demo"), filepath.Join(path, ".env")
+	ask := func(extra map[string]any) map[string]any {
+		t.Helper()
+		maps.Copy(extra, map[string]any{"includeFiles": []string{".env"}, "useWorktreeInclude": true})
+		answer, err := wireRemove(t, fx, rel, extra)
+		mustDo(t, err)
+		return answer
+	}
+	reportOf := func(answer map[string]any) map[string]any {
+		t.Helper()
+		report, _ := answer["report"].(map[string]any)
+		if report == nil || answer["removed"] == true {
+			t.Fatalf("answer = %v, want a report and the folder", answer)
+		}
+		return report
+	}
+	assertNamesEnv := func(report map[string]any) {
+		t.Helper()
+		if fmt.Sprintf("%v %v %v", report["dirtyCount"], report["dirtySample"], report["keptReason"]) != "1 [!! .env] uncommitted_work" {
+			t.Fatalf("report = %v, want .env named, and counted", report)
+		}
+	}
+	discard := func(report map[string]any) map[string]any {
+		t.Helper()
+		return ask(map[string]any{"discardUncommitted": true, "expectDigest": report["digest"], "expectHead": report["head"]})
+	}
+	review := func() map[string]any { t.Helper(); return reportOf(ask(map[string]any{"reportOnly": true})) }
+
+	untouched := review()
+	if untouched["dirtyCount"] != 0.0 || untouched["keptReason"] != nil || untouched["digest"] != reviewOf(t, fx, rel).Digest {
+		t.Fatalf("report = %v, want the one that is given without declared files", untouched)
+	}
+	wtWrite(t, env, "TOKEN=edited\n")
+	edited := review()
+	assertNamesEnv(edited)
+	if reviewOf(t, fx, rel).Digest != untouched["digest"] {
+		t.Fatal("a server that names no declared files gets another digest than before")
+	}
+
+	for why, report := range map[string]map[string]any{"it was the root's copy then": untouched, "it was edited again": edited} {
+		wtWrite(t, env, "TOKEN=edited again\n")
+		answer := discard(report)
+		if answer["keptCode"] != keptCodeChangedSinceReview {
+			t.Fatalf("%s: answer = %v, want it kept for that", why, answer)
+		}
+		assertNamesEnv(reportOf(answer))
+	}
+
+	late := true
+	onTrashRename(t, func(entry string) {
+		if late {
+			late = false
+			wtWrite(t, filepath.Join(entry, ".env"), "TOKEN=late\n")
+		}
+	})
+	answer := discard(review())
+	if raw, err := os.ReadFile(env); late || err != nil || string(raw) != "TOKEN=late\n" || answer["keptCode"] != keptCodeChangedSinceReview {
+		t.Fatalf("answer = %v, .env = %q (%v), want the folder back with what was written during the move", answer, raw, err)
+	}
+	if answer = discard(reportOf(answer)); answer["removed"] != true {
+		t.Fatalf("answer = %v, want it removed", answer)
+	}
+	assertAbsent(t, path)
+	if refs := snapshotRefsOf(t, fx); len(refs) != 0 {
+		t.Fatalf("a discard saved %v", refs)
+	}
+}
+
+// The owner is told when it cannot be known whether there is such a file, and can give the
+// folder up all the same.
+func TestAReviewSaysThatDeclaredFilesCannotBeListed(t *testing.T) {
+	fx, path, _ := includeRemoval(t, "feature/review-unlisted")
+	wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited\n")
+	req := fx.removeReq(fx.wtPath("demo"))
+	req.ReportOnly, req.UseWorktreeInclude = true, true
+	named := mustRemove(t, req).Report
+	var out string
+	var err error
+	stubSnapshotGit(t, func(args []string, run func() (string, string, error)) (string, string, error) {
+		if slices.Contains(args, "--exclude-standard") {
+			return out, "", err
+		}
+		return run()
+	})
+
+	err = &wtGitError{Args: []string{"test"}, Err: errors.New("killed"), TimedOut: true}
+	assertRemoveBusy(t, mustRemove(t, req), worktreeBusyStatusTimeout)
+
+	out, err = strings.Repeat("a.env\x00", maxIncludeCandidatesAtRemoval+1), nil
+	res := mustRemove(t, req)
+	if res.Report == nil || *res.Report.DirtyCount != 0 || res.Report.KeptCode != keptCodeSnapshotTooLarge || !strings.Contains(res.Detail, ".env") {
+		t.Fatalf("res = %+v, report = %+v, want it said", res, res.Report)
+	}
+	for _, report := range []*worktreeRemoveReport{named, res.Report} {
+		discard := fx.discardReq(fx.wtPath("demo"), report)
+		discard.UseWorktreeInclude = true
+		if got := mustRemove(t, discard); got.Removed != (report != named) {
+			t.Fatalf("res = %+v, want it removed only with the review that said so", got)
+		}
+	}
+	assertAbsent(t, path)
 }
 
 // git answers for no path in a submodule: that names no work, and stops nothing.
@@ -1225,6 +1315,14 @@ func TestADeclaredFileOfAWorktreeInside(t *testing.T) {
 					body = string(roots)
 				}
 				wtWrite(t, filepath.Join(dir, ".env"), body)
+			}
+			review, files, code := fx.removeReq(fx.wtPath("demo")), 0, ""
+			review.ReportOnly, review.UseWorktreeInclude = true, true
+			if c.kept {
+				files, code = 1, keptCodeNestedRepository
+			}
+			if seen := mustRemove(t, review); seen.Report.KeptCode != code || !strings.Contains(seen.Detail, fmt.Sprintf("with %d uncommitted file(s)", files)) {
+				t.Fatalf("report = %+v, detail = %s", seen.Report, seen.Detail)
 			}
 
 			res := mustRemove(t, req)

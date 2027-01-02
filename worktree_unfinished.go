@@ -844,8 +844,12 @@ func (u *unfinishedWorktree) lastWrite() time.Time {
 	return last
 }
 
-// untrackedEntry is how `git status` starts the entry of a file it does not track.
-const untrackedEntry = "?? "
+// untrackedEntry is how `git status` starts the entry of a file it does not track, and
+// ignoredEntry that of one it ignores.
+const (
+	untrackedEntry = "?? "
+	ignoredEntry   = "!! "
+)
 
 // unfinishedFinding is what in an unfinished folder is somebody's.
 type unfinishedFinding struct {

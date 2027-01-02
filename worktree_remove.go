@@ -125,9 +125,10 @@ type worktreeRemoveRequest struct {
 	// both.
 	SnapshotUncommitted bool `json:"snapshotUncommitted"`
 	// IncludeFiles (the owner's list) and UseWorktreeInclude (the root
-	// checkout's `.worktreeinclude`) name files git ignores that the snapshot
-	// saves too, when they are not the root checkout's copy
-	// (ignoredFilesToSave). Read only with SnapshotUncommitted.
+	// checkout's `.worktreeinclude`) name files git ignores that are work when
+	// they are not the root checkout's copy: a snapshot saves them too
+	// (ignoredFilesToSave), and a review names them (declaredIn). Read with
+	// SnapshotUncommitted, ReportOnly and DiscardUncommitted.
 	IncludeFiles       []string `json:"includeFiles"`
 	UseWorktreeInclude bool     `json:"useWorktreeInclude"`
 	// ReportOnly asks what is in the folder now, and changes nothing. It wins
@@ -463,7 +464,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 
 	var reviewed *reviewedDiscard
 	if discardReviewed {
-		reviewed = &reviewedDiscard{digest: req.ExpectDigest, head: req.ExpectHead.head, pins: pins}
+		reviewed = &reviewedDiscard{digest: req.ExpectDigest, head: req.ExpectHead.head, pins: pins, declared: req.declaredIn(mainRepo, wt)}
 		why, rerr := reviewed.bind(ctx, wt.Abs)
 		if rerr != nil {
 			if wtGitTimedOut(rerr) {
@@ -733,7 +734,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		if (state.Dirty || len(ignored) > 0) && reviewed == nil {
 			told.DirtyPaths = slices.Clone(state.DirtyPaths)
 			for _, rel := range ignored {
-				told.addDirty("!! "+rel, rel)
+				told.addDirty(ignoredEntry+rel, rel)
 			}
 			read = &told
 			half, herr := halfRestored(ctx, mainRepo, adminDir, state.Head)
@@ -766,9 +767,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 
 	unseen.reviewed, unseen.saved, unseen.state, unseen.pins = reviewed, snap != nil, state, pins
 	if req.SnapshotUncommitted {
-		unseen.declared = func(ctx context.Context, inner string) (string, error) {
-			return declaredFileOnlyIn(ctx, mainRepo, inner, wt, req)
-		}
+		unseen.declared = req.declaredIn(mainRepo, wt)
 	}
 	if unseen.look(ctx, stateErr, rescueRef, &res) {
 		return res, nil

@@ -69,9 +69,20 @@ func cutOffCases() []cutOffCase {
 	}
 }
 
+// declaredCutOff is a folder whose owner gave it up with a changed file that git ignores.
+var declaredCutOff = cutOffCase{"given up by its owner, with a changed .env", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
+	fx, path, _ := includeRemoval(t, "feature/cut-off")
+	wtWrite(t, filepath.Join(path, ".env"), "TOKEN=edited\n")
+	review := fx.removeReq(fx.wtPath("demo"))
+	review.ReportOnly, review.UseWorktreeInclude = true, true
+	req := fx.discardReq(fx.wtPath("demo"), mustRemove(t, review).Report)
+	req.UseWorktreeInclude = true
+	return fx, path, req
+}}
+
 // The next start runs the check that the removal did not come to, and finishes it.
 func TestARemovalThatWasCutOffIsFinished(t *testing.T) {
-	cases := append(cutOffCases(),
+	cases := append(cutOffCases(), declaredCutOff,
 		cutOffCase{"saved in a snapshot, of a sparse checkout", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
 			fx, path := snapshotFixture(t, "feature/cut-off", map[string]string{"in/a.txt": "a\n", "out/b.txt": "b\n"}, nil)
 			wtMustGit(t, path, "sparse-checkout", "set", "in")
@@ -133,6 +144,10 @@ func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
 			wtWrite(t, filepath.Join(entry, "new", "note.txt"), "b note\n")
 			return "new/note.txt"
 		},
+		"a declared file": func(t *testing.T, _ wtFixture, entry string) string {
+			wtWrite(t, filepath.Join(entry, ".env"), "TOKEN=late\n")
+			return ".env"
+		},
 		"a commit": func(t *testing.T, _ wtFixture, entry string) string {
 			wtMustGit(t, entry, "commit", "-q", "-m", "late")
 			return "staged.txt"
@@ -156,7 +171,7 @@ func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
 	}{
 		{snapshot, "a new file"}, {snapshot, "a file that was listed before"}, {snapshot, "a commit"}, {snapshot, "no saved copy any more"},
 		{discard, "a new file"}, {discard, "a file that was listed before"}, {discard, "a commit"},
-		{deleted, "a commit on no branch"},
+		{declaredCutOff, "a declared file"}, {deleted, "a commit on no branch"},
 	} {
 		t.Run(c.name+"/"+c.write, func(t *testing.T) {
 			isolateTrashRoots(t)

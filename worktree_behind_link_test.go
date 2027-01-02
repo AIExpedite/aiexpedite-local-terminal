@@ -71,7 +71,7 @@ func TestAReviewNamesALinkAndNotTheFilesBehindIt(t *testing.T) {
 		t.Errorf("the review says %q, want %q", answer.Detail, note)
 	}
 	// What the discard is bound to still goes by all that git shows.
-	if seen, err := readWorktreeReview(context.Background(), path); err != nil || seen.digest() != report.Digest {
+	if seen, err := readWorktreeReview(context.Background(), path, nil); err != nil || seen.digest() != report.Digest {
 		t.Errorf("the digest is %s, and that of git's own status %s (%v)", report.Digest, seen.digest(), err)
 	} else if runtime.GOOS == "windows" && !slices.Contains(seen.entries(), "?? documents/precious.txt") {
 		t.Errorf("premise: this git does not read through the link")
