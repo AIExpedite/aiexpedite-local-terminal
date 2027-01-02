@@ -327,6 +327,26 @@ func TestRemoveWorktreeGivesNoCodeWhenTheMainRepositoryCannotBeRead(t *testing.T
 	assertSameTree(t, "the folder", before, treeOf(t, created.Path))
 }
 
+// A main repository that may not be used is answered as that, and not as a folder git
+// does not know.
+func TestRemoveWorktreeRefusesAMainRepositoryThatMayNotBeUsed(t *testing.T) {
+	fx, created := busyFixture(t, "feature/main-refused")
+	planted := newPlantedProgram(t)
+	settingsFile(t, filepath.Join(fx.MainRepo, ".git"), "filter.planted.smudge", planted.command)
+	before := treeOf(t, created.Path)
+	report, folder := fx.removeReq(fx.wtPath("demo")), fx.deleteFolderReq(fx.wtPath("demo"))
+	report.ReportOnly = true
+	for name, req := range map[string]worktreeRemoveRequest{
+		"a removal": fx.removeReq(fx.wtPath("demo")), "a review": report, "a discard of the folder": folder,
+	} {
+		if res, err := removeWorktree(context.Background(), req); worktreePolicyRuleOf(err) != ruleRepositorySettings {
+			t.Errorf("%s: res = %+v, err = %v, want the rule %s", name, res, err, ruleRepositorySettings)
+		}
+	}
+	planted.assertNotRun(t)
+	assertSameTree(t, "the folder", before, treeOf(t, created.Path))
+}
+
 func TestRemoveWorktreeAnswersBusyWhenTheListTimesOut(t *testing.T) {
 	fx, created := busyFixture(t, "feature/list-timeout")
 	prev := wtRegisteredWorktrees
@@ -1085,6 +1105,18 @@ func repositoryOverFiles(t *testing.T, path string, pushed bool) string {
 	return dir
 }
 
+// recordedWhereGitIgnoresIt makes a repository that the index of the worktree at path
+// has, in a folder that git ignores.
+func recordedWhereGitIgnoresIt(t *testing.T, path string, pushed bool) string {
+	t.Helper()
+	dir := filepath.Join(path, "dist", "nested")
+	ownRepository(t, dir, pushed)
+	wtMustGit(t, path, "add", "--force", "dist/nested")
+	wtMustGit(t, path, "commit", "-q", "-m", "record nested")
+	wtMustGit(t, path, "push", "-q", "origin", "HEAD")
+	return dir
+}
+
 // emptyOfRepositories takes every repository of its own out of the worktree at path,
 // and brings the worktree and its remote branch back to the commit start.
 func emptyOfRepositories(t *testing.T, path, start string) {
@@ -1127,10 +1159,7 @@ func TestDiscardUncommittedKeepsARepositoryWithACommitOfItsOwn(t *testing.T) {
 			record(t, path)
 		},
 		"that the index records, where git ignores it": func(t *testing.T, _ wtFixture, path string) {
-			ownRepository(t, filepath.Join(path, "dist", "nested"), false)
-			wtMustGit(t, path, "add", "--force", "dist/nested")
-			wtMustGit(t, path, "commit", "-q", "-m", "record nested")
-			wtMustGit(t, path, "push", "-q", "origin", "HEAD")
+			recordedWhereGitIgnoresIt(t, path, false)
 		},
 		// git's status of the whole worktree fails on this one.
 		"that the index records, whose HEAD cannot be read": func(t *testing.T, _ wtFixture, path string) {
@@ -1167,6 +1196,12 @@ func TestDiscardUncommittedKeepsARepositoryWithACommitOfItsOwn(t *testing.T) {
 			dir := filepath.Join(path, "nested")
 			ownRepository(t, dir, true)
 			wtWrite(t, filepath.Join(dir, ".git", "HEAD"), "")
+		},
+		"of a kind that only a later git reads": func(t *testing.T, _ wtFixture, path string) {
+			dir := filepath.Join(path, "nested")
+			ownRepository(t, dir, true)
+			settingsFile(t, filepath.Join(dir, ".git"), "core.repositoryFormatVersion", "1")
+			settingsFile(t, filepath.Join(dir, ".git"), "extensions.fromLater", "true")
 		},
 		"a bare one": func(t *testing.T, _ wtFixture, path string) {
 			bareRepository(t, filepath.Join(path, "backups", "nested.git"), false)
@@ -1225,16 +1260,47 @@ func TestDiscardUncommittedSeesACommitMadeRightBeforeTheRename(t *testing.T) {
 // The commit comes after the last proof at the worktree's own path, and changes
 // nothing that the worktree's own git shows.
 func TestDiscardUncommittedSeesACommitMadeDuringTheRename(t *testing.T) {
-	fx, created := busyFixture(t, "feature/nested-later")
-	dir := repositoryOverFiles(t, created.Path, true)
-	report := reviewOf(t, fx, fx.wtPath("demo"))
-	onTrashRename(t, func(entry string) {
-		wtMustGit(t, filepath.Join(entry, filepath.Base(dir)), "commit", "-q", "--allow-empty", "-m", "late")
-	})
-	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
-	assertKept(t, res, keptReasonUncommittedWork, keptCodeChangedSinceReview, created.Path)
-	if res.Report == nil || res.Report.KeptCode != keptCodeNestedRepository {
-		t.Fatalf("the fresh report = %+v, want nested_repository", res.Report)
+	for name, tc := range map[string]struct {
+		setup func(t *testing.T, path string) (dir string)
+		late  func(t *testing.T, dir string)
+	}{
+		"over files of the worktree": {
+			setup: func(t *testing.T, path string) string { return repositoryOverFiles(t, path, true) },
+			late: func(t *testing.T, dir string) {
+				wtMustGit(t, dir, "commit", "-q", "--allow-empty", "-m", "late")
+			},
+		},
+		// On a branch that is not checked out, and not among the files that git's status
+		// lists: neither that nor the mark of the files shows it.
+		"that the index records, with its history where git ignores it": {
+			setup: func(t *testing.T, path string) string {
+				dir := recordedWhereGitIgnoresIt(t, path, true)
+				mustDo(t, os.Rename(filepath.Join(dir, ".git"), filepath.Join(path, "dist", "history")))
+				wtWrite(t, filepath.Join(dir, ".git"), "gitdir: ../history\n")
+				return dir
+			},
+			late: func(t *testing.T, dir string) {
+				wtMustGit(t, dir, "update-ref", "refs/heads/late",
+					wtMustGit(t, dir, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late"))
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, created := busyFixture(t, "feature/nested-later")
+			dir := tc.setup(t, created.Path)
+			report := reviewOf(t, fx, fx.wtPath("demo"))
+			if report.KeptCode != "" {
+				t.Fatalf("report = %+v, want no code: everything is pushed", report)
+			}
+			within, err := filepath.Rel(created.Path, dir)
+			mustDo(t, err)
+			onTrashRename(t, func(entry string) { tc.late(t, filepath.Join(entry, within)) })
+			res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+			assertKept(t, res, keptReasonUncommittedWork, keptCodeChangedSinceReview, created.Path)
+			if res.Report == nil || res.Report.KeptCode != keptCodeNestedRepository {
+				t.Fatalf("the fresh report = %+v, want nested_repository", res.Report)
+			}
+		})
 	}
 }
 
@@ -1803,11 +1869,14 @@ func TestTheMarkOfAFileIsReadThroughNoLink(t *testing.T) {
 	wtWrite(t, filepath.Join(root, "sub", "mine.txt"), "mine\n")
 	wtWrite(t, filepath.Join(elsewhere, "mine.txt"), "mine\n")
 	makeAbsDirLink(t, filepath.Join(root, "linked"), elsewhere)
+	// Windows lets not everybody make one. Then the name is free, and reads as "" too.
+	_ = os.Symlink(filepath.Join(elsewhere, "mine.txt"), filepath.Join(root, "sub", "link.txt"))
 	contents := &contentReader{root: root}
 	defer contents.close()
 	for _, tc := range []struct{ rel, want string }{
 		{"sub/mine.txt", digestOf("mine\n")},
 		{"linked/mine.txt", ""},
+		{"sub/link.txt", ""},
 		{"sub/mine.txt", digestOf("mine\n")},
 		{"sub", ""},
 		{"gone/mine.txt", ""},

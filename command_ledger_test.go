@@ -359,13 +359,74 @@ func TestLedger_HandedBackCommandMayStillRun(t *testing.T) {
 	f.wantRuns(1)
 }
 
-func TestLedger_RowsOutliveTheFreshnessWindowAndAreSwept(t *testing.T) {
-	if demandCommandMaxAge >= commandLedgerRetention {
-		t.Fatal("a demand command could be admitted after its row was swept")
+// Whatever time a command is dated, and however many rows there are, its row stays
+// until the command is too old to be admitted.
+func TestLedger_ARowOutlivesTheAdmissionOfItsCommand(t *testing.T) {
+	for name, tc := range map[string]struct {
+		command string
+		ahead   time.Duration // of this computer's clock
+		window  time.Duration
+	}{
+		"an ordinary command":              {"deploy", 0, maxCommandAgeSec * time.Second},
+		"an ordinary command, dated ahead": {"deploy", maxCommandAgeSec * time.Second, maxCommandAgeSec * time.Second},
+		"a worktree command":               {worktreeRemoveCommand, 0, maxSignedCommandWindow},
+		"a demand command":                 {cliSmokeCommand, 0, demandCommandMaxAge},
+		"a demand command, dated ahead":    {cliSmokeCommand, demandCommandMaxAge, demandCommandMaxAge},
+	} {
+		for room, rows := range map[string]int{"with room": commandLedgerCrowded, "with too many rows": 0} {
+			t.Run(name+" "+room, func(t *testing.T) {
+				f := newReceiveFixture(t)
+				l, handled := globalCommandLedger, time.Now()
+				now, dated := handled, handled.Add(tc.ahead)
+				l.crowded, l.now = rows, func() time.Time { return now }
+				cmd := f.frame(commandMsg{ID: "c1", Command: tc.command, Ts: dated.UnixMilli(),
+					DeliveryExpiresAt: dated.Add(maxSignedCommandWindow).UnixMilli()}).cmd
+				seenAt := func(at time.Time) commandSeen {
+					now = at
+					l.mu.Lock()
+					l.lastSweep = time.Time{}
+					l.sweepLocked()
+					l.mu.Unlock()
+					seen, _ := l.lookup(cmd)
+					return seen
+				}
+				claim, _, _, err := l.claim(cmd)
+				mustDo(t, err)
+				mustDo(t, claim.start())
+				mustDo(t, claim.store(resultMsg{ID: "c1"}))
+				claim.settle()
+
+				last := dated.Add(tc.window)
+				if seen := seenAt(last); seen != commandSettled {
+					t.Errorf("seen = %v after %v, and it could still be admitted", seen, last.Sub(handled))
+				}
+				gone := handled.Add(commandLedgerRetention + time.Minute)
+				if rows == 0 {
+					gone = last.Add(commandLedgerMinRetention + time.Minute)
+				}
+				if seen := seenAt(gone); seen != commandUnseen {
+					t.Errorf("seen = %v after %v, want its row gone", seen, gone.Sub(handled))
+				}
+			})
+		}
 	}
-	if longest := maxSignedCommandWindow; longest >= commandLedgerMinRetention {
-		t.Fatalf("a command may run for %v after it was signed, and a crowded ledger forgets after %v", longest, commandLedgerMinRetention)
+}
+
+func TestLedger_ADemandCommandIsAnsweredOnceOnABusyComputer(t *testing.T) {
+	f := newReceiveFixture(t)
+	now := time.Now()
+	globalCommandLedger.crowded, globalCommandLedger.now = 0, func() time.Time { return now }
+	probe := f.frame(commandMsg{ID: "u1", Command: cliSmokeCommand, Args: []string{"noSuchAgent"}, RefreshID: "r1"})
+	f.deliver(probe)
+	now = now.Add(2 * time.Hour)
+	f.deliver(f.frame(commandMsg{ID: "later", Command: "deploy"}))
+	f.deliver(probe)
+	if got := f.results(); len(got) != 2 || got[0].RefreshID != "r1" || got[1].ID != "later" {
+		t.Fatalf("results = %+v, want one answer to each command", got)
 	}
+}
+
+func TestLedger_RowsAreSweptAfterTheirRetention(t *testing.T) {
 	f := newReceiveFixture(t)
 	now := time.Now()
 	globalCommandLedger.now = func() time.Time { return now }
@@ -400,6 +461,16 @@ func TestLedger_UnreadableRowIsNotForgotten(t *testing.T) {
 	f.restart()
 	f.deliver(fr)
 	f.wantRuns(1)
+
+	// Nor does a ledger with too many rows take it for one that is too old.
+	now := time.Now().Add(2 * time.Hour)
+	globalCommandLedger.crowded, globalCommandLedger.now = 0, func() time.Time { return now }
+	for _, name := range f.rows() {
+		wtWrite(t, filepath.Join(f.ledgerDir, name), "{")
+	}
+	f.deliver(f.frame(commandMsg{ID: "later", Command: "deploy"}))
+	f.deliver(fr)
+	f.wantRuns(2)
 }
 
 // A relay turn has its own inbox, whose row goes once the broker has confirmed

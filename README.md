@@ -392,7 +392,7 @@ Everything lives in one folder:
 | `config.json` | Your settings and this device's credentials. Don't share it. |
 | `allowed-commands.txt` | The allow list described above. |
 | `repositories.json` | The git repositories that the built-in working-copy steps may use. |
-| `command-ledger/` | Which commands were already handled, so that none runs twice. Entries are deleted after a day. |
+| `command-ledger/` | Which commands were already handled, so that none runs twice. Entries are deleted after two days. |
 | `cli/` | The `aiexpedite` command, for the tools that AI Expedite starts here. |
 | `logs/agent.log` | What the app has been doing. Rotated automatically and capped in size. |
 | `security.log` | Security events: denials, approvals, overrides, update verification. |

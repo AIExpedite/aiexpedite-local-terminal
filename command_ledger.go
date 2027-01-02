@@ -19,9 +19,9 @@
 //   - A command whose process died part way is answered as interrupted. Nobody
 //     can say whether it took effect, so it is never repeated.
 //
-// Rows are kept for commandLedgerRetention. Every window a command may be
-// admitted in is shorter than that, so by the time a row is gone its command is
-// too old to run (demandCommandOutOfDate).
+// A row stays for as long as its command could still be admitted, and then some
+// (commandLedgerRetention, commandLedgerRow.Until): by the time it is gone, the
+// command is too old to run.
 //
 // A relay turn and a live follow-up keep their own ledgers, whose protocol
 // needs a repeated delivery answered rather than dropped (relay_turn_inbox.go,
@@ -52,13 +52,15 @@ const (
 	commandLedgerVersion = 1
 
 	// commandLedgerRetention is how long a command is remembered. It has to
-	// outlast every admission window; the longest is the one for demand
-	// commands (demandCommandMaxAge).
-	commandLedgerRetention = 24 * time.Hour
+	// outlast every admission window. The longest is the one for demand commands,
+	// which reaches as far ahead of this computer's clock as behind it
+	// (demandCommandMaxAge): one dated that far ahead can be admitted for twice
+	// that long.
+	commandLedgerRetention = 2*demandCommandMaxAge + time.Hour
 
 	// commandLedgerCrowded is the number of rows above which a sweep also drops
 	// rows younger than the retention, oldest first, but never one whose command
-	// could still be admitted (commandLedgerMinRetention). Only authenticated
+	// could still be admitted (commandLedgerRow.Until). Only authenticated
 	// commands get a row, so only a very busy computer gets here.
 	commandLedgerCrowded      = 20000
 	commandLedgerMinRetention = time.Hour
@@ -78,9 +80,8 @@ const (
 // from the ordinary freshness check (isInternalDemandCommand) because their
 // answer has to reach the cloud even from a computer whose clock is out, which
 // left them without any limit at all. Nothing legitimate is this old: the topic
-// keeps a command for ten minutes. It stays below the retention so that a frame
-// is refused for its age before its row is gone.
-const demandCommandMaxAge = commandLedgerRetention - time.Hour
+// keeps a command for ten minutes.
+const demandCommandMaxAge = 23 * time.Hour
 
 // Row states on disk. A command with no row has not acted.
 const (
@@ -99,16 +100,32 @@ type commandLedgerRow struct {
 	Boot      string `json:"boot"`
 	State     string `json:"state"`
 	UpdatedAt int64  `json:"updatedAt"`
+	// Until is when the command is too old to be admitted (commandAdmittedUntil).
+	// Zero, as in a row that cannot be read, says nothing about that.
+	Until int64 `json:"until,omitempty"`
 	// Result is an answer that has not been published. Redacted like every
 	// result (redactSensitiveData), readable by this user only, and removed once
 	// it is out.
 	Result *resultMsg `json:"result,omitempty"`
 }
 
+// commandLedgerRowOf is cmd's row in one state.
+func commandLedgerRowOf(cmd commandMsg, state string) commandLedgerRow {
+	return commandLedgerRow{ID: cmd.ID, Ts: cmd.Ts, Until: commandAdmittedUntil(cmd).UnixMilli(), State: state}
+}
+
+// in is the row in another state, with the answer that is owed there.
+func (r commandLedgerRow) in(state string, owed *resultMsg) commandLedgerRow {
+	r.State, r.Result = state, owed
+	return r
+}
+
 type commandLedger struct {
 	dir  func() string
 	boot string
 	now  func() time.Time
+	// crowded is commandLedgerCrowded; a test takes fewer.
+	crowded int
 	// writeRow persists one row; durable asks for it to survive a power loss. A
 	// seam, so a test can fail the disk.
 	writeRow func(path string, data []byte, durable bool) error
@@ -128,6 +145,7 @@ func newCommandLedger(dir func() string) *commandLedger {
 		dir:        dir,
 		boot:       agentBootID,
 		now:        time.Now,
+		crowded:    commandLedgerCrowded,
 		writeRow:   writeCommandLedgerRow,
 		running:    make(map[string]*commandClaim),
 		unrecorded: make(map[string]time.Time),
@@ -234,8 +252,7 @@ func (l *commandLedger) rowPath(key string) string {
 type commandClaim struct {
 	ledger *commandLedger
 	key    string
-	id     string
-	ts     int64
+	row    commandLedgerRow
 	// state is "" until the command is about to act, then the row's state.
 	state string
 	// closed: settled or handed back; every later call is a no-op.
@@ -254,7 +271,7 @@ func (l *commandLedger) claim(cmd commandMsg) (*commandClaim, commandSeen, *resu
 	if seen, res := l.seenLocked(key); seen != commandUnseen {
 		return nil, seen, res, nil
 	}
-	c := &commandClaim{ledger: l, key: key, id: cmd.ID, ts: cmd.Ts}
+	c := &commandClaim{ledger: l, key: key, row: commandLedgerRowOf(cmd, "")}
 	l.running[key] = c
 	return c, commandUnseen, nil, nil
 }
@@ -283,7 +300,7 @@ func (c *commandClaim) start() error {
 	if _, exists := l.readRow(c.key); exists {
 		return errCommandClaimLost
 	}
-	if err := l.writeLocked(c.key, commandLedgerRow{ID: c.id, Ts: c.ts, State: commandRowStarted}, true); err != nil {
+	if err := l.writeLocked(c.key, c.row.in(commandRowStarted, nil), true); err != nil {
 		return err
 	}
 	c.state = commandRowStarted
@@ -313,7 +330,7 @@ func (c *commandClaim) store(res resultMsg) error {
 	if c.closed {
 		return nil
 	}
-	if err := l.writeLocked(c.key, commandLedgerRow{ID: c.id, Ts: c.ts, State: commandRowFinished, Result: &res}, true); err != nil {
+	if err := l.writeLocked(c.key, c.row.in(commandRowFinished, &res), true); err != nil {
 		return err
 	}
 	c.state = commandRowFinished
@@ -334,10 +351,10 @@ func (c *commandClaim) settle() {
 	}
 	c.closed = true
 	delete(l.running, c.key)
-	if err := l.writeLocked(c.key, commandLedgerRow{ID: c.id, Ts: c.ts, State: commandRowFinished}, false); err != nil {
+	if err := l.writeLocked(c.key, c.row.in(commandRowFinished, nil), false); err != nil {
 		// Remembered in memory instead, so a repeat is still recognised here.
 		l.unrecorded[c.key] = l.now()
-		fmt.Printf("%s[ledger] Could not record command %s as done: %v%s\n", colorYellow, c.id, err, colorReset)
+		fmt.Printf("%s[ledger] Could not record command %s as done: %v%s\n", colorYellow, c.row.ID, err, colorReset)
 	}
 }
 
@@ -521,8 +538,8 @@ func (l *commandLedger) sweepLocked() {
 		return
 	}
 	type aged struct {
-		name string
-		at   time.Time
+		key string
+		at  time.Time
 	}
 	var kept []aged
 	for _, e := range entries {
@@ -535,13 +552,14 @@ func (l *commandLedger) sweepLocked() {
 		path := filepath.Join(l.dir(), name)
 		switch {
 		case strings.HasSuffix(name, commandLedgerRowSuffix):
-			if l.running[strings.TrimSuffix(name, commandLedgerRowSuffix)] != nil {
+			key := strings.TrimSuffix(name, commandLedgerRowSuffix)
+			if l.running[key] != nil {
 				continue
 			}
 			if age > commandLedgerRetention {
 				_ = os.Remove(path)
 			} else {
-				kept = append(kept, aged{name, info.ModTime()})
+				kept = append(kept, aged{key, info.ModTime()})
 			}
 		case strings.HasSuffix(name, commandLedgerOwnerSuffix):
 			boot := strings.TrimSuffix(name, commandLedgerOwnerSuffix)
@@ -554,15 +572,18 @@ func (l *commandLedger) sweepLocked() {
 			}
 		}
 	}
-	if len(kept) <= commandLedgerCrowded {
+	if len(kept) <= l.crowded {
 		return
 	}
 	sort.Slice(kept, func(i, j int) bool { return kept[i].at.Before(kept[j].at) })
-	for _, r := range kept[:len(kept)-commandLedgerCrowded] {
+	for _, r := range kept[:len(kept)-l.crowded] {
 		if now.Sub(r.at) <= commandLedgerMinRetention {
 			return
 		}
-		_ = os.Remove(filepath.Join(l.dir(), r.name))
+		if row, _ := l.readRow(r.key); row.Until == 0 || now.UnixMilli() <= row.Until {
+			continue
+		}
+		_ = os.Remove(l.rowPath(r.key))
 	}
 }
 
@@ -605,6 +626,17 @@ func commandRunsUnrecorded(cmd commandMsg) bool {
 // dated far ahead would outlive its row.
 func demandCommandOutOfDate(cmd commandMsg, now time.Time) bool {
 	return now.Sub(time.UnixMilli(cmd.Ts)).Abs() > demandCommandMaxAge
+}
+
+// commandAdmittedUntil is the last moment at which the two freshness checks let
+// cmd in. Like them it counts from the command's own timestamp, so it holds for
+// one that is dated ahead of this computer's clock, and when that clock is set.
+func commandAdmittedUntil(cmd commandMsg) time.Time {
+	window := time.Duration(commandMaxAgeSec(cmd)) * time.Second
+	if isInternalDemandCommand(cmd.Command) {
+		window = demandCommandMaxAge
+	}
+	return time.UnixMilli(cmd.Ts).Add(window)
 }
 
 /* --------------------------------------------------------------------------
@@ -678,7 +710,7 @@ func (l *commandLedger) markAnswered(cmd commandMsg) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := l.writeLocked(key, commandLedgerRow{ID: cmd.ID, Ts: cmd.Ts, State: commandRowFinished}, false); err != nil {
+	if err := l.writeLocked(key, commandLedgerRowOf(cmd, commandRowFinished), false); err != nil {
 		l.unrecorded[key] = l.now()
 	}
 }
@@ -709,7 +741,7 @@ func (l *commandLedger) publishOwedAnswers(ctx context.Context, topic *pubsub.Pu
 			continue
 		}
 		// Claimed while it is out, so a redelivery does not send it as well.
-		c := &commandClaim{ledger: l, key: key, id: row.ID, ts: row.Ts, state: commandRowFinished}
+		c := &commandClaim{ledger: l, key: key, row: row, state: commandRowFinished}
 		l.running[key] = c
 		l.mu.Unlock()
 

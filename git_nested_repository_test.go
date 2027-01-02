@@ -160,8 +160,8 @@ func TestEveryKindOfRepositoryInAWorktreeIsRead(t *testing.T) {
 			pushed(t, from)
 			onlyHere(t, from)
 			wtMustGit(t, from, "clone", "-q", "--depth=1", "file://"+filepath.ToSlash(from), dir)
-			wtConfigRepo(t, dir)
-			return onlyHere(t, dir)
+			wtMustGit(t, dir, "remote", "remove", "origin") // and with it the remote's branches
+			return wtMustGit(t, dir, "rev-parse", "HEAD")
 		},
 		"in a worktree of it": func(t *testing.T, dir string) string {
 			pushed(t, dir)
