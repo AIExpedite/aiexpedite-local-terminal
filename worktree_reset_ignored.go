@@ -94,7 +94,7 @@ func planExposedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreeP
 			continue
 		}
 		// A tracked file is not ignored now either, and goes with its commit.
-		ignored, err := wtPathIsIgnoredWith(ctx, filesOf(wt).git, wt.Abs, f.File)
+		ignored, err := filesOf(wt).ignores(ctx, f.File)
 		if err != nil && !saysPathIsInSubmodule(err) {
 			return p, p.unread(err)
 		}
@@ -298,7 +298,7 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	onTheWay, spelled := map[string]bool{".": true}, map[string]bool{".": true}
 	var stdin strings.Builder
 	for _, name := range names {
-		stdin.WriteString("./" + name + "\x00") // as wtPathIsIgnored
+		stdin.WriteString("./" + name + "\x00") // as pathIsIgnored
 		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
 			onTheWay[key(dir)], spelled[dir] = true, true
 		}
@@ -380,13 +380,9 @@ func ignoredByCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePa
 	if err != nil && (wtGitTimedOut(err) || !errors.As(err, &exit) || exit.ExitCode() != 1) { // 1: no rule matches any
 		return nil, err
 	}
-	ignored := map[string]bool{}
-	fields := splitNul(out) // file, line, pattern, name
-	if len(fields)%4 != 0 {
-		return nil, errors.New("git check-ignore answered an incomplete list")
-	}
-	for rule := range slices.Chunk(fields, 4) {
-		ignored[strings.TrimPrefix(rule[3], "./")] = !strings.HasPrefix(rule[2], "!")
+	ignored, err := readIgnoreRules(out)
+	if err != nil {
+		return nil, err
 	}
 	// A file with rules that is taken out takes them with it.
 	for _, name := range names {

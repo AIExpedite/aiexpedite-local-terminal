@@ -35,7 +35,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -887,25 +886,26 @@ func wtTrackedFilesUnder(ctx context.Context, worktree, rel string) ([]string, e
 	return files, nil
 }
 
-// wtPathIsIgnored reports whether git ignores rel. `check-ignore` exits 0 when a
-// pattern matches, 1 when none does, and >1 on a real error. A tracked file is
-// never ignored. The `./` makes a name that starts with `:` a plain one:
-// check-ignore does not take --literal-pathspecs.
+// wtPathIsIgnored reports whether git ignores rel. A tracked file is never ignored.
 func wtPathIsIgnored(ctx context.Context, worktree, rel string) (bool, error) {
-	return wtPathIsIgnoredWith(ctx, wtGitRead, worktree, rel)
+	return pathIsIgnored(rel, func(stdin string, args ...string) (string, error) {
+		out, _, err := wtRunGitFull(ctx, worktree, wtGitTimeout, wtReadOnlyGitEnv, stdin, args...)
+		return out, err
+	})
 }
 
-var ignoreRuleLine = regexp.MustCompile(`:[0-9]+:`)
-
-// wtPathIsIgnoredWith is wtPathIsIgnored through run.
-func wtPathIsIgnoredWith(ctx context.Context, run wtGitRunner, worktree, rel string) (bool, error) {
-	out, err := run(ctx, worktree, "check-ignore", "-v", "--", "./"+rel)
+// pathIsIgnored is wtPathIsIgnored through run, in the checkout rel is a path in.
+// `check-ignore` exits 0 when a pattern matches, 1 when none does, and >1 on a real
+// error. The `./` makes a name that starts with `:` a plain one: check-ignore does not
+// take --literal-pathspecs.
+func pathIsIgnored(rel string, run func(stdin string, args ...string) (string, error)) (bool, error) {
+	out, err := run("./"+rel+"\x00", "check-ignore", "-v", "-z", "--stdin")
 	if err == nil {
-		// `<file>:<line>:<pattern>`, then the path. git before 2.26 exits 0 for a
-		// pattern that says the file is NOT ignored (`!.env`) as well, so the pattern
-		// is read.
-		at := ignoreRuleLine.FindStringIndex(out)
-		return at == nil || !strings.HasPrefix(out[at[1]:], "!"), nil
+		ignored, err := readIgnoreRules(out)
+		if err == nil && len(ignored) != 1 {
+			err = errors.New("git check-ignore named no rule")
+		}
+		return ignored[rel], err
 	}
 	var ge *wtGitError
 	if errors.As(err, &ge) {
@@ -915,6 +915,23 @@ func wtPathIsIgnoredWith(ctx context.Context, run wtGitRunner, worktree, rel str
 		}
 	}
 	return false, err
+}
+
+// readIgnoreRules reads the answer of `check-ignore -v -z`: whether git ignores each
+// name that a pattern matches. The pattern is read, because it can say that the file is
+// NOT ignored (`!.env`), for which git before 2.26 exits 0 as well. Without -z, which git
+// takes with --stdin alone, the answer is `<file>:<line>:<pattern>`, and a folder may be
+// called `a:1:b`.
+func readIgnoreRules(out string) (map[string]bool, error) {
+	fields := splitNul(out) // file, line, pattern, name
+	if len(fields)%4 != 0 {
+		return nil, errors.New("git check-ignore answered an incomplete list")
+	}
+	ignored := map[string]bool{}
+	for rule := range slices.Chunk(fields, 4) {
+		ignored[strings.TrimPrefix(rule[3], "./")] = !strings.HasPrefix(rule[2], "!")
+	}
+	return ignored, nil
 }
 
 // wtModifiedUnder returns a bounded sample of modified TRACKED content inside

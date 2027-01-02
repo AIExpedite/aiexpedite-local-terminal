@@ -301,11 +301,18 @@ func TestASeededGitignoreLeavesNoCopyInTheOpen(t *testing.T) {
 		{"its rule is about one further down", map[string]string{upper: "!sub/\n", lower: "*.log\n", "config/sub/secret.env": "x\n"},
 			[]string{lower, "config/sub/secret.env", upper, secret}, "",
 			[]string{upper, secret}, []string{lower + ": not_ignored_in_worktree", "config/sub/secret.env: not_ignored_in_worktree"}},
+		{"its folder is named like git's answer", map[string]string{"a:1:b/.gitignore": "!secret.env\n", "a:1:b/secret.env": "x\n"},
+			[]string{"a:1:b/secret.env", "a:1:b/.gitignore"}, "",
+			[]string{"a:1:b/.gitignore"}, []string{"a:1:b/secret.env: not_ignored_in_worktree"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.Contains(tc.owners[0], ":") {
+				t.Skip("Windows has no such name")
+			}
 			root := map[string]string{secret: "TOKEN=" + includeTestSecret + "\n", other: "{}\n", worktreeIncludeFile: tc.include}
 			maps.Copy(root, tc.files)
-			fx := includeFixture(t, "config/*\n", "config/*\n", root)
+			const ignored = "config/*\na:1:b/*\n"
+			fx := includeFixture(t, ignored, ignored, root)
 			req := includeReq(fx, "feature/rules")
 			req.CopyUntracked = tc.owners
 
@@ -653,15 +660,26 @@ func TestMatchWorktreeIncludeBoundsEachCall(t *testing.T) {
 // git before 2.26 exits 0 for a file whose last matching pattern says "not
 // ignored" too, so the pattern decides, and not the exit code.
 func TestPathIsIgnoredReadsThePattern(t *testing.T) {
-	for out, want := range map[string]bool{
-		".gitignore:3:!/.env\t./.env\n":               false,
-		"C:/me/my-ignores:12:!.env\t./.env\n":         false,
-		".gitignore:3:/.env\t./.env\n":                true,
-		"config/.gitignore:1:\\!odd\t./config/!odd\n": true,
+	for _, tc := range []struct {
+		file, pattern, name string
+		want                bool
+	}{
+		{".gitignore", "!/.env", ".env", false},
+		{"C:/me/my-ignores", "!.env", ".env", false},
+		{".gitignore", "/.env", ".env", true},
+		{"config/.gitignore", "\\!odd", "config/!odd", true},
+		{"config:1:x/.gitignore", "!.env", "config:1:x/.env", false},
+		{"config:1:!x/.gitignore", "*", "config:1:!x/.env", true},
 	} {
-		git := func(context.Context, string, ...string) (string, error) { return out, nil }
-		if got, err := wtPathIsIgnoredWith(context.Background(), git, ".", ".env"); err != nil || got != want {
-			t.Errorf("%q: ignored = %v, %v, want %v", out, got, err, want)
+		answer := strings.Join([]string{tc.file, "3", tc.pattern, "./" + tc.name}, "\x00") + "\x00"
+		git := func(string, ...string) (string, error) { return answer, nil }
+		if got, err := pathIsIgnored(tc.name, git); err != nil || got != tc.want {
+			t.Errorf("%q: ignored = %v, %v, want %v", answer, got, err, tc.want)
+		}
+	}
+	for _, answer := range []string{"", ".gitignore\x003\x00/.env\x00"} {
+		if got, err := pathIsIgnored(".env", func(string, ...string) (string, error) { return answer, nil }); err == nil {
+			t.Errorf("%q: ignored = %v, want an error", answer, got)
 		}
 	}
 }

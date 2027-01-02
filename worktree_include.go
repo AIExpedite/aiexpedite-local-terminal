@@ -254,6 +254,13 @@ func (c checkoutFiles) git(ctx context.Context, dir string, args ...string) (str
 	return c.run(ctx, snapshotGitCall{dir: dir}, args...)
 }
 
+// ignores is wtPathIsIgnored in the checkout.
+func (c checkoutFiles) ignores(ctx context.Context, rel string) (bool, error) {
+	return pathIsIgnored(rel, func(stdin string, args ...string) (string, error) {
+		return c.run(ctx, snapshotGitCall{dir: c.dir, stdin: stdin}, args...)
+	})
+}
+
 func (c checkoutFiles) run(ctx context.Context, call snapshotGitCall, args ...string) (string, error) {
 	if c.gitDir != "" {
 		args = append([]string{"--git-dir=" + c.gitDir, "--work-tree=" + c.dir}, args...)
@@ -425,7 +432,7 @@ func ignoredFilesToSaveIn(ctx context.Context, mainRepo string, here checkoutFil
 			return nil
 		}
 		if !ignored {
-			ignored, err = wtPathIsIgnoredWith(ctx, here.git, here.dir, rel)
+			ignored, err = here.ignores(ctx, rel)
 			if err != nil && !saysPathIsInSubmodule(err) {
 				return snapshotFailure(step, err)
 			}
