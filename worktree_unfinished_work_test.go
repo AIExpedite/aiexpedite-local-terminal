@@ -239,6 +239,30 @@ func TestWorkInASubmoduleKeepsAnUnfinishedFolder(t *testing.T) {
 	}
 }
 
+// git had checked the worktree out and was at its submodule when it was ended. A file that
+// it had only begun to write there is its own; a new one beside it is somebody's.
+func TestAFileCutShortInASubmoduleIsNobodys(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/sub")
+	fx := sw.fx
+	allowLocalSubmoduleClones(t, fx)
+	cleanTrashLinkSafely(t, fx.Root)
+	req := fx.ensureReq("feature/sub")
+	wt := resolvedReq(t, req)
+	leaveMark(t, fx, wt)
+	mustDo(t, os.Remove(filepath.Join(unfinishedRecord(t, fx, wt), "modules", "sub", "index")))
+	wtWrite(t, filepath.Join(sw.sub, "sub.txt"), "s")
+
+	mine := filepath.Join(sw.sub, "mine.txt")
+	wtWrite(t, mine, "mine\n")
+	assertSomebodys(t, fx, req, wt, "(1): sub/mine.txt")
+	mustDo(t, os.Remove(mine))
+
+	res, err := ensureWorktree(context.Background(), req)
+	if err != nil || !res.Created || res.Dirty || res.Submodules == nil || !res.Submodules.Initialised {
+		t.Fatalf("res = %+v, err = %v, want it made again with its submodule", res, err)
+	}
+}
+
 // The folder is gone from the disk, and git's record of it still holds work.
 func TestTheRecordOfAnUnfinishedFolderThatIsGoneKeepsItsWork(t *testing.T) {
 	for _, tc := range []struct {

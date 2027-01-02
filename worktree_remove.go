@@ -344,6 +344,12 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		return res, nil
 	}
 	defer release()
+	// Before the folder is looked at: a git that is ended may take it away.
+	for _, suffix := range []string{makingMarkSuffix, resetMarkSuffix} {
+		if mark, marked := readWorktreeMark(wt, suffix); marked {
+			mark.endOverdueGit()
+		}
+	}
 	// The folder was there when the path was resolved, before the fence. A
 	// second copy of this removal (a redelivery; the desktop app runs several
 	// commands at once) that held the fence meanwhile may have moved it into
@@ -365,11 +371,6 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	case err != nil:
 		res.Kept, res.KeptReason, res.Detail = true, keptReasonNotRegistered, err.Error()
 		return res, nil
-	}
-	for _, suffix := range []string{makingMarkSuffix, resetMarkSuffix} {
-		if mark, marked := readWorktreeMark(wt, suffix); marked {
-			mark.endOverdueGit()
-		}
 	}
 	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
 		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
@@ -1365,15 +1366,16 @@ func adminRecordRefTableError(adminDir string) error {
 // bookkeeping: refs private to that worktree (`<adminDir>/refs/`, such as
 // refs/worktree/* or a bisect's refs/bisect/*) live only in its record, and a
 // commit they name may be reachable from nothing else. nil when the record keeps
-// no refs/ or an empty one; a refs/ that cannot be read counts as keeping refs.
+// no refs/ or an empty one; a refs/ that cannot be read counts as keeping refs. A file
+// refs/heads names none: git puts it there where refs are kept in reftable.
 func adminRecordWorktreeRefsError(adminDir string) error {
 	refs := filepath.Join(adminDir, "refs")
 	keeps := false
-	err := filepath.WalkDir(refs, func(_ string, d fs.DirEntry, werr error) error {
+	err := filepath.WalkDir(refs, func(at string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		if !d.IsDir() {
+		if !d.IsDir() && at != filepath.Join(refs, "heads") {
 			keeps = true
 			return fs.SkipAll
 		}
