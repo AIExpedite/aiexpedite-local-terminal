@@ -348,8 +348,9 @@ func TestAMakingCutOffAtAnyStepIsMadeAgain(t *testing.T) {
 	if stats := reapWorktreeTrash(fx.Root); len(trashEntryNames(t, fx.Root)) != 0 {
 		t.Fatalf("the trash keeps %v (%+v)", trashEntryNames(t, fx.Root), stats)
 	}
-	if records, err := os.ReadDir(filepath.Join(fx.MainRepo, ".git", "worktrees")); err != nil || len(records) != 5 {
-		t.Fatalf("git has %d records (%v), want the 5 worktrees that were made", len(records), err)
+	// git's own count: one that was ended can leave an empty record.
+	if n := worktreesLeft(t, fx); n != 5 {
+		t.Fatalf("git has %d worktrees, want the 5 that were made", n)
 	}
 }
 
@@ -504,14 +505,9 @@ func TestAnEnsureTakesAwayWhatItCouldNotFinish(t *testing.T) {
 func TestAMarkedFolderKeepsOnlyWhatIsSomebodys(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	cleanTrashLinkSafely(t, fx.Root)
-	gate := newCheckoutGate(t, fx)
-	req := fx.ensureReq("feature/x")
-	gate.close()
-	killAppAt(t, req, "", gate.waitReached)
-	wt := resolvedReq(t, req)
-	endRecordedProcess(gitLeftAtWork(t, wt, makingMarkSuffix), time.Minute)
-	gate.open()
-	wtWrite(t, filepath.Join(wt.Abs, "before.txt"), "the con")
+	newCheckoutGate(t, fx)
+	// Not by ending a git, which can begin to take its record back before it is gone.
+	req, wt, _ := fx.cutInCheckout(t, "x")
 	wtWrite(t, filepath.Join(wt.Abs, "mine.txt"), "mine\n")
 
 	_, err := ensureWorktree(context.Background(), req)
