@@ -130,6 +130,27 @@ func TestAMovedWorktreeKeepsTheChangesInItsSubmodule(t *testing.T) {
 	}
 }
 
+// Somebody replaced the submodule by a clone of their own, which no move breaks.
+func TestAMovedWorktreeWithAnotherRepositoryInItIsUsedAgain(t *testing.T) {
+	sw := newSubmoduleWorktree(t, "feature/x")
+	mustDo(t, os.RemoveAll(sw.sub))
+	wtMustGit(t, sw.path, "clone", "-q", sw.subRemote, sw.sub)
+	fx := sw.fx.moved(t)
+	assertConnectedAgain(t, mustEnsureRes(t, fx.at(sw.fx.ensureReq("feature/x"))))
+}
+
+// A request for a folder on no branch may name the branch it starts from.
+func TestAMovedWorktreeOnNoBranchIsUsedAgain(t *testing.T) {
+	before := newWorktreeFixture(t)
+	req := before.ensureReq("feature/x")
+	req.Detach = true
+	if res := mustEnsureRes(t, req); !res.Detached {
+		t.Fatalf("premise: res = %+v", res)
+	}
+	fx := before.moved(t)
+	assertConnectedAgain(t, mustEnsureRes(t, fx.at(req)))
+}
+
 // The submodules look for their repositories from where the folder is, so a folder that
 // was moved alone is not whole again with two files.
 func TestAWorktreeWithASubmoduleThatMovedAloneIsLeftAsItIs(t *testing.T) {
@@ -221,7 +242,14 @@ func TestAFolderThatIsNotSimplyMovedIsLeftAsItIs(t *testing.T) {
 		req, path, _ := before.standing(t, "feature/x")
 		wtMustGit(t, path, "switch", "-q", "-c", "mine")
 		fx := before.moved(t)
-		fx.refusedUntouched(t, fx.at(req), `it is on the branch "mine", and was expected to be on "feature/x"`)
+		path = filepath.Join(fx.Root, filepath.FromSlash(req.Path))
+		fx.refusedUntouched(t, fx.at(req), `it is on the branch "mine", and was expected to be on "feature/x". To connect it yourself, run: git -C "`+
+			fx.MainRepo+`" worktree repair "`+path+`"`)
+		// What the sentence says to do works.
+		wtMustGit(t, fx.MainRepo, "worktree", "repair", path)
+		if res := mustEnsureRes(t, fx.at(req)); res.Branch != "mine" {
+			t.Errorf("res = %+v", res)
+		}
 	})
 	t.Run("on no branch", func(t *testing.T) {
 		before := newWorktreeFixture(t)
@@ -310,7 +338,7 @@ func TestARemovalConnectsAMovedFolderFirst(t *testing.T) {
 		fx := before.copyOf(t)
 		pointer, back := fx.pointers(t, req.Path)
 		res := mustRemove(t, fx.removeReq(req.Path))
-		if !res.Kept || res.KeptReason != keptReasonNotRegistered || len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "another copy of this repository") {
+		if !res.Kept || res.KeptReason != keptReasonNotRegistered || !strings.Contains(res.Detail, "another copy of this repository") {
 			t.Errorf("res = %+v", res)
 		}
 		if p, b := fx.pointers(t, req.Path); p != pointer || b != back {

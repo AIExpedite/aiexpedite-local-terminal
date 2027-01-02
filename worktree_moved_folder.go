@@ -91,11 +91,13 @@ func isMountParent(folder string) bool {
 // ─── a worktree that was moved ──────────────────────────────────────────────
 
 // connectedAgain is what a person is told of a worktree that joinMovedFolder joined up.
-const connectedAgain = "This folder was moved together with its repository. It was connected again; nothing in it was changed."
+const connectedAgain = "This folder or its repository was moved to another place. It was connected again; nothing in it was changed."
 
 // movedFolder is a worktree whose own two files no longer find each other.
 type movedFolder struct {
 	wt resolvedWorktreePath
+	// mainRepo is the checkout of the repository.
+	mainRepo string
 	// record is the record that the repository has of it.
 	record string
 	// named is the record that the folder names, and back the `.git` that the record
@@ -121,7 +123,7 @@ func movedFolderAt(mainRepo string, wt resolvedWorktreePath) *movedFolder {
 	if err != nil || !sameName(filepath.Dir(named), "worktrees") {
 		return nil
 	}
-	m := &movedFolder{wt: wt, named: named, record: filepath.Join(common, "worktrees", filepath.Base(named))}
+	m := &movedFolder{wt: wt, mainRepo: mainRepo, named: named, record: filepath.Join(common, "worktrees", filepath.Base(named))}
 	if m.back, err = adminRecordBackPointer(m.record); err != nil {
 		return nil
 	}
@@ -178,13 +180,21 @@ func (m *movedFolder) notMoved(branch string, detached bool) string {
 	on, isOn := strings.CutPrefix(head, "ref: refs/heads/")
 	switch {
 	case detached && isOn:
-		return fmt.Sprintf("it is on the branch %q, and was expected to be on none", on)
-	case branch != "" && !isOn:
-		return fmt.Sprintf("it is on no branch, and was expected to be on %q", branch)
-	case branch != "" && on != branch:
-		return fmt.Sprintf("it is on the branch %q, and was expected to be on %q", on, branch)
+		return fmt.Sprintf("it is on the branch %q, and was expected to be on none. %s", on, m.byHand())
+	case detached || branch == "":
+		return ""
+	case !isOn:
+		return fmt.Sprintf("it is on no branch, and was expected to be on %q. %s", branch, m.byHand())
+	case on != branch:
+		return fmt.Sprintf("it is on the branch %q, and was expected to be on %q. %s", on, branch, m.byHand())
 	}
 	return ""
+}
+
+// byHand is how a person connects the folder, which is theirs to do when it is not in the
+// state this app left it in.
+func (m *movedFolder) byHand() string {
+	return fmt.Sprintf(`To connect it yourself, run: git -C "%s" worktree repair "%s"`, m.mainRepo, m.wt.Abs)
 }
 
 // oldRootIsThere reports whether the drive that the folder was on is connected.
@@ -246,7 +256,11 @@ func joinMovedFolder(ctx context.Context, m *movedFolder, branch string, detache
 	if wtGitTimedOut(err) {
 		return fmt.Errorf("connecting the moved folder %s with its repository again: %w", m.wt.Abs, err)
 	}
-	return refuse("git did not accept it (" + worktreeGitDetail(m.wt.Abs, err) + ")")
+	why := "git did not accept it (" + worktreeGitDetail(m.wt.Abs, err) + ")"
+	if fromGit := (*wtGitError)(nil); errors.As(err, &fromGit) {
+		why += ". " + m.byHand()
+	}
+	return refuse(why)
 }
 
 // worktreeJoinStep is called between the two writes. A test seam: a test stops there.
@@ -257,10 +271,17 @@ var worktreeJoinStep = func() {}
 // when the folder and its repository were moved together.
 func gitAcceptsFolder(ctx context.Context, m *movedFolder) error {
 	state, err := wtReadStateStrict(ctx, m.wt.Abs)
-	if err == nil && len(state.foreign) > 0 {
-		err = fmt.Errorf("its submodule %s does not find its repository from here: move the folder and its repository together", state.foreign[0])
+	if err != nil {
+		return err
 	}
-	return err
+	for _, sub := range state.foreign {
+		// A repository of its own there is whole wherever the folder is.
+		gitDir, _, err := readDotGit(filepath.Join(m.wt.Abs, filepath.FromSlash(sub)))
+		if err != nil || !isDirPath(gitDir) {
+			return fmt.Errorf("its submodule %s does not find its repository from here: move the folder and its repository together", sub)
+		}
+	}
+	return nil
 }
 
 // pointerFile is one of the two files, with what it held and what it is to hold.
@@ -315,18 +336,18 @@ func (t *worktreeTurn) joinMoved(ctx context.Context, mainRepo, branch string, d
 }
 
 // joinMovedForRemoval does the same for a removal, which then judges the folder like any
-// other. Of one that stays as it was, the note says why. An error is a git that ran out of
+// other. Of one that stays as it was, notJoined says why. An error is a git that ran out of
 // time.
-func joinMovedForRemoval(ctx context.Context, mainRepo string, wt resolvedWorktreePath, branch string) (note string, err error) {
+func joinMovedForRemoval(ctx context.Context, mainRepo string, wt resolvedWorktreePath, branch string) (note, notJoined string, err error) {
 	m := movedFolderAt(mainRepo, wt)
 	if m == nil {
-		return "", nil
+		return "", "", nil
 	}
 	err = joinMovedFolder(ctx, m, branch, false)
 	if refusal := (*worktreePolicyError)(nil); errors.As(err, &refusal) {
-		return refusal.Detail, nil
+		return "", refusal.Detail, nil
 	} else if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return connectedAgain, nil
+	return connectedAgain, "", nil
 }

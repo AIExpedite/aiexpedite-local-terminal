@@ -67,6 +67,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -405,8 +406,10 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use")
 	worktreeRemoveAfterBusyCheck()
+	notJoined := ""
 	if mainErr == nil && !req.discardsUnregistered() {
-		note, jerr := joinMovedForRemoval(ctx, mainRepo, wt, req.Branch)
+		note, why, jerr := joinMovedForRemoval(ctx, mainRepo, wt, req.Branch)
+		notJoined = why
 		if jerr != nil {
 			res.setBusy(worktreeBusyStatusTimeout, 0, jerr.Error())
 			return res, nil
@@ -438,7 +441,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		if req.discardsUnregistered() && registrationCodeDiscardable(code) {
 			return discardUnregisteredFolder(ctx, wt, proved, mainRepo, req, res)
 		}
-		res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonNotRegistered, code, err.Error()
+		res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonNotRegistered, code, cmp.Or(notJoined, err.Error())
 		return res, nil
 	}
 	res.AdminDir = adminDir
