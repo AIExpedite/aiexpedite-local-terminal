@@ -78,6 +78,10 @@ func TestARemovalThatWasCutOffIsFinished(t *testing.T) {
 		}},
 		cutOffCase{"given up by its owner, with a worktree in it", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
 			fx, created, inner := innerFixture(t, "feature/inner")
+			// The record of another one holds a commit, and its folder was gone before.
+			lost := addInnerWorktree(t, fx, created.Path, "lost", "")
+			ownCommit(t, lost)
+			mustDo(t, os.RemoveAll(lost))
 			wtWrite(t, filepath.Join(created.Path, "README.md"), "edited\n")
 			wtWrite(t, filepath.Join(inner, "README.md"), "edited too\n")
 			return fx, created.Path, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
@@ -164,6 +168,48 @@ func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
 			held := entry + trashHeldSuffix
 			if _, err := os.Stat(filepath.Join(held, filepath.FromSlash(file))); err != nil {
 				t.Fatalf("the folder was not kept with %s: %v (the trash holds %v)", file, err, trashEntryNames(t, fx.Root))
+			}
+			if res := mustRemove(t, req); len(res.HeldEntries) != 1 || res.HeldEntries[0] != held {
+				t.Errorf("held = %v, want %s", res.HeldEntries, held)
+			}
+		})
+	}
+}
+
+// A worktree that somebody made in the folder right before the move is new to the next
+// start, whatever the removal noted: the folder is kept with the git state of both.
+func TestARemovalThatWasCutOffKeepsAWorktreeMadeInside(t *testing.T) {
+	for kind, request := range unseenKinds {
+		t.Run(kind, func(t *testing.T) {
+			isolateTrashRoots(t)
+			isolateTrashRecords(t)
+			fx, created := busyFixture(t, "feature/cut-off")
+			ignoredPlace(t, fx)
+			req := request(t, fx, created.Path)
+			rename, made := trashRename, false
+			setForTest(t, &trashRename, func(root, from, to string) error {
+				if !made {
+					made = true
+					wtWrite(t, filepath.Join(addInnerWorktree(t, fx, created.Path, "late", "late"), "mine.txt"), "mine\n")
+				}
+				return rename(root, from, to)
+			})
+			entry, _ := cutOffRemoval(t, fx, created.Path, req)
+
+			reapWorktreeTrash(fx.Root)
+
+			held := entry + trashHeldSuffix
+			late := filepath.Join(held, ".claude", "worktrees", "late")
+			if raw, err := os.ReadFile(filepath.Join(late, "mine.txt")); err != nil || string(raw) != "mine\n" {
+				t.Fatalf("the folder was not kept: %q, %v (the trash holds %v)", raw, err, trashEntryNames(t, fx.Root))
+			}
+			for _, dir := range []string{held, late} {
+				if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the .git of %s still leads to a record: %v", dir, err)
+				}
+				if _, err := os.Lstat(filepath.Join(dir, trashKeptGitDir, "HEAD")); err != nil {
+					t.Errorf("the git state of %s was not kept: %v", dir, err)
+				}
 			}
 			if res := mustRemove(t, req); len(res.HeldEntries) != 1 || res.HeldEntries[0] != held {
 				t.Errorf("held = %v, want %s", res.HeldEntries, held)

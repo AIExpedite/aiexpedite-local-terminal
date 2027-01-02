@@ -1069,7 +1069,7 @@ func TestSnapshotKeepsAFolderWhoseDeclaredFilesCannotBeListed(t *testing.T) {
 	for _, tc := range []struct {
 		name, when, out string
 		err             error
-		code            string // "" is a command error
+		code            string // "" is busy: it is asked again
 	}{
 		{"git fails", "ls-files", "", gitFails(false), keptCodeSnapshotFailed},
 		{"too many", "--exclude-standard", strings.Repeat("a.env\x00", maxIncludeCandidatesAtRemoval+1), nil, keptCodeSnapshotTooLarge},
@@ -1085,16 +1085,11 @@ func TestSnapshotKeepsAFolderWhoseDeclaredFilesCannotBeListed(t *testing.T) {
 				}
 				return run()
 			})
-			res, err := removeWorktree(context.Background(), req)
+			res := mustRemove(t, req)
 			if tc.code == "" {
-				if !wtGitTimedOut(err) {
-					t.Fatalf("res = %+v, err = %v, want the timeout", res, err)
-				}
-				assertNotSnapshotted(t, fx, worktreeRemoveResult{}, path)
+				assertRemoveBusy(t, res, worktreeBusyStatusTimeout)
+				assertNotSnapshotted(t, fx, res, path)
 				return
-			}
-			if err != nil {
-				t.Fatalf("removeWorktree: %v", err)
 			}
 			assertSnapshotKept(t, fx, res, path, tc.code)
 		})

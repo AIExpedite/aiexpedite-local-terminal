@@ -140,10 +140,6 @@ func (u *unseenWork) findInner(ctx context.Context) *foundWork {
 	if err != nil {
 		return &foundWork{reason: keptReasonStateUnreadable, detail: err.Error()}
 	}
-	u.known = map[string]bool{}
-	for _, in := range inner {
-		u.known[in.adminDir] = true
-	}
 	there, gone := partInner(inner)
 	if found := tooManyInner(there); found != nil {
 		return found
@@ -381,19 +377,43 @@ func listedInner(adminDir, outer string) []innerWorktree {
 	return inner
 }
 
-// newInner names a worktree that was made in the folder after the look before the move, ""
-// when none was.
-func (u *unseenWork) newInner() string {
-	inner, err := innerWorktreesIn(filepath.Dir(u.adminDir), u.wt.Abs)
+// lateInner is the worktrees in the folder that stood at outer, and is at entry now, that
+// are not in seen: they were made after the look before the move. A record whose own folder
+// is not in there says nothing of the folder. That one was gone before, stands behind a
+// link, or was made where the folder had been.
+func lateInner(adminDir, outer, entry string, seen []innerWorktree) ([]innerWorktree, error) {
+	inner, err := innerWorktreesIn(filepath.Dir(adminDir), outer)
+	if err != nil {
+		return nil, err
+	}
+	var late []innerWorktree
+	for _, in := range inner {
+		if slices.ContainsFunc(seen, func(s innerWorktree) bool { return s.adminDir == in.adminDir }) ||
+			refuseLinkedComponents(entry, in.rel) != nil {
+			continue
+		}
+		there, err := isOnDisk(entry, filepath.ToSlash(in.rel))
+		if err != nil {
+			return nil, fmt.Errorf("whether the worktree %s is in it could not be read: %w", filepath.ToSlash(in.rel), err)
+		}
+		if there {
+			in.gone = false
+			late = append(late, in)
+		}
+	}
+	return late, nil
+}
+
+// newInner names one of lateInner, "" when there is none.
+func (u *unseenWork) newInner(entry string) string {
+	late, err := lateInner(u.adminDir, u.wt.Abs, entry, u.inner)
 	if err != nil {
 		return err.Error()
 	}
-	for _, in := range inner {
-		if !u.known[in.adminDir] {
-			return "another worktree of this repository, " + filepath.ToSlash(in.rel) + ", was made in it while it was being removed"
-		}
+	if len(late) == 0 {
+		return ""
 	}
-	return ""
+	return "another worktree of this repository, " + filepath.ToSlash(late[0].rel) + ", was made in it while it was being removed"
 }
 
 // innerChangedInTrash says what changed in the inner worktree in since it was judged, now

@@ -470,6 +470,35 @@ func TestAWorktreeThatIsMadeInsideDuringTheRemoval(t *testing.T) {
 	}
 }
 
+// One that stands behind a link in the folder is not in it. Its record names the way
+// through the link, which ends with the folder.
+func TestAWorktreeBehindALinkInTheFolderStays(t *testing.T) {
+	for kind, request := range unseenKinds {
+		t.Run(kind, func(t *testing.T) {
+			isolateTrashRoots(t)
+			fx, created := busyFixture(t, "feature/outer")
+			ignoredPlace(t, fx)
+			elsewhere := filepath.Join(fx.Base, "elsewhere")
+			mustDo(t, os.MkdirAll(elsewhere, 0o755))
+			mustDo(t, os.MkdirAll(filepath.Join(created.Path, ".claude"), 0o755))
+			makeDirLink(t, elsewhere, filepath.Join(created.Path, ".claude", "worktrees"))
+			inner := filepath.Join(elsewhere, "helper")
+			wtMustGit(t, fx.MainRepo, "worktree", "add", "-q", "-b", "helper", inner)
+			record := adminDirOf(t, fx, inner)
+			wtWrite(t, filepath.Join(record, "gitdir"), filepath.ToSlash(filepath.Join(created.Path, ".claude", "worktrees", "helper", ".git"))+"\n")
+			wtWrite(t, filepath.Join(inner, "mine.txt"), "mine\n")
+
+			assertRemoved(t, mustRemove(t, request(t, fx, created.Path)), created.Path)
+			if raw, err := os.ReadFile(filepath.Join(inner, "mine.txt")); err != nil || string(raw) != "mine\n" {
+				t.Errorf("the file in it is gone: %q, %v", raw, err)
+			}
+			if head, err := readAdminRecordFile(record, "HEAD"); err != nil || head != "ref: refs/heads/helper" {
+				t.Errorf("its record says %q, %v", head, err)
+			}
+		})
+	}
+}
+
 // A file that comes into it while an owner's discard looks for the last time.
 func TestAFileThatComesInAtTheLastLookOfADiscard(t *testing.T) {
 	fx, created, inner := innerFixture(t, "helper")

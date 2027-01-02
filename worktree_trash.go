@@ -1533,9 +1533,16 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 			changed = why != ""
 		default:
 			why, changed, moved = trashEntryChanged(ctx, trashEntryStatus, oldAbs, adminDir, entry)
-			for _, in := range listedInner(adminDir, oldAbs) {
+			inner := listedInner(adminDir, oldAbs)
+			for _, in := range inner {
 				if !changed && !in.gone {
 					why, changed, _ = trashEntryChanged(ctx, trashEntryStatus, in.path, in.adminDir, filepath.Join(entry, in.rel))
+				}
+			}
+			if !changed {
+				unseen := &unseenWork{adminDir: adminDir, wt: resolvedWorktreePath{Abs: oldAbs}, inner: inner}
+				if late := unseen.newInner(entry); late != "" {
+					why, changed = fmt.Sprintf("%s was not deleted: %s", entry, late), true
 				}
 			}
 		}
@@ -1576,7 +1583,15 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 		return adminDir, fmt.Errorf("its submodules' pointers: %w", perr)
 	}
 	if foreign == nil {
-		if err := settleInnerPointers(ctx, entry, listedInner(adminDir, oldAbs), held); err != nil {
+		inner := listedInner(adminDir, oldAbs)
+		if held {
+			late, err := lateInner(adminDir, oldAbs, entry, inner)
+			if err != nil {
+				return adminDir, err
+			}
+			inner = append(inner, late...)
+		}
+		if err := settleInnerPointers(ctx, entry, inner, held); err != nil {
 			return adminDir, err
 		}
 	}
