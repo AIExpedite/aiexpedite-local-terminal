@@ -497,19 +497,19 @@ func (c checkoutFiles) rulesComeBack(ctx context.Context, save []string) error {
 			file, _ = filepath.Rel(c.dir, inside)
 		}
 		key := pathIdentityKey(filepath.ToSlash(file))
-		if !filepath.IsLocal(file) || saved[key] || asked[key] {
+		if !filepath.IsLocal(file) || asked[key] || saved[key] && !absolute {
 			continue // git reads it from outside the checkout, or it comes back too
 		}
 		asked[key] = true
-		code, why, err := c.goesWithFolder(ctx, filepath.ToSlash(file))
-		if err != nil {
-			return snapshotFailure(savingIgnoredStep, err)
+		// Saved or not, git does not find one by its full path once the folder has moved.
+		code, why := keptCodeSnapshotFailed, "git's settings name it by its full path, so its rule no longer counts once this folder is moved"
+		if !absolute {
+			if code, why, err = c.goesWithFolder(ctx, filepath.ToSlash(file)); err != nil {
+				return snapshotFailure(savingIgnoredStep, err)
+			}
 		}
 		if code == "" {
 			continue
-		}
-		if absolute && why == "" {
-			why = "the settings of git name it by its full path"
 		}
 		return &snapshotRefusedError{code: code, detail: fmt.Sprintf(
 			"%s is kept out of commits only by a rule in %s, and that file cannot be saved with it: %s. Put back alone, %s would be taken into the next commit, so nothing was removed. "+

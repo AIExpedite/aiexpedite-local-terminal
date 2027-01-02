@@ -902,7 +902,9 @@ func pathIsIgnored(rel string, run func(stdin string, args ...string) (string, e
 }
 
 // ignoringFiles is, for each of names that git ignores, the file that holds the rule,
-// as git names it: a .gitignore from the root of the checkout. `check-ignore` exits 0 when a pattern matches, 1 when none does, and >1 on a real
+// as git names it: a .gitignore from the root of the checkout.
+//
+// `check-ignore` exits 0 when a pattern matches, 1 when none does, and >1 on a real
 // error. A git that is killed at its deadline exits 1 on Windows too, and said nothing.
 // The `./` makes a name that starts with `:` a plain one: check-ignore does not take
 // --literal-pathspecs.

@@ -886,7 +886,7 @@ func TestRestoredIgnoredFileStaysIgnoredByAnExcludesFile(t *testing.T) {
 // back without it, the saved file would be in the open. The folder stays, and the answer
 // says what to do. Where another rule ignores the file too, nothing keeps the folder.
 func TestSnapshotKeepsAFolderWhoseIgnoreRulesCannotBeSaved(t *testing.T) {
-	const secret = "conf/secret.env"
+	const secret, fullPath = "conf/secret.env", "<worktree>/local.ignore"
 	large := "secret.env\n" + strings.Repeat("# a long list\n", maxSeedFileBytes/14+1)
 	write := func(name, body string) func(t *testing.T, fx wtFixture, path string) {
 		return func(t *testing.T, _ wtFixture, path string) {
@@ -912,21 +912,26 @@ func TestSnapshotKeepsAFolderWhoseIgnoreRulesCannotBeSaved(t *testing.T) {
 			wtWrite(t, filepath.Join(target, "rules"), "secret.env\n/tools\n")
 			makeAbsDirLink(t, filepath.Join(path, "tools"), target)
 		}, keptCodeSnapshotFailed, "tools/rules"},
+		{"an excludes file by its full path", "", fullPath, write("local.ignore", "secret.env\n/local.ignore\n"), keptCodeSnapshotFailed, "local.ignore"},
+		{"one by its full path that git shows", "", fullPath, write("local.ignore", "secret.env\n"), keptCodeSnapshotFailed, "local.ignore"},
 		{"one that is too large, beside a committed rule", "secret.env\n", "local.ignore", write("local.ignore", large+"/local.ignore\n"), "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := includeFixture(t, ".env\n"+tc.committed, ".env\n"+tc.committed, nil)
-			if tc.excludes != "" {
-				wtMustGit(t, fx.MainRepo, "config", "core.excludesFile", tc.excludes)
-			}
 			path := mustEnsure(t, fx.ensureReq(restoreTestBranch)).Path
+			if tc.excludes != "" {
+				wtMustGit(t, fx.MainRepo, "config", "core.excludesFile", strings.ReplaceAll(tc.excludes, "<worktree>", filepath.ToSlash(path)))
+			}
 			tc.rules(t, fx, path)
 			wtWrite(t, filepath.Join(path, filepath.FromSlash(secret)), "only here\n")
-			if got := rawStatus(t, path); got != "" {
+			if got := rawStatus(t, path); strings.Contains(got, "secret") {
 				t.Fatalf("status = %q, so this test proves nothing", got)
 			}
 			remove := fx.snapshotReq()
 			remove.IncludeFiles = []string{secret}
+			if tc.excludes == fullPath { // that it is saved does not help
+				remove.IncludeFiles = append(remove.IncludeFiles, tc.file)
+			}
 			res := mustRemove(t, remove)
 			if tc.code == "" {
 				assertSnapshotted(t, fx, res, path)
