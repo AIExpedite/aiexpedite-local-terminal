@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -29,9 +28,7 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"github.com/getlantern/systray"
 	"golang.org/x/mod/semver"
-	"golang.org/x/oauth2"
 	"golang.org/x/time/rate"
-	"google.golang.org/api/option"
 )
 
 /* --------------------------------------------------------------------------
@@ -288,9 +285,12 @@ func isCommandStale(cmdTs int64) bool {
 // expired it and queued a replacement, delivering the person's message twice.
 // The future bound therefore stays at the clock skew each protocol tolerates
 // (commandMaxFutureSkewSec), never the age window.
+//
+// A frame with no timestamp is stale. terminal-service stamps every one, and a
+// signed frame that never ages could be run again at any time.
 func isCommandStaleAfter(cmdTs int64, maxAgeSec, maxFutureSkewSec int) bool {
-	if cmdTs == 0 {
-		return false // No timestamp - allow for backwards compatibility
+	if cmdTs <= 0 {
+		return true
 	}
 	now := time.Now().UnixMilli()
 	ageMs := now - cmdTs
@@ -340,10 +340,8 @@ func staleCommandRejectionMessage(ageSec int64, maxAgeSec, busySlots, receiveSlo
 // maxSignedCommandWindow and honoured on NO other command, so a future server
 // sending the field elsewhere widens nothing.
 //
-// The gate runs before verifySignature, so a tampered `deliveryExpiresAt`
-// passes it — and then fails the signature as `unauthorized`. That holds
-// because worktree commands never run unsigned (worktree_dispatch.go refuses
-// them when CommandSecret is empty).
+// The frame is authenticated before this gate (receiveCommand), so the
+// `deliveryExpiresAt` read here is the one terminal-service signed.
 func commandMaxAgeSec(cmd commandMsg) int {
 	if isFollowUpProtocolCommand(cmd) {
 		return int((followUpAttemptWindow + followUpSkewMargin).Seconds())
@@ -1352,11 +1350,12 @@ type commandMsg struct {
 	FollowUpAttemptExpiresAt int64  `json:"expiresAt,omitempty"`
 	FollowUpLedgerID         string `json:"ledgerId,omitempty"`
 
-	// Tty opts an execute/session command into the PTY path (macOS/Linux only)
-	// for interactive/TUI CLIs (e.g. agy). Default false = the hardened pipe
-	// path. Unsigned metadata (like WorkspaceID/UID): flipping it cannot bypass
-	// approval or run a different command — git and test runners are forced back
-	// onto pipes regardless, and Windows rejects tty outright. See
+	// Tty opts a session_start into the PTY path (macOS/Linux only) for
+	// Antigravity (ptyEligibleAgents). Default false = the hardened pipe path.
+	// An execute ignores it, and Windows rejects it. The v1 signature does not
+	// cover it, so nothing may depend on it being genuine: the PTY path turns
+	// Antigravity's approvals off only for a SIGNED full auto
+	// (ptyStartPermissionLevel), and the approval shows the argv that runs. See
 	// EXECUTION_LIVENESS_REDESIGN.md → PTY mode.
 	Tty bool `json:"tty,omitempty"`
 
@@ -1407,6 +1406,10 @@ type commandMsg struct {
 	ReadOnly bool `json:"readOnly,omitempty"`
 
 	rawCliAgentCatalog json.RawMessage
+
+	// approvedFolder is the folder an execute command runs in. It is decided
+	// before the approval dialog, which shows it, and never read from the frame.
+	approvedFolder string
 }
 
 func (cmd *commandMsg) UnmarshalJSON(data []byte) error {
@@ -1715,16 +1718,17 @@ func StartPubSubLoop(cfg *Config) {
 	fmt.Println("[pubsub] StartPubSubLoop called")
 	fmt.Printf("[pubsub] Config: ProjectID=%s, Subscription=%s, Topic=%s\n", cfg.ProjectID, cfg.CommandsSubscription, cfg.ResultsTopic)
 
-	if cfg.ProjectID == "" {
-		fmt.Println("[pubsub] disabled – project_id empty")
-		// A device that has never registered belongs here: the tray already
-		// offers "Register Device" and there is nothing to repair. But a config
-		// that CLAIMS a registration and cannot transport is a dead end — the
-		// tray shows Register Device ticked and disabled, so the user has no way
-		// back. Route it into the same recovery the service's "Unknown agent"
-		// verdict uses.
-		if reason, unusable := unusableRegistrationReason(cfg); unusable {
-			invalidateRegistration(cfg, reason)
+	// Fail closed: no subscription without the credentials to authenticate what
+	// it would deliver (command_auth.go). A device that has never registered
+	// belongs here: the tray already offers "Register Device" and there is
+	// nothing to repair. But a config that CLAIMS a registration and cannot use
+	// it is a dead end — the tray shows Register Device ticked and disabled, so
+	// the user has no way back. Route it into the same recovery the service's
+	// "Unknown agent" verdict uses.
+	if problem := commandChannelRefusal(cfg); problem != nil {
+		fmt.Printf("[pubsub] disabled – %s\n", problem.reason)
+		if problem.reregister {
+			invalidateRegistration(cfg, problem.reason)
 		}
 		return
 	}
@@ -1784,6 +1788,12 @@ func StartPubSubLoop(cfg *Config) {
 
 		if err == nil {
 			// Clean shutdown
+			return
+		}
+		if errors.Is(err, errCommandChannelUnconfigured) {
+			// The registration went away while this loop was between
+			// connections. Registering again starts a new loop.
+			fmt.Printf("[pubsub] stopped: %v\n", err)
 			return
 		}
 
@@ -2155,10 +2165,6 @@ func publishCLIUsageRefreshFailure(ctx context.Context, topic *pubsub.Publisher,
 	return publishMsg(ctx, topic, makeCLIUsageRefreshFailureResult(cmd, cfg, message))
 }
 
-func canPublishSignedCLIUsageFailure(cmd commandMsg, cfg *Config) bool {
-	return cfg != nil && cfg.CommandSecret != "" && verifySignature(cmd, cfg.CommandSecret)
-}
-
 // pongResult is the answer to a __ping__. Every pong names this agent
 // process's boot, so terminal-service can tell a transient drop (same boot)
 // from a restart (new boot); see session_ledger.go.
@@ -2250,17 +2256,11 @@ func runPubSubConnection(cfg *Config) error {
 
 	fmt.Println("[pubsub] creating Pub/Sub client...")
 
-	// Build client options - use WIF if configured, otherwise fall back to ADC
-	var clientOpts []option.ClientOption
-	if IsWIFConfigured(cfg) {
-		fmt.Println("[pubsub] using Workload Identity Federation for authentication")
-		tokenSource := NewWIFTokenSource(cfg)
-		// Wrap with ReuseTokenSource to cache and auto-refresh tokens
-		clientOpts = append(clientOpts, option.WithTokenSource(
-			oauth2.ReuseTokenSource(nil, tokenSource),
-		))
-	} else {
-		fmt.Println("[pubsub] using Application Default Credentials (ADC)")
+	// The registration's own cloud identity, never whatever Google credentials
+	// this computer happens to hold (command_auth.go).
+	clientOpts, err := commandChannelOptions(cfg)
+	if err != nil {
+		return err
 	}
 
 	client, err := pubsub.NewClient(ctx, cfg.ProjectID, clientOpts...)
@@ -2304,863 +2304,11 @@ func runPubSubConnection(cfg *Config) error {
 	}
 
 	fmt.Printf("[pubsub] listening for commands on: %s\n", cfg.CommandsSubscription)
+	// Answers an earlier connection could not deliver (command_ledger.go).
+	go globalCommandLedger.keepPublishingOwedAnswers(ctx, topic)
+
 	err = sub.Receive(ctx, func(ctx context.Context, m *pubsub.Message) {
-		// Counted first, so a stale rejection can say how many receive slots
-		// were occupied when it refused (staleCommandRejectionMessage).
-		pubsubReceiveBusy.Add(1)
-		defer pubsubReceiveBusy.Add(-1)
-		// Panic recovery to prevent app crash on unhandled errors
-		defer func() {
-			if r := recover(); r != nil {
-				fmt.Printf("[pubsub] PANIC in message handler: %v\n", r)
-				m.Nack() // Let Pub/Sub redeliver
-			}
-		}()
-
-		// Reject oversized messages as a defense against memory exhaustion from
-		// malformed or unexpectedly large Pub/Sub messages.
-		//
-		// Sized to accommodate large positional args — specifically the
-		// kickoff-brief pattern in ai-service's TerminalWithFeatureDetailsTool,
-		// which passes a verbatim feature spec (tens to hundreds of KB) as
-		// args[0] so claude can be seeded with the signed-off doc without
-		// AI paraphrasing. Briefs over ~78 KB were previously silently dropped
-		// here and stranded the session at status=starting forever.
-		//
-		// 1 MB matches the next natural ceiling for normal commands:
-		// Firestore's per-document cap, which terminal-service hits when it
-		// writes args onto the terminalSession doc. If something ever exceeds
-		// 1 MB the Firestore write will throw a clear error instead of the
-		// silent pubsub drop.
-		//
-		// CLI usage refresh commands can carry the database-backed catalog and
-		// do not write args to terminalSession, so they share the larger bounded
-		// catalog cap used by /auth/token. Anything beyond that cap is rejected
-		// before normal processing, with a refresh failure result when possible
-		// so the backend's in-flight marker is not orphaned.
-		if len(m.Data) > maxPubSubCatalogMessageBytes {
-			fmt.Printf("%s[aiexpedite] Oversized message rejected (%d bytes)%s\n",
-				colorRed, len(m.Data), colorReset)
-
-			// Surface the rejection to terminal-service so the session
-			// fails fast with a clear error instead of stranding at
-			// status=starting forever — that silent-drop mode is exactly
-			// what raising the 64 KB cap was meant to fix, so we don't
-			// want to re-introduce it for payloads above 1 MB.
-			//
-			// Best-effort parse: pubsub already caps payloads at 10 MB,
-			// so the memory cost of unmarshaling a rejected message is
-			// bounded. If the JSON is malformed, or if the command is neither
-			// a refresh nor session-routed command, fall through to the bare
-			// ack because we have nothing to fail.
-			var cmd commandMsg
-			if err := json.Unmarshal(m.Data, &cmd); err == nil {
-				message := commandPayloadTooLargeMessage(len(m.Data), maxPubSubCatalogMessageBytes)
-				if cmd.Command == "__cli_usage_refresh__" {
-					if !canPublishSignedCLIUsageFailure(cmd, cfg) {
-						m.Ack()
-						return
-					}
-					release, allowed := beginTrackedRejectionPublish()
-					if !allowed {
-						m.Nack()
-						return
-					}
-					defer release()
-					if err := publishCLIUsageRefreshFailure(ctx, topic, cmd, cfg, message); err != nil {
-						m.Nack()
-					} else {
-						m.Ack()
-					}
-					return
-				}
-				if cmd.SessionID != "" {
-					release, allowed := beginTrackedRejectionPublish()
-					if !allowed {
-						m.Nack()
-						return
-					}
-					defer release()
-					publishSessionError(ctx, topic, cmd, message)
-				}
-			}
-
-			m.Ack() // Ack so it isn't redelivered forever
-			return
-		}
-
-		// Parse command silently (verbose logging removed in v0.4.12)
-		var cmd commandMsg
-		if err := json.Unmarshal(m.Data, &cmd); err != nil {
-			fmt.Printf("%s[aiexpedite] Bad command payload: %v%s\n", colorRed, err, colorReset)
-			if len(m.Data) > maxPubSubCommandMessageBytes {
-				m.Ack()
-				return
-			}
-			m.Nack()
-			return
-		}
-		if messageSizeLimit := pubSubMessageSizeLimit(cmd); len(m.Data) > messageSizeLimit {
-			fmt.Printf("%s[aiexpedite] Oversized message rejected (%d bytes)%s\n",
-				colorRed, len(m.Data), colorReset)
-
-			message := commandPayloadTooLargeMessage(len(m.Data), messageSizeLimit)
-			if cmd.Command == "__cli_usage_refresh__" {
-				if !canPublishSignedCLIUsageFailure(cmd, cfg) {
-					m.Ack()
-					return
-				}
-				release, allowed := beginTrackedRejectionPublish()
-				if !allowed {
-					m.Nack()
-					return
-				}
-				defer release()
-				if err := publishCLIUsageRefreshFailure(ctx, topic, cmd, cfg, message); err != nil {
-					m.Nack()
-				} else {
-					m.Ack()
-				}
-				return
-			}
-			if cmd.SessionID != "" {
-				release, allowed := beginTrackedRejectionPublish()
-				if !allowed {
-					m.Nack()
-					return
-				}
-				defer release()
-				publishSessionError(ctx, topic, cmd, message)
-			}
-			m.Ack()
-			return
-		}
-
-		// ─── Offline Guard ───────────────────────────────────────────────
-		// Once the agent is in offline mode (user clicked "Disconnect from
-		// cloud" or graceful shutdown is in progress), suppress ALL command
-		// processing — including pings. A late pong arriving after the
-		// backend has set offlineSince would otherwise resurrect this device
-		// in the eyes of /device/has-online and reservation.service. We Ack
-		// to drain the message from the subscription instead of Nacking,
-		// since Nacking would just trigger redelivery and a hot loop.
-		if IsOffline() {
-			fmt.Printf("%s[pubsub] Offline mode — suppressing %s (id=%s) and Acking%s\n",
-				colorYellow, cmd.Command, cmd.ID, colorReset)
-			m.Ack()
-			return
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// ─── Priority Ping Handler ───────────────────────────────────────
-		// Process pings BEFORE staleness/rate-limit/signature checks so that
-		// online-status pings are never delayed by a backlog of stale commands
-		// in the Pub/Sub queue.
-		if cmd.Command == "__ping__" {
-			// Defense-in-depth: re-check IsOffline immediately before
-			// publishing the pong. SetOffline can flip while we're in this
-			// handler, and a stale pong is the exact failure mode that
-			// resurrects a disconnected device.
-			if IsOffline() {
-				fmt.Printf("%s[pubsub] Offline mode — dropping ping pong (id=%s)%s\n",
-					colorYellow, cmd.ID, colorReset)
-				m.Ack()
-				return
-			}
-			res := pongResult(cmd)
-			if err := publishMsg(ctx, topic, res); err != nil {
-				fmt.Printf("%s[aiexpedite] Ping publish error: %v%s\n", colorRed, err, colorReset)
-			}
-			m.Ack()
-			return
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// ─── Command Staleness Check ──────────────────────────────────────
-		// Reject commands older than maxCommandAgeSec to prevent processing
-		// stale queued commands when terminal reconnects after being offline.
-		//
-		// Exempt server-internal demand commands (__cli_usage_refresh__,
-		// __env_inspect__): they MUST always publish a correlated result
-		// carrying refreshId so the backend can clear its in-flight / pending
-		// marker. A generic "stale" rejection here would orphan that marker and
-		// block the loop until its timeout. See isInternalDemandCommand.
-		//
-		// Follow-up protocol messages keep their own (longer) window for the
-		// reason commandMaxAgeSec documents.
-		maxAgeSec := commandMaxAgeSec(cmd)
-		if !isInternalDemandCommand(cmd.Command) && isCommandStaleAfter(cmd.Ts, maxAgeSec, commandMaxFutureSkewSec(cmd)) {
-			ageSec := (time.Now().UnixMilli() - cmd.Ts) / 1000
-			busy, slots := pubsubReceiveOccupancy()
-			fmt.Printf("%s[aiexpedite] Stale command rejected (age: %ds, max: %ds, receive slots busy: %d of %d)%s\n",
-				colorYellow, ageSec, maxAgeSec, busy, slots, colorReset)
-
-			// Send stale response back to user
-			res := makeRejectionResult(
-				cmd,
-				cfg.AgentID,
-				"stale",
-				"STALE",
-				staleCommandRejectionMessage(ageSec, maxAgeSec, busy, slots),
-			)
-			releasePublish, allowed := beginTrackedRejectionPublish()
-			if !allowed {
-				m.Nack()
-				return
-			}
-			defer releasePublish()
-			// The browser front door waits on its own result, not the topic.
-			globalBrowserDispatcher.refuseBeforeAdmission(cmd, cfg.AgentID, cfg.CommandSecret,
-				browserErrCommandTimeout, browserStaleRefusal)
-			if err := publishMsg(ctx, topic, res); err != nil {
-				m.Nack()
-			} else {
-				m.Ack()
-			}
-			return
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// ─── Per-UID Rate Limiting ─────────────────────────────────────────
-		// Exempt server-internal demand commands for the same reason as the
-		// staleness check above — a "rate_limited" rejection would not carry
-		// refreshId and would orphan the backend's in-flight / pending marker.
-		//
-		// Follow-up protocol commands are exempt as well: the broker needs a
-		// protocol answer (relay_follow_up_ack / an outcome-bearing
-		// relay_turn_ack) for each of them, and a generic rejection carries
-		// none, so a limiter exhausted by other traffic could leave an attempt
-		// unsettled until it expires. They are bounded at the source (at most
-		// a handful pending per session) and still face the signature check.
-		// A browser `stop` is exempt too: a person must always be able to halt
-		// the agent in their Chrome, however busy the limiter is.
-		if !isInternalDemandCommand(cmd.Command) && !isFollowUpProtocolCommand(cmd) && !isBrowserStopCommand(cmd) && !checkRateLimit(cmd.UID, cmd.AgentID, cfg) {
-			fmt.Printf("%s[aiexpedite] Rate limit exceeded%s\n", colorYellow, colorReset)
-
-			// Send rate_limited response back to user for immediate feedback
-			res := makeRejectionResult(
-				cmd,
-				cfg.AgentID,
-				"rate_limited",
-				"RATE_LIMITED",
-				"Command rate limit exceeded. Please wait before retrying.",
-			)
-			releasePublish, allowed := beginTrackedRejectionPublish()
-			if !allowed {
-				m.Nack()
-				return
-			}
-			defer releasePublish()
-			// The browser front door waits on its own result, not the topic.
-			globalBrowserDispatcher.refuseBeforeAdmission(cmd, cfg.AgentID, cfg.CommandSecret,
-				browserErrDeviceOffline, browserRateLimitedRefusal)
-			if err := publishMsg(ctx, topic, res); err != nil {
-				m.Nack()
-			} else {
-				m.Ack()
-			}
-			return
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// ─── Command Signature Verification ──────────────────────────────
-		// If agent has a secret configured, ALL commands MUST be signed (strict mode)
-		if cfg.CommandSecret != "" {
-			// Check if command is targeted at this agent.
-			// With per-agent subscriptions this should rarely happen — silently ack
-			// instead of publishing a competing "unauthorized" result that races
-			// with the correct agent's response.
-			if cmd.AgentID != "" && cmd.AgentID != cfg.AgentID {
-				fmt.Printf("%s[aiexpedite] Ignoring command for different agent (got %s, I am %s)%s\n",
-					colorYellow, cmd.AgentID, cfg.AgentID, colorReset)
-				m.Ack()
-				return
-			}
-
-			// Verify signature (strict mode - no signature = reject)
-			if cmd.Signature == "" {
-				fmt.Printf("%s[aiexpedite] Command missing signature%s\n", colorRed, colorReset)
-				if isSigFailRateLimited() {
-					fmt.Printf("%s[aiexpedite] Rate-limiting unauthorized responses%s\n", colorYellow, colorReset)
-					m.Ack()
-					return
-				}
-				res := makeRejectionResult(
-					cmd,
-					cfg.AgentID,
-					"unauthorized",
-					"UNAUTHORIZED",
-					"Command rejected: signature required but not provided",
-				)
-				releasePublish, allowed := beginTrackedRejectionPublish()
-				if !allowed {
-					m.Nack()
-					return
-				}
-				defer releasePublish()
-				if err := publishMsg(ctx, topic, res); err != nil {
-					m.Nack()
-				} else {
-					m.Ack()
-				}
-				return
-			}
-
-			if !verifySignature(cmd, cfg.CommandSecret) {
-				fmt.Printf("%s[aiexpedite] Invalid command signature%s\n", colorRed, colorReset)
-				if isSigFailRateLimited() {
-					fmt.Printf("%s[aiexpedite] Rate-limiting unauthorized responses%s\n", colorYellow, colorReset)
-					m.Ack()
-					return
-				}
-				res := makeRejectionResult(
-					cmd,
-					cfg.AgentID,
-					"unauthorized",
-					"UNAUTHORIZED",
-					"Command rejected: invalid signature",
-				)
-				releasePublish, allowed := beginTrackedRejectionPublish()
-				if !allowed {
-					m.Nack()
-					return
-				}
-				defer releasePublish()
-				if err := publishMsg(ctx, topic, res); err != nil {
-					m.Nack()
-				} else {
-					m.Ack()
-				}
-				return
-			}
-			// Signature verified - proceed silently
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// ─── Relay Ack Watermark ─────────────────────────────────────────
-		// A signed `ackedTurnIds` names relay turns whose ack the broker has
-		// recorded; delete exactly those inbox rows (relay_turn_inbox.go).
-		// Over-cap is refused outright — truncating would keep rows the
-		// broker believes confirmed. Applied only when the HMAC above covered
-		// it: with no command secret nothing is authenticated, so the rows
-		// are left to TTL / teardown.
-		if len(cmd.AckedTurnIds) > 0 {
-			if err := checkRelayAckWatermark(cmd); err != nil {
-				fmt.Printf("%s[relay-inbox] %v%s\n", colorRed, err, colorReset)
-				res := makeRejectionResult(
-					cmd,
-					cfg.AgentID,
-					"error",
-					"ACK_WATERMARK_TOO_LARGE",
-					"Command rejected: "+err.Error(),
-				)
-				releasePublish, allowed := beginTrackedRejectionPublish()
-				if !allowed {
-					m.Nack()
-					return
-				}
-				defer releasePublish()
-				if err := publishMsg(ctx, topic, res); err != nil {
-					m.Nack()
-				} else {
-					m.Ack()
-				}
-				return
-			}
-			applyRelayAckWatermark(globalRelayTurnInbox, cmd, cfg.CommandSecret != "")
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// ─── Read-Only Gate ──────────────────────────────────────────────
-		// A command that asks to run read-only and cannot — any type but a
-		// generic session_start, a TTY, a resume, anything but the bare
-		// `claude` / `codex`, Codex on Windows — is refused HERE, before work
-		// admission, the internal demand commands, the approval dialog and
-		// every dispatcher, so no route runs it writable. A __ping__ is
-		// answered above and runs nothing. Applied in unsigned mode too:
-		// refusing an unauthenticated readOnly can only make the agent safer.
-		if refuseReadOnlyCommand(ctx, topic, m, cmd, cfg) {
-			return
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// ─── Update-Drain Admission Gate ─────────────────────────────────
-		// While an automatic update is draining this device, refuse NEW work
-		// starts (one-shot execute + every *_start session family) but keep
-		// delivering continuation / operational traffic so accepted sessions
-		// can finish. This is the single admission boundary — see drain.go.
-		// For accepted work starts, releaseWork counts the work for exactly
-		// this callback's lifetime so ActiveWork() holds the drain open until
-		// the one-shot completes (or the session is handed to its manager).
-		admitted, releaseWork := admitWork(cmd)
-		if !admitted {
-			if releaseWork == nil {
-				// Replacement already owns the sealed drain. Nack the message so
-				// Pub/Sub keeps and redelivers it to the replacement process.
-				m.Nack()
-				return
-			}
-			defer releaseWork()
-			fmt.Printf("%s[pubsub] Draining for update — refusing new work start %q (type=%q, id=%s)%s\n",
-				colorYellow, cmd.Command, cmd.Type, cmd.ID, colorReset)
-			if cmd.Command == browserDeviceCommand && cfg.CommandSecret != "" {
-				// The browser front door waits on its own result, not the topic.
-				globalBrowserDispatcher.refuseWhileDraining(cmd)
-			}
-			res := makeRejectionResult(
-				cmd,
-				cfg.AgentID,
-				"draining",
-				"AGENT_DRAINING",
-				"Device is finishing current work before updating; new work is temporarily unavailable. Please retry.",
-			)
-			if err := publishMsg(ctx, topic, res); err != nil {
-				m.Nack()
-			} else {
-				m.Ack()
-			}
-			return
-		}
-		if releaseWork != nil {
-			defer releaseWork()
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		if cmd.Command == "__cli_usage_refresh__" {
-			// Demand-driven CLI usage refresh from the backend's
-			// Active/Idle state machine (see terminal-service's
-			// cliUsageActiveLoop.service.js). We gather CLI-usage ONLY
-			// — no CPU/memory/runtime probing — and publish a
-			// __cli_usage_refresh_result__ message carrying the
-			// refreshId so the backend can drop stale results and
-			// clear the in-flight marker.
-			//
-			// IMPORTANT: always publish a result, even on failure. The
-			// backend's in-flight marker would otherwise stick until
-			// the 60s timeout and the next scheduled tick.
-			//
-			// Nack on publish failure so Pub/Sub redelivers the
-			// command — otherwise a transient publish error would
-			// leave the backend's cliUsageInFlightSince stuck and the
-			// next scheduler tick blocked behind the in-flight guard.
-			if err := handleCLIUsageRefreshCommand(ctx, topic, cmd, cfg); err != nil {
-				m.Nack()
-			} else {
-				m.Ack()
-			}
-			return
-		}
-
-		if cmd.Command == cliSmokeCommand {
-			// CLI-maintenance smoke probe (pre/post CLI upgrade). Spends at
-			// most one inference turn — the per-CLI cooldown inside
-			// runCLISmoke replays the last verdict for a caller that asks
-			// again too soon, so a retry storm cannot drain the user's own
-			// subscription quota. Like the other demand commands it always
-			// publishes a correlated result; nack on publish failure so
-			// Pub/Sub redelivers rather than orphaning the pending marker.
-			if err := handleCLISmokeCommand(ctx, topic, cmd, cfg); err != nil {
-				m.Nack()
-			} else {
-				m.Ack()
-			}
-			return
-		}
-
-		if isWhatsAppCommand(cmd.Command) {
-			// Personal WhatsApp commands (whatsapp_commands.go). The
-			// device reports back over POST /device/:agentId/whatsapp/sync,
-			// so nothing is published here. A link start is acked only once
-			// its runner is persisted and pairing has begun (a crash before
-			// that redelivers it), a confirmed send once its outcome is
-			// recorded and reported (whatsapp_send.go); the others once the
-			// supervisor has them. A link start or a send that lands before a
-			// reconnect clears the pause is nacked so it is redelivered rather
-			// than dropped.
-			//
-			// A send acts for the person in their own WhatsApp, so like a
-			// worktree or browser command it never runs unsigned (its result
-			// could not be signed either): refused when this agent holds no
-			// command secret.
-			if cmd.Command == whatsAppSendTextCommand && cfg.CommandSecret == "" {
-				logWhatsApp("-", "send refused: this agent has no command secret, so the command is unauthenticated")
-				m.Ack()
-				return
-			}
-			// Only terminal-service's WhatsApp front door publishes these
-			// (isWhatsAppFrontDoorCommand); one from a generic command path is
-			// dropped, never retried.
-			if !isWhatsAppFrontDoorCommand(cmd) {
-				logWhatsApp("-", "command "+cmd.Command+" refused: not published by the WhatsApp front door")
-				m.Ack()
-				return
-			}
-			if handleWhatsAppCommand(cmd) {
-				m.Ack()
-			} else {
-				m.Nack()
-			}
-			return
-		}
-
-		if cmd.Command == browserDeviceCommand {
-			// Browser control (browser_commands.go): the AI working in the
-			// person's own Chrome. Signed like every command and refused when
-			// this agent holds no command secret (its result could not be
-			// signed). The op runs on its own goroutine and reports over POST
-			// /device/:agentId/browser/result, so nothing is published here and
-			// the message is acked at once; a redelivery is recognised by its
-			// commandId and ignored.
-			//
-			// Only terminal-service's browser front door publishes these
-			// (isBrowserFrontDoorCommand); one from a generic command path is
-			// dropped, never run and never retried.
-			if cfg.CommandSecret == "" {
-				fmt.Printf("%s[browser] refused: this agent has no command secret%s\n", colorYellow, colorReset)
-			} else if !isBrowserFrontDoorCommand(cmd) {
-				fmt.Printf("%s[browser] refused: not published by the browser front door%s\n", colorYellow, colorReset)
-			} else {
-				handleBrowserCommand(cmd)
-			}
-			m.Ack()
-			return
-		}
-
-		if cmd.Command == "__env_inspect__" {
-			// Read-only workstation inspection for the Environment Setup
-			// capability. Gathers machine info + readiness verdict and
-			// publishes an __env_inspect_result__ carrying the report. Like
-			// __cli_usage_refresh__ it always publishes a result so the
-			// backend's pending marker never sticks; nack on publish failure
-			// so Pub/Sub redelivers.
-			if err := handleEnvInspectCommand(ctx, topic, cmd, cfg); err != nil {
-				m.Nack()
-			} else {
-				m.Ack()
-			}
-			return
-		}
-
-		if cmd.Command == cliSessionsDiscoverCommand || cmd.Command == cliSessionProbeCommand {
-			// Read-only coding-session discovery / probe (cli_session_discovery.go).
-			// Always publishes one correlated result; nack on a publish
-			// failure so Pub/Sub redelivers.
-			handler := handleCliSessionsDiscoverCommand
-			if cmd.Command == cliSessionProbeCommand {
-				handler = handleCliSessionProbeCommand
-			}
-			if err := handler(ctx, topic, cmd, cfg); err != nil {
-				m.Nack()
-			} else {
-				m.Ack()
-			}
-			return
-		}
-
-		// ─── Interactive Session Routing ─────────────────────────────────
-		// Route session_* and codex_appserver_* commands to their respective
-		// managers instead of shell execution. Long-running entry-point
-		// commands (session_start and codex_appserver_start) are gated
-		// through the allowlist + user approval dialog before dispatch; all
-		// other interactive commands (session_input / session_signal /
-		// session_end / codex_appserver_send / codex_appserver_end) flow
-		// through directly because they target an already-allowed session.
-		if cmd.Type != "" && cmd.Type != "execute" {
-			// A session fenced by a Move / max-park end (reported on /online,
-			// fenced_sessions.go) accepts nothing but its END: its run has
-			// moved on, so a late input must not drive the old CLI.
-			// Until an /online fence report is accepted on this connection
-			// the fence set may be incomplete: hold (then Nack) everything
-			// but END.
-			if holdForFenceReport(ctx, m, cmd, fenceReportGateWait) {
-				return
-			}
-			if refuseFencedSessionCommand(ctx, topic, m, cmd, cfg) {
-				return
-			}
-			if refuseCwdOutsideFence(ctx, topic, m, cmd, cfg) {
-				return
-			}
-			if proceed := gateSessionEntryCommand(ctx, topic, m, cmd, cfg); !proceed {
-				return
-			}
-			if !handleSessionCommand(ctx, topic, cmd, cfg) {
-				m.Nack()
-				return
-			}
-			m.Ack()
-			return
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// ─── Command Allow List Validation ───────────────────────────────
-		// A high-risk (destructive) Environment Setup step ALWAYS shows the
-		// native approval dialog — in addition to the chat-side scoped
-		// confirmation the backend already enforced — even if the raw command
-		// would otherwise be allowlisted. The riskLevel is HMAC-signed so it
-		// can't be stripped to skip this gate. See requiresNativeApprovalForStep.
-		//
-		// The setup checklist's built-in device commands (env_setup_commands.go)
-		// are not raw command lines, so the allow list does not apply to them;
-		// they take the native dialog exactly when their effective risk demands
-		// it — always for a sign-in (external_write).
-		gate := executeApprovalGate(cfg, defaultAllowList, cmd)
-		setupDeviceCmd := gate.DeviceCommand
-		if gate.Needed {
-			// Command not in allow list (or high-risk step) - show approval dialog
-
-			// Get timeout settings from config
-			timeoutSec := cfg.ApprovalTimeoutSec
-			if timeoutSec <= 0 {
-				timeoutSec = 60
-			}
-
-			// Show approval dialog. Bracket it as active work so an automatic
-			// update never restarts the process while the user is still
-			// reading the dialog (drain.go).
-			trackApprovalStart()
-			result := commandApprovalDialogFn(gate.DialogCommand, gate.DialogArgs, timeoutSec)
-			trackApprovalEnd()
-
-			// Resolve the allow-on-timeout policy — deliberately NOT honored for
-			// destructive Environment Setup steps (see applyTimeoutPolicy).
-			result = applyTimeoutPolicy(result, cfg, gate.PolicyCommand)
-
-			switch result {
-			case ApprovalDeny:
-				fmt.Printf("%s[aiexpedite] Command denied by user%s\n", colorYellow, colorReset)
-
-				// Send denial result back to backend
-				res := makeRejectionResult(
-					cmd,
-					cfg.AgentID,
-					"denied",
-					"ALLOWLIST_DENIED",
-					"Command denied by user: not in allow list",
-				)
-				if err := publishMsg(ctx, topic, res); err != nil {
-					m.Nack()
-				} else {
-					m.Ack()
-				}
-				return
-
-			case ApprovalAlways:
-				// defaultAllowList can be nil here when the allowlist is
-				// disabled and this dialog was reached solely via
-				// requiresNativeApprovalForStep (forced-native high-risk step) —
-				// InitAllowList is skipped in that config. Guard persistence
-				// like the session path does rather than panic (which would
-				// nack/redeliver the setup step forever).
-				// A device command is not a command line, so there is no pattern
-				// to remember (and a sign-in prompts every time regardless).
-				if defaultAllowList != nil && !setupDeviceCmd {
-					pattern := GeneratePatternFromCommand(cmd.Command, cmd.Args)
-					if err := defaultAllowList.AddPattern(pattern); err != nil {
-						fmt.Printf("%s[aiexpedite] Failed to add pattern to allow list: %v%s\n", colorYellow, err, colorReset)
-					}
-				}
-				// Fall through to execute
-
-			case ApprovalOnce:
-				// User approved - proceed silently
-			}
-		}
-		// ─────────────────────────────────────────────────────────────────
-
-		// Display decoded command in green with ">" prefix
-		cmdDisplay := cmd.Command
-		if len(cmd.Args) > 0 {
-			cmdDisplay += " " + strings.Join(cmd.Args, " ")
-		}
-		// Decode Base64-encoded PowerShell commands for readability
-		if strings.ToLower(cmd.Command) == "powershell" && len(cmd.Args) >= 2 {
-			if strings.ToLower(cmd.Args[0]) == "-encodedcommand" {
-				cmdDisplay = decodeBase64PowerShell(cmd.Args[1])
-			}
-		}
-		// Always redact sensitive data before printing — debug mode shows more
-		// detail but still must not leak credentials to the console.
-		fmt.Printf("%s> %s%s\n", colorGreen, redactSensitiveData(cmdDisplay), colorReset)
-
-		// Debug mode: show raw command details (redacted)
-		if cfg.DebugMode {
-			redactedArgs := make([]string, len(cmd.Args))
-			for i, a := range cmd.Args {
-				redactedArgs[i] = redactSensitiveData(a)
-			}
-			fmt.Printf("%s[DEBUG] Raw command: %s%s\n", colorMagenta, redactSensitiveData(cmd.Command), colorReset)
-			fmt.Printf("%s[DEBUG] Args: %v%s\n", colorMagenta, redactedArgs, colorReset)
-			fmt.Printf("%s[DEBUG] Cwd: %s%s\n", colorMagenta, cmd.Cwd, colorReset)
-		}
-
-		// Capture command start time for the file-upload mtime filter — any
-		// media file written under workDir during this command's lifetime
-		// gets picked up, regardless of which subdirectory the framework or
-		// the user's custom config chose.
-		cmdStartedAt := time.Now()
-
-		// Execute command (silently - no internal logs). Routes tty=true to the
-		// PTY path; all other commands take the hardened pipe path. The setup
-		// checklist's device commands are intercepted here and never exec'd.
-		var out string
-		var execErr error
-		// ranIn is the working directory the command actually ran in, as
-		// resolveWorkDir decided it — the authoritative value the result and
-		// the upload scan below are both derived from, never a second lookup.
-		// A device command never execs, so it has none.
-		var ranIn string
-		if setupDeviceCmd {
-			devCtx, devCancel := context.WithTimeout(context.Background(), resolveExecTimeout(cmd.TimeoutMs))
-			out, execErr = runInterceptedDeviceCommand(devCtx, cfg, cmd)
-			devCancel()
-		} else {
-			out, ranIn, execErr = executeTerminalCommand(cfg, cmd)
-		}
-
-		// Debug mode: show raw output details (redacted)
-		if cfg.DebugMode {
-			fmt.Printf("%s[DEBUG] Output length: %d bytes%s\n", colorMagenta, len(out), colorReset)
-			// The error embeds the command's output (ExitCodeError), stderr included.
-			errText := "<nil>"
-			if execErr != nil {
-				errText = redactSensitiveData(execErr.Error())
-			}
-			fmt.Printf("%s[DEBUG] Error: %s%s\n", colorMagenta, errText, colorReset)
-			// Show raw output with visible control characters (redacted)
-			fmt.Printf("%s[DEBUG] Raw output (quoted): %q%s\n", colorMagenta, redactSensitiveData(out), colorReset)
-		}
-
-		// Show output or terminal error — always redact before printing to
-		// the local console so that credentials in error messages (e.g. a
-		// failed psql connection string) are never written to the screen.
-		if execErr != nil {
-			fmt.Printf("%s%s%s\n", colorRed, redactSensitiveData(execErr.Error()), colorReset)
-			if out != "" {
-				fmt.Println(redactSensitiveData(out))
-			}
-		} else if out != "" {
-			fmt.Println(redactSensitiveData(out))
-		}
-
-		// Redact sensitive data from output before publishing to Pub/Sub. A
-		// device command's JSON was redacted value by value before encoding
-		// (runEnvSetupDeviceCommand); a whole-output pass would let a `\S+`
-		// pattern run across JSON punctuation and corrupt the document.
-		redactedOut := redactSensitiveData(out)
-		if setupDeviceCmd {
-			redactedOut = out
-		}
-
-		res := resultMsg{
-			ID:          cmd.ID,
-			WorkspaceID: cmd.WorkspaceID,
-			UID:         cmd.UID,
-			Output:      redactedOut,
-			Status:      "success",
-			Ts:          time.Now().UnixMilli(),
-			Version:     Version,
-			Cwd:         reportedCommandCwd(cwdScopeFor(cmd), ranIn),
-		}
-		if execErr != nil {
-			res.Status = "error"
-			res.Output = redactSensitiveData(execErr.Error()) + "\n" + redactedOut
-		}
-
-		// File upload integration. Note: this block intentionally runs even
-		// when res.Status == "error". A failing UI test that captured a
-		// screenshot right before crashing is exactly the case where we
-		// MOST want the image to reach the orchestrator — gating on a
-		// successful exit code was the previous behavior, and it dropped
-		// screenshots from the crashes we most needed to debug.
-		if cfg.EnableFileUpload && !setupDeviceCmd {
-			// Resolve a single scan dir from the AUTHORITATIVE directory the
-			// command ran in (commandUploadScanRoot): the sender's own
-			// post-`cd` cwd when it has one, else `ranIn` itself. A signed
-			// cwd is still answered from `ranIn` alone — no longer because the
-			// scope selector is unauthenticated (`executionID` is signed now),
-			// but because an approved, disk-gated step must be scanned where
-			// its signed cwd put it, whoever chose the scope.
-			// Roots are never scanned together — walking the default home
-			// tree on top of the real exec dir would sweep up unrelated fresh
-			// media and make detection expensive. A command the
-			// feature-folder fence refused walks nothing at all
-			// (commandArtifactScanRoot).
-			var files []string
-			if effectiveDir, scan := commandArtifactScanRoot(cfg, cmd, ranIn, execErr); scan {
-				files = scanCommandArtifacts(cmd.ID, effectiveDir, cmdStartedAt, sessionArtifactCollectTimeout)
-			}
-			if len(files) > 0 {
-				// Security: Block file upload if workspaceID is missing
-				workspaceID := extractWorkspaceID(cmd)
-				if workspaceID == "" {
-					fmt.Println("[file-upload] BLOCKED - no workspaceID provided (security: refusing to upload to default bucket)")
-				} else {
-					fmt.Printf("[file-upload] Detected %d output files, uploading to GCS (workspace: %s)...\n", len(files), workspaceID)
-
-					// Get reusable GCS client (much faster than creating per command)
-					// Use a background context for uploads: the message handler ctx may be
-					// cancelled mid-upload by the Pub/Sub library if acknowledgement takes
-					// too long, which would silently abort the transfer.
-					uploadCtx, uploadCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-					// Explicit call rather than defer: defer inside the sub.Receive
-					// callback goroutine would not fire until the receive loop exits,
-					// leaking the context for the entire Pub/Sub connection lifetime.
-					storageClient, storageErr := GetStorageClient(uploadCtx)
-					if storageErr != nil {
-						uploadCancel()
-						fmt.Printf("[file-upload] Failed to get storage client: %v\n", storageErr)
-					} else {
-						// Don't close - client is reused globally
-
-						// Create logger
-						logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
-						// Upload files
-						uploadResult := UploadFiles(
-							uploadCtx,
-							storageClient,
-							cfg.StorageBucket,
-							files,
-							workspaceID,
-							cmd.ID,
-							logger,
-						)
-						uploadCancel()
-
-						res.Files = uploadResult.Successful
-						res.UploadErrors = uploadResult.Failed
-
-						if len(uploadResult.Failed) > 0 && len(uploadResult.Successful) > 0 {
-							res.Status = "partial"
-						} else if len(uploadResult.Failed) > 0 && len(uploadResult.Successful) == 0 {
-							res.Status = "error"
-							res.Output += fmt.Sprintf("\n[file-upload] All file uploads failed: %d errors", len(uploadResult.Failed))
-						}
-
-						fmt.Printf("[file-upload] Upload complete: %d successful, %d failed\n",
-							len(uploadResult.Successful), len(uploadResult.Failed))
-						for _, ue := range uploadResult.Failed {
-							fmt.Printf("[file-upload] FAILED: %s - %s\n", ue.File, ue.Error)
-						}
-					}
-				}
-			}
-		}
-
-		// Publish result using a background context to ensure delivery even during
-		// shutdown — the message handler's ctx may be cancelled before we finish.
-		// Explicit cancel (not defer): defer inside sub.Receive callback goroutines
-		// does not fire until the receive loop exits, leaking the context.
-		publishCtx, publishCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		pubErr := publishMsg(publishCtx, topic, res)
-		publishCancel()
-		if pubErr != nil {
-			// Publish failed — Nack so Pub/Sub redelivers and the agent retries.
-			m.Nack()
-			return
-		}
-		m.Ack()
+		receiveCommand(ctx, topic, cfg, m, m.Data, m.Attributes)
 	})
 
 	// Return nil on clean shutdown, error otherwise
@@ -3444,96 +2592,6 @@ func assemblePowerShellOutput(stdoutStr, stderrStr string, runErr error) (string
 	return output, finalErr
 }
 
-/* --------------------------------------------------------------------------
-   cmd.exe Routing for Bash-Style Commands
-   On Windows, commands containing && or || are routed through cmd.exe which
-   natively supports these operators, avoiding PowerShell < 7 compatibility issues.
-   -------------------------------------------------------------------------- */
-
-// isBashStyleCommand detects commands that use bash/cmd syntax incompatible
-// with PowerShell < 7, such as && chaining or || chaining.
-func isBashStyleCommand(cmdLine string) bool {
-	return strings.Contains(cmdLine, " && ") || strings.Contains(cmdLine, " || ")
-}
-
-// isPowerShellSpecificCommand checks if a command requires PowerShell.
-// These are PowerShell cmdlets and syntax that do not work in cmd.exe.
-func isPowerShellSpecificCommand(cmd string) bool {
-	cmdLower := strings.ToLower(strings.TrimSpace(cmd))
-
-	// Already explicitly prefixed with powershell
-	if strings.HasPrefix(cmdLower, "powershell ") || strings.HasPrefix(cmdLower, "pwsh ") {
-		return true
-	}
-
-	// PowerShell cmdlets follow Verb-Noun pattern
-	psVerbs := []string{
-		"get-", "set-", "new-", "remove-", "invoke-",
-		"select-", "where-", "foreach-", "format-",
-		"write-", "read-", "test-", "start-", "stop-",
-		"import-", "export-", "add-", "clear-", "out-",
-		"measure-", "sort-", "group-", "compare-",
-		"convertto-", "convertfrom-",
-	}
-
-	// Check the first token of the command
-	firstToken := cmdLower
-	if idx := strings.IndexAny(cmdLower, " ;|"); idx != -1 {
-		firstToken = cmdLower[:idx]
-	}
-
-	for _, verb := range psVerbs {
-		if strings.HasPrefix(firstToken, verb) {
-			return true
-		}
-	}
-
-	// PowerShell-specific syntax
-	if strings.Contains(cmdLower, "$env:") || strings.Contains(cmdLower, "$_") {
-		return true
-	}
-
-	return false
-}
-
-// runViaShell executes a bash-style (&&/||) command on Windows by spawning a
-// one-shot PowerShell process. Prefers pwsh.exe (PS 7+, supports && natively)
-// and falls back to powershell.exe only when pwsh.exe is not on PATH.
-// powershell.exe is used in preference to cmd.exe so that a failed `cd` (e.g.
-// to a non-existent path) sets a non-zero exit code and the error propagates —
-// cmd.exe's `cd` exits 0 even on failure, masking the problem.
-func runViaShell(cmdLine string, workDir string, timeout time.Duration, onStart func(pid int)) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	psExe := getFallbackPSExe() // prefers pwsh.exe when available
-	c := exec.CommandContext(ctx, psExe, psHostArgs("-Command", cmdLine)...)
-	hideWindow(c)
-	// Headless hardening: authoritative non-interactive git/editor/credential env
-	// so git/ssh/credential prompts fail fast rather than blocking.
-	hardenNonAgentCommand(c, cmdLine)
-	if workDir != "" {
-		c.Dir = workDir
-	}
-
-	// Use Start/Wait instead of CombinedOutput so we can register the PID
-	// with the orphan scanner. CombinedOutput would block before we can
-	// access c.Process.
-	var combined bytes.Buffer
-	c.Stdout = &combined
-	c.Stderr = &combined
-	if err := c.Start(); err != nil {
-		return "", err
-	}
-	if c.Process != nil {
-		globalProcessRegistry.Register(c.Process.Pid, "pubsub:shell")
-		defer globalProcessRegistry.Deregister(c.Process.Pid)
-	}
-	notifyProcessStart(onStart, c)
-	err := c.Wait()
-	return combined.String(), err
-}
-
 // runLocalCommandUnix executes a command directly on macOS/Linux, with no
 // PowerShell/cmd.exe wrapping. Stdout and stderr are combined. The process PID
 // is registered with the orphan scanner for the lifetime of the command.
@@ -3559,6 +2617,7 @@ func runLocalCommandUnix(cmd string, args []string, workDir string, timeout time
 	// env, EOF stdin, and detachment from any controlling terminal so git/ssh/
 	// credential helpers fail fast instead of prompting on /dev/tty and hanging.
 	hardenNonAgentCommand(c, effectiveCommandLine(cmd, args))
+	guardBatchLaunch(c)
 	// Unix reaps the whole detached process group on timeout. Windows must keep
 	// exec.CommandContext's default Process.Kill callback; its process-group
 	// helper is intentionally a no-op.
@@ -3642,46 +2701,46 @@ func resolveWorkDir(cfg *Config, cwd string, scope cwdScope) string {
 }
 
 // executeTerminalCommand is the single dispatch point for an `execute` command.
-// It routes an opt-in tty=true request to the PTY path (macOS/Linux, eligible
-// agent commands only) and everything else to the hardened pipe path. Git and
-// test runners are forced onto pipes even when tty=true (design guardrail).
+// It runs exactly the program and arguments that were approved, on pipes: `tty`
+// is for session_start and is ignored here. No server sends it on an execute, and
+// honouring it would let an unsigned field pick another way to run a command
+// after a person approved this one.
 //
 // It returns the working directory the command actually ran in alongside its
 // output. The resolution happens exactly ONCE here, and the caller is handed
 // the answer rather than looking the tracked cwd up a second time: the
 // post-command upload scan used to re-query that map, and re-deriving a
 // security-relevant value is how the two diverged (commandUploadScanRoot).
-func executeTerminalCommand(cfg *Config, cmd commandMsg) (string, string, error) {
+func executeTerminalCommand(cfg *Config, cmd commandMsg) (string, workFolder, error) {
 	// Re-read PATH first so a tool the previous setup step installed resolves
 	// here without an agent restart (path_refresh.go). Every transport below —
 	// PTY, one-shot shells, the persistent PowerShell (re-synced in Execute) —
 	// spawns from this process's PATH.
 	refreshCommandPath()
 	scope := cwdScopeFor(cmd)
-	workDir := resolveWorkDir(cfg, cmd.Cwd, scope)
+	// Not resolved again after an approval: a `cd` that another command of this
+	// scope ran meanwhile would move this one out of the folder a person approved.
+	workDir := cmd.approvedFolder
+	if workDir == "" {
+		workDir = resolveWorkDir(cfg, cmd.Cwd, scope)
+	}
 	// The feature-folder fence (worktree_busy.go): the directory is registered
 	// BEFORE anything runs, so a removal of the feature folder it is in
 	// answers busy `command` while it runs, and a command inside a folder a
 	// removal holds is refused here, having run nothing.
 	liveKey := liveWorkDirCommandKey(cmd.ID)
 	if err := registerLiveWorkDir(liveKey, workDir); err != nil {
-		return "", workDir, err
+		return "", workFolder{path: workDir}, err
 	}
 	defer releaseLiveWorkDir(liveKey)
-	// PTY is an allowlist: only a recognized resident TUI agent may run under a
-	// PTY. Everything else (git, test runners, bash/sh/PowerShell, ssh, …) stays
-	// on the hardened pipe path even with tty=true, so unsigned tty can't flip a
-	// utility off the headless hardening.
-	if cmd.Tty && isPTYEligibleCommand(cmd.Command, cmd.Args) {
-		out, err := runTTYCommandIn(cmd, workDir)
-		return out, workDir, err
-	}
+	ranIn := folderNow(workDir)
 	out, err := runLocalCommandIn(cmd.Command, cmd.Args, workDir, cmd.TimeoutMs, scope)
-	return out, workDir, err
+	return out, ranIn, err
 }
 
 // commandUploadScanRoot picks the single directory the post-command upload scan
-// walks for media this command produced.
+// walks for media this command produced. One the command did not start in is taken
+// as it is now.
 //
 // resolved is the authoritative working directory executeTerminalCommand ran
 // the command in. A SIGNED cwd (env-setup step, read-only start) is answered
@@ -3707,19 +2766,20 @@ func executeTerminalCommand(cfg *Config, cmd commandMsg) (string, string, error)
 // weighed that chain before the command ran, so `resolved` is the better
 // answer: it is also where an explicit cwd that differs from the configured
 // default actually took the command.
-func commandUploadScanRoot(cfg *Config, scope cwdScope, resolved string) string {
+func commandUploadScanRoot(cfg *Config, scope cwdScope, resolved workFolder) workFolder {
 	if !scope.cwdSigned {
-		if tracked := getTrackedCwdExact(scope); tracked != "" {
-			return tracked
+		tracked := getTrackedCwdExact(scope)
+		if tracked != "" && pathIdentityKey(tracked) != pathIdentityKey(resolved.path) {
+			return folderNow(tracked)
 		}
 	}
-	if resolved != "" {
+	if resolved.path != "" {
 		return resolved
 	}
 	if cfg != nil {
-		return cfg.WorkingDirectory
+		return folderNow(cfg.WorkingDirectory)
 	}
-	return ""
+	return workFolder{}
 }
 
 // commandArtifactScanRoot is the directory the post-command upload scan walks
@@ -3738,10 +2798,10 @@ func commandUploadScanRoot(cfg *Config, scope cwdScope, resolved string) string 
 // configured directory commandUploadScanRoot falls back to either. Any other
 // failure still scans, because a failing command is often the one whose
 // screenshot matters most.
-func commandArtifactScanRoot(cfg *Config, cmd commandMsg, ranIn string, execErr error) (string, bool) {
+func commandArtifactScanRoot(cfg *Config, cmd commandMsg, ranIn workFolder, execErr error) (workFolder, bool) {
 	var fenced *featureFolderFencedError
 	if errors.As(execErr, &fenced) {
-		return "", false
+		return workFolder{}, false
 	}
 	return commandUploadScanRoot(cfg, cwdScopeFor(cmd), ranIn), true
 }
@@ -3763,16 +2823,24 @@ var scanOutputFilesSinceFn = scanOutputFilesSince
 // it before each entry, so a single system call that hangs still holds the
 // scan. A scan the bound cut short returns nothing, whatever it had found by
 // then, so nothing is uploaded from a partial list.
-func scanCommandArtifacts(cmdID, dir string, startedAt time.Time, timeout time.Duration) []string {
+//
+// It returns nil when there is nothing to upload. The caller closes what it gets.
+func scanCommandArtifacts(cmdID string, dir workFolder, startedAt time.Time, timeout time.Duration) *foundArtifacts {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	files, refusal := scanOutputFilesSinceFn(ctx, dir, startedAt)
+	found, refusal := scanOutputFilesSinceFn(ctx, dir, startedAt)
+	upload := false
+	defer func() {
+		if !upload {
+			found.Close()
+		}
+	}()
 	if refusal != "" {
 		// Said instead of the "scanned" line below, which would report a scan
 		// that never ran as one that found nothing.
 		fmt.Printf("[file-upload] Command %s: skipping media scan of %s: it is %s; artifacts are collected only from a project folder\n",
-			cmdID, dir, refusal)
+			cmdID, dir.path, refusal)
 		return nil
 	}
 	if ctx.Err() != nil {
@@ -3780,17 +2848,18 @@ func scanCommandArtifacts(cmdID, dir string, startedAt time.Time, timeout time.D
 		// the bound stopped as a complete one, and before the zero-file
 		// return, so a scan stopped before its first match says so too.
 		fmt.Printf("[file-upload] Command %s: media scan of %s did not finish within %s (%d file(s) found so far, none uploaded)\n",
-			cmdID, dir, timeout, len(files))
+			cmdID, dir.path, timeout, len(found.paths))
 		return nil
 	}
 	// Always log the scan outcome so a zero-file result is diagnosable rather
 	// than silent (mirrors the session path).
 	fmt.Printf("[file-upload] Command %s: scanned %s since %s → %d media file(s)\n",
-		cmdID, dir, startedAt.Format(time.RFC3339), len(files))
-	if len(files) == 0 {
+		cmdID, dir.path, startedAt.Format(time.RFC3339), len(found.paths))
+	if len(found.paths) == 0 {
 		return nil
 	}
-	return files
+	upload = true
+	return found
 }
 
 // reportedCommandCwd is the cwd echoed back on the result for diagnostics: the
@@ -3808,58 +2877,14 @@ func reportedCommandCwd(scope cwdScope, resolved string) string {
 	return getTrackedCwd(scope)
 }
 
-// runTTYCommandIn runs an eligible command under a pseudo-terminal in the
-// already-resolved workDir and returns its normalized, model-safe output. On
-// Windows this fails fast with a clear captured error (ConPTY deferred).
-func runTTYCommandIn(cmd commandMsg, workDir string) (string, error) {
-	timeout := resolveExecTimeout(cmd.TimeoutMs)
-	// Apply the same one-shot argv shaping StartSession uses for an eligible PTY
-	// agent so a tty=true `execute` request returns a result instead of dropping
-	// into the interactive TUI and hanging until the prompt timeout. agy/
-	// antigravity need `--print --dangerously-skip-permissions <prompt>`.
-	ptyCommand, ptyArgs := shapePTYExecArgs(cmd.Command, cmd.Args)
-	out, aborted, abortMsg, err := runPTYCommand(
-		ptyCommand, ptyArgs, workDir, nil, timeout, DefaultPTYPromptTimeout, nil)
-	if err != nil {
-		return out, err
-	}
-	if aborted {
-		return out, errors.New(abortMsg)
-	}
-	return out, nil
-}
-
-// shapePTYExecArgs applies the same one-shot CLI argv shaping StartSession uses
-// (buildInteractiveCLIArgs) for a PTY-eligible agent, so a tty=true `execute`
-// request reaches the agent's non-interactive `--print` path rather than
-// launching the raw interactive TUI. Only antigravity (agy/antigravity) needs
-// shaping — `--dangerously-skip-permissions --print <prompt>`; other eligible
-// commands pass through unchanged.
-//
-// Two eligible shapes are handled: a direct agy invocation (`agy fix this`),
-// and a shell-wrapped single-agent payload (`bash -c "agy fix this"`, how
-// terminal-service ships operator-joined commands). The shell-wrapped form must
-// ALSO be shaped: its base command is the shell so isAntigravityCommand misses
-// it, but isPTYEligibleCommand routes it here on the payload's first token, and
-// without shaping the inner agy drops into the interactive TUI and hangs until
-// the prompt timeout instead of returning a one-shot result.
-func shapePTYExecArgs(command string, args []string) (string, []string) {
-	if isAntigravityCommand(command) {
-		return command, buildAntigravityInteractiveArgs(args)
-	}
-	return command, shapeShellWrappedPTYArgs(command, args)
-}
-
 // shapeShellWrappedPTYArgs applies antigravity one-shot shaping to a
 // shell-wrapped single-agent PTY payload (`bash -c "agy …"`), returning args
 // with the inner agy given `--dangerously-skip-permissions --print <prompt>`.
-// A DIRECT agy/antigravity invocation is already shaped by its caller
-// (buildInteractiveCLIArgs on the session_start path, shapePTYExecArgs'
-// antigravity branch on the execute path), so this only rewrites the `-c`
-// payload of a shell wrapper and leaves everything else (including
-// already-shaped direct argv) untouched. isPTYEligibleCommand has already
-// cleared the payload of shell chaining, so its first token is the whole
-// program and the remainder is preserved verbatim as the literal prompt.
+// A DIRECT agy/antigravity invocation is shaped by sessionLaunchArgs, the one
+// caller, which has already required a signed full auto; this only rewrites the
+// `-c` payload of a shell wrapper. isPTYEligibleCommand has already cleared the
+// payload of shell chaining, so its first token is the whole program and the
+// remainder is preserved verbatim as the literal prompt.
 func shapeShellWrappedPTYArgs(command string, args []string) []string {
 	// Use the raw payload: the trimmed form drops the newline of a trailing
 	// backslash-newline and leaves a dangling `\` that bash would pass as an
@@ -6422,10 +5447,10 @@ func runLocalCommandIn(cmd string, args []string, workDir string, timeoutMs int6
 }
 
 // runLocalCommandWindows runs one execute through the Windows transport chain:
-// encoded PowerShell (argument or temp .ps1), a dedicated process for the
-// streaming CLI agents, a one-shot hardened process for test runners,
-// `runViaShell`, or the persistent PowerShell instance with its restart and
-// one-shot fallbacks.
+// encoded PowerShell (argument or temp .ps1), the program file itself
+// (program_launch.go), a dedicated PowerShell for the streaming CLI agents, a
+// one-shot hardened one for test runners, or the persistent PowerShell instance
+// with its restart and one-shot fallbacks.
 //
 // Split out of runLocalCommand — which now holds only the route decision — for
 // one reason: every one of those transports can spawn `agy` (terminal-service
@@ -6478,43 +5503,33 @@ func runLocalCommandWindows(cmd string, args []string, workDir string, timeout t
 		return runEncodedPowerShellCommand(encoded, workDir, timeout, onStart)
 	}
 
-	// Non-PowerShell commands. classifyLine (the original name) drives every
-	// routing decision below.
-	classifyLine := buildPowerShellCommandLine(cmd, args)
+	// From here on nothing is source: cmd is one program (programProblem) and
+	// every argument reaches it as the text it is. effective is only read, to
+	// recognise a test runner.
+	effective := effectiveCommandLine(cmd, args)
+	program := cmd
+	isCLIAgent := strings.EqualFold(cmd, "claude") || strings.EqualFold(cmd, "codex")
+	if strings.EqualFold(cmd, "claude") {
+		// The full path, since claude may not be on a fresh PowerShell's PATH.
+		program = cachedResolveClaudePath()
+	}
+
+	// A program file needs no PowerShell. Only what PowerShell alone can run
+	// goes on from here.
+	if file := startableFile(program, workDir); file != "" {
+		return runProgramFile(file, args, effective, workDir, timeout, onStart, scope)
+	}
+	cmdLine, err := powerShellInvocation(program, args)
+	if err != nil {
+		return "", err
+	}
 
 	// CLI coding agents (claude, codex) use interactive/streaming output
 	// that doesn't work with persistent PowerShell stdin pipes.
 	// Always spawn a new powershell.exe process for these commands.
-	// This branch runs before shim resolution and launches from the original
-	// name: cachedResolveClaudePath rewrites the first len("claude") characters
-	// of the line. It relies on the host's process-scoped execution-policy bypass.
-	cmdLower := strings.ToLower(cmd)
-	isCLIAgent := cmdLower == "claude" || cmdLower == "codex"
 	if isCLIAgent {
 		fmt.Printf("%s[aiexpedite] Using dedicated process for CLI agent: %s%s\n", colorCyan, cmd, colorReset)
-		agentLine := classifyLine
-		// Resolve full path for claude since it may not be in fallback PowerShell's PATH.
-		// Result is cached after the first resolution to avoid repeated PATH lookups and
-		// filesystem scans on every Claude command.
-		if strings.HasPrefix(cmdLower, "claude") {
-			claudePath := cachedResolveClaudePath()
-			if claudePath != "" && claudePath != "claude" {
-				agentLine = claudePath + agentLine[6:] // 6 = len("claude")
-			}
-		}
-		return runLocalCommandFallbackFn(agentLine, workDir, timeout, onStart, scope)
-	}
-
-	// cmdLine is what every remaining transport runs. It differs from
-	// classifyLine only when preferBatchShim swaps a bare name for its .cmd/.bat
-	// shim (`npm` -> `npm.cmd`), so PowerShell never loads npm.ps1 under a
-	// restrictive execution policy. `npm test` is still a test runner, but it
-	// runs as `npm.cmd test`.
-	cmdLine := classifyLine
-	if launch := preferBatchShim(cmd, args); launch != cmd {
-		fmt.Printf("%s[aiexpedite] Launching %s instead of %s (skips its .ps1 under a restrictive execution policy)%s\n",
-			colorCyan, launch, cmd, colorReset)
-		cmdLine = buildPowerShellCommandLine(launch, args)
+		return runLocalCommandFallbackFn(cmdLine, effective, workDir, timeout, onStart, scope)
 	}
 
 	// Test runners need per-command non-interactive defaults (CI=1,
@@ -6524,26 +5539,17 @@ func runLocalCommandWindows(cmd string, args []string, workDir string, timeout t
 	// runLocalCommandFallback calls hardenNonAgentCommand, which layers
 	// testRunnerEnvDefaults UNDER the authoritative git/editor safety overlay.
 	// See EXECUTION_LIVENESS_REDESIGN.md → test-runner profile.
-	if isTestRunnerCommand(classifyLine) {
+	if isTestRunnerCommand(effective) {
 		fmt.Printf("%s[aiexpedite] Using one-shot hardened process for test runner: %s%s\n",
 			colorCyan, cmd, colorReset)
-		return runLocalCommandFallbackFn(cmdLine, workDir, timeout, onStart, scope)
-	}
-
-	// Route bash-style commands (containing && or ||) through a one-shot
-	// PowerShell process on Windows when the persistent PS instance is not
-	// available. pwsh.exe is preferred (supports && natively); powershell.exe
-	// is the fallback when pwsh.exe is not on PATH.
-	if runtime.GOOS == "windows" && isBashStyleCommand(classifyLine) && !isPowerShellSpecificCommand(cmd) && !IsPersistentPSPwsh() {
-		fmt.Printf("%s[aiexpedite] Routing bash-style command via one-shot powershell.exe (persistent PS unavailable)%s\n", colorCyan, colorReset)
-		return runViaShell(cmdLine, workDir, timeout, onStart)
+		return runLocalCommandFallbackFn(cmdLine, effective, workDir, timeout, onStart, scope)
 	}
 
 	// Try persistent PowerShell first (much faster - avoids 300-800ms startup)
 	ps, err := GetPowerShell()
 	if err != nil {
 		fmt.Printf("%s[aiexpedite] Persistent PowerShell unavailable, using fallback%s\n", colorYellow, colorReset)
-		return runLocalCommandFallbackFn(cmdLine, workDir, timeout, onStart, scope)
+		return runLocalCommandFallbackFn(cmdLine, effective, workDir, timeout, onStart, scope)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -6557,16 +5563,21 @@ func runLocalCommandWindows(cmd string, args []string, workDir string, timeout t
 		if _, isExitErr := err.(*ExitCodeError); isExitErr {
 			return output, err
 		}
+		// The host had the command when it failed: running it again could do
+		// the same thing twice.
+		if errors.Is(err, errCommandHandedOver) {
+			return output, err
+		}
 
 		// Process-level failure: try restarting PS once then retry.
 		if restartErr := RestartPowerShell(); restartErr != nil {
 			fmt.Printf("%s[aiexpedite] PowerShell restart failed, using fallback%s\n", colorYellow, colorReset)
-			return runLocalCommandFallbackFn(cmdLine, workDir, timeout, onStart, scope)
+			return runLocalCommandFallbackFn(cmdLine, effective, workDir, timeout, onStart, scope)
 		}
 
 		ps, err = GetPowerShell()
 		if err != nil {
-			return runLocalCommandFallbackFn(cmdLine, workDir, timeout, onStart, scope)
+			return runLocalCommandFallbackFn(cmdLine, effective, workDir, timeout, onStart, scope)
 		}
 		capture.SetWrapper(ps.HostPID())
 
@@ -6574,8 +5585,14 @@ func runLocalCommandWindows(cmd string, args []string, workDir string, timeout t
 		// caller-requested timeout.  Creating a fresh full-timeout context here
 		// could allow the command to run for up to 2× the requested duration.
 		output, hostCwd, err = ps.Execute(ctx, cmdLine, workDir)
+		if errors.Is(err, errCommandHandedOver) {
+			return output, err
+		}
+		if _, isExitErr := err.(*ExitCodeError); isExitErr {
+			return output, err
+		}
 		if err != nil {
-			return runLocalCommandFallbackFn(cmdLine, workDir, timeout, onStart, scope)
+			return runLocalCommandFallbackFn(cmdLine, effective, workDir, timeout, onStart, scope)
 		}
 	}
 
@@ -6694,7 +5711,7 @@ func buildFallbackProbeCommand(cmdLine, sentinel string) string {
 		"\n" + psStatusCaptureStatement +
 		"\n" + psExitCaptureScript +
 		"\nWrite-Host '" + sentinel + "'" +
-		"\n(Get-Location).Path" +
+		"\n" + psCwdProbe +
 		"\nif ($null -eq $__aix_exit) { exit 0 } else { exit $__aix_exit }"
 }
 
@@ -6702,7 +5719,10 @@ func buildFallbackProbeCommand(cmdLine, sentinel string) string {
 // Prefers pwsh.exe (PowerShell 7+) when available for better compatibility.
 // After the command runs, it queries the final working directory so that cd
 // commands are tracked even through the fallback path.
-func runLocalCommandFallback(cmdLine string, workDir string, timeout time.Duration, onStart func(pid int), scope cwdScope) (string, error) {
+//
+// cmdLine is PowerShell source (powerShellInvocation); effective is the plain
+// command it stands for.
+func runLocalCommandFallback(cmdLine, effective, workDir string, timeout time.Duration, onStart func(pid int), scope cwdScope) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -6716,7 +5736,7 @@ func runLocalCommandFallback(cmdLine string, workDir string, timeout time.Durati
 	c := exec.CommandContext(ctx, psExe, psHostArgs("-Command", probeCmd)...)
 	hideWindow(c)
 	// Headless hardening: authoritative non-interactive git/editor/credential env.
-	hardenNonAgentCommand(c, cmdLine)
+	hardenNonAgentCommand(c, effective)
 	if workDir != "" {
 		c.Dir = workDir
 	}
@@ -6744,8 +5764,7 @@ func runLocalCommandFallback(cmdLine string, workDir string, timeout time.Durati
 		// remainder is: <newline><cwd path><newline>
 		lines := strings.SplitN(remainder, "\n", 2)
 		if len(lines) >= 1 {
-			cwd := strings.TrimRight(lines[0], "\r\n ")
-			if cwd != "" {
+			if cwd, err := decodeBase64PowerShellStrict(strings.TrimSpace(lines[0])); err == nil && cwd != "" {
 				setTrackedCwd(scope, cwd)
 			}
 		}
@@ -6811,35 +5830,6 @@ func resolveClaudePath() string {
 
 	// Fallback to just "claude" and hope it's in PATH
 	return "claude"
-}
-
-// needsQuoting reports whether a command-line argument must be wrapped in
-// double-quotes before being embedded in a PowerShell command string.
-// Quotes are required when the arg contains spaces, literal double-quotes,
-// or PowerShell metacharacters that would be misinterpreted without quoting.
-// buildPowerShellCommandLine joins cmd and args into one PowerShell command
-// line, quoting args that contain spaces or special shell characters that
-// PowerShell would misinterpret. Embedded double quotes are doubled.
-func buildPowerShellCommandLine(cmd string, args []string) string {
-	cmdLine := cmd
-	for _, arg := range args {
-		if needsQuoting(arg) {
-			cmdLine += " \"" + strings.ReplaceAll(arg, "\"", "\"\"") + "\""
-		} else {
-			cmdLine += " " + arg
-		}
-	}
-	return cmdLine
-}
-
-func needsQuoting(s string) bool {
-	for _, r := range s {
-		switch r {
-		case ' ', '\t', '\n', '\r', '"', '\'', '`', '$', '&', '|', '<', '>', '(', ')', '{', '}', ';', ',', '@', '#':
-			return true
-		}
-	}
-	return false
 }
 
 /* --------------------------------------------------------------------------
@@ -6992,34 +5982,36 @@ func detectOutputFilesSince(workDir string, sessionStart time.Time) []string {
 // scanOutputFilesSince instead, so they can report the refusal against their
 // own id rather than print "scanned … → 0" for a scan that never ran.
 func detectOutputFilesSinceCtx(ctx context.Context, workDir string, sessionStart time.Time) []string {
-	files, refusal := scanOutputFilesSince(ctx, workDir, sessionStart)
+	found, refusal := scanOutputFilesSince(ctx, folderNow(workDir), sessionStart)
+	defer found.Close()
 	if refusal != "" {
 		fmt.Printf("[file-upload] Skipping media scan of %s: it is %s; artifacts are collected only from a project folder\n", workDir, refusal)
 	}
-	return files
+	return found.paths
 }
 
 // scanOutputFilesSince is the walk behind detectOutputFilesSinceCtx. When
-// artifactScanRootRefusal refuses the root it walks nothing and returns the
-// reason; otherwise the reason is "".
-func scanOutputFilesSince(ctx context.Context, workDir string, sessionStart time.Time) ([]string, string) {
-	files := []string{}
+// artifactScanRootRefusal refuses the root, or another folder is in its place by
+// now, it walks nothing and returns the reason; otherwise the reason is "". The
+// caller closes what it gets, which is never nil.
+func scanOutputFilesSince(ctx context.Context, dir workFolder, sessionStart time.Time) (*foundArtifacts, string) {
+	nothing := &foundArtifacts{}
 
-	if workDir == "" {
-		return files, ""
+	if dir.path == "" {
+		return nothing, ""
 	}
 
-	absBase, err := filepath.Abs(workDir)
+	absBase, err := filepath.Abs(dir.path)
 	if err != nil {
-		fmt.Printf("[file-upload] Cannot resolve workDir %q: %v\n", workDir, err)
-		return files, ""
+		fmt.Printf("[file-upload] Cannot resolve workDir %q: %v\n", dir.path, err)
+		return nothing, ""
 	}
 
 	// Never walk a filesystem root, the home folder or a folder above it. This
 	// is asked here and again once symlinks are resolved, because either
 	// spelling can be the one that names the home folder.
 	if refusal := artifactScanRootRefusal(absBase); refusal != "" {
-		return files, refusal
+		return nothing, refusal
 	}
 
 	// Resolve symlinks before walking. filepath.WalkDir does NOT descend into
@@ -7034,12 +6026,31 @@ func scanOutputFilesSince(ctx context.Context, workDir string, sessionStart time
 	if resolved, resolveErr := filepath.EvalSymlinks(absBase); resolveErr == nil {
 		if resolved != absBase {
 			if refusal := artifactScanRootRefusal(resolved); refusal != "" {
-				return files, refusal
+				return nothing, refusal
 			}
 		}
 		absBase = resolved
 	} else if !errors.Is(resolveErr, fs.ErrNotExist) {
 		fmt.Printf("[file-upload] Cannot resolve symlinks for %q: %v\n", absBase, resolveErr)
+	}
+
+	// The folder the files will be opened from. It is judged itself, and not by its
+	// path, which whatever ran there can have made name another folder.
+	folder, err := openStrictBase(absBase)
+	if err != nil {
+		// The workdir may have been removed between dispatch and session end.
+		reportArtifactWalkError(absBase, err)
+		return nothing, ""
+	}
+	refusal := artifactScanFolderRefusal(folder)
+	if now, err := folder.identity(); err != nil || !now.is(dir.identity) {
+		refusal = artifactScanRefusedReplaced
+		LogSecurityEvent(SecEvtPathTraversal, "blocked a media scan of a folder that took another one's place",
+			"path", dir.path, "site", "scanOutputFilesSince")
+	}
+	if refusal != "" {
+		folder.Close()
+		return nothing, refusal
 	}
 
 	cutoff := time.Time{}
@@ -7049,11 +6060,11 @@ func scanOutputFilesSince(ctx context.Context, workDir string, sessionStart time
 
 	// Several folders are read at once (artifact_scan_walk.go): the same
 	// folders pruned and files kept, in the same order, as one at a time.
-	found, walkErr := walkArtifactCandidates(ctx, absBase, cutoff)
+	paths, walkErr := walkArtifactCandidates(ctx, absBase, cutoff)
 	if walkErr != nil {
 		fmt.Printf("[file-upload] Walk error in %s: %v\n", absBase, walkErr)
 	}
-	return append(files, found...), ""
+	return &foundArtifacts{folder: folder, paths: paths, since: cutoff}, ""
 }
 
 // extractWorkspaceID extracts workspaceID from command message
@@ -7136,6 +6147,7 @@ type approvalGate struct {
 	DeviceCommand bool       // a setup checklist device command (env_setup_commands.go)
 	DialogCommand string     // what the dialog shows
 	DialogArgs    []string   //
+	DialogFolder  string     // where the command runs; empty for a device command
 	PolicyCommand commandMsg // what applyTimeoutPolicy judges (effective risk)
 }
 
@@ -7148,19 +6160,17 @@ type approvalGate struct {
 func executeApprovalGate(cfg *Config, al *AllowList, cmd commandMsg) approvalGate {
 	g := approvalGate{DialogCommand: cmd.Command, DialogArgs: cmd.Args, PolicyCommand: cmd}
 	if isWorktreeDeviceCommand(cmd.Command) {
-		// Intercepted before exec. The worktree built-ins are sent by the
-		// hourly Computer Maintenance sweep
-		// (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md §9.2) - unattended,
-		// on a tick - so a native dialog would simply block them forever.
-		// Their safety boundary is the signed dispatch, the path policy, the
-		// device-side proofs and the link-safe delete walk, not a prompt (see
-		// worktree_commands.go).
+		// Intercepted before exec. Computer Maintenance sends the worktree
+		// built-ins (PARALLEL_RUNS_AND_COMPUTER_MAINTENANCE_PLAN.md §9.2)
+		// unattended, on a tick, so a dialog for each would block them forever.
+		// What bounds them is the signed dispatch, the path policy, the
+		// device-side proofs, the link-safe delete walk and the repositories this
+		// computer allows, which a person is asked about once each where the
+		// allow list does not permit git (repository_registry.go).
 		//
-		// So the exemption holds ONLY in signed mode, where that boundary
-		// actually exists. Unsigned, the dialog goes back on, and the handler
-		// refuses outright as well (runInterceptedDeviceCommand) - the same
-		// signed-mode-only reasoning the OpenCode synthesised-shape approval
-		// below already applies.
+		// Without a secret to check a signature with, the first of these is
+		// missing: then the dialog goes on, and the handler refuses as well
+		// (runInterceptedDeviceCommand).
 		g.DeviceCommand = true
 		g.Needed = cfg == nil || cfg.CommandSecret == ""
 		if !g.Needed {
@@ -7176,6 +6186,7 @@ func executeApprovalGate(cfg *Config, al *AllowList, cmd commandMsg) approvalGat
 		return g
 	}
 	g.Needed = shouldGateExecuteCommand(cfg, al, cmd.Command, cmd.Args) || requiresNativeApprovalForStep(cmd)
+	g.DialogFolder = startFolder(resolveWorkDir(cfg, cmd.Cwd, cwdScopeFor(cmd)))
 	return g
 }
 
@@ -7197,20 +6208,20 @@ func requiresNativeApprovalForStep(cmd commandMsg) bool {
 	return cmd.RiskLevel == "destructive" || cmd.RiskLevel == "external_write"
 }
 
-// applyTimeoutPolicy resolves a native-approval dialog result under the
-// operator's allow-on-timeout setting. A timeout (or explicit deny) is upgraded
-// to a one-time approval ONLY when allow-on-timeout is configured AND the step
-// is not a destructive Environment Setup step. Destructive cleanup/delete steps
-// must never auto-approve on an unattended dialog, so for them a deny stays a
-// deny regardless of the allow-on-timeout convenience — matching the feature's
-// safety model (destructive requires an explicit local confirmation).
+// applyTimeoutPolicy decides what an approval dialog nobody answered counts as:
+// a one-time approval ONLY when the operator configured allow-on-timeout AND the
+// step is not a destructive Environment Setup step, otherwise a denial.
+// Destructive cleanup/delete steps must never auto-approve on an unattended
+// dialog, matching the feature's safety model (destructive requires an explicit
+// local confirmation). An answer stays what it is: a person's "No" too.
 func applyTimeoutPolicy(result ApprovalResult, cfg *Config, cmd commandMsg) ApprovalResult {
-	if result == ApprovalDeny &&
-		cfg.ApprovalTimeoutAction == "allow" &&
-		!requiresNativeApprovalForStep(cmd) {
+	if result != ApprovalNoAnswer {
+		return result
+	}
+	if cfg.ApprovalTimeoutAction == "allow" && !requiresNativeApprovalForStep(cmd) {
 		return ApprovalOnce
 	}
-	return result
+	return ApprovalDeny
 }
 
 // gateSessionEntryCommand applies the allowlist + user-approval dialog flow
@@ -7223,7 +6234,7 @@ func applyTimeoutPolicy(result ApprovalResult, cfg *Config, cmd commandMsg) Appr
 // dispatch), false if a rejection has already been published and the inbound
 // pub/sub message has been acked. Centralising this here removes the
 // 40-line duplicate block that used to live inline for each entry kind.
-func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pubsub.Message, cmd commandMsg, cfg *Config) bool {
+func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m commandDelivery, cmd commandMsg, cfg *Config) bool {
 	// A high-risk Environment Setup step (signed destructive/external_write —
 	// e.g. an interactive CLI-agent / gh / git sign-in launched as
 	// session_start) ALWAYS shows the native approval dialog, exactly like the
@@ -7254,6 +6265,7 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 	// value the orchestrator passed through doesn't leak into the
 	// dialog text (the platform dialogs concatenate argv for display).
 	var dialogArgs []string
+	folder := startFolder(cmd.Cwd)
 	var denyOutput string
 	// persistOnAlways controls whether an "Always" click persists an allow-list
 	// pattern for this entry. Defaults to true; the grok_acp_start path forces
@@ -7265,78 +6277,66 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 	switch cmd.Type {
 	case "session_start":
 		allowCommand = cmd.Command
-		allowArgs = cmd.Args
-		// OpenCode: gate against the SYNTHESISED argv the session path will
-		// actually exec, exactly as codex_appserver_start / claude_native_start
-		// do for their entry kinds. buildOpenCodeInteractiveArgs forces
-		// `run --format json` and strips any token that would re-enter the
-		// interactive TUI, so an orchestration start arriving as
-		// `opencode --model <m> "<prompt>"` becomes
-		// `run --format json --model <m>` — which is what the narrow
-		// `opencode run --format json *` allowlist entry matches, and what the
-		// dialog must display. Gating the RAW args instead would leave the
-		// entry unmatched and hang a headless run at the approval dialog.
-		//
-		// The prompt is deliberately absent: it now travels on the child's
-		// stdin, so the dialog no longer renders prompt text (which could carry
-		// a credential, a private path, or a maintenance smoke's marker nonce).
-		//
-		// The effort is shown as the platform asked for it (`--variant`). On
-		// OpenCode 2 the session path re-spells it inside `--model` after
-		// approval (opencode_variant.go), from OpenCode's live model list. That
-		// list is not read here, because reading it can start OpenCode's
-		// background service before the person has approved anything.
-		if isOpenCodeCommand(cmd.Command) {
-			// The promoted maintenance-smoke control token is stripped FIRST so
-			// it is never displayed in the dialog nor matched against a pattern.
-			cleaned, promoted := extractOpenCodeMaintenanceSmokeControl(cmd.Args)
-			if promoted || openCodeMaintenanceSmokeRequest(cleaned) {
-				// A maintenance smoke's child argv comes from the LADDER, not
-				// from its wire tokens (`--pure` is consumed by validation), so
-				// gate and display exactly what StartSession will exec.
-				allowArgs = buildOpenCodeRunArgs(openCodeRunShapeNoSession, "")
-			} else {
-				allowArgs, _ = buildOpenCodeInteractiveArgs(cleaned)
+		if dir, _, _, err := resolveSessionStartDir(cfg, cmd); err == nil {
+			folder = startFolder(dir)
+		}
+		if cmd.ReadOnly {
+			// A read-only start never execs the caller's argv but the fixed
+			// read-only shape (readonly_session.go): SHOW that. The allowlist
+			// still matches the caller's request — the read-only shape only ever
+			// narrows it, so a request already allowed stays allowed without a
+			// dialog.
+			//
+			// "Always" never persists for a read-only start: the person approved
+			// the visibly read-only invocation, but GeneratePatternFromCommand
+			// stores a blanket `<cmd> *`, which would pre-approve every later
+			// WRITABLE run of the same CLI. One-time, like the synthesised entry
+			// points below.
+			allowArgs, dialogArgs = cmd.Args, cmd.Args
+			if roArgs, _, _, err := buildReadOnlySessionArgs(cmd.Command, cmd.Args); err == nil {
+				dialogArgs = roArgs
 			}
-			// Approve the synthesised shape inside session_start ONLY in signed
-			// mode (cfg.CommandSecret != ""). In unsigned mode, an unauthenticated
-			// sender must still go through the approval dialog.
+			persistOnAlways = false
+		} else {
+			// Every other start is judged, and shown, as the argv it will RUN
+			// (sessionStartGateArgs), never as the caller's: a coding agent's
+			// builder turns that agent's own approvals off, and a person or a
+			// narrowed allowlist must see that before it happens.
+			argv, prompt, err := sessionStartGateArgs(cfg, cmd)
+			if err != nil {
+				// StartSession refuses this start before any spawn and publishes
+				// why, so there is nothing to approve here.
+				return true
+			}
+			allowArgs, dialogArgs = argv, argv
+			if prompt != nil && !isOpenCodeCommand(cmd.Command) {
+				// The prompt travels on the child's stdin; the person still sees
+				// what the agent is asked to do. OpenCode's stays out: it can carry
+				// a maintenance smoke's marker nonce.
+				dialogArgs = append(append([]string{}, argv...), *prompt)
+			}
+		}
+		// OpenCode and Muse Code have no allowlist entry: the session manager
+		// owns their execution, and a signed start of the shape it builds is
+		// approved here. Without a secret to check a signature with, the dialog
+		// goes on. (The receive path admits no such command, command_auth.go; this
+		// and the same test below are the second lock.)
+		//
+		// "Always" must NOT persist for either — same reasoning as grok_acp_start
+		// below. GeneratePatternFromCommand ignores args and returns `<cmd> *`, so
+		// a single "Always" click on any dialog-gated invocation (a diagnostic
+		// like `opencode models`, an `opencode serve`, or a signed high-risk setup
+		// step) would persist a blanket `opencode *` / `muse *` — permanently
+		// pre-approving the bare interactive TUI and every raw invocation.
+		if isOpenCodeCommand(cmd.Command) {
 			if cfg.CommandSecret != "" && !forceNative && isOpenCodeSynthesizedRun(allowArgs) {
 				return true
 			}
-			// "Always" must NOT persist for OpenCode — same reasoning as
-			// grok_acp_start below. GeneratePatternFromCommand ignores args and
-			// returns `<cmd> *`, so a single "Always" click on any dialog-gated
-			// opencode invocation (a diagnostic like `opencode models`, an
-			// `opencode serve`, or a signed high-risk setup step) would persist
-			// a blanket `opencode *` — permanently pre-approving the bare
-			// interactive TUI and every raw invocation. Treat "Always" as one-time.
 			persistOnAlways = false
 		}
-		// Muse Code: identical reasoning — gate the synthesised `exec --json
-		// --disable-approval …` argv, approve it in signed mode, never persist
-		// "Always" (it would write a blanket `muse *`).
 		if isMuseCodeCommand(cmd.Command) {
-			allowArgs = buildMuseCodeInteractiveArgs(cmd.Args)
 			if cfg.CommandSecret != "" && !forceNative && isMuseCodeSynthesizedRun(allowArgs) {
 				return true
-			}
-			persistOnAlways = false
-		}
-		dialogArgs = allowArgs
-		// A read-only start never execs the caller's argv but the fixed
-		// read-only shape (readonly_session.go): SHOW that. The allowlist still
-		// matches the caller's request — the read-only shape only ever narrows
-		// it, so a request already allowed stays allowed without a dialog.
-		//
-		// "Always" never persists for a read-only start: the person approved
-		// the visibly read-only invocation, but GeneratePatternFromCommand
-		// stores a blanket `<cmd> *`, which would pre-approve every later
-		// WRITABLE run of the same CLI. One-time, like the synthesised entry
-		// points above.
-		if cmd.ReadOnly {
-			if roArgs, _, _, err := buildReadOnlySessionArgs(cmd.Command, cmd.Args); err == nil {
-				dialogArgs = roArgs
 			}
 			persistOnAlways = false
 		}
@@ -7394,8 +6394,8 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		dialogArgs = allowArgs
 		denyOutput = "opencode native session denied by user: not in allow list"
 	case "musecode_native_start":
-		// Same policy as opencode_native_start: signed mode approves the
-		// synthesised argv (the manager owns execution); unsigned mode shows the
+		// Same policy as opencode_native_start: a signed start of the synthesised
+		// argv is approved (the manager owns execution), any other shows the
 		// dialog. "Always" never persists: GeneratePatternFromCommand would
 		// write a blanket `muse *`, pre-approving the bare TUI and every raw
 		// `muse` execute (allowlist.go deliberately has no muse entry).
@@ -7428,20 +6428,17 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		// it would permanently neuter (1). Short-circuiting here avoids
 		// both the global match and the Always-persist path.
 		//
-		// BUT when signature verification is disabled (cfg.CommandSecret
-		// empty — the pre/unregistered mode the upstream check at line ~940
-		// permits), nothing has authenticated the inbound command, so a
-		// stray pubsub message could otherwise launch a Grok session
-		// without ANY local gate. Fall back to the same allowlist +
-		// approval-dialog path session_start uses in that mode so the
-		// human operator still gets a prompt before spawn. The synthesised
-		// `grok …` argv mirrors what the manager will actually exec,
-		// keeping the dialog's display text and the persisted Always
-		// pattern truthful.
+		// BUT without a secret nothing has authenticated the command, and a
+		// stray pubsub message could launch a Grok session without ANY local
+		// gate. Fall back to the same allowlist + approval-dialog path
+		// session_start uses, so the human operator still gets a prompt before
+		// spawn. The synthesised `grok …` argv mirrors what the manager will
+		// actually exec, keeping the dialog's display text and the persisted
+		// Always pattern truthful.
 		//
 		// forceNative overrides this short-circuit: a signed high-risk step
-		// (external_write sign-in/config) must still get the native dialog even
-		// in signed mode — the manager's argv/env sanitisation still applies.
+		// (external_write sign-in/config) must still get the native dialog —
+		// the manager's argv/env sanitisation still applies.
 		if cfg.CommandSecret != "" && !forceNative {
 			return true
 		}
@@ -7462,7 +6459,7 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		dialogArgs = redactGrokACPArgsForLog(allowArgs)
 		denyOutput = "grok ACP session denied by user: not in allow list"
 		// NEVER persist an allow-list entry for a Grok ACP session. Both paths
-		// that reach here (unsigned mode, or a signed forced-native high-risk
+		// that reach here (no secret, or a signed forced-native high-risk
 		// step) set allowCommand="grok", so an "Always" click would persist
 		// `grok *` (GeneratePatternFromCommand) — permanently allow-listing a
 		// bare `grok` and reopening the raw `execute grok …` bypass this
@@ -7475,8 +6472,8 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		// profile owns the argv (exactly `<cli> acp`, or `muse serve
 		// --disable-request-user-input`; START args are refused) and the
 		// environment, so a SIGNED start needs no allowlist entry, as
-		// grok_acp_start's does not. Unsigned (or a signed high-risk step),
-		// the person sees the dialog with the argv that will run. "Always"
+		// grok_acp_start's does not. Without a secret, or for a signed
+		// high-risk step, the dialog shows the argv that will run. "Always"
 		// never persists: it would write a blanket `opencode *` / `agy *` /
 		// `muse *`.
 		if cfg.CommandSecret != "" && !forceNative {
@@ -7500,6 +6497,7 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		allowCommand = cmd.Command
 		allowArgs = cmd.Args
 		dialogArgs = allowArgs
+		folder = "" // the session has one already, and the frame does not say which
 		denyOutput = "Command denied by user: high-risk step requires approval"
 	}
 
@@ -7517,9 +6515,9 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 	// Bracket the open dialog as active work so a pending automatic update
 	// waits for the user's answer rather than restarting under the dialog.
 	trackApprovalStart()
-	result := commandApprovalDialogFn(allowCommand, dialogArgs, timeoutSec)
+	result := commandApprovalDialogFn(allowCommand, dialogArgs, folder, timeoutSec)
 	trackApprovalEnd()
-	// Deny/timeout honours the allow-on-timeout convenience ONLY for
+	// An unanswered dialog honours the allow-on-timeout convenience ONLY for
 	// non-high-risk steps — destructive/external_write never auto-approve on an
 	// unattended dialog (see applyTimeoutPolicy).
 	result = applyTimeoutPolicy(result, cfg, cmd)
@@ -7556,6 +6554,30 @@ func gateSessionEntryCommand(ctx context.Context, topic *pubsub.Publisher, m *pu
 		}
 	}
 	return true
+}
+
+// sessionStartGateArgs is the argv StartSession runs for a writable
+// session_start, and the prompt it delivers on stdin (sessionLaunchArgs), for
+// the approval of it. An error is a start StartSession refuses.
+func sessionStartGateArgs(cfg *Config, cmd commandMsg) ([]string, *string, error) {
+	args := sessionStartArgsForCommand(cmd)
+	// A maintenance smoke runs its own fixed, tool-free argv, and its private
+	// control token is never shown or matched against a pattern.
+	if isGrokCommand(cmd.Command) {
+		if rest, smoke := extractGrokMaintenanceSmokeControl(args); smoke {
+			return rest, nil, nil
+		}
+	}
+	if isOpenCodeCommand(cmd.Command) {
+		if _, smoke := extractOpenCodeMaintenanceSmokeControl(args); smoke {
+			return buildOpenCodeRunArgs(openCodeRunShapeNoSession, ""), nil, nil
+		}
+	}
+	argv, prompt, err := sessionLaunchArgs(cfg, cmd.Command, args, cmd.Tty, cmd.PermissionMode)
+	if err == nil && cmd.ConversationID != "" {
+		argv, err = applyCliResumeSeed(cmd.Command, args, argv, cmd.ConversationID, cmd.Tty)
+	}
+	return argv, prompt, err
 }
 
 // newSessionPublishFn returns a PublishFunc that marshals each resultMsg and

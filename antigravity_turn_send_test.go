@@ -61,7 +61,7 @@ printf 'I%%s %%s.000000 %%7d main.go:1] Starting language server process with pi
 func injectAntigravitySession(t *testing.T, m *AntigravityNativeManager, id, nativeID string) *AntigravityNativeSession {
 	t.Helper()
 	s := &AntigravityNativeSession{
-		ID: id, Cwd: t.TempDir(), WorkspaceID: "ws", UID: "uid",
+		ID: id, folder: startedIn(t, t.TempDir()), WorkspaceID: "ws", UID: "uid",
 		StartedAt: time.Now(), status: "idle", NativeConversationID: nativeID,
 	}
 	m.mu.Lock()
@@ -265,8 +265,8 @@ func TestAntigravityRunOneShot_SpawnedArgvEqualsApprovedGateArgs(t *testing.T) {
 echo '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'
 `)
 	launch := []string{"--model", "gemini-4-hydrogen", "--effort", "medium"}
-	s := &AntigravityNativeSession{ID: "argv", status: "idle", LaunchArgs: launch}
-	run := NewAntigravityNativeManager(nil).runOneShot(s, t.TempDir(), filepath.Join(env.bin, "agy"), "p", "", 10*time.Second, "test:argv")
+	s := &AntigravityNativeSession{ID: "argv", status: "idle", folder: startedIn(t, t.TempDir()), LaunchArgs: launch}
+	run := NewAntigravityNativeManager(nil).runOneShot(s, filepath.Join(env.bin, "agy"), "p", "", 10*time.Second, "test:argv")
 	if run.startErr != nil || run.resultText != "ok" {
 		t.Fatalf("run = %+v", run)
 	}

@@ -20,8 +20,8 @@ package main
 //   - One turn at a time (turnMu); End cancels the turn, kills the whole
 //     process tree, and waits on a BOUNDED drain barrier, retaining a
 //     tombstone rather than manufacturing "not found" while a turn may live.
-//   - The cwd is re-resolved per turn (containedCwd) to close the start→send
-//     symlink-swap TOCTOU.
+//   - Every turn runs in the folder the session was started in, or not at all
+//     (work_folder.go).
 //   - The prompt reaches the child from an owner-only (0600) temp file, never
 //     argv, and the file is removed on every path.
 //   - Replay recovery runs only for a recognized missing-session failure on a
@@ -327,13 +327,13 @@ type oneShotNativeSession struct {
 	// CLI holds: a cloud seed (published earlier by a successful turn) or a
 	// turn under it succeeded. Only a confirmed id is published.
 	nativeConfirmed bool
-	Cwd             string
-	// WorkspaceRoot is the symlink-resolved start cwd each turn re-checks.
-	WorkspaceRoot string
-	WorkspaceID   string
-	UID           string
-	StartedAt     time.Time
-	Transcript    []oneShotTurn
+	// folder is the folder the session was started in. Every turn runs there, or
+	// not at all (work_folder.go).
+	folder      workFolder
+	WorkspaceID string
+	UID         string
+	StartedAt   time.Time
+	Transcript  []oneShotTurn
 	// LaunchArgs are the START's model and effort flags (spec.LaunchArgs),
 	// appended to every turn's argv: the first, each resumed one and the
 	// replay recovery alike. Changed only by beginTurn (under mu, with turnMu
@@ -482,7 +482,7 @@ func (m *oneShotNativeManager) StartWithArgs(id, cwd, workspaceID, uid, resumeSe
 		return fmt.Errorf("conversation resume refused: %q is not a valid %s session id", resumeSessionID, m.spec.DisplayName)
 	}
 
-	resolvedCwd, err := containedCwd(cwd, "")
+	folder, err := openWorkFolder(cwd)
 	if err != nil {
 		return err
 	}
@@ -529,14 +529,13 @@ func (m *oneShotNativeManager) StartWithArgs(id, cwd, workspaceID, uid, resumeSe
 		launchArgs = m.spec.LaunchArgs(startArgs)
 	}
 	session := &oneShotNativeSession{
-		ID:            id,
-		Cwd:           cwd,
-		WorkspaceRoot: resolvedCwd,
-		WorkspaceID:   workspaceID,
-		UID:           uid,
-		StartedAt:     time.Now(),
-		status:        "idle",
-		publishFn:     publishFn,
+		ID:          id,
+		folder:      folder,
+		WorkspaceID: workspaceID,
+		UID:         uid,
+		StartedAt:   time.Now(),
+		status:      "idle",
+		publishFn:   publishFn,
 		// Seeded before registration so a racing Send never sees an unseeded
 		// session (that window would silently start a fresh conversation).
 		NativeSessionID: nativeID,
@@ -546,7 +545,7 @@ func (m *oneShotNativeManager) StartWithArgs(id, cwd, workspaceID, uid, resumeSe
 	// The session's directory joins the feature-folder fence before the
 	// session exists (worktree_busy.go): its turns run there, one process at
 	// a time, and between them nothing else would say so.
-	if err := registerLiveWorkDir(id, resolvedCwd); err != nil {
+	if err := registerLiveWorkDir(id, folder.path); err != nil {
 		return err
 	}
 	m.sessions[id] = session
@@ -669,11 +668,12 @@ func (m *oneShotNativeManager) SendTurn(id, text string, publishFn PublishFunc, 
 
 	m.logf(colorCyan, "Turn on %s (resume=%v)", id, useNativeResume && session.nativeConfirmed)
 
-	runDir, cwdErr := containedCwd(session.Cwd, session.WorkspaceRoot)
-	if cwdErr != nil {
-		return m.publishTurnError(session, publishFn,
-			fmt.Sprintf("cwd containment revalidation failed: %v", cwdErr))
+	// The turn runs in the folder the session was started in, or not at all.
+	letGo, err := session.folder.hold()
+	if err != nil {
+		return m.publishTurnError(session, publishFn, err.Error())
 	}
+	defer letGo()
 
 	promptToSend, replay := oneShotTurnPrompt(m.spec.ReplayPreamble, nativeID, session.nativeConfirmed, session.Transcript, text)
 	usedReplay = replay
@@ -681,7 +681,7 @@ func (m *oneShotNativeManager) SendTurn(id, text string, publishFn PublishFunc, 
 	// Resuming an id a turn (or the cloud's seed) confirmed: the session is
 	// expected to exist, so a run that creates it is a gone session.
 	resumesConfirmed := useNativeResume && session.nativeConfirmed
-	result := m.runOneShot(session, runDir, executable, promptToSend, nativeID, resumesConfirmed, turnTimeout,
+	result := m.runOneShot(session, executable, promptToSend, nativeID, resumesConfirmed, turnTimeout,
 		m.spec.FramePrefix+":"+id, publishFn)
 	if result.err != nil {
 		m.rotateUnconfirmedID(session)
@@ -736,7 +736,7 @@ func (m *oneShotNativeManager) SendTurn(id, text string, publishFn PublishFunc, 
 			session.NativeSessionID = replayID
 		}
 		replayPrompt := buildOneShotReplayPrompt(m.spec.ReplayPreamble, session.Transcript, text)
-		result2 := m.runOneShot(session, runDir, executable, replayPrompt, replayID, false, turnTimeout,
+		result2 := m.runOneShot(session, executable, replayPrompt, replayID, false, turnTimeout,
 			m.spec.FramePrefix+":"+id+":replay", publishFn)
 		if result2.err != nil {
 			m.rotateUnconfirmedID(session)
@@ -956,6 +956,7 @@ func newOneShotCommand(ctx context.Context, executable string, args, env []strin
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Env = env
 	cmd.Dir = dir
+	guardBatchLaunch(cmd)
 	return cmd
 }
 
@@ -1005,7 +1006,7 @@ func isOneShotShimWord(arg string) bool {
 // confirmed, so it is expected to exist (spec.RunCreatedSession).
 func (m *oneShotNativeManager) runOneShot(
 	session *oneShotNativeSession,
-	runDir, executable, prompt, nativeID string,
+	executable, prompt, nativeID string,
 	resumesConfirmed bool,
 	turnTimeout time.Duration,
 	registryLabel string,
@@ -1024,7 +1025,7 @@ func (m *oneShotNativeManager) runOneShot(
 	// it runs in (a resumed one, or the replay recovery's fresh one).
 	args := append(m.spec.BuildArgs(nativeID, promptPath), session.LaunchArgs...)
 	cmd := newOneShotCommand(context.Background(), executable, args,
-		stripEnvPrefixes(os.Environ(), m.spec.StripEnvPrefixes), runDir)
+		stripEnvPrefixes(os.Environ(), m.spec.StripEnvPrefixes), session.folder.path)
 	// Own process group so cancel/timeout can reap tools that inherited pipes.
 	detachControllingTTY(cmd)
 	cmd.Stdin = promptFile
@@ -1054,7 +1055,7 @@ func (m *oneShotNativeManager) runOneShot(
 		abortSessionSpawn(session.ID)
 		return oneShotRunResult{err: err}
 	}
-	if err := cmd.Start(); err != nil {
+	if err := session.folder.start(cmd); err != nil {
 		abortSessionSpawn(session.ID)
 		return oneShotRunResult{
 			err: fmt.Errorf("failed to start %s (is %s installed?): %w", commandBaseName(executable), m.spec.DisplayName, err),

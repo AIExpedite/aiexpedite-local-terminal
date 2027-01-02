@@ -551,7 +551,7 @@ func TestNativeStartGate_ShowsTheStartLaunchFlags(t *testing.T) {
 	var shownCommand string
 	var shownArgs []string
 	defaultAllowList = al
-	commandApprovalDialogFn = func(command string, args []string, _ int) ApprovalResult {
+	commandApprovalDialogFn = func(command string, args []string, _ string, _ int) ApprovalResult {
 		shownCommand, shownArgs = command, args
 		return ApprovalDeny
 	}

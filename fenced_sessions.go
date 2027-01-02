@@ -294,7 +294,7 @@ func waitFenceReport(ctx context.Context, wait time.Duration) bool {
 // session is always safe. Everything that starts or drives a session waits,
 // and is Nacked (never acked) for redelivery when the report has not landed
 // within wait. Returns true when it handled (Nacked) the message.
-func holdForFenceReport(ctx context.Context, m *pubsub.Message, cmd commandMsg, wait time.Duration) bool {
+func holdForFenceReport(ctx context.Context, m commandDelivery, cmd commandMsg, wait time.Duration) bool {
 	if isSessionEndCommandType(cmd.Type) || cmd.Type == "session_signal" || waitFenceReport(ctx, wait) {
 		return false
 	}
@@ -427,7 +427,7 @@ const fencedSessionRejectionCode = "SESSION_FENCED"
 // refuseFencedSessionCommand refuses any command for a fenced session except
 // its END (and the follow-up protocol, which answers for itself). Returns true
 // when it handled (refused and settled) the message.
-func refuseFencedSessionCommand(ctx context.Context, topic *pubsub.Publisher, m *pubsub.Message, cmd commandMsg, cfg *Config) bool {
+func refuseFencedSessionCommand(ctx context.Context, topic *pubsub.Publisher, m commandDelivery, cmd commandMsg, cfg *Config) bool {
 	if cmd.SessionID == "" || isSessionEndCommandType(cmd.Type) || !isSessionFenced(cmd.SessionID) {
 		return false
 	}

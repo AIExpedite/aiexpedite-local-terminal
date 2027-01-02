@@ -27,11 +27,7 @@ type wtFixture struct {
 
 func wtMustGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	out, err := wtGit(context.Background(), dir, args...)
-	if err != nil {
-		t.Fatalf("git %s in %s: %v", strings.Join(args, " "), dir, err)
-	}
-	return out
+	return strings.TrimSpace(wtMustGitRaw(t, dir, args...))
 }
 
 func wtConfigRepo(t *testing.T, repo string) {

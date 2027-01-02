@@ -141,6 +141,7 @@ func newCodexSmokeCmd(ctx context.Context, launch codexSmokeLaunch) *exec.Cmd {
 	cmd.Env = launch.Env
 	cmd.Dir = launch.Dir
 	hideWindow(cmd)
+	guardBatchLaunch(cmd)
 	return cmd
 }
 

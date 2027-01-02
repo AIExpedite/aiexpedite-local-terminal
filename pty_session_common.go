@@ -1,7 +1,8 @@
 // File: pty_session_common.go
 // Cross-platform declarations for the opt-in PTY session path. The actual spawn
-// lives in the platform files: pty_session_unix.go (macOS/Linux, real PTY) and
-// pty_session_windows.go (ConPTY deferred — rejected with a clear error).
+// lives in the platform files: pty_session_manager_unix.go (macOS/Linux, real
+// PTY) and pty_session_manager_windows.go (ConPTY deferred — rejected with a
+// clear error).
 package main
 
 import (

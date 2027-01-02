@@ -1,9 +1,8 @@
 // File: agent.go
 // -----------------------------------------------------------------------------
-// Starts the local ttyd server, optional tmux session, *auto‑update* checker
-// and the Pub/Sub worker that exchanges terminal commands/results with the
-// back‑end service.  Tray helpers live in main.go – this file focuses on the
-// background tasks.
+// Starts the session managers, the reporters and the Pub/Sub worker that
+// exchanges terminal commands/results with the back-end service. Tray helpers
+// live in main.go; this file focuses on the background tasks.
 // -----------------------------------------------------------------------------
 
 package main
@@ -11,11 +10,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
-	"os/exec"
 	"runtime"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -32,10 +28,9 @@ import (
 // inlined at compile time). The default value here is what nonprod builds
 // ship with; bump it before pushing to main when you want nonprod's
 // `--version` and the auto-update comparison to reflect the new release.
-var Version = "v1.1.74"
+var Version = "v1.1.75"
 
 var (
-	ttydCmd      *exec.Cmd // ttyd process (killed on exit)
 	shutdownChan = make(chan struct{})
 	offlineChan  = make(chan bool, 1) // Send true to go offline, false to come online
 	isOffline    bool                 // Current offline state
@@ -136,8 +131,8 @@ func IsOffline() bool {
 
 /*──────────────────────────────  StartAgent  ──────────────────────────────*/
 
-// StartAgent prepares the local environment (tmux + ttyd) and launches the
-// Pub/Sub worker.  If cfg.AutoUpdate is true we also run a delayed update check.
+// StartAgent cleans up after an earlier boot and launches the Pub/Sub worker.
+// If cfg.AutoUpdate is true we also run a delayed update check.
 func StartAgent(cfg *Config) {
 	/* 0. Initialize storage config for WIF authentication ----------------- */
 	SetStorageConfig(cfg)
@@ -249,86 +244,20 @@ func StartAgent(cfg *Config) {
 		}
 	}
 
-	/* 1. Ensure prerequisites (tmux + ttyd) exist ------------------------- */
+	/* 1. Ensure prerequisites exist ---------------------------------------- */
 
-	// The local web terminal (tmux + ttyd) is a convenience; the cloud
-	// connection below is the job. Nothing in this section may abort
-	// StartAgent: an early return here happens AFTER the previous instance
-	// told the backend it was shutting down and BEFORE this one says it is
-	// back, so the tray stays up while the device shows Disconnected — the
-	// 2026-09-09 prod outage, when a tmux name collision with the dev agent
-	// did exactly that for four hours. A missing tmux is the same class of
-	// abort on Unix (where it used to be fatal) as it is on Windows, so it
-	// degrades to a plain shell on every platform.
-	useTmux := true
-	if err := ensureTmux(); err != nil {
-		useTmux = false
-		fmt.Println("Warning:", err, "- running the local terminal without tmux.")
-	}
-
-	localTerminal := true
-	if err := ensureTtyd(); err != nil {
-		localTerminal = false
-		fmt.Println("Warning:", err, "- local web terminal disabled; cloud connection continues.")
-	}
+	// Nothing from here on may abort StartAgent: an early return happens AFTER
+	// the previous instance told the backend it was shutting down and BEFORE
+	// this one says it is back, so the tray stays up while the device shows
+	// Disconnected, as it did for four hours on 2026-09-09.
 
 	// Git is a warning-level dependency (see readiness.go): offer to install it
 	// with guided recovery, but never block startup on a decline or failure.
 	ensureGit()
 
-	if useTmux {
-		if err := startTmuxSession(); err != nil {
-			useTmux = false
-			fmt.Println("Warning:", err, "- running the local terminal without tmux.")
-		}
-	}
+	/* 2. End what an earlier version left running --------------------------- */
 
-	/* 2. Spawn ttyd ------------------------------------------------------- */
-
-	var shellCmd []string
-	if useTmux {
-		shellCmd = []string{"tmux", "attach", "-t", tmuxTarget()}
-	} else {
-		sh := os.Getenv("SHELL")
-		if sh == "" {
-			if runtime.GOOS == "windows" {
-				sh = "powershell"
-			} else {
-				sh = "/bin/bash"
-			}
-		}
-		shellCmd = []string{sh}
-	}
-
-	port := resolvedTtydPort(cfg.LocalTtydPort)
-	if localTerminal {
-		// ttyd reports a busy port only on its own stderr, after Start() has
-		// already succeeded, so probe the bind ourselves and say which port
-		// and why — the usual cause is another channel's agent on this
-		// machine with `local_ttyd_port` overridden onto the same number.
-		if probe, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err != nil {
-			localTerminal = false
-			fmt.Printf("Warning: local terminal port %d is already in use (%v) - local web terminal disabled; "+
-				"set a different local_ttyd_port in %s. Cloud connection continues.\n", port, err, ConfigPath())
-		} else {
-			_ = probe.Close()
-		}
-	}
-	if localTerminal {
-		args := append([]string{"-p", strconv.Itoa(port), "-i", "127.0.0.1"}, shellCmd...)
-		ttydCmd = exec.Command("ttyd", args...)
-		hideWindow(ttydCmd)
-		if err := ttydCmd.Start(); err != nil {
-			ttydCmd = nil
-			// The flag is what showConnectionInstructions reads, so clearing
-			// only ttydCmd would still advertise a loopback URL nothing is
-			// listening on.
-			localTerminal = false
-			fmt.Println("Warning: cannot start ttyd –", err, "- local web terminal disabled; cloud connection continues.")
-		} else {
-			fmt.Printf("→ ttyd listening on http://127.0.0.1:%d\n", port)
-		}
-	}
+	go endRetiredWebTerminal()
 
 	/* 3. Pre-warm persistent PowerShell (Windows only) -------------------- */
 
@@ -573,45 +502,31 @@ func StartAgent(cfg *Config) {
 
 	/* 5. Display connection instructions ---------------------------------- */
 
-	showConnectionInstructions(cfg, port, localTerminal)
+	showConnectionInstructions(cfg)
 
 	// Note: Auto-update is now handled in main.go with proactive dialog
 }
 
 /*──────────────────────────  showConnectionInstructions  ──────────────────────────*/
 
-// showConnectionInstructions displays how to connect to the terminal.
-// localTerminal is false when ttyd was disabled during startup (missing
-// binary, busy port, failed spawn) — nothing is listening on port, so
-// printing the URL would send the user to a connection-refused page.
-func showConnectionInstructions(cfg *Config, port int, localTerminal bool) {
+// showConnectionInstructions says whether this computer takes work from
+// AI Expedite and, when it does not, what to do about it.
+func showConnectionInstructions(cfg *Config) {
+	status, next := "On", ""
+	switch {
+	case commandChannelRefusal(cfg) != nil:
+		status, next = "Off, not registered", "Right-click the tray icon → Register Device"
+	case cfg.OfflineMode:
+		status, next = "Off, disconnected by you", "Right-click the tray icon → Disconnect from cloud"
+	}
 	fmt.Println("")
 	fmt.Println("╔════════════════════════════════════════════════════════════╗")
-	fmt.Println("║                    Ready to Connect!                       ║")
+	fmt.Println("║                   AI Expedite is running                   ║")
 	fmt.Println("╠════════════════════════════════════════════════════════════╣")
-	if localTerminal {
-		fmt.Printf("║  Local Terminal:  http://127.0.0.1:%-24d║\n", port)
-	} else {
-		fmt.Println("║  Local Terminal:  Unavailable (see warnings above)         ║")
-	}
-	fmt.Println("║                                                            ║")
-
-	if cfg.ProjectID == "" {
-		fmt.Println("║  Remote Access:   Not configured                          ║")
-		fmt.Println("║                                                            ║")
-		fmt.Println("║  To enable remote access from AI Expedite:                ║")
-		fmt.Printf("║  1. Edit config: %-42s║\n", truncateString(ConfigPath(), 42))
-		fmt.Println("║  2. Set \"project_id\" to your GCP project                  ║")
-		fmt.Println("║  3. Set GOOGLE_APPLICATION_CREDENTIALS env var            ║")
-		fmt.Println("║  4. Restart this application                              ║")
-	} else {
-		fmt.Println("║  Remote Access:   Enabled (Pub/Sub)                       ║")
-		fmt.Printf("║  Project:         %-40s║\n", truncateString(cfg.ProjectID, 40))
-	}
-
-	fmt.Println("║                                                            ║")
-	if localTerminal {
-		fmt.Println("║  Tip: Right-click tray icon → Open Terminal                ║")
+	fmt.Printf("║  Remote access:   %-41s║\n", status)
+	if next != "" {
+		fmt.Printf("║  To turn it on:   %-41s║\n", "")
+		fmt.Printf("║  %-58s║\n", next)
 	}
 	fmt.Println("╚════════════════════════════════════════════════════════════╝")
 	fmt.Println("")

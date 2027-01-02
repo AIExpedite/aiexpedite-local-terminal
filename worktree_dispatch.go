@@ -31,15 +31,12 @@ import (
 // answer is the one that routes.
 func runInterceptedDeviceCommand(ctx context.Context, cfg *Config, cmd commandMsg) (string, error) {
 	if isWorktreeDeviceCommand(cmd.Command) {
-		// SIGNED MODE ONLY. These built-ins are exempt from the approval dialog
+		// ONLY WITH A SECRET. These built-ins are exempt from the approval dialog
 		// because the maintenance sweep runs unattended, and the exemption is
-		// justified by the dispatch being HMAC-signed. With no command secret
-		// nothing verifies a signature (see pubsub.go's `if cfg.CommandSecret
-		// != ""`), so that justification evaporates and a publisher with topic
-		// access could delete a worktree with neither a signature nor a prompt.
-		//
-		// Not a hypothetical state: invalidateRegistration zeroes AgentID and
-		// CommandSecret, and an agent mid-registration has none yet.
+		// justified by the dispatch being HMAC-signed. The receive path admits no
+		// command it cannot check (command_auth.go); this is the second lock, for
+		// a registration that was cleared meanwhile (invalidateRegistration
+		// zeroes AgentID and CommandSecret).
 		//
 		// Refused rather than dialog-gated: the caller is a tick, so a prompt
 		// would hang it forever, and a clear refusal is a better failure than
@@ -47,7 +44,8 @@ func runInterceptedDeviceCommand(ctx context.Context, cfg *Config, cmd commandMs
 		if cfg == nil || cfg.CommandSecret == "" {
 			return "", fmt.Errorf("%s refused: worktree commands require a signed dispatch (no command secret on this agent)", cmd.Command)
 		}
-		return runWorktreeDeviceCommand(ctx, cmd)
+		// And for a repository that this computer allows (repository_registry.go).
+		return runWorktreeDeviceCommand(withRepositoryGate(ctx, repositoryGate{cfg: cfg, list: defaultAllowList}), cmd)
 	}
 	return runEnvSetupDeviceCommand(ctx, cfg, cmd)
 }

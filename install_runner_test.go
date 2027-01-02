@@ -193,8 +193,7 @@ func TestRunDependencyInstall_CancelAtPrompt(t *testing.T) {
 }
 
 // Only a prompt-level Cancel is errInstallCancelled: skipping at the recovery
-// dialog (after an install actually failed) must stay distinguishable, since
-// installTtydWindows shows finish-the-install guidance for that path.
+// dialog (after an install actually failed) must stay distinguishable.
 func TestRunDependencyInstall_RecoverySkipIsNotACancel(t *testing.T) {
 	defer withInstallSeams(t)()
 
@@ -237,9 +236,8 @@ func TestRunDependencyInstall_LogsDiagnosticsOnFailure(t *testing.T) {
 }
 
 // Skipping at the recovery dialog is an explicit opt-out, so the error must
-// satisfy errors.Is(err, errInstallDeclined) — installTtydWindows keys its
-// "install it and restart" exit branch off that sentinel, and without it the
-// tray app would keep running with no ttyd.
+// satisfy errors.Is(err, errInstallDeclined): ensureGit keys its "skipped"
+// message off that sentinel.
 func TestRunDependencyInstall_RecoveryExitReturnsDeclineSentinel(t *testing.T) {
 	defer withInstallSeams(t)()
 
@@ -467,5 +465,52 @@ func TestPackageManagerLabel(t *testing.T) {
 		if got := packageManagerLabel(goos); !strings.Contains(got, want) {
 			t.Errorf("packageManagerLabel(%q) = %q, want it to mention %q", goos, got, want)
 		}
+	}
+}
+
+// What each answer to the setup dialog does.
+func TestInstallPromptChoiceSemantics(t *testing.T) {
+	tests := []struct {
+		name        string
+		choice      InstallChoice
+		wantErr     error
+		wantBrowser bool
+		wantInstall bool
+	}{
+		{name: "Yes installs automatically", choice: InstallYes, wantInstall: true},
+		{name: "No opens download page", choice: InstallNo, wantErr: errInstallManual, wantBrowser: true},
+		{name: "Cancel has no side effects", choice: InstallCancel, wantErr: errInstallDeclined},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer withInstallSeams(t)()
+
+			browserCalled := false
+			installCalled := false
+			installPrompt = func(string, string, bool) InstallChoice { return tt.choice }
+			installOpenURL = func(url string) error {
+				browserCalled = true
+				if want := testSpec().ManualURL; url != want {
+					t.Fatalf("opened URL = %q, want %q", url, want)
+				}
+				return nil
+			}
+			installExec = func(DependencySpec) installOutcome {
+				installCalled = true
+				return installOutcome{Kind: InstallOK}
+			}
+
+			err := runDependencyInstall(testSpec())
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if browserCalled != tt.wantBrowser {
+				t.Errorf("browser called = %v, want %v", browserCalled, tt.wantBrowser)
+			}
+			if installCalled != tt.wantInstall {
+				t.Errorf("install called = %v, want %v", installCalled, tt.wantInstall)
+			}
+		})
 	}
 }

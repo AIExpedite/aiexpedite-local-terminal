@@ -255,25 +255,10 @@ func refreshCommandPath() {
 }
 
 // persistentPSPathAssignment is the PowerShell statement that sets the
-// persistent shell's $env:Path to path, as a single-quoted literal (nothing in
-// it is expanded). PowerShell also treats the typographic single quotes as quote
-// characters, so every quote-like rune is doubled, not just the ASCII one.
+// persistent shell's $env:Path to path, as a literal (nothing in it is
+// expanded). A line break is never part of a real PATH.
 func persistentPSPathAssignment(path string) string {
-	var b strings.Builder
-	b.WriteString("$env:Path = '")
-	for _, r := range path {
-		switch r {
-		case '\'', '‘', '’', '‚', '‛':
-			b.WriteRune(r)
-			b.WriteRune(r)
-		case '\r', '\n':
-			// Never part of a real PATH; dropping them keeps the statement on one line.
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteString("'\n")
-	return b.String()
+	return "$env:Path = " + powerShellLiteral(strings.NewReplacer("\r", "", "\n", "").Replace(path)) + "\n"
 }
 
 func isExistingDir(p string) bool {

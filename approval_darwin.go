@@ -11,29 +11,10 @@ import (
 	"strings"
 )
 
-// ApprovalResult represents the user's decision
-type ApprovalResult int
-
-const (
-	ApprovalDeny ApprovalResult = iota
-	ApprovalOnce
-	ApprovalAlways
-)
-
 // ShowCommandApprovalDialog displays a macOS dialog via osascript
 // Buttons: [No] [Always] [Yes]
-// Returns: ApprovalDeny, ApprovalOnce, or ApprovalAlways
-func ShowCommandApprovalDialog(cmd string, args []string, timeoutSec int) ApprovalResult {
-	fullCmd := cmd
-	if len(args) > 0 {
-		fullCmd = cmd + " " + strings.Join(args, " ")
-	}
-
-	// Truncate for display
-	displayCmd := fullCmd
-	if len(displayCmd) > 300 {
-		displayCmd = displayCmd[:300] + "..."
-	}
+func ShowCommandApprovalDialog(cmd string, args []string, folder string, timeoutSec int) ApprovalResult {
+	displayCmd := approvalDialogText(cmd, args, folder)
 
 	// Escape special characters for AppleScript
 	displayCmd = strings.ReplaceAll(displayCmd, `\`, `\\`)
@@ -47,18 +28,19 @@ func ShowCommandApprovalDialog(cmd string, args []string, timeoutSec int) Approv
 
 	out, err := exec.Command("osascript", "-e", script).Output()
 	if err != nil {
-		// Timeout or error = deny
-		fmt.Printf("[security] osascript dialog error or timeout: %v\n", err)
-		return ApprovalDeny
+		fmt.Printf("[security] osascript dialog error: %v\n", err)
+		return ApprovalNoAnswer
 	}
 
 	result := string(out)
 	switch {
+	case strings.Contains(result, "gave up:true"):
+		return ApprovalNoAnswer
 	case strings.Contains(result, "Yes"):
 		return ApprovalOnce
 	case strings.Contains(result, "Always"):
 		return ApprovalAlways
-	default: // "No" or gave up (timeout)
+	default: // "No"
 		return ApprovalDeny
 	}
 }

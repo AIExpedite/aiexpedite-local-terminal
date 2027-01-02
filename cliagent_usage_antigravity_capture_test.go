@@ -1160,7 +1160,7 @@ func TestIsAntigravityProcessName(t *testing.T) {
 // command through SetStarted, so a shell is resolved rather than recorded as
 // agy. Only the native path, which always execs agy itself, calls SetPID.
 func TestAntigravityCaptureSpawnSitesUseSetStarted(t *testing.T) {
-	for _, file := range []string{"session.go", "pty_session_unix.go"} {
+	for _, file := range []string{"session.go", "pubsub.go"} {
 		src, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatalf("read %s: %v", file, err)

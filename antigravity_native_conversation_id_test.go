@@ -105,7 +105,7 @@ func newAntigravityConversationIDHarness(t *testing.T) *antigravityConversationI
 	t.Setenv("USERPROFILE", home)
 	helperMockAgyOnPath(t, mockAgyConversationIDMode)
 	cwd := t.TempDir()
-	// The scrape keys the folder by its symlink-free path (containedCwd).
+	// The scrape keys the folder by its symlink-free path (openWorkFolder).
 	runDir, err := filepath.EvalSymlinks(cwd)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +118,7 @@ func (h *antigravityConversationIDHarness) addSession(id string) {
 	h.m.mu.Lock()
 	h.m.sessions[id] = &AntigravityNativeSession{
 		ID:          id,
-		Cwd:         h.cwd,
+		folder:      startedIn(h.t, h.cwd),
 		WorkspaceID: "ws",
 		UID:         "uid",
 		StartedAt:   time.Now(),

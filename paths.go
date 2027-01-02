@@ -78,7 +78,7 @@ func ConfigPath() string {
 	return filepath.Join(baseDir, "config.json")
 }
 
-// BinDir returns the directory path for auxiliary binaries (tmux, ttyd).
+// BinDir returns the directory path for the app's own helper programs.
 func BinDir() string {
 	return filepath.Join(baseDir, "bin")
 }

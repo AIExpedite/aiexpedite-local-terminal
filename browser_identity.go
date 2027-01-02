@@ -59,9 +59,6 @@ func browserIdentityServer(cfg *Config, environment string) (*http.Server, error
 	if cfg == nil {
 		return nil, errors.New("configuration is unavailable")
 	}
-	if resolvedTtydPort(cfg.LocalTtydPort) == port {
-		return nil, fmt.Errorf("identity port %d conflicts with the configured ttyd port", port)
-	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/browser-identity", browserIdentityHandler(cfg, environment))

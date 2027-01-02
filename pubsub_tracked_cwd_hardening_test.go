@@ -57,7 +57,7 @@ func TestCommandUploadScanRoot_SignedCwdIsNeverChosenByTheTrackedMap(t *testing.
 		if ranIn != "C:/work/setup" {
 			t.Fatalf("frame %s: precondition, command ran in %q", signed.ID, ranIn)
 		}
-		if got := commandUploadScanRoot(cfg, scope, ranIn); got != "C:/work/setup" {
+		if got := commandUploadScanRoot(cfg, scope, workFolder{path: ranIn}).path; got != "C:/work/setup" {
 			t.Errorf("frame %s: scan root %q, want the directory the command ran in (%q)",
 				signed.ID, got, "C:/work/setup")
 		}
@@ -83,7 +83,7 @@ func TestCommandUploadScanRoot_OrdinaryFrameStillFollowsAnInCommandCd(t *testing
 	// The command cd'd into a subdirectory and wrote its screenshot there.
 	setTrackedCwd(scope, "C:/work/repo/artifacts")
 
-	if got := commandUploadScanRoot(cfg, scope, ranIn); got != "C:/work/repo/artifacts" {
+	if got := commandUploadScanRoot(cfg, scope, workFolder{path: ranIn}).path; got != "C:/work/repo/artifacts" {
 		t.Errorf("scan root %q, want the post-cd directory %q", got, "C:/work/repo/artifacts")
 	}
 }
@@ -107,7 +107,7 @@ func TestCommandUploadScanRoot_IgnoresAnotherSendersTrackedCwd(t *testing.T) {
 		t.Fatalf("precondition: command ran in %q", ranIn)
 	}
 
-	if got := commandUploadScanRoot(cfg, scope, ranIn); got != "C:/work/aixwt/mine/repo" {
+	if got := commandUploadScanRoot(cfg, scope, workFolder{path: ranIn}).path; got != "C:/work/aixwt/mine/repo" {
 		t.Errorf("scan root %q, want %q", got, "C:/work/aixwt/mine/repo")
 	}
 }
@@ -119,10 +119,10 @@ func TestCommandUploadScanRoot_FallsBackToTheConfiguredDirectory(t *testing.T) {
 	t.Cleanup(resetTrackedCwds)
 
 	cfg := &Config{WorkingDirectory: "C:/work"}
-	if got := commandUploadScanRoot(cfg, cwdScope{executionID: "exec-c"}, ""); got != "C:/work" {
+	if got := commandUploadScanRoot(cfg, cwdScope{executionID: "exec-c"}, workFolder{path: ""}).path; got != "C:/work" {
 		t.Errorf("scan root %q, want %q", got, "C:/work")
 	}
-	if got := commandUploadScanRoot(nil, cwdScope{}, ""); got != "" {
+	if got := commandUploadScanRoot(nil, cwdScope{}, workFolder{path: ""}).path; got != "" {
 		t.Errorf("with no config and nothing resolved the root should be empty, got %q", got)
 	}
 }

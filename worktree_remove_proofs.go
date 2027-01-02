@@ -172,10 +172,7 @@ func wtOperationMarker(ctx context.Context, path string) (name, operation string
 //
 // It is a read (wtGitReadRaw): GIT_OPTIONAL_LOCKS=0, which is also what git's
 // own `--no-optional-locks` sets, so it never takes the index lock away from a
-// person's git command; and core.fsmonitor off, because reading the index
-// with a file-system monitor configured queries it, so `ls-files` would start
-// git's fsmonitor daemon, or run the repository's own fsmonitor program,
-// inside the worktree being judged (measured on git 2.49).
+// person's git command.
 //
 // An error is returned when the index cannot be read, and the caller keeps the
 // worktree, or answers busy `status_timeout` when git ran out of time
@@ -378,19 +375,13 @@ func submoduleWorkOf(ctx context.Context, sub submoduleGitDir, wtAbs string, pin
 		// No checkout of this submodule: there are no files to lose.
 		return nil
 	}
-	// A read (wtGitRead), as the worktree's own status is: no optional
-	// locks, so status never rewrites the submodule's index (a write inside
-	// the folder being judged, and the lock taken from a person's git
-	// there), and no fsmonitor, so it never starts git's daemon or runs a
-	// configured monitor program in that folder. Both are inherited by the
-	// nested submodules' status git runs for --ignore-submodules=none.
-	// Trimmed is fine: the lines are only counted.
-	status, serr := wtGitRead(ctx, workTree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+	// Everything in it, whatever the settings leave out of a status: this is work.
+	dirty, serr := worktreeStatus(ctx, workTree, true, false)
 	if serr != nil {
 		return &submoduleWork{KeptReason: keptReasonUncommittedWork, TimedOut: wtGitTimedOut(serr),
 			Detail: fmt.Sprintf("could not read the status of submodule %s: %v", sub.Name, serr)}
 	}
-	if dirty := nonEmptyLines(status); len(dirty) > 0 {
+	if len(dirty) > 0 {
 		return &submoduleWork{KeptReason: keptReasonUncommittedWork,
 			Detail: fmt.Sprintf("submodule %s has %d uncommitted or untracked path(s)", sub.Name, len(dirty))}
 	}
@@ -402,25 +393,33 @@ func submoduleWorkOf(ctx context.Context, sub submoduleGitDir, wtAbs string, pin
 // it found: git's status says of such a repository at most that it is there. An
 // error is a folder that could not be searched, or a read that ran out of time.
 //
-// What git ignores is not looked at, as in every removal. adminDir is the worktree's
-// own git directory, whose submodules have their own proof (wtSubmoduleWork).
+// What git ignores is not looked at, as in every removal, but for recorded: the folders
+// that the worktree's index has as submodules, and where a repository stands that the main
+// one does not know. adminDir is the worktree's own git directory, whose submodules have
+// their own proof (wtSubmoduleWork).
 //
 // wtAbs is where the files are now: after the rename to the trash that is the entry. A
 // submodule's own settings still name the folder it came from, so the search names
 // both the git directory and the files, and never looks into a submodule by itself.
-func wtNestedWork(ctx context.Context, wtAbs, adminDir string) (string, error) {
-	type checkout struct{ dir, gitDir string }
-	checkouts, found := []checkout{{wtAbs, adminDir}}, 0
+func wtNestedWork(ctx context.Context, wtAbs, adminDir string, recorded ...string) (string, error) {
+	type checkout struct {
+		dir, gitDir string
+		read        gitReader
+	}
+	checkouts, found := []checkout{{wtAbs, adminDir, knownRepository(adminDir)}}, 0
 	named := func(dir string) string {
 		if rel, err := filepath.Rel(wtAbs, dir); err == nil {
 			return filepath.ToSlash(rel)
 		}
 		return dir
 	}
-	lost := func(dir, gitDir, commonDir string) (string, error) {
-		commit, err := nestedRepositoryCommit(ctx, wtAbs, dir, gitDir, commonDir)
+	unproved := func(dir string, err error) (string, error) {
+		return fmt.Sprintf("could not prove that %s, a git repository of its own, is pushed: %v", named(dir), err), wtTimeoutOnly(err)
+	}
+	lost := func(dir, gitDir, commonDir string, read gitReader) (string, error) {
+		commit, err := nestedRepositoryCommit(ctx, wtAbs, dir, gitDir, commonDir, read)
 		if err != nil {
-			return fmt.Sprintf("could not prove that %s, a git repository of its own, is pushed: %v", named(dir), err), wtTimeoutOnly(err)
+			return unproved(dir, err)
 		}
 		if commit != "" {
 			return fmt.Sprintf("%s is a git repository of its own, with a commit that only it holds (%s)", named(dir), shortCommit(commit)), nil
@@ -429,15 +428,28 @@ func wtNestedWork(ctx context.Context, wtAbs, adminDir string) (string, error) {
 	}
 	for i := 0; i < len(checkouts); i++ {
 		at := checkouts[i]
-		nested, bare, err := nestedRepositories(ctx, at.dir, at.gitDir)
+		nested, bare, err := nestedRepositories(ctx, at.dir, at.gitDir, at.read)
 		if err != nil {
 			return "", fmt.Errorf("could not look for git repositories in %s: %w", at.dir, err)
+		}
+		if i == 0 {
+			for _, rel := range recorded {
+				if dir := filepath.Join(wtAbs, filepath.FromSlash(rel)); !slices.Contains(nested, dir) {
+					nested = append(nested, dir)
+				}
+			}
 		}
 		if found += len(nested) + len(bare); found > maxNestedRepositories {
 			return fmt.Sprintf("more git repositories in %s than this check proves (%d)", wtAbs, maxNestedRepositories), nil
 		}
 		for _, dir := range bare {
-			if why, err := lost(dir, dir, dir); why != "" {
+			read, done, err := nestedRepository(ctx, dir, dir)
+			if err != nil {
+				return unproved(dir, err)
+			}
+			why, err := lost(dir, dir, dir, read)
+			done()
+			if why != "" {
 				return why, err
 			}
 		}
@@ -449,11 +461,16 @@ func wtNestedWork(ctx context.Context, wtAbs, adminDir string) (string, error) {
 			if _, serr := os.Lstat(gitDir); errors.Is(serr, fs.ErrNotExist) {
 				continue // a pointer to nothing: there is no history to lose
 			}
-			checkouts = append(checkouts, checkout{dir, gitDir})
+			read, done, err := nestedRepository(ctx, gitDir, commonDir)
+			if err != nil {
+				return unproved(dir, err)
+			}
+			defer done() // what is in it is looked at too, in a later round
+			checkouts = append(checkouts, checkout{dir, gitDir, read})
 			if dirWithin(filepath.Join(at.gitDir, "modules"), gitDir) {
 				continue
 			}
-			if why, err := lost(dir, gitDir, commonDir); why != "" {
+			if why, err := lost(dir, gitDir, commonDir, read); why != "" {
 				return why, err
 			}
 		}
@@ -470,14 +487,15 @@ func wtNestedWork(ctx context.Context, wtAbs, adminDir string) (string, error) {
 // other keeps its commits where its git directory is. That is a worktree somebody
 // made in this one, and only its detached HEAD can hold a commit that nothing there
 // names.
-func nestedRepositoryCommit(ctx context.Context, wtAbs, dir, gitDir, commonDir string) (string, error) {
+func nestedRepositoryCommit(ctx context.Context, wtAbs, dir, gitDir, commonDir string, read gitReader) (string, error) {
 	if !dirWithin(wtAbs, commonDir) {
 		if gitDir == commonDir {
 			return "", nil
 		}
-		return wtGitRead(ctx, dir, "rev-list", "-n", "1", "--ignore-missing", "HEAD", "--not", "--branches", "--remotes", "--tags")
+		out, err := read(ctx, dir, nil, "rev-list", "-n", "1", "--ignore-missing", "HEAD", "--not", "--branches", "--remotes", "--tags")
+		return strings.TrimSpace(out), err
 	}
-	commit, err := submoduleUnpublishedCommit(ctx, gitDir)
+	commit, err := unpublishedCommit(ctx, gitDir, read)
 	if err != nil || commit != "" {
 		return commit, err
 	}
@@ -489,24 +507,33 @@ func nestedRepositoryCommit(ctx context.Context, wtAbs, dir, gitDir, commonDir s
 		if err != nil || commit != "" {
 			break
 		}
-		commit, err = submoduleUnpublishedCommit(ctx, sub.Dir)
+		readSub, done, serr := nestedRepository(ctx, sub.Dir, sub.Dir)
+		if serr != nil {
+			return "", fmt.Errorf("its submodule %s: %w", sub.Name, serr)
+		}
+		commit, err = unpublishedCommit(ctx, sub.Dir, readSub)
+		done()
 	}
 	return commit, err
 }
 
-// nestedRepositories is every folder in the checkout at dir, of the repository at
-// gitDir, that holds a `.git`, and every one that is a git directory itself, such as a
-// bare repository, but nothing that git ignores. git names a repository, whole, only
-// when its index has no file of that folder, so it is asked with an index that does not
-// exist. One that it cannot read, and a bare one, it lists file by file.
+// nestedRepositories is every folder in the checkout at dir, of the repository at gitDir
+// that read reads, that holds a `.git`, and every one that is a git directory itself,
+// such as a bare repository, but nothing that git ignores. git names a repository, whole,
+// only when its index has no file of that folder, so it is asked with an index that does
+// not exist. One that it cannot read, and a bare one, it lists file by file.
 //
 // A bare one whose files are all committed here goes uncounted: a test's fixture stays
 // in that commit.
-func nestedRepositories(ctx context.Context, dir, gitDir string) (nested, bare []string, err error) {
-	here := []string{"--git-dir=" + gitDir, "--work-tree=" + dir}
-	env := append([]string{"GIT_INDEX_FILE=" + filepath.Join(os.TempDir(), "aix-no-such-index")}, wtReadOnlyGitEnv...)
-	out, err := wtRunGitRaw(ctx, dir, wtGitTimeout, env,
-		wtReadOnlyGitArgs(append(here, "ls-files", "-z", "--others", "--exclude-standard"))...)
+func nestedRepositories(ctx context.Context, dir, gitDir string, read gitReader) (nested, bare []string, err error) {
+	nowhere, err := emptyGitFolder()
+	if err != nil {
+		return nil, nil, err
+	}
+	filesAt := func(index string) []string {
+		return []string{"GIT_WORK_TREE=" + filepath.ToSlash(dir), "GIT_INDEX_FILE=" + filepath.ToSlash(index)}
+	}
+	out, err := read(ctx, dir, filesAt(filepath.Join(nowhere, "index")), "ls-files", "-z", "--others", "--exclude-standard")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -530,8 +557,8 @@ func nestedRepositories(ctx context.Context, dir, gitDir string) (nested, bare [
 	if gitDirs == nil {
 		return nested, nil, nil
 	}
-	out, err = wtGitReadRaw(ctx, dir, append(here,
-		"status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all")...)
+	out, err = read(ctx, dir, filesAt(filepath.Join(gitDir, "index")),
+		"status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -559,13 +586,13 @@ func nestedRepositories(ctx context.Context, dir, gitDir string) (nested, bare [
 // counts when a local tag reaches it too. Each pin is subtracted with its
 // history.
 func submoduleUnpublishedCommit(ctx context.Context, dir string, pins ...string) (string, error) {
-	args := []string{"--git-dir=" + dir, "rev-list", "-n", "1", "--exclude=refs/tags/*", "--all", "--not", "--remotes"}
-	args = append(args, pins...)
-	out, err := wtGit(ctx, dir, args...)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(out), nil
+	return unpublishedCommit(ctx, dir, knownRepository(dir), pins...)
+}
+
+// unpublishedCommit is submoduleUnpublishedCommit for the repository that read reads.
+func unpublishedCommit(ctx context.Context, dir string, read gitReader, pins ...string) (string, error) {
+	out, err := read(ctx, dir, nil, append([]string{"rev-list", "-n", "1", "--exclude=refs/tags/*", "--all", "--not", "--remotes"}, pins...)...)
+	return strings.TrimSpace(out), err
 }
 
 // submodulePin is one commit a submodule's parent records for it on the

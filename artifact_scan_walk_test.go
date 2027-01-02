@@ -153,9 +153,8 @@ func TestTheParallelArtifactWalkReturnsWhatTheOneFolderWalkReturned(t *testing.T
 	outside := tempRootDir(t)
 	writeFileAt(t, filepath.Join(outside, "leak.png"), "x", start.Add(freshOffset))
 	makeAbsDirLink(t, filepath.Join(small, "linked"), outside)
-	got, _ := scanOutputFilesSince(context.Background(), small, start)
 	var rels []string
-	for _, p := range got {
+	for _, p := range detectOutputFilesSince(small, start) {
 		rel, _ := filepath.Rel(small, p)
 		rels = append(rels, filepath.ToSlash(rel))
 	}

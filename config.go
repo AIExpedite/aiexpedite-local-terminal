@@ -4,7 +4,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -37,9 +36,6 @@ type Config struct {
 	CertFile string `json:"cert_file,omitempty"`
 	KeyFile  string `json:"key_file,omitempty"`
 	CAFile   string `json:"ca_file,omitempty"`
-
-	/* ─── Local ttyd ────────────────────────────────── */
-	LocalTtydPort int `json:"local_ttyd_port,omitempty"` // 0 = this channel's default (local_ports.go)
 
 	// AutoUpdate is the "Automatically update" tray preference. It is a
 	// *bool (not a plain bool) tagged WITHOUT omitempty so the value is
@@ -287,20 +283,6 @@ func LoadConfig(path string) (*Config, error) {
 		}
 	}
 	cfg.autoUpdateRuntime.Store(*cfg.AutoUpdate)
-
-	// A non-prod config still on the old shared ttyd port was written by an
-	// older DefaultConfig(), not chosen by the user; move it to the channel's
-	// own port so it stops fighting the prod agent for 7681. Persist so the
-	// tray's Open Terminal link and the next load agree; a failed save only
-	// costs a repeat migration next start.
-	if port, migrated := migrateLegacyTtydPort(EnvName, cfg.LocalTtydPort); migrated {
-		fmt.Printf("[config] local_ttyd_port %d is the shared legacy default; using %d for the %s channel\n",
-			cfg.LocalTtydPort, port, EnvName)
-		cfg.LocalTtydPort = port
-		if err := cfg.Save(path); err != nil {
-			_ = err
-		}
-	}
 	return cfg, nil
 }
 
@@ -505,8 +487,7 @@ func DefaultConfig() *Config {
 		CommandsSubscription: "terminal-commands-sub",
 		ResultsTopic:         "terminal-results",
 
-		LocalTtydPort: defaultTtydPortFor(EnvName),
-		AutoUpdate:    &autoUpdateDefault, // "Automatically update" is enabled by default
+		AutoUpdate: &autoUpdateDefault, // "Automatically update" is enabled by default
 
 		// File upload defaults
 		StorageBucket:    "aix-core-dev-app-s1e4.firebasestorage.app",
@@ -518,7 +499,8 @@ func DefaultConfig() *Config {
 		ApprovalTimeoutAction: "deny", // Deny on timeout (safer default)
 		LogDeniedCommands:     true,   // Log all denied commands for audit
 
-		// Signature verification defaults (empty = disabled until agent is registered)
+		// The registration fills these in; until then no command is received
+		// (commandChannelRefusal).
 		AgentID:       "",
 		CommandSecret: "",
 

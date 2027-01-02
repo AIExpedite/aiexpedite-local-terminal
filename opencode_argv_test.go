@@ -420,7 +420,7 @@ func TestOpenCodeSessionStartGate_ShowsAndMatchesTheArgvThatWillExec(t *testing.
 
 	var shown [][]string
 	prevDialog := commandApprovalDialogFn
-	commandApprovalDialogFn = func(_ string, args []string, _ int) ApprovalResult {
+	commandApprovalDialogFn = func(_ string, args []string, _ string, _ int) ApprovalResult {
 		shown = append(shown, args)
 		return ApprovalDeny
 	}

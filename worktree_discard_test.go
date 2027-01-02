@@ -206,11 +206,6 @@ type unregistered struct {
 	spoil func(t *testing.T, fx wtFixture, path string)
 }
 
-func pointGitAt(t *testing.T, path, gitDir string) {
-	t.Helper()
-	wtWrite(t, filepath.Join(path, ".git"), "gitdir: "+filepath.ToSlash(gitDir)+"\n")
-}
-
 func mustDo(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -321,9 +316,34 @@ func TestRemoveWorktreeGivesNoCodeWhenTheMainRepositoryCannotBeRead(t *testing.T
 	req.MainRepo = mainRepo
 	before := treeOf(t, created.Path)
 	res := mustRemove(t, req)
-	if !res.Kept || res.KeptReason != keptReasonNotRegistered || res.KeptCode != "" {
+	if !res.Kept || res.KeptReason != keptReasonNotRegistered || res.KeptCode != "" || res.Detail == "" {
 		t.Fatalf("res = %+v, want kept not_registered with no code", res)
 	}
+	req.DiscardUnregistered, req.ReportOnly = false, true
+	res = mustRemove(t, req)
+	if r := res.Report; res.Kept || res.Detail == "" || r == nil || r.Head != nil || r.KeptReason != keptReasonNotRegistered || r.KeptCode != "" {
+		t.Fatalf("res = %+v, want a report that says not_registered with no code", res)
+	}
+	assertSameTree(t, "the folder", before, treeOf(t, created.Path))
+}
+
+// A main repository that may not be used is answered as that, and not as a folder git
+// does not know.
+func TestRemoveWorktreeRefusesAMainRepositoryThatMayNotBeUsed(t *testing.T) {
+	fx, created := busyFixture(t, "feature/main-refused")
+	planted := newPlantedProgram(t)
+	settingsFile(t, filepath.Join(fx.MainRepo, ".git"), "filter.planted.smudge", planted.command)
+	before := treeOf(t, created.Path)
+	report, folder := fx.removeReq(fx.wtPath("demo")), fx.deleteFolderReq(fx.wtPath("demo"))
+	report.ReportOnly = true
+	for name, req := range map[string]worktreeRemoveRequest{
+		"a removal": fx.removeReq(fx.wtPath("demo")), "a review": report, "a discard of the folder": folder,
+	} {
+		if res, err := removeWorktree(context.Background(), req); worktreePolicyRuleOf(err) != ruleRepositorySettings {
+			t.Errorf("%s: res = %+v, err = %v, want the rule %s", name, res, err, ruleRepositorySettings)
+		}
+	}
+	planted.assertNotRun(t)
 	assertSameTree(t, "the folder", before, treeOf(t, created.Path))
 }
 
@@ -521,6 +541,21 @@ func TestDiscardUnregisteredKeepsARepositoryMadeMeanwhile(t *testing.T) {
 			}
 		})
 	}
+	t.Run("another folder takes its place", func(t *testing.T) {
+		fx, path := setup(t)
+		onRemoveCheck(t, "folder_not_in_use_before_delete", func() {
+			mustDo(t, os.Rename(path, path+"-aside"))
+			wtWrite(t, filepath.Join(path, "theirs.txt"), "theirs\n")
+		})
+		res := mustRemove(t, fx.deleteFolderReq(fx.wtPath("demo")))
+		assertRemoveBusy(t, res, worktreeBusyChanging)
+		if _, err := os.Stat(filepath.Join(path, "theirs.txt")); err != nil {
+			t.Error(err)
+		}
+		if names := trashEntryNames(t, fx.Root); len(names) != 0 {
+			t.Errorf("the trash holds %v", names)
+		}
+	})
 	t.Run("the worktree is repaired", func(t *testing.T) {
 		fx, created := busyFixture(t, "feature/repaired")
 		pointer, err := os.ReadFile(filepath.Join(created.Path, ".git"))
@@ -1015,8 +1050,16 @@ func TestDiscardUncommittedNeverDiscardsASubmodulesWork(t *testing.T) {
 // pushed a remote-tracking branch holds that commit too.
 func ownRepository(t *testing.T, dir string, pushed bool) {
 	t.Helper()
-	wtWrite(t, filepath.Join(dir, "own.txt"), "own\n")
+	mustDo(t, os.MkdirAll(dir, 0o755))
 	wtMustGit(t, dir, "init", "-q")
+	commitOwnFile(t, dir, pushed)
+}
+
+// commitOwnFile makes the first commit of the repository at dir. With pushed a
+// remote-tracking branch holds it too.
+func commitOwnFile(t *testing.T, dir string, pushed bool) {
+	t.Helper()
+	wtWrite(t, filepath.Join(dir, "own.txt"), "own\n")
 	wtConfigRepo(t, dir)
 	wtMustGit(t, dir, "add", "-A")
 	wtMustGit(t, dir, "commit", "-q", "-m", "nested")
@@ -1062,6 +1105,18 @@ func repositoryOverFiles(t *testing.T, path string, pushed bool) string {
 	return dir
 }
 
+// recordedWhereGitIgnoresIt makes a repository that the index of the worktree at path
+// has, in a folder that git ignores.
+func recordedWhereGitIgnoresIt(t *testing.T, path string, pushed bool) string {
+	t.Helper()
+	dir := filepath.Join(path, "dist", "nested")
+	ownRepository(t, dir, pushed)
+	wtMustGit(t, path, "add", "--force", "dist/nested")
+	wtMustGit(t, path, "commit", "-q", "-m", "record nested")
+	wtMustGit(t, path, "push", "-q", "origin", "HEAD")
+	return dir
+}
+
 // emptyOfRepositories takes every repository of its own out of the worktree at path,
 // and brings the worktree and its remote branch back to the commit start.
 func emptyOfRepositories(t *testing.T, path, start string) {
@@ -1103,6 +1158,9 @@ func TestDiscardUncommittedKeepsARepositoryWithACommitOfItsOwn(t *testing.T) {
 		"that the index records": func(t *testing.T, _ wtFixture, path string) {
 			record(t, path)
 		},
+		"that the index records, where git ignores it": func(t *testing.T, _ wtFixture, path string) {
+			recordedWhereGitIgnoresIt(t, path, false)
+		},
 		// git's status of the whole worktree fails on this one.
 		"that the index records, whose HEAD cannot be read": func(t *testing.T, _ wtFixture, path string) {
 			record(t, path)
@@ -1138,6 +1196,12 @@ func TestDiscardUncommittedKeepsARepositoryWithACommitOfItsOwn(t *testing.T) {
 			dir := filepath.Join(path, "nested")
 			ownRepository(t, dir, true)
 			wtWrite(t, filepath.Join(dir, ".git", "HEAD"), "")
+		},
+		"of a kind that only a later git reads": func(t *testing.T, _ wtFixture, path string) {
+			dir := filepath.Join(path, "nested")
+			ownRepository(t, dir, true)
+			settingsFile(t, filepath.Join(dir, ".git"), "core.repositoryFormatVersion", "1")
+			settingsFile(t, filepath.Join(dir, ".git"), "extensions.fromLater", "true")
 		},
 		"a bare one": func(t *testing.T, _ wtFixture, path string) {
 			bareRepository(t, filepath.Join(path, "backups", "nested.git"), false)
@@ -1196,16 +1260,47 @@ func TestDiscardUncommittedSeesACommitMadeRightBeforeTheRename(t *testing.T) {
 // The commit comes after the last proof at the worktree's own path, and changes
 // nothing that the worktree's own git shows.
 func TestDiscardUncommittedSeesACommitMadeDuringTheRename(t *testing.T) {
-	fx, created := busyFixture(t, "feature/nested-later")
-	dir := repositoryOverFiles(t, created.Path, true)
-	report := reviewOf(t, fx, fx.wtPath("demo"))
-	onTrashRename(t, func(entry string) {
-		wtMustGit(t, filepath.Join(entry, filepath.Base(dir)), "commit", "-q", "--allow-empty", "-m", "late")
-	})
-	res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
-	assertKept(t, res, keptReasonUncommittedWork, keptCodeChangedSinceReview, created.Path)
-	if res.Report == nil || res.Report.KeptCode != keptCodeNestedRepository {
-		t.Fatalf("the fresh report = %+v, want nested_repository", res.Report)
+	for name, tc := range map[string]struct {
+		setup func(t *testing.T, path string) (dir string)
+		late  func(t *testing.T, dir string)
+	}{
+		"over files of the worktree": {
+			setup: func(t *testing.T, path string) string { return repositoryOverFiles(t, path, true) },
+			late: func(t *testing.T, dir string) {
+				wtMustGit(t, dir, "commit", "-q", "--allow-empty", "-m", "late")
+			},
+		},
+		// On a branch that is not checked out, and not among the files that git's status
+		// lists: neither that nor the mark of the files shows it.
+		"that the index records, with its history where git ignores it": {
+			setup: func(t *testing.T, path string) string {
+				dir := recordedWhereGitIgnoresIt(t, path, true)
+				mustDo(t, os.Rename(filepath.Join(dir, ".git"), filepath.Join(path, "dist", "history")))
+				wtWrite(t, filepath.Join(dir, ".git"), "gitdir: ../history\n")
+				return dir
+			},
+			late: func(t *testing.T, dir string) {
+				wtMustGit(t, dir, "update-ref", "refs/heads/late",
+					wtMustGit(t, dir, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late"))
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, created := busyFixture(t, "feature/nested-later")
+			dir := tc.setup(t, created.Path)
+			report := reviewOf(t, fx, fx.wtPath("demo"))
+			if report.KeptCode != "" {
+				t.Fatalf("report = %+v, want no code: everything is pushed", report)
+			}
+			within, err := filepath.Rel(created.Path, dir)
+			mustDo(t, err)
+			onTrashRename(t, func(entry string) { tc.late(t, filepath.Join(entry, within)) })
+			res := mustRemove(t, fx.discardReq(fx.wtPath("demo"), report))
+			assertKept(t, res, keptReasonUncommittedWork, keptCodeChangedSinceReview, created.Path)
+			if res.Report == nil || res.Report.KeptCode != keptCodeNestedRepository {
+				t.Fatalf("the fresh report = %+v, want nested_repository", res.Report)
+			}
+		})
 	}
 }
 
@@ -1715,6 +1810,80 @@ func TestDiscardUncommittedKeepsAFolderWhoseSetAsideCommitsCannotBeRead(t *testi
 			assertKept(t, res, keptReasonRescueFailed, "", path)
 			assertStillRegistered(t, fx, path)
 		})
+	}
+}
+
+// What works in a worktree writes in its record too. What is no plain file of the record
+// itself reads as a commit without a name, which keeps the folder, and never as a name
+// from somewhere else, or as none.
+func TestSetAsideIsReadFromTheRecordOnly(t *testing.T) {
+	elsewhere, commit := tempRootDir(t), strings.Repeat("1", 40)
+	for _, name := range []string{"orig-head", "autostash", "git-rebase-todo", "side"} {
+		wtWrite(t, filepath.Join(elsewhere, name), commit+"\n")
+	}
+	link := func(at string) func(t *testing.T, record string) {
+		return func(t *testing.T, record string) {
+			mustDo(t, os.MkdirAll(filepath.Dir(filepath.Join(record, at)), 0o755))
+			makeAbsDirLink(t, filepath.Join(record, at), elsewhere)
+		}
+	}
+	for name, plant := range map[string]func(t *testing.T, record string){
+		"a linked folder of a rebase": link("rebase-merge"),
+		"a linked folder of steps":    link("sequencer"),
+		"linked refs":                 link("refs"),
+		"a linked folder of refs":     link("refs/worktree/linked"),
+		"a link for a commit":         link("MERGE_HEAD"),
+		"more than any commit": func(t *testing.T, record string) {
+			wtWrite(t, filepath.Join(record, "MERGE_HEAD"), commit)
+			mustDo(t, os.Truncate(filepath.Join(record, "MERGE_HEAD"), setAsideLimit+1))
+		},
+		"refs without an end": func(t *testing.T, record string) {
+			mustDo(t, os.MkdirAll(filepath.Join(record, "refs"+strings.Repeat("/d", maxLookDepth)), 0o755))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			record := filepath.Join(tempRootDir(t), "worktrees", "demo")
+			mustDo(t, os.MkdirAll(record, 0o755))
+			plant(t, record)
+			aside, err := readSetAside(context.Background(), record)
+			if err != nil || slices.Contains(append(aside.commits, aside.edits...), commit) || !slices.Contains(aside.commits, unreadableCommit) {
+				t.Errorf("read %+v, %v; want a commit without a name, and not %s", aside, err, commit)
+			}
+		})
+	}
+	t.Run("a linked record", func(t *testing.T) {
+		worktrees := filepath.Join(tempRootDir(t), "worktrees")
+		mustDo(t, os.MkdirAll(worktrees, 0o755))
+		makeAbsDirLink(t, filepath.Join(worktrees, "demo"), elsewhere)
+		aside, err := readSetAside(context.Background(), filepath.Join(worktrees, "demo"))
+		if err != nil || !slices.Equal(aside.commits, []string{unreadableCommit}) {
+			t.Errorf("read %+v, %v; want only a commit without a name", aside, err)
+		}
+	})
+}
+
+// A listed file is marked by what is in it, and only when it is a file of the worktree
+// itself.
+func TestTheMarkOfAFileIsReadThroughNoLink(t *testing.T) {
+	root, elsewhere := tempRootDir(t), tempRootDir(t)
+	wtWrite(t, filepath.Join(root, "sub", "mine.txt"), "mine\n")
+	wtWrite(t, filepath.Join(elsewhere, "mine.txt"), "mine\n")
+	makeAbsDirLink(t, filepath.Join(root, "linked"), elsewhere)
+	// Windows lets not everybody make one. Then the name is free, and reads as "" too.
+	_ = os.Symlink(filepath.Join(elsewhere, "mine.txt"), filepath.Join(root, "sub", "link.txt"))
+	contents := &contentReader{root: root}
+	defer contents.close()
+	for _, tc := range []struct{ rel, want string }{
+		{"sub/mine.txt", digestOf("mine\n")},
+		{"linked/mine.txt", ""},
+		{"sub/link.txt", ""},
+		{"sub/mine.txt", digestOf("mine\n")},
+		{"sub", ""},
+		{"gone/mine.txt", ""},
+	} {
+		if got := contents.sum(filepath.FromSlash(tc.rel)); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.rel, got, tc.want)
+		}
 	}
 }
 

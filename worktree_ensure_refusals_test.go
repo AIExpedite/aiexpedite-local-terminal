@@ -50,13 +50,13 @@ func TestWtFetchArgsTurnsMaintenanceOffWhereGitCan(t *testing.T) {
 		ok      bool
 		want    []string
 	}{
-		{"2.28.9", true, []string{"fetch", "origin", "--prune"}},
-		{"2.29.0", true, []string{"fetch", "--no-auto-maintenance", "origin", "--prune"}},
-		{"2.47.0", true, []string{"fetch", "--no-auto-maintenance", "origin", "--prune"}},
-		{"", false, []string{"fetch", "origin", "--prune"}},
+		{"2.28.9", true, []string{"fetch", "--no-recurse-submodules", "--prune", "--", "origin", "main"}},
+		{"2.29.0", true, []string{"fetch", "--no-recurse-submodules", "--no-auto-maintenance", "--prune", "--", "origin", "main"}},
+		{"2.47.0", true, []string{"fetch", "--no-recurse-submodules", "--no-auto-maintenance", "--prune", "--", "origin", "main"}},
+		{"", false, []string{"fetch", "--no-recurse-submodules", "--prune", "--", "origin", "main"}},
 	} {
 		pinWorktreeGitVersion(t, tc.version, tc.ok)
-		if got := wtFetchArgs("origin", "--prune"); !slices.Equal(got, tc.want) {
+		if got := wtFetchArgs([]string{"--prune"}, "origin", "main"); !slices.Equal(got, tc.want) {
 			t.Errorf("git %q: %q, want %q", tc.version, got, tc.want)
 		}
 	}
@@ -84,7 +84,7 @@ func gitCommandsRun(t *testing.T, subcommand string, run func()) []string {
 }
 
 func TestEveryPlatformFetchTurnsMaintenanceOff(t *testing.T) {
-	if v, ok := worktreeGitVersion(); !ok || !slices.Contains(wtFetchArgs(), "--no-auto-maintenance") {
+	if v, ok := worktreeGitVersion(); !ok || !slices.Contains(wtFetchArgs(nil, "origin"), "--no-auto-maintenance") {
 		t.Skipf("git %q has no --no-auto-maintenance", v)
 	}
 	fx := newWorktreeFixture(t)
@@ -106,7 +106,7 @@ func TestEveryPlatformFetchTurnsMaintenanceOff(t *testing.T) {
 		t.Fatalf("fetches = %q, want the ensure's, the base ref's and the companion's", fetches)
 	}
 	for _, f := range fetches {
-		if !strings.HasPrefix(f, "--no-auto-maintenance ") {
+		if !slices.Contains(strings.Fields(f), "--no-auto-maintenance") {
 			t.Errorf("git fetch %s: maintenance is not turned off", f)
 		}
 	}
@@ -124,7 +124,7 @@ func TestARescuePushCarriesNoMaintenanceFlag(t *testing.T) {
 			t.Fatalf("remove = %+v, %v; want the rescue pushed", res, err)
 		}
 	})
-	if len(pushes) != 1 || strings.Contains(pushes[0], "maintenance") {
+	if len(pushes) != 1 || strings.Contains(pushes[0], "-auto-maintenance") {
 		t.Fatalf("pushes = %q, want one without a maintenance flag", pushes)
 	}
 }

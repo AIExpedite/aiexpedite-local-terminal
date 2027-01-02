@@ -255,13 +255,23 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	res.Path, res.Rel = wt.Abs, wt.Rel
 	res.ChecksPassed = append(res.ChecksPassed, "path_policy")
 
-	mainRepo, err := resolveMainRepoPath(req.MainRepo)
-	if err != nil {
+	if err := checkGitNames(strings.TrimSpace(req.Remote), strings.TrimSpace(req.DefaultBranch)); err != nil {
 		return res, err
+	}
+	// A main repository that git cannot read (mainErr) says nothing about the folder, which
+	// then stays, as one that is not registered.
+	ctx, mainRepo, mainErr := openMainRepository(ctx, req.MainRepo, false)
+	switch {
+	case wtGitTimedOut(mainErr):
+		// git said nothing about the repository, and nothing was looked at yet.
+		res.setBusy(worktreeBusyStatusTimeout, 0, mainErr.Error())
+		return res, nil
+	case mainErr != nil && (!wt.Exists || worktreePolicyRuleOf(mainErr) != ""):
+		return res, mainErr
 	}
 
 	if req.ReportOnly {
-		return reportWorktreeOnly(ctx, mainRepo, wt, req, res), nil
+		return reportWorktreeOnly(ctx, mainRepo, mainErr, wt, req, res), nil
 	}
 	if err := req.reviewBindingMissingError(); err != nil {
 		return res, err
@@ -325,8 +335,20 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	// would answer `kept: not_registered`, for a person, about a folder that
 	// is gone. It takes the folder-already-gone branch instead, under the
 	// fence already held.
-	if _, lerr := os.Lstat(wt.Abs); errors.Is(lerr, fs.ErrNotExist) {
+	//
+	// Which folder it is, too: everything below reads that one, and only that one
+	// may be what the rename moves (removeThroughTrash).
+	proved, err := worktreeIdentity(wt)
+	switch {
+	case errors.Is(err, fs.ErrNotExist) && mainErr != nil:
+		return res, mainErr
+	case errors.Is(err, fs.ErrNotExist):
 		return removeRecordOfGoneFolderFenced(ctx, wt, mainRepo, req, res)
+	case errors.Is(err, errStrictLink):
+		return res, policyRefusal(rulePathComponentIsLink, err.Error()+"; the policy never moves or deletes through one")
+	case err != nil:
+		res.Kept, res.KeptReason, res.Detail = true, keptReasonNotRegistered, err.Error()
+		return res, nil
 	}
 	if busy := featureFolderBusy(ctx, wt, minIdle); busy != nil {
 		res.setBusy(busy.Reason, busy.ObservedAge, busy.Detail)
@@ -336,7 +358,10 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 	worktreeRemoveAfterBusyCheck()
 
 	// Step 0: the admin directory name, read WHILE the worktree exists.
-	adminDir, err := wtAdminDir(ctx, mainRepo, wt.Abs)
+	adminDir, err := "", mainErr
+	if err == nil {
+		adminDir, err = wtAdminDir(ctx, mainRepo, wt.Abs)
+	}
 	if err != nil {
 		if wtGitTimedOut(err) {
 			// git said nothing: a timeout is not "not registered".
@@ -345,7 +370,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		}
 		code := wtRegistrationCodeOf(err)
 		if req.discardsUnregistered() && registrationCodeDiscardable(code) {
-			return discardUnregisteredFolder(ctx, wt, mainRepo, req, res)
+			return discardUnregisteredFolder(ctx, wt, proved, mainRepo, req, res)
 		}
 		res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonNotRegistered, code, err.Error()
 		return res, nil
@@ -438,7 +463,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			return res, nil
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "submodule_commits_pushed")
-		if state.Dirty || stateErr != nil {
+		if state.Dirty || len(state.foreign) > 0 || stateErr != nil {
 			res.DirtyPaths = state.DirtyPaths
 			res.ChangesDiscarded = true
 		}
@@ -529,6 +554,12 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			}
 			res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, work.KeptReason, keptCodeSubmoduleWork, work.Detail
 			return res, nil
+		}
+		if len(state.foreign) > 0 && reviewed == nil {
+			// None of the repositories proved above, and its history is in the folder. An
+			// owner's discard looks at that history, right before the rename.
+			serr := res.setSnapshotNotTaken(state, nestedRepositoryError(wt.Abs, state.foreign[0]))
+			return res, serr
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "submodules_pushed_and_clean")
 
@@ -691,7 +722,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 		res.DirtyPaths = state.DirtyPaths
 		// Right before the rename, because the review does not cover every such
 		// repository: one over files that did not change is in no status.
-		nested, nerr := wtNestedWork(ctx, wt.Abs, adminDir)
+		nested, nerr := wtNestedWork(ctx, wt.Abs, adminDir, reviewed.seen.foreign...)
 		if wtGitTimedOut(nerr) {
 			res.setBusy(worktreeBusyStatusTimeout, 0, nerr.Error())
 			return res, nil
@@ -705,14 +736,24 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (worktreeRem
 			return res, nil
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "nested_repositories_pushed")
-		out, err := removeThroughTrash(ctx, wt, adminDir, false, nil, reviewed, res)
+		out, err := removeThroughTrash(ctx, wt, proved, adminDir, false, nil, reviewed, res)
 		if err == nil && out.Removed {
 			out.ChangesDiscarded = true
 			out.ChecksPassed = append(out.ChecksPassed, checkUncommittedDiscarded)
 		}
 		return out, err
 	}
-	return removeThroughTrash(ctx, wt, adminDir, !discard, snap, nil, res)
+	return removeThroughTrash(ctx, wt, proved, adminDir, !discard, snap, nil, res)
+}
+
+// worktreeIdentity is which folder wt is, reached from its root through no link.
+func worktreeIdentity(wt resolvedWorktreePath) (folderIdentity, error) {
+	folder, err := openStrictBelow(wt.Root, wt.Rel)
+	if err != nil {
+		return folderIdentity{}, err
+	}
+	defer folder.Close()
+	return folder.identity()
 }
 
 // setSnapshotNotTaken turns res into the answer for a snapshot that was not
@@ -917,7 +958,7 @@ func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath
 	}
 	res.reportLostSnapshot(req, saved)
 	worktreeRemoveBeforeRecordRemoval(adminDir)
-	if _, derr := linkSafeRemoveAll(adminDir); derr != nil {
+	if derr := removeAdminRecord(adminDir); derr != nil {
 		return res, fmt.Errorf("removing the admin record %s: %w", adminDir, derr)
 	}
 	res.AdminDirRemoved = true
@@ -986,10 +1027,9 @@ var removeWorktreeUnpushedCommits = wtUnpushedCommits
 //   - only that exact path, recomputed from the RESOLVED worktree rather than
 //     taken from `filepath.Dir`, so nothing above it can ever be named. The
 //     `aixwt` root itself is shared and is never touched;
-//   - only when it is already empty. `removeOne` is non-recursive, so there is
-//     no walk here that could follow anything;
-//   - the whole path chain was proved link-free by the policy
-//     (`checkWorktreePathLinkFree`) before the removal ran.
+//   - only when it is already empty. `removeOneWithin` is non-recursive, so
+//     there is no walk here that could follow anything;
+//   - it is reached from the root through no link, at the moment it goes.
 func pruneEmptyFeatureDir(wt resolvedWorktreePath) bool {
 	dir := filepath.Join(wt.Root, worktreeRootSegment, wt.FeatureFolder)
 	if dir != filepath.Dir(wt.Abs) {
@@ -999,7 +1039,7 @@ func pruneEmptyFeatureDir(wt resolvedWorktreePath) bool {
 	if err != nil || len(entries) > 0 {
 		return false
 	}
-	return removeOne(dir) == nil
+	return removeOneWithin(wt.Root, dir) == nil
 }
 
 // findAdminDirForPath locates the one admin directory under
@@ -1061,10 +1101,51 @@ func clearStaleAdminRecord(ctx context.Context, mainRepo, adminDir, path string)
 			"the worktree at %s is gone from disk, but git's admin record of it at %s was left alone because %v; recover or push that work from the record, then run git worktree prune in %s and prepare again; nothing was changed",
 			path, adminDir, why, mainRepo))
 	}
-	if _, err := linkSafeRemoveAll(adminDir); err != nil {
+	if err := removeAdminRecord(adminDir); err != nil {
 		return fmt.Errorf("clearing the stale admin record %s of %s: %w", adminDir, path, err)
 	}
 	return nil
+}
+
+// adminRecordBase is the common git directory an admin record is in:
+// `<common>/worktrees/<name>`. What is above it is the repository's own path;
+// `worktrees` and everything below it is written by every git command run in a
+// worktree, a coding agent's included, so it is reached through no link.
+func adminRecordBase(adminDir string) string { return filepath.Dir(filepath.Dir(adminDir)) }
+
+// openAdminRecord opens an admin record, reached through no link.
+func openAdminRecord(adminDir string) (*strictDir, error) {
+	worktrees := filepath.Dir(adminDir)
+	return openStrictBelow(filepath.Dir(worktrees), filepath.Join(filepath.Base(worktrees), filepath.Base(adminDir)))
+}
+
+// readAdminRecordFile is the text of the file called name in an admin record, one of those
+// git keeps a line in.
+func readAdminRecordFile(adminDir, name string) (string, error) {
+	record, err := openAdminRecord(adminDir)
+	if err != nil {
+		return "", err
+	}
+	defer record.Close()
+	raw, _, err := record.readFile(name, gitPointerLimit)
+	return strings.TrimSpace(string(raw)), err
+}
+
+// removeAdminRecord removes one admin record and everything in it.
+func removeAdminRecord(adminDir string) error {
+	_, err := linkSafeRemoveWithin(adminRecordBase(adminDir), adminDir, nil)
+	return err
+}
+
+// replaceAdminRecordFile makes data the whole of the file called name in an
+// admin record. What was there is replaced, never written into.
+func replaceAdminRecordFile(adminDir, name string, data []byte) error {
+	record, err := openAdminRecord(adminDir)
+	if err != nil {
+		return err
+	}
+	defer record.Close()
+	return record.replaceFile(name, data, 0o600)
 }
 
 // adminRecordSubmoduleReposError says why adminDir is not just stale
@@ -1248,15 +1329,13 @@ func adminRecordWorktreeRefsError(adminDir string) error {
 // them too. A HEAD that cannot be read, or a check that fails, counts as a
 // detached commit.
 func adminRecordDetachedCommitError(ctx context.Context, adminDir string) error {
-	headPath := filepath.Join(adminDir, "HEAD")
-	raw, err := os.ReadFile(headPath)
+	head, err := readAdminRecordFile(adminDir, "HEAD")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("whether its HEAD %s is detached at an unsaved commit cannot be read (%v)", headPath, err)
+		return fmt.Errorf("whether its HEAD is detached at an unsaved commit cannot be read (%v)", err)
 	}
-	head := strings.TrimSpace(string(raw))
 	if head == "" || strings.HasPrefix(head, "ref:") {
 		return nil
 	}
@@ -1451,17 +1530,16 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 
 // adminRecordBackPointer is the `<path>/.git` an admin record's `gitdir` file
 // names, absolute and cleaned: the one reading of that back-pointer, shared by
-// findAdminDirForPath, adminRecordNotOursError and trashRecordWorktree
-// (worktree_trash.go), so none of them can read a record differently from
-// another. git writes it absolute, or, under `worktree.useRelativePaths` (git
+// findAdminDirForPath and adminRecordNotOursError (worktree_trash.go), so
+// neither can read a record differently from
+// the other. git writes it absolute, or, under `worktree.useRelativePaths` (git
 // 2.48), relative to the admin record itself, which is resolved against
 // adminDir. An empty one is an error.
 func adminRecordBackPointer(adminDir string) (string, error) {
-	raw, err := os.ReadFile(filepath.Join(adminDir, "gitdir"))
+	back, err := readAdminRecordFile(adminDir, "gitdir")
 	if err != nil {
 		return "", err
 	}
-	back := strings.TrimSpace(string(raw))
 	if back == "" {
 		return "", errors.New("its back-pointer is empty")
 	}
@@ -1561,7 +1639,7 @@ func evictWorktreeDeps(ctx context.Context, req worktreeEvictDepsRequest) (workt
 		return res, err
 	}
 	res.Path, res.Rel = wt.Abs, wt.Rel
-	if _, err := resolveMainRepoPath(req.MainRepo); err != nil {
+	if ctx, _, err = openMainRepository(ctx, req.MainRepo, false); err != nil {
 		return res, err
 	}
 	if !wt.Exists {
@@ -1594,7 +1672,7 @@ func evictWorktreeDeps(ctx context.Context, req worktreeEvictDepsRequest) (workt
 		if req.DryRun {
 			continue
 		}
-		stats, derr := linkSafeRemoveAll(abs)
+		stats, derr := linkSafeRemoveWithin(wt.Root, abs, nil)
 		if derr != nil {
 			res.Kept = append(res.Kept, worktreeKeptDir{Dir: dir, Reason: "delete_failed", Detail: derr.Error()})
 			continue

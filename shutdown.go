@@ -15,7 +15,7 @@
 //     offlineSince is persisted and lastSeen reset.
 //     Retries within the supplied context budget.
 //  3. Sub-process teardown    — only after the backend is informed do we
-//     kill the CLI sessions, ttyd, tmux, and the
+//     kill the CLI sessions and the
 //     persistent PowerShell helper. This avoids a
 //     race where killing children stops the
 //     goroutine before the HTTP round-trip
@@ -28,7 +28,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -189,9 +188,9 @@ func gracefulShutdown(ctx context.Context, cfg *Config) {
 }
 
 // tearDownSubprocesses kills the children spawned by the agent: the CLI
-// sessions (generic session_start children and every resident manager's),
-// ttyd, the tmux session, and (on Windows) the persistent PowerShell helper.
-// Idempotent and safe to call multiple times.
+// sessions (generic session_start children and every resident manager's) and
+// (on Windows) the persistent PowerShell helper. Idempotent and safe to call
+// multiple times.
 //
 // ctx carries the CALLER's remaining deadline — the one the OS actually gives
 // us — and bounds the session teardown below. A nil ctx (or one without a
@@ -265,15 +264,6 @@ func tearDownSubprocesses(ctx context.Context) {
 
 	// Cleanup GCS storage client (closes idle HTTP/2 streams cleanly).
 	CloseStorageClient()
-
-	// Stop ttyd cleanly so the local web terminal port is released.
-	if ttydCmd != nil && ttydCmd.Process != nil {
-		_ = ttydCmd.Process.Kill()
-		_, _ = ttydCmd.Process.Wait() // avoid zombie
-	}
-
-	// Kill the tmux session (ignore error if it never existed).
-	_ = exec.Command("tmux", "kill-session", "-t", tmuxTarget()).Run()
 }
 
 // IsShutdownInProgress is exposed for tests and for the receive loop's

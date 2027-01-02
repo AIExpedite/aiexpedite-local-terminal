@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,23 +97,30 @@ func TestMakeCLIUsageRefreshFailureResult_CarriesRefreshMetadata(t *testing.T) {
 	}
 }
 
+// A failure receipt is signed with this computer's secret, so only a refresh
+// that terminal-service signed may get one. An oversized refresh is the one that
+// is answered without being run.
 func TestSignedCLIUsageFailureRequiresVerifiedChallenge(t *testing.T) {
-	cfg := &Config{AgentID: "agent-1", CommandSecret: "secret"}
-	cmd := commandMsg{ID: "cmd-1", Command: "__cli_usage_refresh__", Args: []string{}, Ts: 123, AgentID: "agent-1", RefreshID: "refresh-1"}
-	if canPublishSignedCLIUsageFailure(cmd, cfg) {
-		t.Fatal("unsigned challenge must not receive a signed failure receipt")
+	f := newReceiveFixture(t)
+	refresh := commandMsg{ID: "cmd-1", Command: "__cli_usage_refresh__", Ts: time.Now().UnixMilli(), RefreshID: "refresh-1",
+		Input: strings.Repeat("x", maxPubSubCatalogMessageBytes+1)}
+
+	unsigned := f.frame(refresh)
+	unsigned.cmd.Signature = ""
+	f.deliver(unsigned.reencoded(t))
+	for _, res := range f.results() {
+		if res.Receipt != "" || res.Type == "__cli_usage_refresh_result__" {
+			t.Fatalf("an unsigned refresh got a signed failure receipt: %+v", res)
+		}
 	}
-	payload := signaturePayload{ID: cmd.ID, Command: cmd.Command, Args: cmd.Args, Ts: cmd.Ts, RefreshID: cmd.RefreshID}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
+
+	f.reset()
+	d := f.deliver(f.frame(refresh))
+	if len(f.results()) != 1 || d.acks != 1 {
+		t.Fatalf("a signed oversized refresh published %d results (acks %d), want 1", len(f.results()), d.acks)
 	}
-	cmd.Signature = generateHMAC(string(data), cfg.CommandSecret)
-	if !canPublishSignedCLIUsageFailure(cmd, cfg) {
-		t.Fatal("valid signed challenge should permit a signed failure receipt")
-	}
-	res := makeCLIUsageRefreshFailureResult(cmd, cfg, "usage result rejected")
-	if res.ReceiptVersion != 1 || res.Receipt == "" || res.ChallengeTs != cmd.Ts {
+	res := f.results()[0]
+	if res.ReceiptVersion != 1 || res.Receipt == "" || res.ChallengeTs != refresh.Ts || res.RefreshID != "refresh-1" {
 		t.Fatalf("missing signed failure receipt metadata: %#v", res)
 	}
 }

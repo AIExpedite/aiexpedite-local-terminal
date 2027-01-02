@@ -14,11 +14,15 @@
 // architecture` is a symlink to `frontend/eslint-rules`. So this is the common
 // case, not the rare one.
 //
-// Why not os.RemoveAll: it is link-safe for the ENTRY it removes, but it decides
-// what to descend from os.ReadDir's type bits alone — and since Go 1.23 a
-// Windows junction is NOT reported as ModeSymlink, so a junction reads as a
-// plain directory and is descended. isWorktreeLink's os.Readlink probe is what
-// closes that, and it has to run on every entry.
+// AND IT NEVER LOOKS TWICE. Each folder is opened relative to the folder it is in,
+// with an open that fails on a link, and is listed and emptied through that
+// handle (strict_dir.go). Programs may still be at work in there: what changed
+// between the listing and the open is refused and reported, and a later pass, or a
+// person, deals with it.
+//
+// Why not os.RemoveAll: it does not follow links either, but it says nothing of
+// what it removed, never pauses, and on Windows cannot remove a file whose name is
+// reserved there (`nul`).
 //
 // Why not `git worktree remove`: it deletes the working tree recursively itself
 // — that is its job, and `--force` only waives the dirty / locked refusals. So
@@ -32,9 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
-	"runtime"
 )
 
 const (
@@ -66,167 +68,177 @@ func (s *linkSafeDeleteStats) add(o linkSafeDeleteStats) {
 // linkSafeRemoveAll removes path and everything beneath it WITHOUT ever
 // descending a symlink or a Windows junction. An absent path is success with
 // zero stats, so a retry after a partial failure is safe.
+//
+// Links in the path ABOVE its last name are followed, so that part must be one
+// this computer's owner decided. Where anything else could have changed it, use
+// linkSafeRemoveBelow.
 func linkSafeRemoveAll(path string) (linkSafeDeleteStats, error) {
-	return linkSafeRemoveAllPaced(path, nil)
+	return linkSafeRemoveBelow(filepath.Dir(path), filepath.Base(path), nil)
 }
 
-// linkSafeRemoveAllPaced is linkSafeRemoveAll calling pace after every unlink,
-// so a long delete can give way to other work: the trash reaper sleeps in it
-// while sessions run (worktree_trash.go). A nil pace is no pace.
-func linkSafeRemoveAllPaced(path string, pace func()) (linkSafeDeleteStats, error) {
-	var stats linkSafeDeleteStats
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return stats, nil
-		}
-		return stats, err
-	}
+// linkSafeRemoveBelow removes rel and everything beneath it. rel is reached from
+// the trusted folder base through no link. pace is called after every unlink, so a
+// long delete can give way to other work: the trash reaper sleeps in it while
+// sessions run (worktree_trash.go). A nil pace is no pace.
+func linkSafeRemoveBelow(base, rel string, pace func()) (linkSafeDeleteStats, error) {
 	if pace == nil {
 		pace = func() {}
 	}
-	err = linkSafeRemoveEntry(path, info, 0, &stats, pace)
-	return stats, err
+	w := linkSafeWalk{pace: pace}
+	parent, name, err := openStrictParent(base, rel)
+	if err == nil {
+		defer parent.Close()
+		var e strictEntry
+		if e, err = parent.lstat(name); err == nil {
+			err = w.remove(parent, e, 0)
+		}
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	return w.stats, err
 }
 
-// linkSafeRemoveEntry removes one lstat'd entry. info MUST come from os.Lstat
-// (or os.DirEntry.Info of a ReadDir entry, which is also lstat-based): a
-// Stat-derived mode describes the link TARGET and would send the walk through
-// it. pace runs after every unlink.
-func linkSafeRemoveEntry(path string, info os.FileInfo, depth int, stats *linkSafeDeleteStats, pace func()) error {
-	if depth > linkSafeDeleteMaxDepth {
-		return fmt.Errorf("refusing to delete below %d levels at %s: the layout is cyclic or pathological", linkSafeDeleteMaxDepth, path)
-	}
-	// A link is UNLINKED. Checked before IsDir(), because a Windows junction
-	// and a directory symlink both report IsDir() and descending either is the
-	// 2026-09-17 incident.
-	if isWorktreeLink(info, path) {
-		if err := removeOne(path); err != nil {
-			return err
-		}
-		stats.Links++
-		pace()
-		return nil
-	}
-	if !info.IsDir() {
-		if err := removeOne(path); err != nil {
-			return err
-		}
-		stats.Files++
-		if sz := info.Size(); sz > 0 {
-			stats.Bytes += sz
-		}
-		pace()
-		return nil
-	}
-	// A real directory its owner cannot write or enter, on Linux and macOS (an
-	// in-repo Go module cache is 0555, so is a vendored read-only tree): none
-	// of its children can be unlinked until it can, because there an unlink is
-	// decided by the parent's permission. It is made owner-writable first,
-	// through no link: makeDirOwnerWritable opens it with O_NOFOLLOW, so a
-	// folder swapped for a link since the lstat above is never changed, and
-	// never a link's target. Failing that, the child's unlink fails and is
-	// reported as before. Windows reads no such bit on a folder (a no-op).
-	if info.Mode().Perm()&0o700 != 0o700 {
-		if cerr := makeDirOwnerWritable(path); cerr != nil {
-			logLocalOnly("[worktree] could not make %s writable before deleting what is in it: %v", path, cerr)
-		}
-	}
-	entries, err := os.ReadDir(path)
+// linkSafeRemoveWithin is linkSafeRemoveBelow for an absolute path inside base.
+func linkSafeRemoveWithin(base, path string, pace func()) (linkSafeDeleteStats, error) {
+	rel, err := filepath.Rel(base, path)
 	if err != nil {
-		// An unreadable directory is never force-deleted around: report it.
-		return fmt.Errorf("reading %s: %w", path, err)
+		return linkSafeDeleteStats{}, err
 	}
-	for _, e := range entries {
-		childInfo, infoErr := e.Info()
-		if infoErr != nil {
-			if errors.Is(infoErr, fs.ErrNotExist) {
-				continue // vanished under us; nothing to delete
-			}
-			return fmt.Errorf("lstat %s: %w", filepath.Join(path, e.Name()), infoErr)
+	return linkSafeRemoveBelow(base, rel, pace)
+}
+
+// linkSafeWalk is one delete.
+type linkSafeWalk struct {
+	stats linkSafeDeleteStats
+	pace  func()
+}
+
+// linkSafeBeforeOpen runs once a folder was seen to be one, before it is opened. A
+// test seam: a test swaps the folder for a link there.
+var linkSafeBeforeOpen = func(path string) {}
+
+// remove removes e, which was seen in parent. What is gone by the time it is
+// reached is nothing to remove.
+func (w *linkSafeWalk) remove(parent *strictDir, e strictEntry, depth int) error {
+	if depth > linkSafeDeleteMaxDepth {
+		return fmt.Errorf("refusing to delete below %d levels at %s: the layout is cyclic or pathological", linkSafeDeleteMaxDepth, parent.at(e.name))
+	}
+	if e.kind == strictFolder {
+		linkSafeBeforeOpen(parent.at(e.name))
+		dir, err := parent.dir(e.name)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil
+		case errors.Is(err, errStrictLink), errors.Is(err, errStrictNotFolder):
+			return fmt.Errorf("not deleted, because something replaced a folder while it was being deleted: %w", err)
+		case err != nil:
+			return err
 		}
-		if err := linkSafeRemoveEntry(filepath.Join(path, e.Name()), childInfo, depth+1, stats, pace); err != nil {
+		err = w.empty(dir, depth)
+		// Closed before the folder goes: an open handle keeps its name on older
+		// Windows file systems.
+		dir.Close()
+		if err != nil {
 			return err
 		}
 	}
-	if err := removeOne(path); err != nil {
+	err := parent.removeEntry(e)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	stats.Dirs++
-	pace()
+	switch e.kind {
+	case strictFolder:
+		w.stats.Dirs++
+	case strictLink:
+		w.stats.Links++
+	default:
+		w.stats.Files++
+		w.stats.Bytes += max(e.size, 0)
+	}
+	w.pace()
 	return nil
 }
 
-// removeOne unlinks exactly one entry, retrying once after clearing a
-// read-only bit. os.Remove on Windows maps to DeleteFile for a file and
-// RemoveDirectory for a directory, a junction or a directory symlink — in every
-// case it unlinks the entry itself and never its target.
-//
-// The retry is Windows-only, and never for a link. Only Windows refuses to
-// unlink a file for its own read-only attribute; on Linux and macOS what
-// refuses an unlink is the parent directory's permission, which a chmod of the
-// entry does not change. And os.Chmod FOLLOWS a symlink there (Go has no
-// lchmod): a link to a sibling checkout inside a read-only folder of the trash
-// would otherwise have its TARGET made 0666, a write outside the trash.
-func removeOne(path string) error {
-	err := os.Remove(path)
-	if err == nil || errors.Is(err, fs.ErrNotExist) {
-		return nil
+// empty removes everything in dir.
+func (w *linkSafeWalk) empty(dir *strictDir, depth int) error {
+	// On Linux and macOS a folder its owner may not write to keeps everything in
+	// it, because there an unlink is decided by the folder's permission. Failing
+	// that, the unlink below fails and is reported.
+	if err := dir.makeOwnerWritable(); err != nil {
+		logLocalOnly("[worktree] could not make %s writable before deleting what is in it: %v", dir.path, err)
 	}
-	if runtime.GOOS != "windows" {
-		return fmt.Errorf("removing %s: %w", path, err)
+	entries, err := dir.list()
+	if err != nil {
+		// An unreadable directory is never force-deleted around: report it.
+		return fmt.Errorf("reading %s: %w", dir.path, err)
 	}
-	if info, lerr := os.Lstat(path); lerr != nil || isWorktreeLink(info, path) || (!info.Mode().IsRegular() && !info.IsDir()) {
-		return fmt.Errorf("removing %s: %w", path, err)
-	}
-	// A read-only file (npm and pip both leave some) refuses to unlink on
-	// Windows until the attribute goes.
-	if chmodErr := os.Chmod(path, 0o666); chmodErr == nil {
-		if err2 := os.Remove(path); err2 == nil || errors.Is(err2, fs.ErrNotExist) {
-			return nil
+	for _, e := range entries {
+		if err := w.remove(dir, e, depth+1); err != nil {
+			return err
 		}
 	}
-	return fmt.Errorf("removing %s: %w", path, err)
+	return nil
+}
+
+// removeOneWithin removes exactly one thing: a file, a link itself (never its
+// target), or an empty folder. path is inside the trusted folder base and is reached
+// from it through no link. What is already gone is success.
+func removeOneWithin(base, path string) error {
+	parent, name, err := openStrictParentOf(base, path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.remove(name)
 }
 
 // countReparsePoints walks path and returns how many symlinks and junctions it
 // holds, without following or removing any. The scan a clone has to pass
 // (§4.3.1) and a cheap way for a test to assert the walk's frame of reference.
 func countReparsePoints(path string) (int, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return 0, nil
+	parent, name, err := openStrictParent(filepath.Dir(path), filepath.Base(path))
+	if err == nil {
+		defer parent.Close()
+		var e strictEntry
+		if e, err = parent.lstat(name); err == nil {
+			return countLinksIn(parent, e)
 		}
-		return 0, err
 	}
-	if isWorktreeLink(info, path) {
-		return 1, nil
-	}
-	if !info.IsDir() {
+	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
 	}
-	entries, err := os.ReadDir(path)
+	return 0, err
+}
+
+func countLinksIn(parent *strictDir, e strictEntry) (int, error) {
+	switch e.kind {
+	case strictLink:
+		return 1, nil
+	case strictOther:
+		return 0, nil
+	}
+	dir, err := parent.dir(e.name)
+	if err != nil {
+		return 0, err
+	}
+	defer dir.Close()
+	entries, err := dir.list()
 	if err != nil {
 		return 0, err
 	}
 	total := 0
-	for _, e := range entries {
-		childInfo, infoErr := e.Info()
-		if infoErr != nil {
-			continue
-		}
-		child := filepath.Join(path, e.Name())
-		if isWorktreeLink(childInfo, child) {
-			total++
-			continue
-		}
-		if childInfo.IsDir() {
-			n, nerr := countReparsePoints(child)
-			if nerr != nil {
-				return total, nerr
-			}
-			total += n
+	for _, child := range entries {
+		n, cerr := countLinksIn(dir, child)
+		total += n
+		if cerr != nil {
+			return total, cerr
 		}
 	}
 	return total, nil

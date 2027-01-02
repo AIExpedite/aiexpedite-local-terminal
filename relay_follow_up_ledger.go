@@ -1451,10 +1451,9 @@ var errFollowUpRefusedAtStdin = errors.New("follow-up attempt refused at the std
 // broker's own expiry, so an unfenced delivery could run a message the broker
 // has already expired and replaced. When the field is absent the deadline
 // therefore comes from the SIGNED ts plus the attempt window, the same bound
-// fenceReason applies. Only a command with no timestamp at all (the
-// backwards-compatible case isCommandStaleAfter also admits) has no deadline
-// to apply; a `fu_…` turn id is only ever minted by a follow-up-aware broker,
-// which always signs a ts.
+// fenceReason applies. Only a command with no timestamp at all has no deadline
+// to apply, and none gets this far: receiveCommand refuses it as stale
+// (isCommandStaleAfter).
 func followUpTurnExpired(cmd commandMsg, turnID string, now time.Time) bool {
 	if !strings.HasPrefix(turnID, relayFollowUpTurnPrefix) {
 		return false

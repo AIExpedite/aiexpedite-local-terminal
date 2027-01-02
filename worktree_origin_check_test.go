@@ -160,7 +160,7 @@ func TestAssertWorktreeBaseRefEdges(t *testing.T) {
 	})
 	t.Run("a slow extra fetch ends at its limit", func(t *testing.T) {
 		fx := newWorktreeFixture(t)
-		wtMustGit(t, fx.MainRepo, "config", "remote.origin.uploadpack", "sleep 20; git-upload-pack")
+		personsGitSetting(t, "remote.origin.uploadpack", "sleep 20; git-upload-pack")
 		before := readGitConfig(t, fx.MainRepo)
 		prior := worktreeBaseFetchTimeout
 		worktreeBaseFetchTimeout = 300 * time.Millisecond
@@ -212,7 +212,7 @@ func TestEnsureStalledFetchStillAnswers(t *testing.T) {
 		if !keepBase {
 			fx.dropTrackingRefs(t)
 		}
-		wtMustGit(t, fx.MainRepo, "config", "remote.origin.uploadpack", "sleep 20; git-upload-pack")
+		personsGitSetting(t, "remote.origin.uploadpack", "sleep 20; git-upload-pack")
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeCreationReserve+2*time.Second)
 		t.Cleanup(cancel)
 		started := time.Now()

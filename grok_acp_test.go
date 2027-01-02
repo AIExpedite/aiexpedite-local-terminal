@@ -1710,7 +1710,7 @@ func TestGrokACPManager_Send_RejectsNonObjectFrame(t *testing.T) {
 }
 
 // TestGrokACPManager_Send_BatchArrayDoesNotBypassCwdGate is the regression
-// test for the bypass the rereview surfaced: with WorkspaceRoot set, a
+// test for the bypass the rereview surfaced: with a start folder set, a
 // JSON-RPC batch array carrying a `session/new` with an outside cwd used to
 // pass validateGrokACPSendCwd silently (array unmarshal into the
 // method/params probe yielded an error the function swallowed). The
@@ -1727,11 +1727,11 @@ func TestGrokACPManager_Send_BatchArrayDoesNotBypassCwdGate(t *testing.T) {
 		t.Fatalf("eval root: %v", err)
 	}
 	fixture := &GrokACPSession{
-		ID:            id,
-		status:        "ended",
-		WorkspaceRoot: resolvedRoot,
-		done:          make(chan struct{}),
-		streamDone:    make(chan struct{}),
+		ID:         id,
+		status:     "ended",
+		ranIn:      startedIn(t, resolvedRoot),
+		done:       make(chan struct{}),
+		streamDone: make(chan struct{}),
 	}
 	close(fixture.done)
 	close(fixture.streamDone)

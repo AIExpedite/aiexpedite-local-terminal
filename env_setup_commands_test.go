@@ -73,7 +73,7 @@ func TestExecuteApprovalGate(t *testing.T) {
 	// A timeout never auto-approves a sign-in, even with allow-on-timeout.
 	signIn := commandMsg{Command: envSignInCommand, Args: signInArgs(t, []string{"codex", "login"}, ""), RiskLevel: riskReadOnly}
 	g := executeApprovalGate(cfg, al, signIn)
-	if got := applyTimeoutPolicy(ApprovalDeny, &Config{ApprovalTimeoutAction: "allow"}, g.PolicyCommand); got != ApprovalDeny {
+	if got := applyTimeoutPolicy(ApprovalNoAnswer, &Config{ApprovalTimeoutAction: "allow"}, g.PolicyCommand); got != ApprovalDeny {
 		t.Fatalf("allow-on-timeout approved a sign-in: %v", got)
 	}
 

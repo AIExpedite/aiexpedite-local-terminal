@@ -149,7 +149,7 @@ func fetchWorktreeBaseBranch(ctx context.Context, mainRepo, remote, base, absent
 		return policyRefusal(ruleFetchFailed, absent+", and no time was left to fetch it")
 	}
 	refspec := fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", base, remote, base)
-	_, err := wtRunGitIn(ctx, mainRepo, timeout, wtFetchArgs("--no-tags", remote, refspec)...)
+	_, err := wtRunGitIn(ctx, mainRepo, timeout, wtFetchArgs([]string{"--no-tags"}, remote, refspec)...)
 	if err != nil {
 		var ge *wtGitError
 		if errors.As(err, &ge) && !ge.TimedOut &&

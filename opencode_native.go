@@ -54,10 +54,10 @@ package main
 //   on the workstation, so a headless turn must not block on one. The launch is
 //   gated by: (1) per-device "Enable OpenCode chat sessions" opt-in,
 //   (2) workspace membership + device ownership checks in terminal-service,
-//   (3) parent orchestration approval for terminal access, (4) working-directory
-//   scope re-verified on every turn (containedCwd), (5) process registration +
-//   orphan cleanup limited to AIExpedite-owned PIDs, (6) redacted telemetry (no
-//   prompts/secrets). The prompt is delivered on stdin from an owner-only
+//   (3) parent orchestration approval for terminal access, (4) every turn runs in
+//   the folder the session was started in, or not at all (work_folder.go),
+//   (5) process registration + orphan cleanup limited to AIExpedite-owned PIDs,
+//   (6) redacted telemetry (no prompts/secrets). The prompt is delivered on stdin from an owner-only
 //   (0600) temp file rather than argv, so it never appears in a process listing
 //   and is not subject to the Windows CreateProcess ~32KB argv ceiling.
 
@@ -124,14 +124,12 @@ type OpenCodeNativeSession struct {
 	// stream (or the storage-dir snapshot fallback) after the first successful
 	// turn and passed as `--session` on every later turn.
 	NativeSessionID string
-	Cwd             string
-	// WorkspaceRoot is the session's own symlink-resolved start cwd, retained
-	// so each turn can re-verify Cwd right before launch. See containedCwd for
-	// why the check has to run per turn rather than only at Start.
-	WorkspaceRoot string
-	WorkspaceID   string
-	UID           string
-	StartedAt     time.Time
+	// folder is the folder the session was started in. Every turn runs there, or
+	// not at all (work_folder.go).
+	folder      workFolder
+	WorkspaceID string
+	UID         string
+	StartedAt   time.Time
 	// Bounded transcript for replay recovery (user/assistant pairs).
 	Transcript []openCodeTurn
 	// LaunchArgs are the START's `--model` / `--variant`
@@ -290,9 +288,7 @@ func (m *OpenCodeNativeManager) StartWithArgs(id, cwd string, workspaceID, uid, 
 		return fmt.Errorf("cwd %q is not a directory", cwd)
 	}
 
-	// Resolve the start cwd through symlinks; the resolved value becomes the
-	// session's OWN workspace root, which each later Send re-resolves against.
-	resolvedCwd, err := containedCwd(cwd, "")
+	folder, err := openWorkFolder(cwd)
 	if err != nil {
 		return err
 	}
@@ -321,14 +317,13 @@ func (m *OpenCodeNativeManager) StartWithArgs(id, cwd string, workspaceID, uid, 
 	}
 
 	session := &OpenCodeNativeSession{
-		ID:            id,
-		Cwd:           cwd,
-		WorkspaceRoot: resolvedCwd,
-		WorkspaceID:   workspaceID,
-		UID:           uid,
-		StartedAt:     time.Now(),
-		status:        "idle",
-		publishFn:     publishFn,
+		ID:          id,
+		folder:      folder,
+		WorkspaceID: workspaceID,
+		UID:         uid,
+		StartedAt:   time.Now(),
+		status:      "idle",
+		publishFn:   publishFn,
 		// Seeded in the literal, before registration, so a Send racing the tail
 		// of Start cannot observe a startable session not yet told which
 		// conversation it continues (that window silently starts fresh).
@@ -338,7 +333,7 @@ func (m *OpenCodeNativeManager) StartWithArgs(id, cwd string, workspaceID, uid, 
 	// The session's directory joins the feature-folder fence before the
 	// session exists (worktree_busy.go): its turns run there, one process at
 	// a time, and between them nothing else would say so.
-	if err := registerLiveWorkDir(id, resolvedCwd); err != nil {
+	if err := registerLiveWorkDir(id, folder.path); err != nil {
 		return err
 	}
 	m.sessions[id] = session
@@ -484,14 +479,13 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 	fmt.Printf("%s[opencode-native] Turn on %s (resume=%v)%s\n",
 		colorCyan, id, useNativeResume, colorReset)
 
-	// Re-resolve the cwd for this turn: symlink-free and workspace-contained.
-	// Resolving per turn just before launch closes the start→send symlink-swap
-	// TOCTOU that Start's earlier check cannot (no process launches until now).
-	runDir, cwdErr := containedCwd(session.Cwd, session.WorkspaceRoot)
-	if cwdErr != nil {
-		return m.publishTurnError(session, publishFn,
-			fmt.Sprintf("cwd containment revalidation failed: %v", cwdErr))
+	// The turn runs in the folder the session was started in, or not at all.
+	letGo, err := session.folder.hold()
+	if err != nil {
+		return m.publishTurnError(session, publishFn, err.Error())
 	}
+	defer letGo()
+	runDir := session.folder.path
 
 	// No usable native id but prior turns exist (never captured, lost across a
 	// device restart, or the binary predates resume): replay the bounded
@@ -506,7 +500,7 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 	// apart from one a concurrent local TUI created — see captureOpenCodeNativeID.
 	beforeIDs := listOpenCodeSessionIDs(runDir)
 
-	result := m.runOneShot(session, runDir, executable, promptToSend, nativeID, turnTimeout,
+	result := m.runOneShot(session, executable, promptToSend, nativeID, turnTimeout,
 		"opencode-native:"+id, publishFn)
 	if result.err != nil {
 		return m.publishTurnError(session, publishFn, result.err.Error())
@@ -544,7 +538,7 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 		replayPrompt := buildOpenCodeReplayPrompt(session.Transcript, text)
 		beforeIDs = listOpenCodeSessionIDs(runDir)
 
-		result2 := m.runOneShot(session, runDir, executable, replayPrompt, "", turnTimeout,
+		result2 := m.runOneShot(session, executable, replayPrompt, "", turnTimeout,
 			"opencode-native:"+id+":replay", publishFn)
 		if result2.err != nil {
 			return m.publishTurnError(session, publishFn, fmt.Sprintf("replay failed: %v", result2.err))
@@ -647,7 +641,7 @@ func (m *OpenCodeNativeManager) SendTurn(id, text string, publishFn PublishFunc,
 	// Preflight marshaled size: JSON escaping can push an under-cap payload over
 	// Pub/Sub's 10 MB limit, and newSessionPublishFn only LOGS publish failures.
 	// Treat oversize as an explicit turn error before claiming success.
-	msg, err := withOpenCodeCompletion(msg, result.text, result.finalText, usedReplay)
+	msg, err = withOpenCodeCompletion(msg, result.text, result.finalText, usedReplay)
 	if err != nil {
 		return m.publishTurnError(session, publishFn, err.Error())
 	}
@@ -788,7 +782,7 @@ func killOpenCodeProcessTree(cmd *exec.Cmd) {
 // concurrently (required to avoid pipe deadlock), and waits for exit.
 func (m *OpenCodeNativeManager) runOneShot(
 	session *OpenCodeNativeSession,
-	runDir, executable, prompt, nativeID string,
+	executable, prompt, nativeID string,
 	turnTimeout time.Duration,
 	registryLabel string,
 	publishFn PublishFunc,
@@ -814,7 +808,7 @@ func (m *OpenCodeNativeManager) runOneShot(
 	// effort ride on every turn, whichever conversation it runs in, with the
 	// effort spelled the way the installed OpenCode reads it (opencode_variant.go:
 	// OpenCode 2 has no `--variant`).
-	args, effortNote := openCodeArgsForInstalled(executable, runDir,
+	args, effortNote := openCodeArgsForInstalled(executable, session.folder.path,
 		buildOpenCodeNativeTurnArgs(nativeID, session.LaunchArgs))
 	if effortNote != "" {
 		fmt.Printf("%s[opencode-native] Session %s: %s%s\n", colorYellow, session.ID, effortNote, colorReset)
@@ -824,7 +818,7 @@ func (m *OpenCodeNativeManager) runOneShot(
 		Path:       executable,
 		Args:       args,
 		Env:        sanitizeOpenCodeEnv(os.Environ()),
-		Dir:        runDir,
+		Dir:        session.folder.path,
 		PromptFile: promptPath,
 		Stdin:      promptFile,
 	})
@@ -854,7 +848,7 @@ func (m *OpenCodeNativeManager) runOneShot(
 	// The turn's spend is owed from the spawn (cliagent_usage_opencode_freshness.go):
 	// its step_finish frames are captured while streaming and committed once
 	// the child is reaped, or an export is owed for a turn that reported none.
-	usageRun := armOpenCodeUsageRunForExecutable(executable, runDir)
+	usageRun := armOpenCodeUsageRunForExecutable(executable, session.folder.path)
 	// A resumed turn's session is known before any frame: record it on the
 	// armed debt now, so a crash before the stream names it stays payable.
 	if isValidOpenCodeSessionID(nativeID) {
@@ -869,7 +863,7 @@ func (m *OpenCodeNativeManager) runOneShot(
 		disarmOpenCodeUsageRun(usageRun)
 		return openCodeRunResult{err: err}
 	}
-	if err := cmd.Start(); err != nil {
+	if err := session.folder.start(cmd); err != nil {
 		abortSessionSpawn(session.ID)
 		disarmOpenCodeUsageRun(usageRun)
 		return openCodeRunResult{

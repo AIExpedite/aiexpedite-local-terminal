@@ -50,6 +50,7 @@ func (sm *SessionManager) startPTYSession(id, command string, cliArgs []string,
 	// The spawn is still recorded in the ledger, and the child still carries
 	// the session's owner marker, so what it leaves behind can be ended.
 	stampSessionSpawnOwner(id, proc)
+	ranIn := folderNow(proc.Dir)
 	if err := beginSessionSpawn(id, nil, proc.Dir); err != nil {
 		// The feature-folder fence refused it: nothing ran.
 		abortSessionSpawn(id)
@@ -66,6 +67,7 @@ func (sm *SessionManager) startPTYSession(id, command string, cliArgs []string,
 		ID:             id,
 		Command:        command,
 		Process:        proc,
+		ranIn:          ranIn,
 		Stdin:          ptmx, // SendInput writes keystrokes to the TUI
 		Stdout:         ptmx, // merged read side; Stderr aliases it (PTY merges streams)
 		Stderr:         ptmx,

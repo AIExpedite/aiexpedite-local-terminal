@@ -194,8 +194,7 @@ func TestArtifactScanRootRefusal_UnknownHomeLeavesTheRootCheck(t *testing.T) {
 func TestCollectSessionArtifacts_RefusedRootIsReportedAsSkipped(t *testing.T) {
 	home := filepath.Join(tempRootDir(t), "home")
 	// No media here, so even a guard that stopped refusing never reaches
-	// GetStorageClient: these tests have no GCS credentials, and a developer's
-	// Application Default Credentials would make a real call.
+	// GetStorageClient: these tests have no registration to sign in with.
 	writeFileAt(t, filepath.Join(home, "notes.txt"), "not media", time.Now())
 	useArtifactScanHome(t, home)
 	cfg := &Config{EnableFileUpload: true, StorageBucket: "b"}
@@ -205,7 +204,7 @@ func TestCollectSessionArtifacts_RefusedRootIsReportedAsSkipped(t *testing.T) {
 	var files []FileInfo
 	var errs []UploadError
 	out := captureStdout(t, func() {
-		files, errs = collectSessionArtifacts(ctx, cfg, "s-home", "ws-1", home, time.Now().Add(-time.Minute))
+		files, errs = collectSessionArtifacts(ctx, cfg, "s-home", "ws-1", folderNow(home), time.Now().Add(-time.Minute))
 	})
 
 	if files != nil || errs != nil {
@@ -219,6 +218,17 @@ func TestCollectSessionArtifacts_RefusedRootIsReportedAsSkipped(t *testing.T) {
 	}
 }
 
+// scanned is what scanCommandArtifacts found for a command that ran in dir.
+func scanned(t *testing.T, id, dir string, start time.Time, timeout time.Duration) []string {
+	t.Helper()
+	found := scanCommandArtifacts(id, folderNow(dir), start, timeout)
+	if found == nil {
+		return nil
+	}
+	defer found.Close()
+	return found.paths
+}
+
 // The one-shot command path does the same against the command's id.
 func TestScanCommandArtifacts_RefusedRootIsReportedAsSkipped(t *testing.T) {
 	start := time.Now()
@@ -226,7 +236,7 @@ func TestScanCommandArtifacts_RefusedRootIsReportedAsSkipped(t *testing.T) {
 
 	var files []string
 	out := captureStdout(t, func() {
-		files = scanCommandArtifacts("cmd-home", home, start, artifactScanTestDeadline)
+		files = scanned(t, "cmd-home", home, start, artifactScanTestDeadline)
 	})
 
 	if len(files) != 0 {
@@ -254,7 +264,7 @@ func TestScanCommandArtifacts_ExpiredBoundStopsTheWalk(t *testing.T) {
 
 	var files []string
 	out := captureStdout(t, func() {
-		files = scanCommandArtifacts("cmd-in-time", project, start, artifactScanTestDeadline)
+		files = scanned(t, "cmd-in-time", project, start, artifactScanTestDeadline)
 	})
 	if got := baseNames(files); len(got) != 1 || got[0] != "shot.png" {
 		t.Fatalf("within its bound the scan must find the screenshot, got %v", got)
@@ -265,7 +275,7 @@ func TestScanCommandArtifacts_ExpiredBoundStopsTheWalk(t *testing.T) {
 
 	// A bound of zero has passed before the walk starts.
 	out = captureStdout(t, func() {
-		files = scanCommandArtifacts("cmd-out-of-time", project, start, 0)
+		files = scanned(t, "cmd-out-of-time", project, start, 0)
 	})
 	if len(files) != 0 {
 		t.Fatalf("a scan past its bound returned %v for upload", files)
@@ -289,8 +299,8 @@ func TestScanCommandArtifacts_CutShortScanUploadsNothing(t *testing.T) {
 	const bound = time.Millisecond
 
 	original := scanOutputFilesSinceFn
-	scanOutputFilesSinceFn = func(ctx context.Context, workDir string, _ time.Time) ([]string, string) {
-		found := []string{filepath.Join(workDir, "early.png"), filepath.Join(workDir, "shot.png")}
+	scanOutputFilesSinceFn = func(ctx context.Context, dir workFolder, _ time.Time) (*foundArtifacts, string) {
+		found := &foundArtifacts{paths: []string{filepath.Join(dir.path, "early.png"), filepath.Join(dir.path, "shot.png")}}
 		select {
 		case <-ctx.Done():
 		case <-time.After(artifactScanTestDeadline):
@@ -305,7 +315,7 @@ func TestScanCommandArtifacts_CutShortScanUploadsNothing(t *testing.T) {
 
 	var files []string
 	out := captureStdout(t, func() {
-		files = scanCommandArtifacts("cmd-cut-short", dir, start, bound)
+		files = scanned(t, "cmd-cut-short", dir, start, bound)
 	})
 
 	if files != nil {

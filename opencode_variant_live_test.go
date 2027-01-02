@@ -138,11 +138,7 @@ func runOpenCodeLiveNativeTurn(t *testing.T, startArgs []string) string {
 	sess := injectOpenCodeSession(t, m, id, dir)
 	sess.LaunchArgs = openCodeNativeLaunchArgs(startArgs)
 
-	runDir, err := containedCwd(dir, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	spelled, note := openCodeArgsForInstalled(resolveOpenCodeExecutable(), runDir,
+	spelled, note := openCodeArgsForInstalled(resolveOpenCodeExecutable(), sess.folder.path,
 		buildOpenCodeNativeTurnArgs("", sess.LaunchArgs))
 	argv := strings.Join(spelled, " ")
 	t.Logf("start %q -> turn argv %q", startArgs, argv)
@@ -153,7 +149,7 @@ func runOpenCodeLiveNativeTurn(t *testing.T, startArgs []string) string {
 	var mu sync.Mutex
 	var errorsSeen []string
 	completed := false
-	err = m.Send(id, openCodeLivePrompt, func(r resultMsg) {
+	err := m.Send(id, openCodeLivePrompt, func(r resultMsg) {
 		mu.Lock()
 		defer mu.Unlock()
 		if r.Status == "error" || strings.HasSuffix(r.Type, "_error") {

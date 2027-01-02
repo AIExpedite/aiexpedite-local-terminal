@@ -568,18 +568,13 @@ func TestOpenCodeNativeEnvelopePublishable_RejectsOversize(t *testing.T) {
 // capability probe (there is no real `opencode` binary in CI).
 func injectOpenCodeSession(t *testing.T, m *OpenCodeNativeManager, id, cwd string) *OpenCodeNativeSession {
 	t.Helper()
-	resolved, err := containedCwd(cwd, "")
-	if err != nil {
-		t.Fatalf("resolve cwd: %v", err)
-	}
 	s := &OpenCodeNativeSession{
-		ID:            id,
-		Cwd:           cwd,
-		WorkspaceRoot: resolved,
-		WorkspaceID:   "ws",
-		UID:           "uid",
-		StartedAt:     time.Now(),
-		status:        "idle",
+		ID:          id,
+		folder:      startedIn(t, cwd),
+		WorkspaceID: "ws",
+		UID:         "uid",
+		StartedAt:   time.Now(),
+		status:      "idle",
 	}
 	m.mu.Lock()
 	m.sessions[id] = s
@@ -685,31 +680,6 @@ func TestOpenCodeNativeManager_SecondConcurrentSendIsRefused(t *testing.T) {
 	err := m.Send(id, "second prompt", func(resultMsg) {}, time.Second)
 	if err == nil || !strings.Contains(err.Error(), "turn in flight") {
 		t.Fatalf("expected a turn-in-flight refusal, got %v", err)
-	}
-}
-
-func TestOpenCodeNativeManager_SendRefusesCwdOutsideSessionRoot(t *testing.T) {
-	// A cwd component swapped for a symlink between start and send resolves
-	// elsewhere and must not be able to run OpenCode outside the directory the
-	// session was started in.
-	m := NewOpenCodeNativeManager()
-	id := "sess-escape"
-	root := t.TempDir()
-	outside := t.TempDir()
-
-	s := injectOpenCodeSession(t, m, id, root)
-	s.Cwd = outside // simulate the post-start swap
-
-	var frames []resultMsg
-	err := m.Send(id, "hello", func(r resultMsg) { frames = append(frames, r) }, time.Second)
-	if err == nil {
-		t.Fatal("expected the escaped cwd to be refused")
-	}
-	if len(frames) == 0 || frames[0].Type != "opencode_native_error" {
-		t.Fatalf("expected a published opencode_native_error frame, got %#v", frames)
-	}
-	if !strings.Contains(frames[0].Output, "containment") {
-		t.Fatalf("error frame should name the containment failure: %q", frames[0].Output)
 	}
 }
 
@@ -1324,7 +1294,7 @@ func TestOpenCodeNativeSend_PublishesConversationIDOnSuccess(t *testing.T) {
 	id := "sess-oc-convid-success"
 	m.mu.Lock()
 	m.sessions[id] = &OpenCodeNativeSession{
-		ID: id, Cwd: t.TempDir(), WorkspaceID: "ws", UID: "uid", StartedAt: time.Now(), status: "idle",
+		ID: id, folder: startedIn(t, t.TempDir()), WorkspaceID: "ws", UID: "uid", StartedAt: time.Now(), status: "idle",
 		NativeSessionID: "ses-abc",
 	}
 	m.mu.Unlock()
@@ -1364,7 +1334,7 @@ func TestOpenCodeNativeSend_NoConversationIDOnFailedTurn(t *testing.T) {
 	id := "sess-oc-convid-failure"
 	m.mu.Lock()
 	m.sessions[id] = &OpenCodeNativeSession{
-		ID: id, Cwd: t.TempDir(), WorkspaceID: "ws", UID: "uid", StartedAt: time.Now(), status: "idle",
+		ID: id, folder: startedIn(t, t.TempDir()), WorkspaceID: "ws", UID: "uid", StartedAt: time.Now(), status: "idle",
 		NativeSessionID: "ses-should-not-leak",
 	}
 	m.mu.Unlock()

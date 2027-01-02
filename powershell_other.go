@@ -42,11 +42,6 @@ func RestartPowerShell() error {
 	return fmt.Errorf("PowerShell not supported on this platform")
 }
 
-// IsPersistentPSPwsh always returns false on non-Windows platforms.
-func IsPersistentPSPwsh() bool {
-	return false
-}
-
 // GetTrackedCwd always returns empty on non-Windows platforms.
 func GetTrackedCwd() string {
 	return ""

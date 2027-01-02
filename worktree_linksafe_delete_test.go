@@ -139,7 +139,7 @@ func TestLinkSafeRemoveAllPacedCallsThePaceAfterEveryUnlink(t *testing.T) {
 	makeAbsDirLink(t, filepath.Join(tree, "src", "linked"), sibling)
 
 	paced := 0
-	stats, err := linkSafeRemoveAllPaced(tree, func() { paced++ })
+	stats, err := linkSafeRemoveWithin(base, tree, func() { paced++ })
 	if err != nil {
 		t.Fatalf("paced delete failed: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestLinkSafeRemoveAllPacedCallsThePaceAfterEveryUnlink(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(plain, "dir", "f.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stats, err = linkSafeRemoveAllPaced(plain, nil)
+	stats, err = linkSafeRemoveWithin(base, plain, nil)
 	if err != nil {
 		t.Fatalf("nil pace: %v", err)
 	}

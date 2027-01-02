@@ -27,7 +27,7 @@ const cwdOutsideGrantFolderRejectionCode = "CWD_OUTSIDE_GRANT_FOLDER"
 // be resolved or the real working directory leaves the real fence, the command
 // is refused with CWD_OUTSIDE_GRANT_FOLDER.
 // Returns true when the command was handled (refused) and settled.
-func refuseCwdOutsideFence(ctx context.Context, topic *pubsub.Publisher, m *pubsub.Message, cmd commandMsg, cfg *Config) bool {
+func refuseCwdOutsideFence(ctx context.Context, topic *pubsub.Publisher, m commandDelivery, cmd commandMsg, cfg *Config) bool {
 	if cmd.CwdFence == "" {
 		return false
 	}

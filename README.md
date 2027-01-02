@@ -272,13 +272,17 @@ which applies immediately.
 ### What happens when a command isn't on the list
 
 The app doesn't just fail — it asks you, with a dialog showing the exact command
-and where it would run:
+and the folder it would run in:
 
-- **Yes** — run it this once.
-- **No** — always allow this command from now on. The pattern is appended to
-  `allowed-commands.txt` (marked `# Added by user approval`) and takes effect
-  right away.
-- **Cancel** — deny it. The task is told the command was refused.
+| To… | On Windows | On macOS |
+| --- | --- | --- |
+| run it this once | **Yes** | **Yes** |
+| always allow this command from now on | **No** | **Always** |
+| deny it | **Cancel** | **No** |
+
+"Always allow" appends the pattern to `allowed-commands.txt` (marked
+`# Added by user approval`) and takes effect right away. If you deny a command,
+the task is told that it was refused.
 
 If you don't answer within 60 seconds the dialog closes and the command is
 **denied**. Denials are recorded in the security log.
@@ -297,6 +301,11 @@ yourself. The sign-in commands of the tools AI Expedite sets up (`gh auth login
 --oauth`, `opencode auth login`, `agy`) are built into the app and open without
 asking, because you chose them on the setup card; any other sign-in asks you
 first, showing the exact command.
+
+AI Expedite can also keep a separate working copy of a repository for each piece
+of work. The built-in steps that create and clean up these copies run `git`, so
+they follow what your list says about `git`. With `git *` on the list, as it is
+by default, they run. Without it, the app asks you once for each repository.
 
 ---
 
@@ -382,6 +391,8 @@ Everything lives in one folder:
 | --- | --- |
 | `config.json` | Your settings and this device's credentials. Don't share it. |
 | `allowed-commands.txt` | The allow list described above. |
+| `repositories.json` | The git repositories that the built-in working-copy steps may use. |
+| `command-ledger/` | Which commands were already handled, so that none runs twice. Entries are deleted after two days. |
 | `cli/` | The `aiexpedite` command, for the tools that AI Expedite starts here. |
 | `logs/agent.log` | What the app has been doing. Rotated automatically and capped in size. |
 | `security.log` | Security events: denials, approvals, overrides, update verification. |
@@ -417,7 +428,7 @@ looking at the right account in the web app.
 **A task says a command was denied.**
 The command didn't match the allow list and either you declined the prompt or it
 timed out. Add a pattern for it via **Edit Allow List**, or re-run and choose
-"No" (always allow) at the prompt.
+to always allow it at the prompt ("No" on Windows, "Always" on macOS).
 
 **A tool isn't found when a task runs it.**
 The app uses your normal environment, so the tool needs to be installed and on

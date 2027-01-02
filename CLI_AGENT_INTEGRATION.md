@@ -1196,11 +1196,12 @@ closes that gap by reading the server **while it exists**:
 
 - **Armed at every spawn.** The arm sites are
   [`runOneShot`](antigravity_native.go) (native chat, `"native turn"`),
-  [`runPTYCommand`](pty_session_unix.go) (tty=true session + `execute`,
+  [`startPTYSession`](pty_session_manager_unix.go) (tty=true session,
   `"PTY session"`), [`StartSession`](session.go) (pipe session path,
   `"pipe session"`, released in `waitForExit`),
-  [`runLocalCommandUnix`](pubsub.go) (tty=false `execute` — the bare-exec route,
-  which a DIRECT `agy …` takes on Windows too, `"local execute"`) and
+  [`runLocalCommandUnix`](pubsub.go) (`execute`, which ignores `tty` — the
+  bare-exec route, which a DIRECT `agy …` takes on Windows too,
+  `"local execute"`) and
   [`runLocalCommandWindows`](pubsub.go) (the WRAPPED Windows transport chain,
   `"windows execute"`). Native chat calls
   `startAntigravityQuotaCapture` directly — it already knows it is spawning

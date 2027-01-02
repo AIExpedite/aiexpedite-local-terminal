@@ -149,7 +149,7 @@ func readOnlyRefusalResult(cmd commandMsg, agentID, reason string) resultMsg {
 // settled) the message. Bracketed like the other pre-admission rejections:
 // once a replacement process has sealed the drain the message is Nacked so
 // the replacement answers it.
-func refuseReadOnlyCommand(ctx context.Context, topic *pubsub.Publisher, m *pubsub.Message, cmd commandMsg, cfg *Config) bool {
+func refuseReadOnlyCommand(ctx context.Context, topic *pubsub.Publisher, m commandDelivery, cmd commandMsg, cfg *Config) bool {
 	reason := readOnlyCommandRefusal(cmd)
 	if reason == "" {
 		return false

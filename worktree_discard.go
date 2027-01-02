@@ -164,8 +164,9 @@ type worktreeRemoveReport struct {
 // worktreeReview is what a review of a worktree covers.
 type worktreeReview struct {
 	head      string // "" when it cannot be read
-	status    string // `git status -z`, byte for byte
+	status    string // `git status -z`, byte for byte (worktreeStatusZ)
 	statusErr error
+	foreign   []string // the folders in it that are another repository's
 	aside     setAside
 	mark      string // workMark
 }
@@ -180,7 +181,7 @@ func readWorktreeReview(ctx context.Context, path string) (worktreeReview, error
 	} else if wtGitTimedOut(err) {
 		return r, err
 	}
-	r.status, r.statusErr = wtGitReadRaw(ctx, path, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	r.status, r.foreign, r.statusErr = worktreeStatusZ(ctx, path)
 	if err = wtTimeoutOnly(r.statusErr); err != nil {
 		return r, err
 	}
@@ -198,19 +199,14 @@ func (r worktreeReview) digest() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// entries is the status' entries. The old path of a rename or a copy is a record
-// of its own after its entry, and is left out.
+// entries is the status' entries, without the old path of a rename or a copy.
 func (r worktreeReview) entries() []string {
 	if r.statusErr != nil {
 		return nil
 	}
 	var entries []string
-	recs := splitNul(r.status)
-	for i := 0; i < len(recs); i++ {
-		entries = append(entries, recs[i])
-		if len(recs[i]) >= 2 && strings.ContainsAny(recs[i][:2], "RC") {
-			i++
-		}
+	for _, e := range splitStatusZ(r.status) {
+		entries = append(entries, e.line)
 	}
 	return entries
 }
@@ -267,6 +263,8 @@ var maxMarkedFiles, maxMarkedBytes = 5000, int64(256 << 20)
 // ctx's: it ended before every file was read.
 func markFiles(ctx context.Context, h io.Writer, root string, listed []string) error {
 	files, bytes := maxMarkedFiles, maxMarkedBytes
+	contents := &contentReader{root: root}
+	defer contents.close()
 	add := func(path string, info fs.FileInfo) {
 		rel, _ := filepath.Rel(root, path)
 		if info == nil {
@@ -276,7 +274,7 @@ func markFiles(ctx context.Context, h io.Writer, root string, listed []string) e
 		is := ""
 		if info.Mode().IsRegular() && files > 0 && info.Size() <= bytes {
 			files, bytes = files-1, bytes-info.Size()
-			is = contentSum(path)
+			is = contents.sum(rel)
 		}
 		if is == "" {
 			is = fmt.Sprintf("%d %s", info.ModTime().UnixNano(), fileChangeStamp(path))
@@ -333,24 +331,50 @@ func markFiles(ctx context.Context, h io.Writer, root string, listed []string) e
 	return nil
 }
 
-// contentSum is the sha256 of the file at path, "" when it cannot be read.
-func contentSum(path string) string {
-	f, err := os.Open(path)
+// contentReader reads files below root, each reached through no link. Files come folder by
+// folder, so it keeps the folder of the last one open.
+type contentReader struct {
+	root   string
+	rel    string // of folder
+	folder *strictDir
+}
+
+func (r *contentReader) close() {
+	r.folder.Close()
+	r.folder = nil
+}
+
+// sum is the sha256 of the file at rel, "" when it cannot be read, or grows meanwhile.
+func (r *contentReader) sum(rel string) string {
+	if at := filepath.Dir(rel); r.folder == nil || at != r.rel {
+		r.close()
+		folder, err := openStrictBelow(r.root, at)
+		if err != nil {
+			return ""
+		}
+		r.rel, r.folder = at, folder
+	}
+	f, info, err := r.folder.openRegular(filepath.Base(rel))
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if n, err := io.Copy(h, io.LimitReader(f, info.Size()+1)); err != nil || n > info.Size() {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 // reportWorktreeOnly answers a review (`reportOnly`): it changes nothing, and
-// takes no fence, so the folder may be in use.
-func reportWorktreeOnly(ctx context.Context, mainRepo string, wt resolvedWorktreePath, req worktreeRemoveRequest, res worktreeRemoveResult) worktreeRemoveResult {
-	adminDir, err := wtAdminDir(ctx, mainRepo, wt.Abs)
+// takes no fence, so the folder may be in use. mainErr is why git cannot read the main
+// repository.
+func reportWorktreeOnly(ctx context.Context, mainRepo string, mainErr error, wt resolvedWorktreePath,
+	req worktreeRemoveRequest, res worktreeRemoveResult) worktreeRemoveResult {
+	adminDir, err := "", mainErr
+	if err == nil {
+		adminDir, err = wtAdminDir(ctx, mainRepo, wt.Abs)
+	}
 	if wtGitTimedOut(err) {
 		res.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
 		return res
@@ -397,7 +421,7 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 			report.KeptReason, report.KeptCode = reason, code
 		}
 	}
-	nested, err := wtNestedWork(ctx, wt.Abs, adminDir)
+	nested, err := wtNestedWork(ctx, wt.Abs, adminDir, review.foreign...)
 	if wtGitTimedOut(err) {
 		return nil, err
 	}
@@ -461,6 +485,9 @@ type setAside struct {
 // unreadableCommit stands for a commit, or edits, whose name cannot be read.
 const unreadableCommit = "unreadable"
 
+// setAsideLimit is far more than any file it is read from holds.
+const setAsideLimit = 16 << 20
+
 // The files it is read from, and a step that names a commit, such as
 // `pick 1a2b3c4 subject` or `fixup -C 1a2b3c4`.
 var (
@@ -485,24 +512,33 @@ func wtSetAside(ctx context.Context, path string, gitDir ...string) (setAside, e
 }
 
 // readSetAside reads it from gitDir, the worktree's own git directory, which need
-// not be one that git can still use: git is asked only about refs in reftable.
+// not be one that git can still use: git is asked only about refs in reftable. A link in
+// there is not followed, and reads as a commit that cannot be read.
 func readSetAside(ctx context.Context, gitDir string) (aside setAside, err error) {
-	// text is what the file holds, and false when there is no file.
-	text := func(path string) (string, bool) {
-		raw, err := os.ReadFile(path)
+	record, err := openAdminRecord(gitDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return setAside{}, nil
+	}
+	if err != nil {
+		return setAside{commits: []string{unreadableCommit}}, nil
+	}
+	defer record.Close()
+	// textIn is what the file holds, and false when there is no file.
+	textIn := func(folder *strictDir, name string) (string, bool) {
+		raw, err := folder.readFileBelow(name, setAsideLimit)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return unreadableCommit, true
 		}
 		return strings.TrimSpace(string(raw)), err == nil
 	}
-	in := func(name string) string { return filepath.Join(gitDir, filepath.FromSlash(name)) }
+	text := func(name string) (string, bool) { return textIn(record, name) }
 	for _, name := range setAsideEditFiles {
-		if edits, ok := text(in(name)); ok {
+		if edits, ok := text(name); ok {
 			aside.edits = append(aside.edits, edits)
 		}
 	}
 	for _, name := range setAsideCommitFiles {
-		held, ok := text(in(name))
+		held, ok := text(name)
 		if !ok || name == "BISECT_START" && held != unreadableCommit && !gitShaPattern.MatchString(held) {
 			continue // no such file, or the name of the branch the bisect began on
 		}
@@ -514,7 +550,7 @@ func readSetAside(ctx context.Context, gitDir string) (aside setAside, err error
 		}
 	}
 	for _, name := range setAsideStepFiles {
-		steps, _ := text(in(name))
+		steps, _ := text(name)
 		if steps == unreadableCommit {
 			aside.commits = append(aside.commits, unreadableCommit)
 		}
@@ -522,19 +558,42 @@ func readSetAside(ctx context.Context, gitDir string) (aside setAside, err error
 			aside.commits = append(aside.commits, step[1])
 		}
 	}
-	_ = filepath.WalkDir(in("refs"), func(path string, d fs.DirEntry, err error) error {
-		commit := ""
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			commit = unreadableCommit
-		} else if err == nil && !d.IsDir() {
-			commit, _ = text(path)
+	var refsIn func(folder *strictDir, name string, depth int) error
+	refsIn = func(folder *strictDir, name string, depth int) error {
+		if depth > maxLookDepth {
+			return fmt.Errorf("%s has folders more than %d deep", folder.path, maxLookDepth)
 		}
-		// Anything else is a lock, or a ref that names another ref.
-		if commit == unreadableCommit || gitShaPattern.MatchString(commit) {
-			aside.commits = append(aside.commits, commit)
+		refs, err := folder.dir(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
 		}
-		return nil
-	})
+		if err != nil {
+			return err
+		}
+		defer refs.Close()
+		entries, err := refs.list()
+		for _, e := range entries {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			if e.kind == strictFolder {
+				if err = refsIn(refs, e.name, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			// Anything else is a lock, or a ref that names another ref.
+			if commit, _ := textIn(refs, e.name); commit == unreadableCommit || gitShaPattern.MatchString(commit) {
+				aside.commits = append(aside.commits, commit)
+			}
+		}
+		return err
+	}
+	if err := refsIn(record, "refs", 1); wtGitTimedOut(err) {
+		return setAside{}, err
+	} else if err != nil {
+		aside.commits = append(aside.commits, unreadableCommit)
+	}
 	refs, err := refTableRefs(ctx, gitDir, setAsideTableRefs...)
 	if wtGitTimedOut(err) {
 		return setAside{}, err
@@ -694,7 +753,7 @@ func (d *reviewedDiscard) unchangedInTrash(ctx context.Context, wt resolvedWorkt
 		return fmt.Sprintf("%s was not removed: its uncommitted work changed during its move into the trash", wt.Abs), true, nil
 	}
 	// A commit in a repository over files that did not change shows in none of these.
-	nested, err := wtNestedWork(ctx, entry, adminDir)
+	nested, err := wtNestedWork(ctx, entry, adminDir, d.seen.foreign...)
 	if err != nil {
 		return fmt.Sprintf("%s was not removed: %v", wt.Abs, err), false, nil
 	}
@@ -728,13 +787,14 @@ func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePa
 // discardUnregisteredFolder removes the folder at wt, which git does not know as
 // a worktree of mainRepo, and at most the one admin record whose back-pointer
 // names its path. The caller holds the fence, found nothing using the folder,
-// and proved the registration code discardable.
+// and proved the registration code discardable, of the folder proved.
 //
 // That record can be what keeps work of this path, although the folder no longer
 // leads to it: the commits only it names are given a rescue branch
 // (rescueRecordCommits), and commits in a submodule's own repository keep the
 // folder.
-func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, mainRepo string, req worktreeRemoveRequest, res worktreeRemoveResult) (worktreeRemoveResult, error) {
+func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, proved folderIdentity, mainRepo string,
+	req worktreeRemoveRequest, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	record, err := findAdminDirForPath(mainRepo, wt.Abs)
 	if err != nil {
 		return res, err
@@ -761,7 +821,7 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, mai
 	// The registration again, last: somebody may have repaired the worktree, or
 	// put a repository of their own here. Its pointer is read before it, and once
 	// more after the rename, so what was judged is what moved.
-	pointer := gitPointerText(wt.Abs)
+	pointer := gitPointer(wt.Abs)
 	_, err = wtAdminDir(ctx, mainRepo, wt.Abs)
 	code := wtRegistrationCodeOf(err)
 	switch {
@@ -786,11 +846,15 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, mai
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "renamed_to_trash")
 	worktreeRemoveAfterTrashRename(entry)
-	if derr := realDirectoryError(entry); derr != nil {
-		return putTrashEntryBack(wt, entry, fmt.Sprintf(
-			"%s was not removed: what was moved into the trash is not a folder (%v)", wt.Abs, derr), res)
+	derr := realDirectoryError(entry)
+	if derr == nil && !proved.isAt(entry) {
+		derr = errors.New("it is another folder")
 	}
-	if gitPointerText(entry) != pointer || isGitDirectory(entry) {
+	if derr != nil {
+		return putTrashEntryBack(wt, entry, fmt.Sprintf(
+			"%s was not removed: what was moved into the trash is not the folder its checks read (%v)", wt.Abs, derr), res)
+	}
+	if gitPointer(entry) != pointer || isGitDirectory(entry) {
 		return putTrashEntryBack(wt, entry, fmt.Sprintf(
 			"%s was not removed: its .git changed, or it became a repository, between its check and its move into the trash", wt.Abs), res)
 	}
@@ -805,7 +869,7 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, mai
 	} else {
 		trashSettled.add(entry)
 	}
-	if perr := unlinkEntryPointer(entry); perr != nil {
+	if perr := unlinkEntryPointer(entry, entry); perr != nil {
 		res.Reclaim, res.TrashEntry, res.TrashPointerLeft = trashReclaimDeferred, filepath.Base(entry), true
 		res.Detail = fmt.Sprintf("moved into the trash, but its .git could not be unlinked (%v); the trash reaper tries again", perr)
 		res.ChecksPassed = append(res.ChecksPassed, checkUnregisteredDiscarded)
@@ -876,20 +940,17 @@ func unlinkUnregisteredSubmodulePointers(ctx context.Context, wt resolvedWorktre
 	return unlinkGitmodulesPointers(ctx, trashDirOf(wt.Root), entry)
 }
 
-// gitPointerText is what stands at dir's `.git`: a pointer file's text, or the
-// kind of anything else.
-func gitPointerText(dir string) string {
-	ptr := filepath.Join(dir, ".git")
-	info, err := os.Lstat(ptr)
+// gitPointer is what stands at dir's `.git`: a hash of a pointer file's text, or the kind
+// of anything else.
+func gitPointer(dir string) string {
+	info, err := os.Lstat(filepath.Join(dir, ".git"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return "none"
 	}
 	if err != nil || !info.Mode().IsRegular() {
 		return "not a pointer file"
 	}
-	raw, err := os.ReadFile(ptr)
-	if err != nil {
-		return "unreadable"
-	}
-	return "file: " + string(raw)
+	file := contentReader{root: dir}
+	defer file.close()
+	return "file: " + file.sum(".git")
 }

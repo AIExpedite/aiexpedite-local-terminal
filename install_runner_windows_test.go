@@ -75,32 +75,8 @@ func TestClassifyInstallFailure_CaseInsensitiveOutput(t *testing.T) {
 	}
 }
 
-// Finding 1: a clean manager exit with a FAILED PostInstall check must NOT be
-// treated as success — it becomes an explicit InstallOther verification error.
-func TestAttemptOutcome_ExitZeroButVerificationFails(t *testing.T) {
-	spec := DependencySpec{DisplayName: "ttyd", PostInstall: func() bool { return false }}
-	oc, ok := attemptOutcome(spec, "winget", true /*exitOK*/, "winget: Successfully installed", 0, nil)
-	if ok {
-		t.Fatal("exit-zero with failed PostInstall must not be reported as success")
-	}
-	if oc.Kind != InstallOther {
-		t.Fatalf("want InstallOther verification failure, got %v", oc.Kind)
-	}
-	if !strings.Contains(oc.Output, "could not be verified") {
-		t.Errorf("expected a verification-failure diagnostic, got %q", oc.Output)
-	}
-}
-
-func TestAttemptOutcome_PostInstallDetectsSuccessDespiteNonZeroExit(t *testing.T) {
-	// ttyd pattern: manager exit is ignored; PostInstall (PATH probe) is truth.
-	spec := DependencySpec{DisplayName: "ttyd", PostInstall: func() bool { return true }}
-	if _, ok := attemptOutcome(spec, "scoop", false /*exitOK*/, "", 1, nil); !ok {
-		t.Fatal("PostInstall true should report success regardless of exit code")
-	}
-}
-
 func TestAttemptOutcome_NoDetectorTrustsExitZero(t *testing.T) {
-	spec := DependencySpec{DisplayName: "Git"} // no PostInstall, no VerifyCommand
+	spec := DependencySpec{DisplayName: "Git"} // no VerifyCommand
 	if _, ok := attemptOutcome(spec, "winget", true, "", 0, nil); !ok {
 		t.Fatal("no detector + clean exit should be success")
 	}
@@ -346,18 +322,11 @@ func TestHideMinimizedConsole_NoOpWhenNotMinimized(t *testing.T) {
 }
 
 // Diagnostics have to name the package this platform actually installs. On
-// Windows that is the WinGet id, plus the Scoop id when a fallback is wired up
-// (either manager may be the one that failed).
+// Windows that is the WinGet id.
 func TestPlatformPackageID_Windows(t *testing.T) {
 	spec := DependencySpec{DisplayName: "Git", WingetID: "Git.Git", UnixPackage: "git"}
 	if got := platformPackageID(spec); got != "Git.Git" {
 		t.Errorf("platformPackageID = %q, want the WinGet id %q", got, "Git.Git")
-	}
-
-	spec.ScoopID = "ttyd"
-	got := platformPackageID(spec)
-	if !strings.Contains(got, "Git.Git") || !strings.Contains(got, "ttyd") {
-		t.Errorf("platformPackageID = %q, want both the WinGet and Scoop ids", got)
 	}
 
 	summary := installDiagnosticsSummary(

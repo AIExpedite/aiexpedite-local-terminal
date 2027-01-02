@@ -737,12 +737,18 @@ func TestBuildAntigravityInteractiveArgs_PreservesTokensAfterExplicitPrint(t *te
 /* --------------------------------------------------------------------------
    shapePTYExecArgs
    --------------------------------------------------------------------------
-   A tty=true `execute` request routed to the PTY path must get the SAME
-   one-shot argv shaping StartSession applies, otherwise agy/antigravity starts
-   its interactive TUI and hangs until the prompt timeout instead of returning
-   a result. Only antigravity needs shaping; other eligible commands pass
-   through untouched.
+   The one-shot argv shaping sessionLaunchArgs gives a terminal (tty) start at
+   full auto. Without it agy/antigravity starts its interactive TUI and hangs
+   until the prompt timeout instead of returning a result. Only antigravity
+   needs shaping; other commands pass through untouched.
    ------------------------------------------------------------------------ */
+
+func shapePTYExecArgs(command string, args []string) (string, []string) {
+	if isAntigravityCommand(command) {
+		return command, buildAntigravityInteractiveArgs(args)
+	}
+	return command, shapeShellWrappedPTYArgs(command, args)
+}
 
 func TestShapePTYExecArgs_ShapesAntigravity(t *testing.T) {
 	// Direct agy execute: --dangerously-skip-permissions --print <prompt>

@@ -18,10 +18,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -277,6 +279,156 @@ func TestRefuseLinkedComponents(t *testing.T) {
 	}
 }
 
+// seedFixture is a root checkout, a worktree and a folder outside both, which holds
+// secret.env.
+func seedFixture(t *testing.T) (mainRepo string, wt resolvedWorktreePath, outside string) {
+	t.Helper()
+	base := tempRootDir(t)
+	mainRepo, outside = filepath.Join(base, "main"), filepath.Join(base, "outside")
+	wt = resolvedWorktreePath{Root: filepath.Join(base, "root"), Rel: filepath.Join("aixwt", "feature", "demo")}
+	wt.Abs = filepath.Join(wt.Root, wt.Rel)
+	writeTree(t, outside, map[string]string{"secret.env": "secret"})
+	for _, dir := range []string{mainRepo, wt.Abs} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return mainRepo, wt, outside
+}
+
+// The copy of an approved file never reads from outside the root checkout and never
+// writes outside the worktree, whatever an agent or a branch left at either path.
+func TestSeedAllowlistedFiles_StaysInsideBothFolders(t *testing.T) {
+	const file = "config/secret.env"
+	link := func(t *testing.T, target, at string) {
+		if err := os.MkdirAll(filepath.Dir(at), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, at); err != nil {
+			t.Skipf("cannot create a symlink on this host: %v", err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		plant func(t *testing.T, mainRepo, worktree, outside string)
+		want  string // in the note
+	}{
+		"a linked folder in the root checkout": {func(t *testing.T, mainRepo, _, outside string) {
+			makeAbsDirLink(t, filepath.Join(mainRepo, "config"), outside)
+		}, "symlink or junction"},
+		"a linked file in the root checkout": {func(t *testing.T, mainRepo, _, outside string) {
+			link(t, filepath.Join(outside, "secret.env"), filepath.Join(mainRepo, "config", "secret.env"))
+		}, "symlink or junction"},
+		"a hard link in the root checkout": {func(t *testing.T, mainRepo, _, outside string) {
+			writeTree(t, mainRepo, map[string]string{"config/x": "x"})
+			if err := os.Link(filepath.Join(outside, "secret.env"), filepath.Join(mainRepo, "config", "secret.env")); err != nil {
+				t.Skipf("cannot create a hard link on this host: %v", err)
+			}
+		}, "more than one name"},
+		"a folder in the root checkout": {func(t *testing.T, mainRepo, _, _ string) {
+			writeTree(t, mainRepo, map[string]string{file + "/x": "x"})
+		}, "not a regular file"},
+		"a file over the limit": {func(t *testing.T, mainRepo, _, _ string) {
+			writeTree(t, mainRepo, map[string]string{file: strings.Repeat("x", maxSeedFileBytes+1)})
+		}, "1048577 bytes"},
+		"nothing in the root checkout": {func(*testing.T, string, string, string) {}, "is not in the root checkout"},
+		"a linked folder in the worktree": {func(t *testing.T, mainRepo, worktree, outside string) {
+			writeTree(t, mainRepo, map[string]string{file: "approved"})
+			if err := os.Remove(filepath.Join(outside, "secret.env")); err != nil {
+				t.Fatal(err)
+			}
+			makeAbsDirLink(t, filepath.Join(worktree, "config"), outside)
+		}, "symlink or junction"},
+		"a linked file in the worktree that leads to nothing yet": {func(t *testing.T, mainRepo, worktree, outside string) {
+			writeTree(t, mainRepo, map[string]string{file: "approved"})
+			link(t, filepath.Join(outside, "new.env"), filepath.Join(worktree, "config", "secret.env"))
+		}, "symlink or junction"},
+		"a file in the worktree": {func(t *testing.T, mainRepo, worktree, _ string) {
+			writeTree(t, mainRepo, map[string]string{file: "approved"})
+			writeTree(t, worktree, map[string]string{file: "the agent's"})
+		}, "already exists in the worktree"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mainRepo, wt, outside := seedFixture(t)
+			tc.plant(t, mainRepo, wt.Abs, outside)
+			before := treeListing(t, outside)
+			seeded, notes := seedAllowlistedFiles(mainRepo, wt, []string{file}, nil)
+			if len(seeded) != 0 || len(notes) != 1 || !strings.HasPrefix(notes[0], "not seeded: ") || !strings.Contains(notes[0], tc.want) {
+				t.Errorf("seeded %q, notes %q; want it refused with %q", seeded, notes, tc.want)
+			}
+			if raw, err := os.ReadFile(filepath.Join(wt.Abs, "config", "secret.env")); err == nil && string(raw) != "the agent's" {
+				t.Errorf("the worktree now holds %q", raw)
+			}
+			if after := treeListing(t, outside); after != before {
+				t.Errorf("outside changed from %q to %q", before, after)
+			}
+		})
+	}
+}
+
+func TestSeedAllowlistedFiles_CopiesAnApprovedFileOnce(t *testing.T) {
+	mainRepo, wt, _ := seedFixture(t)
+	files := map[string]string{".env": "A=1", "packages/web/.env.local": "B=2"}
+	writeTree(t, mainRepo, files)
+	if err := os.Chmod(filepath.Join(mainRepo, ".env"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{".env", "packages/web/.env.local"}
+	seeded, notes := seedAllowlistedFiles(mainRepo, wt, names, nil)
+	if !slices.Equal(seeded, names) || len(notes) != 0 {
+		t.Fatalf("seeded %q, notes %q", seeded, notes)
+	}
+	wantTree(t, wt.Abs, files)
+	if info, err := os.Stat(filepath.Join(wt.Abs, ".env")); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
+		t.Errorf("a file only its owner could read is now %v (%v)", info.Mode(), err)
+	}
+	if seeded, notes = seedAllowlistedFiles(mainRepo, wt, names, nil); len(seeded) != 0 || len(notes) != 2 {
+		t.Errorf("a second time: seeded %q, notes %q", seeded, notes)
+	}
+}
+
+func TestReportSeededFiles_SaysWhatBecameOfEach(t *testing.T) {
+	mainRepo, wt, outside := seedFixture(t)
+	writeTree(t, mainRepo, map[string]string{"same": "1", "other": "1", "gone": "1", "grown": "1", "hard": "secret"})
+	writeTree(t, wt.Abs, map[string]string{"same": "1", "other": "2", "grown": strings.Repeat("x", maxSeedFileBytes+1), "unknown": "1"})
+	makeAbsDirLink(t, filepath.Join(wt.Abs, "linked"), outside)
+	want := map[string]string{"same": "present", "other": "differs", "gone": "missing", "grown": "differs",
+		"unknown": "present", "linked/secret.env": "unsafe", "../outside/secret.env": "unsafe"}
+	if err := os.Link(filepath.Join(outside, "secret.env"), filepath.Join(wt.Abs, "hard")); err == nil {
+		want["hard"] = "unsafe"
+	}
+	var names []string
+	for name := range want {
+		names = append(names, name)
+	}
+	for _, r := range reportSeededFiles(mainRepo, wt, names) {
+		if r.State != want[r.File] {
+			t.Errorf("%s is %q, want %q", r.File, r.State, want[r.File])
+		}
+		delete(want, r.File)
+	}
+	if len(want) != 0 {
+		t.Errorf("nothing was said about %v", want)
+	}
+}
+
+// treeListing is every path under dir with its content, as one comparable text.
+func treeListing(t *testing.T, dir string) string {
+	t.Helper()
+	var all []string
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, rerr := os.ReadFile(path)
+		all = append(all, path+"="+string(raw))
+		return rerr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(all, "\n")
+}
+
 // quoteJSON is a minimal string quoter for the fixture paths above, which carry
 // Windows separators that a raw JSON literal would read as escapes.
 func quoteJSON(s string) string {
@@ -488,9 +640,8 @@ func TestEnsureWorktreeDoesNotRunRepositoryHooks(t *testing.T) {
 	wtMustGit(t, fx.MainRepo, "commit", "-m", "add hooks")
 	wtMustGit(t, fx.MainRepo, "config", "core.hooksPath", ".myhooks")
 
-	// THE CONTROL, and it has to bypass our own helper: `wtMustGit` goes
-	// through `wtGit`, which now carries the suppression, so a control built on
-	// it could never fire and the test below would pass against nothing.
+	// THE CONTROL: a person's git, with nothing switched off. Without it the
+	// test below could pass against nothing.
 	control := exec.Command("git", "-C", fx.MainRepo, "worktree", "add", "--detach",
 		filepath.Join(fx.Base, "control"), "HEAD")
 	if out, cerr := control.CombinedOutput(); cerr != nil {

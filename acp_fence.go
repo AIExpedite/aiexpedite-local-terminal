@@ -262,6 +262,17 @@ func (f *acpClientFence) checkResponse(rpc jsonRPCFrame) (acpFenceCheck, error) 
 	return acpFenceCheck{responseKey: key}, nil
 }
 
+// opensACPConversation reports whether frame opens a conversation, new or stored,
+// which settles the folder the CLI works in.
+func opensACPConversation(frame string) bool {
+	rpc, _ := parseJSONRPCFrame(frame)
+	switch rpc.Method {
+	case acpMethodSessionNew, acpMethodSessionLoad, acpMethodSessionResume, mspMethodSessionStart:
+		return true
+	}
+	return false
+}
+
 // checkACPSetupCwd requires a session-setup frame's cwd to resolve inside
 // root, the session's own start folder.
 func checkACPSetupCwd(method, cwd, root string) error {

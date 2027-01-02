@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -87,7 +88,7 @@ func stubTrashRenamePause(t *testing.T) *int {
 func stubTrashRename(t *testing.T, rename func(from, to string) error) {
 	t.Helper()
 	prev := trashRename
-	trashRename = rename
+	trashRename = func(_, from, to string) error { return rename(from, to) }
 	t.Cleanup(func() { trashRename = prev })
 }
 
@@ -105,7 +106,7 @@ func onTrashRename(t *testing.T, fn func(entry string)) {
 func failTrashPointerUnlink(t *testing.T) (restore func()) {
 	t.Helper()
 	prev := trashPointerUnlink
-	trashPointerUnlink = func(path string) error { return errors.New("unlink refused by the test") }
+	trashPointerUnlink = func(string, func() error) error { return errors.New("unlink refused by the test") }
 	restore = func() { trashPointerUnlink = prev }
 	t.Cleanup(restore)
 	return restore
@@ -508,6 +509,77 @@ func TestRemoveWorktreePutsTheFolderBackWhenALateWriteLandsInIt(t *testing.T) {
 	if res.TrashEntry != "" || res.Reclaim != "" {
 		t.Fatalf("res = %+v, a busy answer names no trash entry", res)
 	}
+}
+
+// The feature folder is swapped for a link after the last look at it, and the link
+// leads to a folder that holds one of the same name: here somebody's own checkout.
+// Nothing is moved, and so nothing is ever reaped, on a discard too.
+func TestRemoveWorktreeMovesNothingThroughASwappedFolder(t *testing.T) {
+	for _, discard := range []bool{false, true} {
+		t.Run(fmt.Sprintf("discard=%v", discard), func(t *testing.T) {
+			fx, created := busyFixture(t, "feature/swapped-parent")
+			theirs := filepath.Join(filepath.Dir(fx.Root), "their-projects")
+			precious := map[string]string{filepath.Base(created.Path) + "/unpushed.txt": "work"}
+			writeTree(t, theirs, precious)
+			link := filepath.Join(filepath.Dir(fx.Root), "waiting-link")
+			makeAbsDirLink(t, link, theirs)
+			feature := filepath.Dir(created.Path)
+			t.Cleanup(func() { _ = os.Remove(feature) })
+			swapped := false
+			stubTrashRename(t, func(from, to string) error {
+				if !swapped {
+					swapped = true
+					if err := swapForLink(feature, link); err != nil {
+						t.Errorf("premise: %v", err)
+					}
+				}
+				return renameWithin(fx.Root, from, to)
+			})
+			req := fx.removeReq(fx.wtPath("demo"))
+			req.DiscardChanges = discard
+			res, err := removeWorktree(context.Background(), req)
+			if !swapped {
+				t.Fatal("premise: nothing was renamed")
+			}
+			if res.Removed || worktreePolicyRuleOf(err) != rulePathComponentIsLink {
+				t.Errorf("res = %+v, err = %v; want the link refused", res, err)
+			}
+			reapWorktreeTrash(fx.Root)
+			wantTree(t, theirs, precious)
+		})
+	}
+}
+
+// Another folder took the worktree's place after the proofs, and with its name. What
+// was moved is not what they read, so it goes back, on a discard too, which checks
+// nothing else after the rename.
+func TestRemoveWorktreePutsBackAFolderThatIsNotTheOneItChecked(t *testing.T) {
+	fx, created := busyFixture(t, "feature/replaced")
+	theirs := filepath.Join(filepath.Dir(fx.Root), "theirs")
+	precious := map[string]string{"unpushed.txt": "work"}
+	writeTree(t, theirs, precious)
+	replaced := false
+	stubTrashRename(t, func(from, to string) error {
+		if !replaced {
+			replaced = true
+			if err := errors.Join(os.Rename(created.Path, created.Path+".kept"), os.Rename(theirs, created.Path)); err != nil {
+				t.Errorf("premise: %v", err)
+			}
+		}
+		return renameWithin(fx.Root, from, to)
+	})
+	req := fx.removeReq(fx.wtPath("demo"))
+	req.DiscardChanges = true
+	res, err := removeWorktree(context.Background(), req)
+	if err != nil {
+		t.Fatalf("removeWorktree: %v", err)
+	}
+	assertRemoveBusy(t, res, worktreeBusyChanging)
+	if !strings.Contains(res.Detail, "not the folder its checks read") {
+		t.Errorf("res.Detail = %q, want it to say why", res.Detail)
+	}
+	reapWorktreeTrash(fx.Root)
+	wantTree(t, created.Path, precious)
 }
 
 // A check that cannot run proves nothing either way, so it takes the same path:
@@ -1111,7 +1183,7 @@ func TestRemoveWorktreeKeepsARecordGitGaveToAWorktreeAtThePathAgain(t *testing.T
 			t.Fatal(err)
 		}
 		wtMustGit(t, fx.MainRepo, "worktree", "add", created.Path, branch)
-		again, err := wtAdminDir(ctx, fx.MainRepo, created.Path)
+		again, err := wtAdminDir(inRepository(t, ctx, fx.MainRepo), fx.MainRepo, created.Path)
 		if err != nil || pathIdentityKey(again) != pathIdentityKey(adminDir) {
 			t.Fatalf("premise: git gave the new worktree %s (%v), want the freed name %s", again, err, adminDir)
 		}
@@ -1166,11 +1238,11 @@ func TestRemoveWorktreeUnlinksTheSubmodulesPointersBeforeTheRecord(t *testing.T)
 			t.Fatal(err)
 		}
 		prev := trashPointerUnlink
-		trashPointerUnlink = func(path string) error {
+		trashPointerUnlink = func(path string, unlink func() error) error {
 			if filepath.Base(filepath.Dir(path)) == "sub" {
 				return errors.New("unlink refused by the test")
 			}
-			return prev(path)
+			return prev(path, unlink)
 		}
 		t.Cleanup(func() { trashPointerUnlink = prev })
 		res, err := removeWorktree(context.Background(), sw.fx.removeReq(sw.fx.wtPath("demo")))
@@ -1313,8 +1385,8 @@ func TestRemoveWorktreeGoneFolderReadsTheRecordAgainUnderTheFence(t *testing.T) 
 	handRenameIntoTrash(t, fx, fx.wtPath("demo"))
 	var other worktreeEnsureResult
 	prev := trashPointerUnlink
-	trashPointerUnlink = func(path string) error {
-		if err := prev(path); err != nil {
+	trashPointerUnlink = func(path string, unlink func() error) error {
+		if err := prev(path, unlink); err != nil {
 			return err
 		}
 		if other.Path != "" {
@@ -1982,7 +2054,7 @@ func TestReaperComesBackForWhatAPassLeft(t *testing.T) {
 }
 
 // The deletes of a removal and of the reaper are the link-safe walk and
-// removeOne, never os.RemoveAll (which descends a junction read as a folder),
+// removeOneWithin, never os.RemoveAll (which descends a junction read as a folder),
 // and git is never asked to remove a worktree or prune records: `git worktree
 // remove` deletes the tree itself, and `prune` drops every record whose folder
 // is missing. The source says so, per call.
@@ -2262,9 +2334,9 @@ func TestPointerSweepUnlinksTheSubmodulesPointersToo(t *testing.T) {
 		entry := handRenameIntoTrash(t, sw.fx, sw.fx.wtPath("demo"))
 		var unlinked []string
 		prev := trashPointerUnlink
-		trashPointerUnlink = func(path string) error {
+		trashPointerUnlink = func(path string, unlink func() error) error {
 			unlinked = append(unlinked, path)
-			return prev(path)
+			return prev(path, unlink)
 		}
 		t.Cleanup(func() { trashPointerUnlink = prev })
 		if pending := unlinkTrashPointers([]string{sw.fx.Root}); len(pending) != 0 {
@@ -2420,11 +2492,11 @@ func TestRemoveWorktreeGoneFolderRemovesItsRecordWhileAnotherPointerIsPending(t 
 		t.Fatal(err)
 	}
 	prev := trashPointerUnlink
-	trashPointerUnlink = func(path string) error {
+	trashPointerUnlink = func(path string, unlink func() error) error {
 		if isPathWithin(otherEntry, path) {
 			return errors.New("unlink refused by the test")
 		}
-		return prev(path)
+		return prev(path, unlink)
 	}
 	t.Cleanup(func() { trashPointerUnlink = prev })
 	res, err := removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
@@ -2455,8 +2527,8 @@ func TestRemoveWorktreeGoneFolderLeavesARecordAFolderStandsAtAgain(t *testing.T)
 	entry := handRenameIntoTrash(t, fx, fx.wtPath("demo"))
 	added := false
 	prev := trashPointerUnlink
-	trashPointerUnlink = func(path string) error {
-		if err := prev(path); err != nil {
+	trashPointerUnlink = func(path string, unlink func() error) error {
+		if err := prev(path, unlink); err != nil {
 			return err
 		}
 		if added || pathIdentityKey(path) != pathIdentityKey(filepath.Join(entry, ".git")) {
@@ -2493,12 +2565,12 @@ func TestEnsureHoldsItsFeatureFolderWhileItCreates(t *testing.T) {
 	var duringErr error
 	ran := false
 	prev := trashPointerUnlink
-	trashPointerUnlink = func(path string) error {
+	trashPointerUnlink = func(path string, unlink func() error) error {
 		if !ran {
 			ran = true
 			during, duringErr = removeWorktree(ctx, fx.removeReq(fx.wtPath("demo")))
 		}
-		return prev(path)
+		return prev(path, unlink)
 	}
 	t.Cleanup(func() { trashPointerUnlink = prev })
 	again, err := ensureWorktree(ctx, fx.ensureReq("feature/ensure-holds-again"))
@@ -2938,9 +3010,9 @@ func TestRemoveWorktreeUnlinksTheSubmodulesPointersAfterItsTimeRunsOut(t *testin
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		prev := trashEntryStatus
-		trashEntryStatus = func(_ context.Context, dir string, args ...string) (string, error) {
+		trashEntryStatus = func(ctx context.Context, dir string, args ...string) (string, error) {
 			// Each status of the check runs; the command's time ends after it.
-			out, err := prev(context.Background(), dir, args...)
+			out, err := prev(context.WithoutCancel(ctx), dir, args...)
 			cancel()
 			return out, err
 		}
@@ -2971,8 +3043,8 @@ func TestRemoveWorktreeUnlinksTheSubmodulesPointersAfterItsTimeRunsOut(t *testin
 
 // git 2.48's `worktree.useRelativePaths` writes an admin record's back-pointer
 // relative to the record. Every reader of one resolves it the same way
-// (adminRecordBackPointer): the record is found for its path, the path is
-// read from it, and it is still this path's record once the folder is gone.
+// (adminRecordBackPointer, recordAt): the record is found for its path, the path
+// is read from it, and it is still this path's record once the folder is gone.
 func TestEveryReaderOfABackPointerReadsARelativeOne(t *testing.T) {
 	fx, created := busyFixture(t, "feature/relative-back-pointer")
 	adminDir, err := wtAdminDir(context.Background(), fx.MainRepo, created.Path)
@@ -2989,8 +3061,12 @@ func TestEveryReaderOfABackPointerReadsARelativeOne(t *testing.T) {
 	if found, err := findAdminDirForPath(fx.MainRepo, created.Path); err != nil || pathIdentityKey(found) != pathIdentityKey(adminDir) {
 		t.Fatalf("findAdminDirForPath = %q, %v; want %s", found, err, adminDir)
 	}
-	if path, err := trashRecordWorktree(adminDir); err != nil || pathIdentityKey(path) != pathIdentityKey(created.Path) {
-		t.Fatalf("trashRecordWorktree = %q, %v; want %s", path, err, created.Path)
+	repo, err := openGitRepository(context.Background(), fx.MainRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, path, err := repo.recordAt(adminDir); err != nil || pathIdentityKey(path) != pathIdentityKey(created.Path) {
+		t.Fatalf("recordAt = %q, %v; want %s", path, err, created.Path)
 	}
 	moved := filepath.Join(fx.Base, "moved-away")
 	if err := os.Rename(created.Path, moved); err != nil {

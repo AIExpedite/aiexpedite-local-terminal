@@ -169,7 +169,7 @@ func TestReapSkipsAnEntryAProcessIsInsideThroughALinkedRoot(t *testing.T) {
 	}
 }
 
-// removeOne never changes the mode of what a link points at. os.Chmod follows
+// removeOneWithin never changes the mode of what a link points at. os.Chmod follows
 // a symlink on Linux and macOS (Go has no lchmod), so the read-only retry,
 // which only Windows needs, would make the TARGET of a link it cannot unlink
 // 0666: here a sibling checkout, reached from a read-only folder inside a
@@ -196,7 +196,7 @@ func TestRemoveOneNeverChangesTheModeOfWhatALinkPointsAt(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o755) })
 
-	_ = removeOne(link) // refused unless the test runs as root; either way:
+	_ = removeOneWithin(readOnly, link) // refused unless the test runs as root; either way:
 	info, err := os.Stat(target)
 	if err != nil {
 		t.Fatal(err)

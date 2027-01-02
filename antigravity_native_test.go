@@ -409,8 +409,8 @@ func TestCaptureAntigravityNativeID_NoCwdMappingDoesNotAdoptGlobalDB(t *testing.
 
 // TestCaptureAntigravityNativeID_UsesResolvedCwdKey is the regression for the
 // symlinked-cwd capture miss: agy launches from and keys last_conversations.json
-// by the symlink-resolved cwd (containedCwd → cmd.Dir), so the capture
-// lookup must use that same resolved path. Passing the raw symlinked session.Cwd
+// by the symlink-resolved cwd (openWorkFolder → cmd.Dir), so the capture
+// lookup must use that same resolved path. Passing the cwd as the server named it
 // never matches agy's key, silently dropping every native ID and forcing
 // perpetual bounded replay instead of exact --conversation resume.
 func TestCaptureAntigravityNativeID_UsesResolvedCwdKey(t *testing.T) {
@@ -461,13 +461,9 @@ func TestCaptureAntigravityNativeID_UsesResolvedCwdKey(t *testing.T) {
 	if got := captureAntigravityNativeID(link, before); got != "" {
 		t.Fatalf("symlinked cwd must not match agy's resolved key; got %q", got)
 	}
-	// Fixed: the Send path passes the resolved runDir (containedCwd
-	// output, also assigned to cmd.Dir), which matches agy's recorded key.
-	runDir, err := containedCwd(link, "")
-	if err != nil {
-		t.Fatalf("containment resolution failed: %v", err)
-	}
-	if got := captureAntigravityNativeID(runDir, before); got != id {
+	// Fixed: the Send path passes the resolved path of the session's folder
+	// (also assigned to cmd.Dir), which matches agy's recorded key.
+	if got := captureAntigravityNativeID(startedIn(t, link).path, before); got != id {
 		t.Fatalf("capture with resolved cwd = %q, want %q", got, id)
 	}
 }
@@ -509,9 +505,9 @@ func TestAntigravityNativeManager_StartSendIsolation(t *testing.T) {
 // the agent's configured WorkingDirectory. The server derives the cwd (repo
 // mapping → owner default → inferred ancestor) and the device home is not a
 // superset of those, so a device-home jail refused directories the server
-// itself had chosen (prod 2026-08-13). Instead, the resolved start cwd
-// BECOMES the session's workspace root, which every later turn re-resolves
-// against (TestAntigravityContainedCwd_RevalidatesSymlinkSwap).
+// itself had chosen (prod 2026-08-13). Instead, the folder at the start cwd
+// BECOMES the session's own, which every later turn runs in
+// (TestOneShotTurnsRunOnlyInTheFolderTheSessionStartedIn).
 func TestAntigravityNativeManager_StartRootsContainmentAtSessionCwd(t *testing.T) {
 	m := NewAntigravityNativeManager(nil)
 	anywhere := t.TempDir() // not inside any "configured" root by construction
@@ -531,62 +527,10 @@ func TestAntigravityNativeManager_StartRootsContainmentAtSessionCwd(t *testing.T
 	if sess == nil {
 		t.Fatal("started session missing from manager")
 	}
-	resolved, rErr := containedCwd(anywhere, "")
-	if rErr != nil {
-		t.Fatalf("resolve start cwd: %v", rErr)
-	}
-	if sess.WorkspaceRoot != resolved {
-		t.Fatalf("session workspace root = %q, want the resolved start cwd %q", sess.WorkspaceRoot, resolved)
+	if want := startedIn(t, anywhere); sess.folder.path != want.path || !sess.folder.identity.is(want.identity) {
+		t.Fatalf("session folder = %q, want the resolved start cwd %q", sess.folder.path, want.path)
 	}
 	_ = m.End("sess-anywhere")
-}
-
-// TestAntigravityContainedCwd_RevalidatesSymlinkSwap proves the per-turn
-// containment revalidation the Send path performs before assigning cmd.Dir:
-// Start's check can go stale because no `agy` process launches until a later
-// Send, so a cwd subdirectory swapped for a symlink escaping the workspace root
-// between antigravity_native_start and antigravity_native_send must be caught
-// before launch. containedCwd returns the resolved cwd when contained
-// and an error once the path escapes. The Send path reuses that resolved cwd for
-// cmd.Dir, the capture lock, and the native-ID lookup so a symlinked cwd cannot
-// silently drop captured conversation IDs.
-func TestAntigravityContainedCwd_RevalidatesSymlinkSwap(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir() // sibling temp dir, not inside root
-
-	cwd := filepath.Join(root, "work")
-	if err := os.MkdirAll(cwd, 0o755); err != nil {
-		t.Fatalf("mkdir cwd: %v", err)
-	}
-
-	// While the real directory is inside root, the check passes and returns the
-	// resolved (symlink-free) path to use as the working directory.
-	resolved, err := containedCwd(cwd, root)
-	if err != nil {
-		t.Fatalf("contained cwd must pass; got %v", err)
-	}
-	if resolved == "" {
-		t.Fatal("expected a resolved cwd for a contained path")
-	}
-
-	// Simulate the TOCTOU: replace the subdirectory with a symlink pointing
-	// outside the workspace root, as could happen between Start and Send.
-	if err := os.RemoveAll(cwd); err != nil {
-		t.Fatalf("remove cwd: %v", err)
-	}
-	if err := os.Symlink(outside, cwd); err != nil {
-		t.Skipf("symlink unsupported on this platform: %v", err)
-	}
-	if _, err := containedCwd(cwd, root); err == nil {
-		t.Fatal("expected revalidation to reject a cwd swapped to a symlink outside the root")
-	} else if !strings.Contains(err.Error(), "outside the session's workspace root") {
-		t.Fatalf("unexpected error (want containment rejection): %v", err)
-	}
-
-	// With no configured root the check is skipped (plain absolute/exists contract).
-	if _, err := containedCwd(cwd, ""); err != nil {
-		t.Fatalf("empty root must skip containment; got %v", err)
-	}
 }
 
 func TestCompareSemver(t *testing.T) {
@@ -741,9 +685,9 @@ func TestAntigravityNativeRunOneShot_LongPromptUsesStdin(t *testing.T) {
 	}
 
 	prompt := strings.Repeat("long \\\"quoted\\\" line with C:\\\\repo\\n", 5000)
-	session := &AntigravityNativeSession{ID: "long-stdin", status: "idle"}
+	session := &AntigravityNativeSession{ID: "long-stdin", status: "idle", folder: startedIn(t, dir)}
 	run := NewAntigravityNativeManager(nil).runOneShot(
-		session, dir, fakeAgy, prompt, "", 10*time.Second, "test:antigravity-long-stdin",
+		session, fakeAgy, prompt, "", 10*time.Second, "test:antigravity-long-stdin",
 	)
 	if run.startErr != nil || run.streamErr != nil {
 		t.Fatal(run.startErr, run.streamErr)
@@ -1015,7 +959,7 @@ func TestAntigravityNativeManager_EndStaleSessionsPublishesEnded(t *testing.T) {
 	m.mu.Lock()
 	m.sessions[id] = &AntigravityNativeSession{
 		ID:          id,
-		Cwd:         cwd,
+		folder:      startedIn(t, cwd),
 		WorkspaceID: "ws-stale",
 		UID:         "uid-stale",
 		StartedAt:   time.Now().Add(-7 * time.Hour),
@@ -1054,7 +998,7 @@ func TestAntigravityNativeManager_EndStaleSessionsPublishesEnded(t *testing.T) {
 	m.mu.Lock()
 	m.sessions[freshID] = &AntigravityNativeSession{
 		ID:          freshID,
-		Cwd:         cwd,
+		folder:      startedIn(t, cwd),
 		WorkspaceID: "ws",
 		UID:         "uid",
 		StartedAt:   time.Now(),
@@ -1083,7 +1027,7 @@ func TestAntigravityNativeManager_StartIdempotentSkipsCapabilityProbe(t *testing
 	m.mu.Lock()
 	m.sessions[id] = &AntigravityNativeSession{
 		ID:          id,
-		Cwd:         cwd,
+		folder:      startedIn(t, cwd),
 		WorkspaceID: "ws",
 		UID:         "uid",
 		StartedAt:   time.Now(),
@@ -1145,7 +1089,7 @@ func TestAntigravityNativeManager_SendNonzeroExitWithStdoutIsError(t *testing.T)
 	m.mu.Lock()
 	m.sessions[id] = &AntigravityNativeSession{
 		ID:          id,
-		Cwd:         cwd,
+		folder:      startedIn(t, cwd),
 		WorkspaceID: "ws",
 		UID:         "uid",
 		StartedAt:   time.Now(),
@@ -1245,7 +1189,7 @@ func TestAntigravityNativeManager_NativeIDNotAdoptedOnNonzeroExit(t *testing.T) 
 	m.mu.Lock()
 	m.sessions[id] = &AntigravityNativeSession{
 		ID:          id,
-		Cwd:         cwd,
+		folder:      startedIn(t, cwd),
 		WorkspaceID: "ws",
 		UID:         "uid",
 		StartedAt:   time.Now(),
@@ -1295,7 +1239,7 @@ func TestAntigravityNativeManager_TimeoutReapsProcessTree(t *testing.T) {
 	m.mu.Lock()
 	m.sessions[id] = &AntigravityNativeSession{
 		ID:          id,
-		Cwd:         cwd,
+		folder:      startedIn(t, cwd),
 		WorkspaceID: "ws",
 		UID:         "uid",
 		StartedAt:   time.Now(),
@@ -1347,7 +1291,7 @@ func TestAntigravityNativeManager_EndWaitsForInFlightTurn(t *testing.T) {
 	m.mu.Lock()
 	m.sessions[id] = &AntigravityNativeSession{
 		ID:          id,
-		Cwd:         cwd,
+		folder:      startedIn(t, cwd),
 		WorkspaceID: "ws",
 		UID:         "uid",
 		StartedAt:   time.Now(),
@@ -1467,7 +1411,7 @@ func TestAntigravityNativeSend_PublishesConversationIDOnSuccess(t *testing.T) {
 	m.mu.Lock()
 	m.sessions[id] = &AntigravityNativeSession{
 		ID:                   id,
-		Cwd:                  t.TempDir(),
+		folder:               startedIn(t, t.TempDir()),
 		WorkspaceID:          "ws",
 		UID:                  "uid",
 		StartedAt:            time.Now(),
@@ -1518,7 +1462,7 @@ func TestAntigravityNativeSend_NoConversationIDOnFailedTurn(t *testing.T) {
 	m.mu.Lock()
 	m.sessions[id] = &AntigravityNativeSession{
 		ID:                   id,
-		Cwd:                  t.TempDir(),
+		folder:               startedIn(t, t.TempDir()),
 		WorkspaceID:          "ws",
 		UID:                  "uid",
 		StartedAt:            time.Now(),
@@ -1605,11 +1549,11 @@ func TestAntigravityNativeRunOneShot_ReleasesQuotaCaptureOnTimeout(t *testing.T)
 	helperIsolateAntigravityCapture(t, "20ms")
 	_, executable := helperMockAgyOnPath(t, "antigravity-stream-stdin-slow")
 
-	session := &AntigravityNativeSession{ID: "capture-timeout", status: "idle"}
+	session := &AntigravityNativeSession{ID: "capture-timeout", status: "idle", folder: startedIn(t, t.TempDir())}
 	// The mock sleeps 600ms before answering; a 100ms turn budget forces the
 	// timeout/kill path.
 	run := NewAntigravityNativeManager(nil).runOneShot(
-		session, t.TempDir(), executable, "hello", "", 100*time.Millisecond, "test:antigravity-capture-timeout")
+		session, executable, "hello", "", 100*time.Millisecond, "test:antigravity-capture-timeout")
 	if run.startErr != nil {
 		t.Fatalf("runOneShot: %v", run.startErr)
 	}

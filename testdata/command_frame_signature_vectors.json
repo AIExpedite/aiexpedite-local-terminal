@@ -1,0 +1,26 @@
+{
+  "comment": "In terminal-service and aiexpedite-local-terminal, testdata/command_frame_signature_vectors.json: keep identical. data = the bytes published, which hold the command signature (version 1); commandFrameSignature = the message attribute: v2= and hex HMAC-SHA256(secret, aiexpedite-command-frame-v2 \\n agentId \\n data).",
+  "vectors": [
+    {
+      "name": "a one-off command",
+      "agentId": "agent-1",
+      "secret": "secret",
+      "data": "{\"id\":\"cmd-1\",\"command\":\"git\",\"args\":[\"commit\",\"-m\",\"a<b> & \\\"c\\\" \\\\ caf\u00e9 \ud83d\ude00 \u2028 \u2029\\n\"],\"workspaceID\":\"ws-1\",\"uid\":\"user-1\",\"ts\":1800000000000,\"cwd\":\"/Users/me/caf\u00e9 <x>\",\"timeoutMs\":60000,\"agentId\":\"agent-1\",\"signature\":\"1b127b7ddaaed7d08fef55532d252d5298caf00f31bf7b16a172f53561a74c70\"}",
+      "commandFrameSignature": "v2=d4d5466f00f8d9b921765b1a7101af278bb41f8d7d7a3801108717466138c961"
+    },
+    {
+      "name": "a coding agent on a terminal",
+      "agentId": "7f3c2a1e-agent",
+      "secret": "s3cr3t-with-symbols/+=",
+      "data": "{\"id\":\"cmd-2\",\"type\":\"session_start\",\"sessionID\":\"session-1\",\"workspaceID\":\"ws-1\",\"uid\":\"owner-1\",\"ts\":1800000000123,\"onBehalfOf\":\"user-2\",\"command\":\"agy\",\"args\":[\"--model\",\"default\"],\"cwd\":\"C:\\\\src\\\\repo\",\"tty\":true,\"permissionMode\":\"ask\",\"agentId\":\"7f3c2a1e-agent\",\"signature\":\"a2d20df13e43a471d3e50f5b55d1b43da3d1b14ffd7ea094834ee7fbb0e81d0e\"}",
+      "commandFrameSignature": "v2=d38970379db653a23473dbfac25163236fb3c471d6ef2d01e48ebd429701e143"
+    },
+    {
+      "name": "a ping",
+      "agentId": "agent-1",
+      "secret": "secret",
+      "data": "{\"id\":\"ping-1\",\"command\":\"__ping__\",\"args\":[],\"workspaceID\":\"__ping__\",\"uid\":null,\"ts\":1800000000456,\"agentId\":\"agent-1\",\"signature\":\"96d342c7551be8669869f77c65fcf62fe37e1de468c4bf81e670e71d9d7804b0\"}",
+      "commandFrameSignature": "v2=046d789f4f6acfddd40710e94056567c74a3d29682c4656a59688132e50824c7"
+    }
+  ]
+}

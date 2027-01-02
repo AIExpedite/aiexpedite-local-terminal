@@ -98,20 +98,12 @@ const (
 type AntigravityNativeSession struct {
 	ID                   string
 	NativeConversationID string
-	Cwd                  string
-	// WorkspaceRoot is the session's own symlink-resolved start cwd. Retained
-	// so each turn can re-verify Cwd right before launch (closing the
-	// start→send symlink-swap TOCTOU: a Cwd component swapped for a symlink
-	// after Start resolves somewhere else and no longer lands inside this
-	// root). It is deliberately NOT the agent's configured WorkingDirectory —
-	// comparing the server-derived cwd against that unrelated root refused
-	// every repo checked out outside the device home (two sources of truth;
-	// same defect class as terminal-service §8.5). Always set on a started
-	// session; empty only in synthetic test fixtures, which skips the check.
-	WorkspaceRoot string
-	WorkspaceID   string
-	UID           string
-	StartedAt     time.Time
+	// folder is the folder the session was started in. Every turn runs there, or
+	// not at all (work_folder.go).
+	folder      workFolder
+	WorkspaceID string
+	UID         string
+	StartedAt   time.Time
 	// Bounded transcript for replay recovery (user/assistant pairs).
 	Transcript []antigravityTurn
 	// LaunchArgs are the START's `--model` / `--effort`
@@ -312,21 +304,12 @@ func (m *AntigravityNativeManager) StartWithArgs(id, cwd string, workspaceID, ui
 		return fmt.Errorf("cwd %q is not a directory", cwd)
 	}
 
-	// Resolve the start cwd through symlinks; the resolved value becomes the
-	// session's OWN workspace root. Each later Send re-resolves Cwd against
-	// it (see containedCwd) because no CLI process launches until
-	// a turn arrives, leaving a TOCTOU window in which a cwd component could
-	// be swapped for a symlink — the swap resolves elsewhere and no longer
-	// lands inside the root captured here.
-	//
-	// This deliberately replaces the earlier check against the agent's
-	// configured WorkingDirectory: that root and the server's cwd derivation
-	// (repo mapping → owner default → inferred ancestor) are two sources of
-	// truth, and every repo checked out outside the device home was refused
-	// at start — a directory the server itself had chosen. The same signed
-	// command channel runs claude/codex/exec anywhere with no such jail, so
-	// the device-home comparison defended nothing.
-	resolvedCwd, err := containedCwd(cwd, "")
+	// The folder is taken as the server named it, wherever it is. It is NOT
+	// compared with the agent's configured WorkingDirectory: the server derives a
+	// cwd from the repo mapping, the owner's default or an inferred ancestor, and
+	// that comparison refused every repo checked out outside the device home. The
+	// same signed command channel runs claude, codex and exec anywhere.
+	folder, err := openWorkFolder(cwd)
 	if err != nil {
 		return err
 	}
@@ -355,15 +338,14 @@ func (m *AntigravityNativeManager) StartWithArgs(id, cwd string, workspaceID, ui
 	}
 
 	session := &AntigravityNativeSession{
-		ID:            id,
-		Cwd:           cwd,
-		WorkspaceRoot: resolvedCwd,
-		WorkspaceID:   workspaceID,
-		UID:           uid,
-		StartedAt:     time.Now(),
-		status:        "idle",
-		Transcript:    nil,
-		publishFn:     publishFn,
+		ID:          id,
+		folder:      folder,
+		WorkspaceID: workspaceID,
+		UID:         uid,
+		StartedAt:   time.Now(),
+		status:      "idle",
+		Transcript:  nil,
+		publishFn:   publishFn,
 		// Non-empty → the first turn resumes rather than mints (see Start's
 		// doc comment). Set here rather than after registration so a Send that
 		// races the tail of Start cannot observe a session that has already
@@ -375,7 +357,7 @@ func (m *AntigravityNativeManager) StartWithArgs(id, cwd string, workspaceID, ui
 	// The session's directory joins the feature-folder fence before the
 	// session exists (worktree_busy.go): its turns run there, one process at
 	// a time, and between them nothing else would say so.
-	if err := registerLiveWorkDir(id, resolvedCwd); err != nil {
+	if err := registerLiveWorkDir(id, folder.path); err != nil {
 		return err
 	}
 	m.sessions[id] = session
@@ -516,18 +498,17 @@ func (m *AntigravityNativeManager) SendTurn(id, text string, publishFn PublishFu
 	fmt.Printf("%s[antigravity-native] Turn on %s (resume=%v)%s\n",
 		colorCyan, id, useNativeResume, colorReset)
 
-	// Resolve the cwd once for this turn: symlink-free and workspace-contained.
-	// agy launches from (cmd.Dir) and records last_conversations.json keyed by
-	// this resolved directory, so the capture lock and native-ID lookup MUST use
-	// the same value — session.Cwd may be a symlink whose key never matches, which
-	// would silently drop every captured ID and force perpetual replay. Resolving
-	// per turn just before launch also closes the start→send symlink-swap TOCTOU
-	// that Start's earlier check cannot (no process launches until this Send).
-	runDir, cwdErr := containedCwd(session.Cwd, session.WorkspaceRoot)
-	if cwdErr != nil {
-		return m.publishTurnError(session, publishFn,
-			fmt.Sprintf("cwd containment revalidation failed: %v", cwdErr))
+	// The turn runs in the folder the session was started in, or not at all.
+	letGo, err := session.folder.hold()
+	if err != nil {
+		return m.publishTurnError(session, publishFn, err.Error())
 	}
+	defer letGo()
+	// agy records last_conversations.json under the folder it runs in, so the
+	// capture lock and the native-ID lookup use that same path. With the cwd the
+	// server named, which may go through a symlink, no captured ID would ever
+	// match, and every turn would be a replay.
+	runDir := session.folder.path
 
 	// Per-cwd capture lock: acquired lazily and held across the entire capturing
 	// `agy` run (snapshot → run → capture) so concurrent same-cwd first turns
@@ -567,7 +548,7 @@ func (m *AntigravityNativeManager) SendTurn(id, text string, publishFn PublishFu
 		beforeIDs = listAntigravityConversationIDs()
 	}
 
-	run := m.runOneShot(session, runDir, executable, promptToSend, nativeID, turnTimeout, "antigravity-native:"+id)
+	run := m.runOneShot(session, executable, promptToSend, nativeID, turnTimeout, "antigravity-native:"+id)
 	if done, err := m.settleRunPreconditions(session, publishFn, run, false); done {
 		return err
 	}
@@ -589,7 +570,7 @@ func (m *AntigravityNativeManager) SendTurn(id, text string, publishFn PublishFu
 		lockCapture()
 		beforeIDs = listAntigravityConversationIDs()
 
-		run = m.runOneShot(session, runDir, executable, replayPrompt, "", turnTimeout, "antigravity-native:"+id+":replay")
+		run = m.runOneShot(session, executable, replayPrompt, "", turnTimeout, "antigravity-native:"+id+":replay")
 		if done, err := m.settleRunPreconditions(session, publishFn, run, true); done {
 			return err
 		}
@@ -716,7 +697,7 @@ func killAntigravityProcessTree(cmd *exec.Cmd) {
 // exit, the driver's own stop (if any) and the failure lines in its own log.
 type antigravityTurnRun struct {
 	args []string
-	// cwd is the resolved folder the run was started in (runDir).
+	// cwd is the folder the run was started in.
 	cwd         string
 	rawStdout   string
 	stdoutLines []string
@@ -860,7 +841,7 @@ func (m *AntigravityNativeManager) awaitLingeringTurn(session *AntigravityNative
 // the tree is empty.
 func (m *AntigravityNativeManager) runOneShot(
 	session *AntigravityNativeSession,
-	runDir, executable, prompt, nativeID string,
+	executable, prompt, nativeID string,
 	turnTimeout time.Duration,
 	registryLabel string,
 ) antigravityTurnRun {
@@ -869,7 +850,7 @@ func (m *AntigravityNativeManager) runOneShot(
 	// (buildAntigravityNativeGateArgs) so the two never drift. The START's
 	// model and effort ride on every turn, whichever conversation it runs in.
 	args := buildAntigravityNativeTurnArgs(nativeID, session.LaunchArgs)
-	run := antigravityTurnRun{args: args, cwd: runDir}
+	run := antigravityTurnRun{args: args, cwd: session.folder.path}
 
 	if !m.awaitLingeringTurn(session) {
 		run.shuttingDown = true
@@ -888,12 +869,8 @@ func (m *AntigravityNativeManager) runOneShot(
 	// no-op, cancel/timeout must reap the whole group (killAntigravityProcessTree),
 	// not just cmd.Process, or those descendants leak and block the drain.
 	detachControllingTTY(cmd)
-	// runDir is the caller's per-turn symlink-resolved, workspace-contained cwd
-	// (containedCwd, computed just before this Send). agy launches from
-	// it AND keys last_conversations.json by it, so the caller reuses the exact
-	// same value for the capture lock and native-ID lookup — a symlinked
-	// session.Cwd would otherwise never match agy's recorded key.
-	cmd.Dir = runDir
+	cmd.Dir = session.folder.path
+	guardBatchLaunch(cmd)
 	cmd.Env = sanitizeAntigravityEnv(os.Environ())
 
 	stdout, err := cmd.StdoutPipe()
@@ -921,7 +898,7 @@ func (m *AntigravityNativeManager) runOneShot(
 		run.startErr = err
 		return run
 	}
-	if err := cmd.Start(); err != nil {
+	if err := session.folder.start(cmd); err != nil {
 		abortSessionSpawn(session.ID)
 		run.startErr = fmt.Errorf("failed to start agy (is Antigravity CLI installed?): %w", err)
 		return run

@@ -7,7 +7,6 @@ package main
 
 import (
 	"fmt"
-	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -44,33 +43,13 @@ const (
 	IDNO     = 7
 )
 
-// ApprovalResult represents the user's decision
-type ApprovalResult int
-
-const (
-	ApprovalDeny ApprovalResult = iota
-	ApprovalOnce
-	ApprovalAlways
-)
-
 // ShowCommandApprovalDialog displays a Win32 MessageBox asking user to approve a command
 // Buttons mapping:
 //   - Yes = Allow this once
 //   - No = Always allow this command pattern
 //   - Cancel = Deny execution
-//
-// Returns: ApprovalDeny, ApprovalOnce, or ApprovalAlways
-func ShowCommandApprovalDialog(cmd string, args []string, timeoutSec int) ApprovalResult {
-	fullCmd := cmd
-	if len(args) > 0 {
-		fullCmd = cmd + " " + strings.Join(args, " ")
-	}
-
-	// Truncate very long commands for display
-	displayCmd := fullCmd
-	if len(displayCmd) > 300 {
-		displayCmd = displayCmd[:300] + "..."
-	}
+func ShowCommandApprovalDialog(cmd string, args []string, folder string, timeoutSec int) ApprovalResult {
+	displayCmd := approvalDialogText(cmd, args, folder)
 
 	message := fmt.Sprintf(
 		"An agent wants to execute a command not in your allow list:\n\n%s\n\n"+
@@ -106,6 +85,8 @@ func ShowCommandApprovalDialog(cmd string, args []string, timeoutSec int) Approv
 			resultCh <- ApprovalOnce
 		case IDNO:
 			resultCh <- ApprovalAlways
+		case 0: // it could not be shown
+			resultCh <- ApprovalNoAnswer
 		default: // IDCANCEL or dialog closed
 			resultCh <- ApprovalDeny
 		}
@@ -125,7 +106,7 @@ func ShowCommandApprovalDialog(cmd string, args []string, timeoutSec int) Approv
 			procPostMessageW.Call(hwnd, WM_CLOSE, 0, 0)
 		}
 		fmt.Println("[security] Approval dialog timed out")
-		return ApprovalDeny
+		return ApprovalNoAnswer
 	}
 }
 

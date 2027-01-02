@@ -35,6 +35,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,7 @@ const (
 // wtGitError carries git's own stderr, which is the only useful part of a
 // failure (`fatal: '<branch>' is already used by worktree at …`).
 type wtGitError struct {
+	// Args is what was asked of git, without the options every call gets.
 	Args   []string
 	Stderr string
 	Err    error
@@ -129,17 +131,35 @@ func wtRunGitRaw(ctx context.Context, dir string, timeout time.Duration, env []s
 // could not read, and exits 0. stdin is what git reads from its standard input
 // (`update-ref --stdin`); "" gives it none.
 //
+// The repository is the one the context carries, or one that belongs to it, and git
+// is told which (prepareGitCall, git_repository.go). A call for any other is an error.
+//
 // env entries are added AFTER the process environment and BEFORE the headless
 // overlay, so they override what the agent inherited while the overlay still
 // wins: git must never reach for a terminal prompt or an editor on this path.
 func wtRunGitFull(ctx context.Context, dir string, timeout time.Duration, env []string, stdin string, args ...string) (out, errOut string, err error) {
+	call, err := prepareGitCall(ctx, dir, env, args)
+	if err != nil {
+		return "", "", err
+	}
+	call.env = slices.Concat(env, call.env)
+	return runGitCall(ctx, dir, timeout, call, stdin, args...)
+}
+
+// runGitCall starts git. Only wtRunGitFull, and what looks at a repository before git
+// may be used there, calls it: nothing here asks which repository git will find.
+func runGitCall(ctx context.Context, dir string, timeout time.Duration, call gitCall, stdin string, args ...string) (out, errOut string, err error) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return "", "", fmt.Errorf("git is not on PATH: %w", err)
 	}
+	never, err := gitNeverOptions()
+	if err != nil {
+		return "", "", err
+	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	full := append(append([]string{"-C", dir}, wtNoHooksArgs()...), args...)
-	cmd := exec.CommandContext(cctx, "git", full...)
+	cmd := exec.CommandContext(cctx, "git", slices.Concat([]string{"-C", dir}, never, call.options, args)...)
+	guardBatchLaunch(cmd)
 	// THE TIMEOUT HAS TO BOUND THE CALL, NOT JUST THE DIRECT CHILD.
 	//
 	// exec.CommandContext kills only the process it started, and stdout/stderr
@@ -165,9 +185,7 @@ func wtRunGitFull(ctx context.Context, dir string, timeout time.Duration, env []
 	// The headless overlay is appended last so it always wins: git must never
 	// reach for a terminal prompt or an editor on this path. The caller's
 	// entries sit between the two (os/exec keeps the last value of a key).
-	environ := append([]string(nil), cmd.Environ()...)
-	environ = append(environ, env...)
-	cmd.Env = append(environ, headlessEnvOverlay()...)
+	cmd.Env = slices.Concat(withoutGitPlace(cmd.Environ()), call.env, headlessEnvOverlay())
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -178,7 +196,8 @@ func wtRunGitFull(ctx context.Context, dir string, timeout time.Duration, env []
 		// Read before the deferred cancel runs, so it says only whether the
 		// deadline passed or the caller's context ended.
 		timedOut := cctx.Err() != nil
-		return stdout.String(), stderr.String(), &wtGitError{Args: full, Stderr: stderr.String(), Err: err, TimedOut: timedOut}
+		return stdout.String(), stderr.String(), &wtGitError{Args: slices.Concat([]string{"-C", dir}, args),
+			Stderr: stderr.String(), Err: err, TimedOut: timedOut}
 	}
 	return stdout.String(), stderr.String(), nil
 }
@@ -187,84 +206,24 @@ func wtRunGitFull(ctx context.Context, dir string, timeout time.Duration, env []
 // makes (wtGitRead). GIT_OPTIONAL_LOCKS=0 stops `git status` refreshing the
 // index on disk, which would itself be a write in the folder the removal is
 // judging, and would take the index lock from a person's own git command.
-// Neither it nor wtReadOnlyGitConfig changes an answer any caller relies on:
-// status computes the same result in memory.
+// It does not change an answer any caller relies on: status computes the same
+// result in memory. No file-system monitor runs either (gitNeverOptions).
 var wtReadOnlyGitEnv = []string{"GIT_OPTIONAL_LOCKS=0"}
 
-// wtReadOnlyGitConfig turns git's file-system monitor off for one call, so the
-// read never starts the fsmonitor daemon inside a worktree, and never runs a
-// repository's own fsmonitor hook (`core.fsmonitor` names a program on git
-// older than 2.36). T1.13's review: on a git without the CVE-2026-111760 fix
-// (GHSA-vp2w-7xxj-jvxr) a crafted tree can overwrite `.git`, so a read inside a
-// freshly created worktree must never start the daemon. wtReadState,
-// wtUnpushedCommits and wtAdminDir's `git worktree list` carry it, for every
-// caller: a removal, ensure (which reads the state right after `git worktree
-// add`), the inventory and the root restore. So do the removal's two other
-// reads of an index, the only other git calls a removal makes that query a
-// monitor at all (measured on git 2.49): the unmerged entries' `ls-files`
-// (wtUnmergedPaths) and each submodule's `status` (wtSubmoduleWork).
-var wtReadOnlyGitConfig = []string{"-c", "core.fsmonitor=false"}
-
-// wtGitRead runs a read-only git call (wtReadOnlyGitEnv, wtReadOnlyGitConfig)
-// with the ordinary local timeout and returns trimmed stdout: for a value.
+// wtGitRead runs a read-only git call (wtReadOnlyGitEnv) with the ordinary
+// local timeout and returns trimmed stdout: for a value.
 func wtGitRead(ctx context.Context, dir string, args ...string) (string, error) {
-	return wtRunGitEnv(ctx, dir, wtGitTimeout, wtReadOnlyGitEnv, wtReadOnlyGitArgs(args)...)
+	return wtRunGitEnv(ctx, dir, wtGitTimeout, wtReadOnlyGitEnv, args...)
 }
 
 // wtGitReadRaw is wtGitRead with stdout as git wrote it: for porcelain.
 func wtGitReadRaw(ctx context.Context, dir string, args ...string) (string, error) {
-	return wtRunGitRaw(ctx, dir, wtGitTimeout, wtReadOnlyGitEnv, wtReadOnlyGitArgs(args)...)
-}
-
-func wtReadOnlyGitArgs(args []string) []string {
-	return append(append([]string(nil), wtReadOnlyGitConfig...), args...)
+	return wtRunGitRaw(ctx, dir, wtGitTimeout, wtReadOnlyGitEnv, args...)
 }
 
 // wtGitRunner is one way of running a git call that returns stdout: wtGit, or
 // a read-only runner (wtGitRead, wtGitReadRaw).
 type wtGitRunner func(ctx context.Context, dir string, args ...string) (string, error)
-
-// wtNoHooksArgs points git at an EMPTY hooks directory for the duration of one
-// invocation, so none of the worktree built-ins can trigger a hook the
-// repository checked in.
-//
-// THIS IS NOT HYGIENE, IT IS A BOUNDARY. `git worktree add` fires
-// `post-checkout`, and `core.hooksPath` is routinely set to a TRACKED directory
-// — husky sets `core.hooksPath=.husky`, which is a large share of Node
-// repositories. So preparing a worktree executed repository-authored code on
-// the owner's computer, unattended, before any coding agent existed and before
-// any install step. Verified both ways on a fixture: with the repo's
-// `core.hooksPath` the `post-checkout` hook ran; with this flag it did not, and
-// the worktree was still created normally.
-//
-// Applied to EVERY worktree git call rather than to `worktree add` alone,
-// because the same reasoning covers the rest: a rescue `push` must not run a
-// repository's `pre-push` suite from an hourly timer, and nothing else the
-// built-ins run wants a hook either. The coding agent's own git commands take a
-// different path and DO run hooks — that is the developer's intent, and a run a
-// person asked for is in the loop.
-//
-// The directory is created once, next to the agent's other state, and is made
-// ABSOLUTE before it is handed over. That is not decoration: git resolves a
-// relative `core.hooksPath` against the directory the hooks run in, i.e. the
-// repository — and `resolveBaseDir` returns `"./"` when neither HOME nor
-// XDG_CONFIG_HOME is set, which a service manager can easily produce. The
-// override would then read `nohooks`, and a repository carrying a tracked
-// `nohooks/post-checkout` would have its hook executed by the very flag meant
-// to prevent it. (Codex P2, PR #262, reproduced.)
-//
-// On any failure the args are EMPTY rather than wrong: no suppression is
-// visible and fixable, a relative override is neither.
-func wtNoHooksArgs() []string {
-	dir, err := filepath.Abs(filepath.Join(GetConfigDir(), "nohooks"))
-	if err != nil {
-		return nil
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil
-	}
-	return []string{"-c", "core.hooksPath=" + dir}
-}
 
 // wtGit is wtRunGitIn with the ordinary local timeout.
 func wtGit(ctx context.Context, dir string, args ...string) (string, error) {
@@ -280,17 +239,19 @@ func wtGitNetwork(ctx context.Context, dir string, args ...string) (string, erro
 // --no-auto-maintenance. An older one refuses the whole command on it.
 const minGitNoAutoMaintenance = "2.29.0"
 
-// wtFetchArgs is the arguments of a fetch the platform makes, and every such
-// fetch is built here. Automatic maintenance is turned off where git can do it:
-// it repacks the object store every worktree of the repository shares, in the
-// background, under a coding agent working in another of them. `--no-auto-gc`
-// is not the same thing, and a version that does not parse gets no flag.
-func wtFetchArgs(args ...string) []string {
-	out := []string{"fetch"}
+// wtFetchArgs is the arguments of a fetch the platform makes from remote, and
+// every such fetch is built here. Automatic maintenance is turned off where git
+// can do it: it repacks the object store every worktree of the repository shares,
+// in the background, under a coding agent working in another of them.
+// `--no-auto-gc` is not the same thing, and a version that does not parse gets no
+// flag. Nor does it go into the submodules checked out there. Nothing that names
+// a remote or a ref can be read as an option: they follow `--`.
+func wtFetchArgs(options []string, remote string, refs ...string) []string {
+	out := []string{"fetch", "--no-recurse-submodules"}
 	if v, ok := worktreeGitVersion(); ok && semver.Compare("v"+v, "v"+minGitNoAutoMaintenance) >= 0 {
 		out = append(out, "--no-auto-maintenance")
 	}
-	return append(out, args...)
+	return append(append(append(out, options...), "--", remote), refs...)
 }
 
 // gitWorktreeEntry is one record of `git worktree list --porcelain`.
@@ -529,13 +490,17 @@ type wtWorktreeState struct {
 	HasUpstream bool `json:"hasUpstream"`
 	// DirtyPaths is a bounded sample, so a refusal can say WHAT was dirty: the
 	// porcelain lines as git wrote them, the first one's leading space
-	// included.
+	// included, and those of submodules in the same form (worktreeStatus).
 	DirtyPaths []string `json:"dirtyPaths,omitempty"`
 	// dirtyFiles is up to wtMaxParsedDirtyPaths of the dirty PATHS, parsed out
-	// of the porcelain lines (parsePorcelainStatusPath): relative to the
+	// of those lines (parsePorcelainStatusPath): relative to the
 	// worktree, slash-separated, unquoted, a rename's destination. Never
 	// reported; a removal's recent-edit check reads it (worktree_busy.go).
 	dirtyFiles []string
+	// foreign is the folders the index records as submodules where a repository
+	// stands that is none of this one's. Nobody looked into them, so a caller that
+	// would delete or move files treats them as work.
+	foreign []string
 }
 
 // wtMaxDirtySample bounds the dirty-path sample in a result.
@@ -556,8 +521,8 @@ const wtMaxParsedDirtyPaths = 200
 //
 // Every call is a read (wtGitRead): no optional locks, so `git status` never
 // rewrites the index, and no fsmonitor, so no daemon is started in the
-// worktree (ensure calls this right after `git worktree add`). The status is
-// read UNTRIMMED (wtGitReadRaw), because it is porcelain.
+// worktree (ensure calls this right after `git worktree add`). What is in its
+// submodules counts as the settings say (worktreeStatus).
 //
 // It fails only when the status cannot be read. A HEAD that cannot be read
 // leaves Head empty, a branch that cannot be read sets Detached, and a count
@@ -617,22 +582,21 @@ func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wt
 	if err != nil {
 		return st, err
 	}
-	status, err := wtGitReadRaw(ctx, path, "status", "--porcelain", "--untracked-files=all")
+	entries, err := worktreeStatus(ctx, path, true, true)
 	if err != nil {
 		return st, err
 	}
-	for _, line := range strings.Split(strings.ReplaceAll(status, "\r\n", "\n"), "\n") {
-		if strings.TrimSpace(line) == "" {
+	for _, e := range entries {
+		if e.foreign {
+			st.foreign = append(st.foreign, e.path)
 			continue
 		}
 		st.Dirty = true
 		if len(st.DirtyPaths) < wtMaxDirtySample {
-			st.DirtyPaths = append(st.DirtyPaths, line)
+			st.DirtyPaths = append(st.DirtyPaths, e.line)
 		}
-		if len(st.dirtyFiles) < wtMaxParsedDirtyPaths {
-			if p, ok := parsePorcelainStatusPath(line); ok {
-				st.dirtyFiles = append(st.dirtyFiles, p)
-			}
+		if e.path != "" && len(st.dirtyFiles) < wtMaxParsedDirtyPaths {
+			st.dirtyFiles = append(st.dirtyFiles, e.path)
 		}
 	}
 	if st.Branch != "" {
@@ -916,7 +880,7 @@ func wtPathIsIgnored(ctx context.Context, worktree, rel string) (bool, error) {
 // wtModifiedUnder returns a bounded sample of modified TRACKED content inside
 // rel (status entries that are not `??` untracked or `!!` ignored).
 func wtModifiedUnder(ctx context.Context, worktree, rel string) ([]string, error) {
-	out, err := wtGit(ctx, worktree, "status", "--porcelain", "--", rel)
+	out, err := wtGit(ctx, worktree, "status", "--porcelain", "--ignore-submodules=dirty", "--", rel)
 	if err != nil {
 		return nil, err
 	}

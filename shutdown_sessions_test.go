@@ -69,21 +69,17 @@ func withGlobalSessionManager(t *testing.T, sm *SessionManager) {
 
 // isolateTearDownGlobals detaches the process-wide singletons
 // tearDownSubprocesses would otherwise tear down, so calling it here cannot
-// end a resident CLI session or close a ttyd another test in this package set
-// up. Only the generic session path is left connected — that is what is under
-// test.
+// end a resident CLI session another test in this package set up. Only the
+// generic session path is left connected — that is what is under test.
 func isolateTearDownGlobals(t *testing.T) {
 	t.Helper()
 	codex, grok, claude := globalCodexAppServerManager, globalGrokACPManager, globalClaudeNativeManager
 	agy, opencode, muse := globalAntigravityNativeManager, globalOpenCodeNativeManager, globalMuseCodeNativeManager
-	ttyd := ttydCmd
 	globalCodexAppServerManager, globalGrokACPManager, globalClaudeNativeManager = nil, nil, nil
 	globalAntigravityNativeManager, globalOpenCodeNativeManager, globalMuseCodeNativeManager = nil, nil, nil
-	ttydCmd = nil
 	t.Cleanup(func() {
 		globalCodexAppServerManager, globalGrokACPManager, globalClaudeNativeManager = codex, grok, claude
 		globalAntigravityNativeManager, globalOpenCodeNativeManager, globalMuseCodeNativeManager = agy, opencode, muse
-		ttydCmd = ttyd
 	})
 }
 
@@ -147,8 +143,8 @@ func goneWithin(reaped <-chan struct{}, within time.Duration) bool {
 // The wiring itself: tearDownSubprocesses is what every gracefulShutdown
 // entry point reaches, and before this change it never touched a generic
 // session. Its remaining steps are nil-safe with no agent running
-// (ShutdownPowerShell, CloseStorageClient, a tmux kill-session that simply
-// fails), so the live child is the only thing under test.
+// (ShutdownPowerShell, CloseStorageClient), so the live child is the only thing
+// under test.
 func TestTearDownSubprocessesEndsGenericCLISessions(t *testing.T) {
 	shortenSessionShutdownBudget(t, 200*time.Millisecond)
 	isolateTearDownGlobals(t)
@@ -296,7 +292,7 @@ func TestSessionShutdownBudgetForRespectsTheCallersRemainingDeadline(t *testing.
 		{"a nil context has no deadline to respect", nil, 2 * time.Second},
 		{"a context without a deadline leaves the full bound", noDeadline, 2 * time.Second},
 		{"a generous deadline leaves the full bound", withDeadline(10 * time.Second), 2 * time.Second},
-		// Half, so the resident CLI managers, ttyd and tmux that follow in
+		// Half, so the resident CLI managers that follow in
 		// tearDownSubprocesses keep the other half — the same split
 		// antigravityShutdownDrainBudget makes with notifyOffline.
 		{"a tight deadline leaves half of what is left", withDeadline(2 * time.Second), time.Second},

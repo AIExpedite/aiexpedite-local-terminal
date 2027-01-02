@@ -255,8 +255,7 @@ func (ps *PersistentPowerShell) Execute(ctx context.Context, command string, cwd
 
 	// Only Set-Location when the requested cwd is new and different from where we already are
 	if cwd != "" && !strings.EqualFold(cwd, ps.lastCwd) {
-		escapedCwd := strings.ReplaceAll(cwd, "'", "''")
-		fullCmd.WriteString(fmt.Sprintf("Set-Location -LiteralPath '%s'; ", escapedCwd))
+		fullCmd.WriteString("Set-Location -LiteralPath " + powerShellLiteral(cwd) + "; ")
 	}
 
 	// Re-sync PATH when the agent's own PATH changed since this process last saw
@@ -292,8 +291,8 @@ func (ps *PersistentPowerShell) Execute(ctx context.Context, command string, cwd
 	// whole lines only and trims the blank line from the block.
 	fullCmd.WriteString(fmt.Sprintf("\n[Console]::Error.WriteLine(); [Console]::Error.WriteLine('%s')", psStderrMarker))
 	fullCmd.WriteString(fmt.Sprintf(
-		"\nWrite-Host ''\nWrite-Host '%s'\nWrite-Host $__aix_exit\n(Get-Location).Path | Write-Host\nWrite-Host '%s'",
-		psExitCodeMarker, psDelimiter))
+		"\nWrite-Host ''\nWrite-Host '%s'\nWrite-Host $__aix_exit\n%s | Write-Host\nWrite-Host '%s'",
+		psExitCodeMarker, psCwdProbe, psDelimiter))
 
 	// Send command to PowerShell
 	_, err := fmt.Fprintln(ps.stdin, fullCmd.String())
@@ -358,7 +357,7 @@ func (ps *PersistentPowerShell) Execute(ctx context.Context, command string, cwd
 			}
 			// After exit code, next non-empty line is the cwd (captured until delimiter)
 			if exitCodeCaptured && newCwd == "" && line != "" {
-				newCwd = line
+				newCwd, _ = decodeBase64PowerShellStrict(line)
 				continue
 			}
 
@@ -393,17 +392,20 @@ func (ps *PersistentPowerShell) Execute(ctx context.Context, command string, cwd
 		return result.output, result.newCwd, nil
 	case err := <-errChan:
 		ps.healthy.Store(false)
-		return "", "", fmt.Errorf("failed to read output: %w", err)
+		return "", "", fmt.Errorf("PowerShell stopped while the command ran (%w): %v", errCommandHandedOver, err)
 	case <-ctx.Done():
 		ps.healthy.Store(false)
-		// Kill the process so the reader goroutine unblocks on pipe EOF
+		// Kill the process so the reader goroutine unblocks on pipe EOF, and
+		// first the programs it started: a timed-out command must not go on
+		// running unseen.
 		if ps.cmd.Process != nil {
+			_ = KillProcessTree(ps.cmd.Process.Pid)
 			ps.cmd.Process.Kill()
 		}
 		if ctx.Err() == context.DeadlineExceeded {
-			return "", "", fmt.Errorf("command timed out")
+			return "", "", fmt.Errorf("command timed out (%w)", errCommandHandedOver)
 		}
-		return "", "", fmt.Errorf("command cancelled")
+		return "", "", fmt.Errorf("command cancelled (%w)", errCommandHandedOver)
 	}
 }
 
@@ -559,25 +561,6 @@ func ShutdownPowerShell() {
 		globalPS.Close()
 		globalPS = nil
 	}
-}
-
-// IsPersistentPSPwsh returns true if pwsh.exe (PowerShell 7+) is available,
-// either via the healthy persistent instance or directly on PATH.
-// Used to decide whether bash-style commands (&&, ||) can be routed through
-// pwsh.exe instead of the legacy powershell.exe, which does not support &&.
-func IsPersistentPSPwsh() bool {
-	globalPSLock.Lock()
-	isPwsh := globalPS != nil && globalPS.healthy.Load() && globalPS.isPwsh
-	globalPSLock.Unlock()
-
-	if isPwsh {
-		return true
-	}
-	// Persistent instance is unavailable, but pwsh.exe may still be on PATH.
-	// runViaShell will use pwsh.exe in that case, so report true so the caller
-	// does not incorrectly fall back to legacy powershell.exe for && commands.
-	_, err := exec.LookPath("pwsh.exe")
-	return err == nil
 }
 
 // GetTrackedCwd returns the last known working directory from the global persistent PowerShell.
