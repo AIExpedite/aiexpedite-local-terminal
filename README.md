@@ -505,11 +505,13 @@ go run ./tools/testshards -shards 2 -part 1/3 -weights tools/testshards/weights/
 
 A test the weights file does not name gets its default weight, so new tests need
 no entry. When the CI shards drift apart in time, refresh the file from the
-`test-results-Linux` or `test-results-Windows` artifacts of a few recent green
-runs, each downloaded into its own folder (here `runs/<run id>`):
+`test-results-Linux`, `test-results-macOS` or `test-results-Windows` artifacts of
+a few recent green runs, each downloaded into its own folder (here
+`runs/<run id>`):
 
 ```
 go run ./tools/testshards -write-weights tools/testshards/weights/linux.json runs/*/go-test-events-linux-[0-9].json
+go run ./tools/testshards -write-weights tools/testshards/weights/macos.json runs/*/go-test-events-macos-[0-9].json
 go run ./tools/testshards -write-weights tools/testshards/weights/windows.json runs/*/go-test-events-windows-[0-9].json
 ```
 

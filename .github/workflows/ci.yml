@@ -8,15 +8,15 @@ name: ci
 #   - go vet warnings + gofmt drift
 #
 # The root package's tests swap package globals and set environment variables,
-# so they cannot run in parallel inside one process. Linux and Windows divide
-# them across jobs instead: each shard works out the same split of the full
-# test list (tools/testshards -part), balanced by the measured durations in
+# so they cannot run in parallel inside one process. Each system divides them
+# across jobs instead: each shard works out the same split of the full test
+# list (tools/testshards -part), balanced by the measured durations in
 # tools/testshards/weights, and runs its own part.
 #
 #   test/ubuntu-latest (i/5)    root package under -race, with coverage
 #   test-tools/ubuntu-latest    gofmt, vet, build, ./tools/..., WhatsApp on one CPU
 #   test/windows-latest (i/3)   root package in two processes; ./tools/... in shard 1
-#   test/macos-latest           everything, as one job
+#   test/macos-latest (i/2)     root package; gofmt, vet, build, ./tools/... in shard 1
 #   test-report                 combines the shards' coverage and results
 #
 # A shard's total comes from strategy.job-total, so changing a matrix changes
@@ -272,8 +272,13 @@ jobs:
           overwrite: true
 
   test-macos:
-    name: test/macos-latest
+    name: test/macos-latest (${{ matrix.part }}/${{ strategy.job-total }})
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -283,8 +288,10 @@ jobs:
       # gofmt drift is the cheapest signal — fail fast before spending
       # cycles on test execution. Not on Windows because path separators
       # in `gofmt -l` output get awkward to compare cross-platform; Linux/macOS
-      # cover the same files.
+      # cover the same files. In the first shard only, as the steps up to the
+      # choice of tests: once per run is enough.
       - name: gofmt check
+        if: matrix.part == 1
         run: |
           # `gofmt -l` lists files that need formatting; empty output = clean.
           unformatted=$(gofmt -l .)
@@ -295,33 +302,59 @@ jobs:
           fi
 
       - name: go vet
+        if: matrix.part == 1
         run: go vet ./...
 
       - name: go build
+        if: matrix.part == 1
         run: go build ./...
 
-      # macOS keeps the plain serial suite. -timeout 18m so Go's own dump
-      # lands inside the 20-minute validation ceiling.
+      - name: go test tools
+        id: tools
+        if: matrix.part == 1
+        run: >-
+          gotestsum --format standard-quiet
+          --jsonfile test-results/go-test-events-macos-tools.json
+          --junitfile test-results/junit-macos-tools.xml
+          --junitfile-testcase-classname relative
+          -- -timeout 5m ./tools/...
+
+      - name: Choose this shard's tests
+        run: >-
+          go run ./tools/testshards
+          -weights tools/testshards/weights/macos.json
+          -part ${{ matrix.part }}/${{ strategy.job-total }}
+          -plan "$RUNNER_TEMP/tests.txt"
+
+      # One process, as on Linux, without the race detector. -count=1 and
+      # -timeout 18m for the reasons given there.
       - name: go test (no race)
         id: test
         run: >-
+          AIX_TEST_SHARD_LIST="$RUNNER_TEMP/tests.txt"
           gotestsum --format standard-quiet
-          --jsonfile test-results/go-test-events-macos.json
-          --junitfile test-results/junit-macos.xml
+          --jsonfile test-results/go-test-events-macos-${{ matrix.part }}.json
+          --junitfile test-results/junit-macos-${{ matrix.part }}.xml
           --junitfile-testcase-classname relative
-          -- -timeout 18m ./...
+          -- -count=1 -timeout 18m .
 
       - name: Check test reports
         if: always() && steps.test.outcome != 'skipped'
         env:
           TESTS_PASSED: ${{ steps.test.outcome == 'success' }}
-        run: bash .github/scripts/check-test-reports.sh test-results/junit-macos.xml
+          PART: ${{ matrix.part }}
+        run: |
+          reports=("test-results/junit-macos-$PART.xml")
+          if [ "$PART" = 1 ]; then reports+=(test-results/junit-macos-tools.xml); fi
+          bash .github/scripts/check-test-reports.sh \
+            --tests "$RUNNER_TEMP/tests.txt" "test-results/go-test-events-macos-$PART.json" \
+            "${reports[@]}"
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-results-macOS
+          name: test-results-macOS-${{ matrix.part }}
           path: test-results/
           if-no-files-found: warn
           retention-days: 14
@@ -442,7 +475,7 @@ jobs:
   # run still shows its coverage (labelled incomplete).
   test-report:
     name: test-report
-    needs: [test-linux, test-linux-tools, test-windows]
+    needs: [test-linux, test-linux-tools, test-macos, test-windows]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -515,7 +548,7 @@ jobs:
       - name: Merge Linux results
         if: >-
           needs.test-linux.result == 'success' && needs.test-linux-tools.result == 'success'
-          && needs.test-windows.result == 'success'
+          && needs.test-macos.result == 'success' && needs.test-windows.result == 'success'
         continue-on-error: true
         uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -524,10 +557,22 @@ jobs:
           delete-merged: true
           retention-days: 14
 
+      - name: Merge macOS results
+        if: >-
+          needs.test-linux.result == 'success' && needs.test-linux-tools.result == 'success'
+          && needs.test-macos.result == 'success' && needs.test-windows.result == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-macOS
+          pattern: test-results-macOS-*
+          delete-merged: true
+          retention-days: 14
+
       - name: Merge Windows results
         if: >-
           needs.test-linux.result == 'success' && needs.test-linux-tools.result == 'success'
-          && needs.test-windows.result == 'success'
+          && needs.test-macos.result == 'success' && needs.test-windows.result == 'success'
         continue-on-error: true
         uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

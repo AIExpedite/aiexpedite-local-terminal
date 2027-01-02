@@ -95,7 +95,7 @@ func TestWeights_CommittedFilesLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(files, " "); filepath.ToSlash(got) != "weights/linux.json weights/windows.json" {
+	if got := strings.Join(files, " "); filepath.ToSlash(got) != "weights/linux.json weights/macos.json weights/windows.json" {
 		t.Fatalf("weights files = %s", got)
 	}
 	for _, path := range files {
