@@ -734,6 +734,31 @@ func TestSnapshotSavesTheOwnersListedFiles(t *testing.T) {
 	}
 }
 
+// A folder that holds a tracked file in the root checkout alone. The creation found the
+// file there, and in the worktree git prints the folder, and not the file in it.
+func TestSnapshotFindsAFileWhoseFolderIsTrackedInTheRootOnly(t *testing.T) {
+	fx := envFixture(t)
+	wtWrite(t, filepath.Join(fx.MainRepo, "secrets", "tracked.txt"), "x\n")
+	wtWrite(t, filepath.Join(fx.MainRepo, "secrets", "key"), "k\n")
+	wtMustGit(t, fx.MainRepo, "add", "-f", "secrets/tracked.txt")
+	wtMustGit(t, fx.MainRepo, "commit", "-q", "-m", "only here")
+	wtWrite(t, filepath.Join(fx.MainRepo, worktreeIncludeFile), "secrets/key\n")
+	created := mustEnsure(t, includeReq(fx, "feature/snapshot-root-folder"))
+	if !slices.Equal(created.SeededNow, []string{"secrets/key"}) {
+		t.Fatalf("premise: seededNow = %q, skipped %v", created.SeededNow, created.SeedSkipped)
+	}
+	wtWrite(t, filepath.Join(created.Path, "secrets", "key"), "edited\n")
+	req := fx.snapshotReq()
+	req.UseWorktreeInclude = true
+
+	res := mustRemove(t, req)
+
+	assertSnapshotted(t, fx, res, created.Path)
+	if !slices.Equal(res.SnapshotPaths, []string{"secrets/key"}) {
+		t.Fatalf("snapshotPaths = %q", res.SnapshotPaths)
+	}
+}
+
 // A file git tracks is never one of these, even where the root checkout, on
 // another branch, has other content: this tree holds no work.
 func TestSnapshotIsNotTakenOfATrackedFileTheOwnerLists(t *testing.T) {

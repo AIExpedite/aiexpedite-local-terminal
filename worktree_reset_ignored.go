@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -158,7 +159,7 @@ func (p *exposedFiles) declared(ctx context.Context, req worktreeEnsureRequest) 
 		}
 		seen[pathIdentityKey(full)] = true
 		info, err := os.Lstat(full)
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || noFileCanHaveName(err) {
 			return nil
 		}
 		if err != nil {
@@ -209,6 +210,16 @@ func (p *exposedFiles) declared(ctx context.Context, req worktreeEnsureRequest) 
 		}
 	}
 	return files, nil
+}
+
+// noFileCanHaveName reports whether err says that the file system takes no such name,
+// which the owner's list may hold: a pattern on Windows, or one that is too long.
+func noFileCanHaveName(err error) bool {
+	if runtime.GOOS == "windows" {
+		const invalidName, nameTooLong = syscall.Errno(123), syscall.Errno(206)
+		return errors.Is(err, invalidName) || errors.Is(err, nameTooLong)
+	}
+	return errors.Is(err, syscall.ENAMETOOLONG)
 }
 
 // ignoredByCommit is which of names (slash-separated files) git would ignore in the

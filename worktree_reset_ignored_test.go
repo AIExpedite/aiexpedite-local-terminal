@@ -435,6 +435,17 @@ func TestEnsureResetLeavesAFileItsTargetTracksToTheOverwriteCheck(t *testing.T) 
 	assertExposedFilesIn(t, fx, path, ".env", "config/local.json", "secrets/key", "keep.env")
 }
 
+// A name that no file here can have names nothing: a pattern in the owner's list, or
+// a name longer than this file system takes.
+func TestEnsureResetPassesANameNoFileCanHave(t *testing.T) {
+	fx, path, _, target := exposedFixture(t, "/.env\n/keep.env\n/config/local.json\n")
+	req := exposedReq(fx)
+	req.CopyUntracked = append(req.CopyUntracked, "config/*.env?", "secrets/"+strings.Repeat("n", 300))
+	res, err := ensureWorktree(context.Background(), req)
+	assertResetTo(t, fx, res, err, target)
+	assertExposedFilesIn(t, fx, path, ".env", "config/local.json", "keep.env")
+}
+
 // A `.worktreeinclude` no creation reads names nothing here either.
 func TestEnsureResetPassesAnIncludeFileNoCreationReads(t *testing.T) {
 	fx, path, _, _ := exposedFixture(t, "/keep.env\n/secrets/\n")

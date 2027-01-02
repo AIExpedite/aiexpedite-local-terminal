@@ -92,7 +92,8 @@ type worktreeSeedSkip struct {
 	Reason string `json:"reason"`
 }
 
-// worktreeIncludeGit runs the two listings of a creation. A test seam.
+// worktreeIncludeGit runs the two listings of a creation, of a reset, and of the root
+// checkout at a removal. A test seam.
 var worktreeIncludeGit wtGitRunner = wtGitReadRaw
 
 // worktreeIncludeError is why `.worktreeinclude` gave nothing: a seedSkip
@@ -458,22 +459,35 @@ func ignoredFilesToSaveIn(ctx context.Context, mainRepo string, here checkoutFil
 	if !req.UseWorktreeInclude {
 		return save, nil
 	}
-	matches, err := worktreeIncludeMatches(ctx, here.git, mainRepo, wt, here.dir, maxIncludeCandidatesAtRemoval)
-	var ie *worktreeIncludeError
-	switch {
-	case err == nil:
-	case errors.Is(err, errIncludeNotAPlainFile):
-		// It names nothing, here as at the creation.
-		logLocalOnly("[worktree-snapshot] %s: %v", mainRepo, err)
-	case errors.As(err, &ie) && ie.reason == seedSkipTooManyIgnoredFiles:
-		return nil, &snapshotRefusedError{code: keptCodeSnapshotTooLarge,
-			detail: fmt.Sprintf("%v, so which of them %s names was not read", err, worktreeIncludeFile)}
-	default:
-		return nil, snapshotFailure(step, err)
-	}
-	for _, rel := range matches {
-		if err := consider(rel, true); err != nil {
-			return nil, err
+	// In the root checkout too, as a branch reset does (exposedFiles.declared): a folder
+	// that holds a tracked file there, and none here, is listed here as a folder alone.
+	// A folder of the root's that git may not open keeps no worktree.
+	for _, in := range []struct {
+		dir   string
+		git   wtGitRunner
+		limit int
+	}{{here.dir, here.git, maxIncludeCandidatesAtRemoval}, {mainRepo, worktreeIncludeGit, maxIncludeCandidates}} {
+		matches, err := worktreeIncludeMatches(ctx, in.git, mainRepo, wt, in.dir, in.limit)
+		var ie *worktreeIncludeError
+		switch {
+		case err == nil:
+		case errors.Is(err, errIncludeNotAPlainFile):
+			// It names nothing, here as at the creation.
+			logLocalOnly("[worktree-snapshot] %s: %v", mainRepo, err)
+			return save, nil
+		case errors.As(err, &ie) && ie.reason == seedSkipTooManyIgnoredFiles:
+			if in.dir == mainRepo {
+				return save, nil // and a creation copies none of them
+			}
+			return nil, &snapshotRefusedError{code: keptCodeSnapshotTooLarge,
+				detail: fmt.Sprintf("%v, so which of them %s names was not read", err, worktreeIncludeFile)}
+		default:
+			return nil, snapshotFailure(step, err)
+		}
+		for _, rel := range matches {
+			if err := consider(rel, in.dir == here.dir); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return save, nil
