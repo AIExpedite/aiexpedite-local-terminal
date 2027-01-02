@@ -36,7 +36,8 @@
 // nothing removed, nothing spent, asked again later. Uncommitted work is never
 // deleted unsaved: the worktree is KEPT and reported, or, only when the request
 // asks for it (`snapshotUncommitted`), every uncommitted file is first saved in
-// a snapshot commit in the main repository (worktree_snapshot.go). Commits that
+// a snapshot commit in the main repository (worktree_snapshot.go), with the
+// ignored files its owner declared (worktree_include.go). Commits that
 // exist only here are given a name that outlives the
 // directory — usually the worktree's own branch, which already holds them;
 // otherwise a LOCAL aix/rescue/… ref in the main repository
@@ -74,6 +75,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -123,6 +125,12 @@ type worktreeRemoveRequest struct {
 	// DiscardChanges: saving is the safe reading of a request that asks for
 	// both.
 	SnapshotUncommitted bool `json:"snapshotUncommitted"`
+	// IncludeFiles (the owner's list) and UseWorktreeInclude (the root
+	// checkout's `.worktreeinclude`) name files git ignores that the snapshot
+	// saves too, when they are not the root checkout's copy
+	// (ignoredFilesToSave). Read only with SnapshotUncommitted.
+	IncludeFiles       []string `json:"includeFiles"`
+	UseWorktreeInclude bool     `json:"useWorktreeInclude"`
 	// ReportOnly asks what is in the folder now, and changes nothing. It wins
 	// over every other field.
 	ReportOnly bool `json:"reportOnly"`
@@ -198,7 +206,7 @@ type worktreeRemoveResult struct {
 	// The snapshot this removal saved the uncommitted work in
 	// (worktree_snapshot.go), on a `removed` answer only: its ref and commit in
 	// the main repository, a bounded sample of its paths, their number, the size
-	// of the untracked and modified files, whether it has a second parent
+	// of the files it saved, whether it has a second parent
 	// holding what was staged, and how many ignored files and folders (a folder
 	// counts once) went with the worktree unsaved. The three numbers are absent
 	// when they are not known (Recovered).
@@ -280,6 +288,9 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 	if err := req.reviewBindingMissingError(); err != nil {
 		return res, err
+	}
+	if len(req.IncludeFiles) > maxSeedFiles {
+		return res, fmt.Errorf("too many ignored files to save (%d, max %d)", len(req.IncludeFiles), maxSeedFiles)
 	}
 
 	rescueRef := strings.TrimSpace(req.RescueBranch)
@@ -461,6 +472,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	res.ChecksPassed = append(res.ChecksPassed, "head_and_branch_match")
 
 	var snap *worktreeSnapshot
+	var ignored []string // ignoredFilesToSave
 	if discard {
 		// A confirmed feature delete: the person was told the worktree goes
 		// with its uncommitted changes, so those proofs are skipped and nothing
@@ -670,16 +682,29 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 			res.ChecksPassed = append(res.ChecksPassed, "nothing_unpushed")
 		}
 
-		if state.Dirty && reviewed == nil {
+		// A tree git calls clean can still hold an ignored file its owner
+		// declared, such as an edited `.env`: that is work too.
+		if req.SnapshotUncommitted {
+			var ierr error
+			if ignored, ierr = ignoredFilesToSave(ctx, mainRepo, wt, req); ierr != nil {
+				ierr = res.setSnapshotNotTaken(state, ierr)
+				return res, ierr
+			}
+		}
+		if (state.Dirty || len(ignored) > 0) && reviewed == nil {
 			// Built and proved here; named only once the folder is about to move.
-			taken, serr := snapshotUncommittedWork(ctx, mainRepo, wt, adminDir, state)
+			taken, serr := snapshotUncommittedWork(ctx, mainRepo, wt, adminDir, state, ignored)
 			if serr != nil {
 				serr = res.setSnapshotNotTaken(state, serr)
 				return res, serr
 			}
 			snap = taken
 			defer snap.cleanup()
-			res.ChecksPassed = append(res.ChecksPassed, "uncommitted_work_snapshotted")
+			saved := "uncommitted_work_snapshotted"
+			if !state.Dirty {
+				saved = "ignored_files_snapshotted"
+			}
+			res.ChecksPassed = append(res.ChecksPassed, saved)
 		}
 	}
 
@@ -707,6 +732,25 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		return res, nil
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use_before_delete")
+
+	// The declared ignored files once more, here and after the rename to trash. No
+	// status shows one, so an edit since they were listed, of a file that was the
+	// root's copy then, would go with the folder.
+	var declaredUnchanged func(at, gitDir string) error
+	if req.SnapshotUncommitted {
+		declaredUnchanged = func(at, gitDir string) error {
+			now, ierr := ignoredFilesToSaveIn(ctx, mainRepo, checkoutFiles{base: wt.Root, dir: at, gitDir: gitDir}, wt, req)
+			if ierr == nil && !slices.Equal(now, ignored) {
+				ierr = &snapshotRefusedError{detail: fmt.Sprintf(
+					"ignored files its owner declared were changing in %s while it was being removed, so nothing was removed", wt.Abs)}
+			}
+			return ierr
+		}
+		if ierr := declaredUnchanged(wt.Abs, ""); ierr != nil {
+			ierr = res.setSnapshotNotTaken(state, ierr)
+			return res, ierr
+		}
+	}
 
 	// Steps 1 and 2: the rename to trash, the check after it, the pointer, the
 	// ONE admin record by path, the markers and the emptied feature folder,
@@ -752,14 +796,14 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 			return res, nil
 		}
 		res.ChecksPassed = append(res.ChecksPassed, "nested_repositories_pushed")
-		out, err := removeThroughTrash(ctx, wt, proved, adminDir, false, nil, reviewed, nil, res)
+		out, err := removeThroughTrash(ctx, wt, proved, adminDir, false, nil, nil, reviewed, nil, res)
 		if err == nil && out.Removed {
 			out.ChangesDiscarded = true
 			out.ChecksPassed = append(out.ChecksPassed, checkUncommittedDiscarded)
 		}
 		return out, err
 	}
-	return removeThroughTrash(ctx, wt, proved, adminDir, !discard, snap, nil, nil, res)
+	return removeThroughTrash(ctx, wt, proved, adminDir, !discard, snap, declaredUnchanged, nil, nil, res)
 }
 
 // worktreeIdentity is which folder wt is, reached from its root through no link.

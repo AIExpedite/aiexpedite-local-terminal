@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
 	"slices"
 	"strings"
@@ -445,8 +446,15 @@ func untoldFailure(wt resolvedWorktreePath) error {
 // was told: this one only found it done. When this one made the worktree itself, its
 // own lists stand.
 func (res *worktreeEnsureResult) tellEarlier(earlier worktreeEnsureResult) {
-	if earlier.Created && !res.Created {
-		res.Created, res.SeededNow = true, earlier.SeededNow
+	made := res.Created
+	if earlier.Created && !made {
+		// Without those that this one's reset took out again.
+		out := func(file string) bool {
+			return slices.ContainsFunc(res.SeedSkipped, func(s worktreeSeedSkip) bool { return s.File == file })
+		}
+		res.Created, res.SeededNow, res.SeedSources = true, slices.Clone(earlier.SeededNow), maps.Clone(earlier.SeedSources)
+		res.SeededNow = slices.DeleteFunc(res.SeededNow, out)
+		maps.DeleteFunc(res.SeedSources, func(file, _ string) bool { return out(file) })
 		if now, then := res.Submodules, earlier.Submodules; now != nil && !now.Initialised && then != nil && !then.Initialised {
 			res.Submodules = earlier.Submodules
 		}
@@ -454,6 +462,11 @@ func (res *worktreeEnsureResult) tellEarlier(earlier worktreeEnsureResult) {
 	if earlier.BranchReset && !res.BranchReset {
 		res.BranchReset, res.BranchResetFrom, res.BranchResetTo = true, earlier.BranchResetFrom, earlier.BranchResetTo
 		res.BranchResetTarget, res.RescueBranch = earlier.BranchResetTarget, earlier.RescueBranch
+	}
+	for _, skip := range earlier.SeedSkipped {
+		if !made && len(res.SeedSkipped) < maxSeedSkips && !slices.Contains(res.SeedSkipped, skip) {
+			res.SeedSkipped = append(res.SeedSkipped, skip)
+		}
 	}
 	for _, note := range earlier.Notes {
 		if !slices.Contains(res.Notes, note) && !strings.HasPrefix(note, "fetch failed: ") {

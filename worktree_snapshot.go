@@ -5,8 +5,9 @@
 // snapshot"; build plan card T2.4).
 //
 // `__worktree_remove__` takes a snapshot only when the request asks for one
-// (`snapshotUncommitted`), and only of a tree that is dirty. Without the flag a
-// dirty tree is kept, as it always was.
+// (`snapshotUncommitted`), and only of a tree that is dirty or holds an ignored
+// file its owner declared (worktree_include.go). Without the flag a dirty tree
+// is kept, as it always was.
 //
 // A SNAPSHOT IS ONE COMMIT, W, in the main repository:
 //
@@ -27,8 +28,8 @@
 // git could not read (it only warns, and exits 0), and too much to copy. After
 // `git add`, a status against the copy must show nothing left over, and HEAD and
 // what is staged must be what W was made from. Both checks run once more after
-// the rename to trash (worktree_trash.go). Ignored files are not saved; they are
-// counted and reported.
+// the rename to trash (worktree_trash.go). Of the files git ignores it holds only
+// those the caller names (ignoredFilesToSave); the rest are counted and reported.
 //
 // A SNAPSHOT CAN HOLD A SECRET: an untracked `.env` that is not ignored, a
 // token file an agent wrote. It stays in the owner's own repository and nothing
@@ -128,8 +129,12 @@ type worktreeSnapshot struct {
 	head       string
 	stagedTree string
 
+	// The declared ignored files W holds (ignoredFilesToSave).
+	ignored []string
+
 	// What no git status of the index copy shows (checkUnseen): every folder that
-	// holds a file of W, and the tracked files the index leaves out of the worktree.
+	// holds a file of W, those of ignored aside, and the tracked files the index
+	// leaves out of the worktree.
 	folders []string
 	leftOut []string
 
@@ -265,11 +270,12 @@ func (c snapshotGitCall) value(ctx context.Context, args ...string) (string, err
 }
 
 // snapshotUncommittedWork builds W from the worktree at wt and proves it holds
-// everything git sees there. It makes no ref and changes nothing in the
+// everything git sees there, and the files of ignored, which git does not show
+// (slash-separated, ignoredFilesToSave). It makes no ref and changes nothing in the
 // worktree; the caller owns cleanup. Every error is a snapshotRefusedError,
 // except a git call that ran out of time.
 func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWorktreePath, adminDir string,
-	state wtWorktreeState) (snap *worktreeSnapshot, err error) {
+	state wtWorktreeState, ignored []string) (snap *worktreeSnapshot, err error) {
 	head := strings.TrimSpace(state.Head)
 	if !gitShaPattern.MatchString(head) {
 		return nil, headUnreadableError(wt)
@@ -282,7 +288,7 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 	if err != nil {
 		return nil, snapshotFailure("making a folder for its index copies", err)
 	}
-	s := &worktreeSnapshot{mainRepo: mainRepo, adminDir: adminDir, refPrefix: prefix, head: head,
+	s := &worktreeSnapshot{mainRepo: mainRepo, adminDir: adminDir, refPrefix: prefix, head: head, ignored: ignored,
 		tempDir: tempDir, index: filepath.Join(tempDir, "index")}
 	defer func() {
 		if err != nil {
@@ -301,7 +307,7 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 	if s.leftOut, err = showHiddenEdits(ctx, wt.Abs, s.index); err != nil {
 		return nil, err
 	}
-	if s.bytes, err = measureUncommittedWork(ctx, wt.Abs, s.index); err != nil {
+	if s.bytes, err = measureUncommittedWork(ctx, wt.Abs, s.index, ignored); err != nil {
 		return nil, err
 	}
 
@@ -322,8 +328,14 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 		parents, s.staged = append(parents, staged), true
 	}
 
-	tree, err := worktreeTreeInto(ctx, wt.Abs, s.index)
+	tree, err := worktreeTreeInto(ctx, wt.Abs, s.index, ignored)
 	if err != nil {
+		for _, rel := range ignored {
+			if info, lerr := os.Lstat(filepath.Join(wt.Abs, filepath.FromSlash(rel))); lerr != nil || !info.Mode().IsRegular() {
+				return nil, &snapshotRefusedError{detail: fmt.Sprintf(
+					"%s in %s went while it was being saved, so nothing was removed", rel, wt.Abs)}
+			}
+		}
 		return nil, snapshotFailure("saving the files", err)
 	}
 	if s.commit, err = snapshotCommit(ctx, mainRepo, tree, parents, "aix snapshot "+name, date); err != nil {
@@ -472,8 +484,8 @@ func isOnDisk(root, rel string) (bool, error) {
 }
 
 // measureUncommittedWork refuses what a snapshot cannot hold, and returns the
-// size of the untracked and modified files together.
-func measureUncommittedWork(ctx context.Context, worktree, index string) (int64, error) {
+// size of the untracked and modified files and those of ignored together.
+func measureUncommittedWork(ctx context.Context, worktree, index string, ignored []string) (int64, error) {
 	const step = "listing it"
 	call := snapshotGitCall{dir: worktree, index: index}
 	out, err := call.run(ctx, "ls-files", "-z", "--others", "--exclude-standard")
@@ -525,7 +537,7 @@ func measureUncommittedWork(ctx context.Context, worktree, index string) (int64,
 	}
 
 	var total int64
-	for _, p := range files {
+	for _, p := range append(files, ignored...) {
 		info, err := os.Lstat(filepath.Join(worktree, filepath.FromSlash(p)))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // gone since git listed it; the check after the add decides
@@ -659,14 +671,18 @@ func snapshotCommit(ctx context.Context, mainRepo, tree string, parents []string
 	return commit, nil
 }
 
-// worktreeTreeInto stages everything in worktree into index, a COPY of its
-// index and never the real one, and returns that tree.
+// worktreeTreeInto stages everything in worktree, and the files of ignored, into
+// index, a COPY of its index and never the real one, and returns that tree.
+//
+// Each of ignored goes in with `update-index --add`, not `add -f`: that reads a
+// name as the name of a file, and fails on one it cannot add, where `add -f`
+// says nothing of a file in a nested repository and leaves it out.
 //
 // The index is then dated back to just before the add. git trusts a recorded
 // size and time (to the second) of a file older than the index, so a file
 // rewritten at the same size in the second the add read it would pass every
 // check that follows; of a file as new as the index, git compares the content.
-func worktreeTreeInto(ctx context.Context, worktree, index string) (string, error) {
+func worktreeTreeInto(ctx context.Context, worktree, index string, ignored []string) (string, error) {
 	call := snapshotGitCall{dir: worktree, index: index}
 	before := time.Now().Add(-snapshotTimeGrain)
 	// `git add` goes into every checked-out submodule that it is not told to leave out.
@@ -690,6 +706,13 @@ func worktreeTreeInto(ctx context.Context, worktree, index string) (string, erro
 	}
 	if err := addSubmoduleCommits(ctx, call, checkedOut); err != nil {
 		return "", err
+	}
+	if len(ignored) > 0 {
+		add := call
+		add.stdin = strings.Join(ignored, "\x00") + "\x00"
+		if _, err := add.run(ctx, "update-index", "--add", "-z", "--stdin"); err != nil {
+			return "", err
+		}
 	}
 	tree, err := call.value(ctx, "write-tree") // may rewrite the index too
 	if err != nil {
@@ -755,7 +778,9 @@ func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 	if out, err = call.run(ctx, "ls-files", "-z"); err != nil {
 		return snapshotFailure(step, err)
 	}
-	s.folders = foldersOf(splitNul(out))
+	// Not the folders only an ignored file is in: a repository in there is ignored
+	// itself, and goes with the folder like everything else git ignores.
+	s.folders = foldersOf(slices.DeleteFunc(splitNul(out), func(name string) bool { return slices.Contains(s.ignored, name) }))
 	if err := s.checkUnseen(worktree, worktree); err != nil {
 		return err
 	}
@@ -859,7 +884,7 @@ func snapshotStatusRunner(index string) wtGitRunner {
 }
 
 // describe reads what the answer says about W: the paths that differ from HEAD,
-// and how many ignored files and folders are left out of it. It also refuses
+// and how many ignored files and folders it does not hold. It also refuses
 // what only W shows: a repository the add recorded as a pointer. stagedIndex is
 // the index copy the add did not touch.
 func (s *worktreeSnapshot) describe(ctx context.Context, worktree, head, stagedIndex string) error {

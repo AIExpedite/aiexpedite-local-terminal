@@ -15,7 +15,8 @@
 // is lost by it: a dirty tree and a file the move would overwrite refuse it, and
 // an old tip that no remote ref holds is saved on a local `aix/rescue/...`
 // branch first, which is never pushed. Its submodules are moved along with it
-// (worktree_reset_submodules.go).
+// (worktree_reset_submodules.go), and a copied file the target does not ignore
+// is taken out (worktree_reset_ignored.go).
 // -----------------------------------------------------------------------------
 
 package main
@@ -32,6 +33,10 @@ import (
 	"strings"
 	"time"
 )
+
+// worktreeResetBeforeMove runs right before the `git reset` that moves the branch.
+// A test seam.
+var worktreeResetBeforeMove = func() {}
 
 // worktreeResetTarget is the remote-tracking ref a reset moves the branch to.
 // Ref and Sha are empty when the remote has no such ref.
@@ -192,6 +197,12 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		return state, policyRefusal(ruleResetBlockedIgnoredOverwrite, fmt.Sprintf(
 			"%s adds files at paths already on disk: %s", target.Ref, strings.Join(inTheWay, ", ")))
 	}
+	exposed := &exposedFiles{}
+	if !res.Created { // a new worktree holds no ignored file yet
+		if exposed, err = planExposedFiles(ctx, mainRepo, wt, req, state.Head, target); err != nil {
+			return state, err
+		}
+	}
 	// The pattern stands for refs/remotes/<Remote>/* and nothing else: git fetches
 	// no remote whose name holds a glob character, and the fetch pruned what a
 	// remote named `<Remote>/<more>` keeps in there.
@@ -228,8 +239,13 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	}
 	// The last look, as late as it can be: git moves whatever branch is checked out
 	// when it runs, and only the commit of state is saved.
-	if err := stillWhereRead(moving, wt.Abs, state); err != nil {
-		if berr := submodules.putBack(moving); berr != nil {
+	putBack := func() error { return errors.Join(exposed.putBack(moving), submodules.putBack(moving)) }
+	err = stillWhereRead(moving, wt.Abs, state)
+	if err == nil {
+		err = exposed.takeOut(moving)
+	}
+	if err != nil {
+		if berr := putBack(); berr != nil {
 			return state, fmt.Errorf("%w; %s", err, berr)
 		}
 		return state, err
@@ -238,6 +254,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		t.resetting = &worktreeResetNote{From: state.Head, To: target.Sha, Target: target.Ref, OldTip: oldTip}
 		defer func() { t.resetting = nil }()
 	}
+	worktreeResetBeforeMove()
 	limit := worktreeWorkLimit
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = time.Until(deadline)
@@ -247,7 +264,7 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 	if head, err := wtRevParse(moving, wt.Abs, "HEAD"); err == nil && head == target.Sha {
 		left = submodules.finish(moving)
 	} else if err == nil && head == state.Head {
-		if err := submodules.putBack(moving); err != nil {
+		if err := putBack(); err != nil {
 			left = append(left, err.Error())
 		}
 	}
@@ -270,11 +287,15 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		if after.Dirty {
 			found = append(found, "uncommitted files: "+dirtySample(after))
 		}
+		if text := exposed.takenOut(); text != "" {
+			found = append(found, text)
+		}
 		return after, policyRefusal(ruleResetIncomplete, fmt.Sprintf(
 			"the branch was at %s (%s) and did not end clean at %s: %s",
 			state.Head, oldTip, target.Ref, strings.Join(found, "; ")))
 	}
 	submodules.noteGit(res)
+	exposed.report(res)
 	res.BranchSynced, res.BranchReset = true, true
 	res.BranchResetFrom, res.BranchResetTo, res.BranchResetTarget = state.Head, target.Sha, target.Ref
 	return after, nil

@@ -1259,7 +1259,7 @@ func (u *unfinishedWorktree) makeRoom(ctx context.Context) error {
 // The mark stays: it is the creation's, or the removal's, to remove.
 func (u *unfinishedWorktree) putAway(ctx context.Context, res worktreeRemoveResult) (worktreeRemoveResult, error) {
 	if u.adminDir != "" {
-		return removeThroughTrash(ctx, u.wt, u.proved, u.adminDir, false, nil, nil, u, res)
+		return removeThroughTrash(ctx, u.wt, u.proved, u.adminDir, false, nil, nil, nil, u, res)
 	}
 	files, err := filesOtherThanGit(u.wt.Root, u.wt.Abs)
 	if err != nil {

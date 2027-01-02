@@ -279,8 +279,8 @@ func TestRefuseLinkedComponents(t *testing.T) {
 	}
 }
 
-// seedFixture is a root checkout, a worktree and a folder outside both, which holds
-// secret.env.
+// seedFixture is a root checkout, a worktree in which git ignores every file, and a
+// folder outside both, which holds secret.env.
 func seedFixture(t *testing.T) (mainRepo string, wt resolvedWorktreePath, outside string) {
 	t.Helper()
 	base := tempRootDir(t)
@@ -293,7 +293,22 @@ func seedFixture(t *testing.T) (mainRepo string, wt resolvedWorktreePath, outsid
 			t.Fatal(err)
 		}
 	}
+	for _, dir := range []string{mainRepo, wt.Abs} {
+		wtMustGit(t, dir, "init", "-q")
+	}
+	wtWrite(t, filepath.Join(wt.Abs, ".git", "info", "exclude"), "*\n")
 	return mainRepo, wt, outside
+}
+
+// seedOwners seeds files as the owner's list names them.
+func seedOwners(t *testing.T, mainRepo string, wt resolvedWorktreePath, files ...string) (res worktreeEnsureResult) {
+	t.Helper()
+	var named []worktreeSeedFile
+	for _, file := range files {
+		named = append(named, worktreeSeedFile{File: file, Source: seedSourceOwner})
+	}
+	seedAllowlistedFiles(t.Context(), mainRepo, wt, named, &res)
+	return res
 }
 
 // The copy of an approved file never reads from outside the root checkout and never
@@ -311,49 +326,56 @@ func TestSeedAllowlistedFiles_StaysInsideBothFolders(t *testing.T) {
 	for name, tc := range map[string]struct {
 		plant func(t *testing.T, mainRepo, worktree, outside string)
 		want  string // in the note
+		skip  string
 	}{
 		"a linked folder in the root checkout": {func(t *testing.T, mainRepo, _, outside string) {
 			makeAbsDirLink(t, filepath.Join(mainRepo, "config"), outside)
-		}, "symlink or junction"},
+		}, "symlink or junction", seedSkipLinkOrDirectory},
 		"a linked file in the root checkout": {func(t *testing.T, mainRepo, _, outside string) {
 			link(t, filepath.Join(outside, "secret.env"), filepath.Join(mainRepo, "config", "secret.env"))
-		}, "symlink or junction"},
+		}, "symlink or junction", seedSkipLinkOrDirectory},
 		"a hard link in the root checkout": {func(t *testing.T, mainRepo, _, outside string) {
 			writeTree(t, mainRepo, map[string]string{"config/x": "x"})
 			if err := os.Link(filepath.Join(outside, "secret.env"), filepath.Join(mainRepo, "config", "secret.env")); err != nil {
 				t.Skipf("cannot create a hard link on this host: %v", err)
 			}
-		}, "more than one name"},
+		}, "more than one name", seedSkipLinkOrDirectory},
 		"a folder in the root checkout": {func(t *testing.T, mainRepo, _, _ string) {
 			writeTree(t, mainRepo, map[string]string{file + "/x": "x"})
-		}, "not a regular file"},
+		}, "not a regular file", seedSkipLinkOrDirectory},
 		"a file over the limit": {func(t *testing.T, mainRepo, _, _ string) {
 			writeTree(t, mainRepo, map[string]string{file: strings.Repeat("x", maxSeedFileBytes+1)})
-		}, "1048577 bytes"},
-		"nothing in the root checkout": {func(*testing.T, string, string, string) {}, "is not in the root checkout"},
+		}, "1048577 bytes", seedSkipTooLarge},
+		"nothing in the root checkout": {func(*testing.T, string, string, string) {}, "is not in the root checkout", seedSkipNotInRoot},
 		"a linked folder in the worktree": {func(t *testing.T, mainRepo, worktree, outside string) {
 			writeTree(t, mainRepo, map[string]string{file: "approved"})
 			if err := os.Remove(filepath.Join(outside, "secret.env")); err != nil {
 				t.Fatal(err)
 			}
 			makeAbsDirLink(t, filepath.Join(worktree, "config"), outside)
-		}, "symlink or junction"},
+		}, "symlink or junction", seedSkipLinkOrDirectory},
 		"a linked file in the worktree that leads to nothing yet": {func(t *testing.T, mainRepo, worktree, outside string) {
 			writeTree(t, mainRepo, map[string]string{file: "approved"})
 			link(t, filepath.Join(outside, "new.env"), filepath.Join(worktree, "config", "secret.env"))
-		}, "symlink or junction"},
+		}, "symlink or junction", seedSkipLinkOrDirectory},
 		"a file in the worktree": {func(t *testing.T, mainRepo, worktree, _ string) {
 			writeTree(t, mainRepo, map[string]string{file: "approved"})
 			writeTree(t, worktree, map[string]string{file: "the agent's"})
-		}, "already exists in the worktree"},
+		}, "already exists in the worktree", seedSkipAlreadyExists},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mainRepo, wt, outside := seedFixture(t)
 			tc.plant(t, mainRepo, wt.Abs, outside)
 			before := treeListing(t, outside)
-			seeded, notes := seedAllowlistedFiles(mainRepo, wt, []string{file}, nil)
-			if len(seeded) != 0 || len(notes) != 1 || !strings.HasPrefix(notes[0], "not seeded: ") || !strings.Contains(notes[0], tc.want) {
-				t.Errorf("seeded %q, notes %q; want it refused with %q", seeded, notes, tc.want)
+			res := seedOwners(t, mainRepo, wt, file)
+			if notes := res.Notes; len(res.SeededNow) != 0 || len(notes) != 1 || !strings.HasPrefix(notes[0], "not seeded: ") || !strings.Contains(notes[0], tc.want) {
+				t.Errorf("seeded %q, notes %q; want it refused with %q", res.SeededNow, notes, tc.want)
+			}
+			if want := []worktreeSeedSkip{{File: file, Source: seedSourceOwner, Reason: tc.skip}}; !slices.Equal(res.SeedSkipped, want) {
+				t.Errorf("seedSkipped = %+v, want %+v", res.SeedSkipped, want)
+			}
+			if strings.Contains(strings.Join(res.Notes, ""), filepath.Dir(outside)) {
+				t.Errorf("notes = %q, with a path of this computer", res.Notes)
 			}
 			if raw, err := os.ReadFile(filepath.Join(wt.Abs, "config", "secret.env")); err == nil && string(raw) != "the agent's" {
 				t.Errorf("the worktree now holds %q", raw)
@@ -373,16 +395,15 @@ func TestSeedAllowlistedFiles_CopiesAnApprovedFileOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	names := []string{".env", "packages/web/.env.local"}
-	seeded, notes := seedAllowlistedFiles(mainRepo, wt, names, nil)
-	if !slices.Equal(seeded, names) || len(notes) != 0 {
-		t.Fatalf("seeded %q, notes %q", seeded, notes)
+	if res := seedOwners(t, mainRepo, wt, names...); !slices.Equal(res.SeededNow, names) || len(res.Notes) != 0 {
+		t.Fatalf("seeded %q, notes %q", res.SeededNow, res.Notes)
 	}
 	wantTree(t, wt.Abs, files)
 	if info, err := os.Stat(filepath.Join(wt.Abs, ".env")); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Errorf("a file only its owner could read is now %v (%v)", info.Mode(), err)
 	}
-	if seeded, notes = seedAllowlistedFiles(mainRepo, wt, names, nil); len(seeded) != 0 || len(notes) != 2 {
-		t.Errorf("a second time: seeded %q, notes %q", seeded, notes)
+	if res := seedOwners(t, mainRepo, wt, names...); len(res.SeededNow) != 0 || len(res.Notes) != 2 {
+		t.Errorf("a second time: seeded %q, notes %q", res.SeededNow, res.Notes)
 	}
 }
 
@@ -400,7 +421,7 @@ func TestReportSeededFiles_SaysWhatBecameOfEach(t *testing.T) {
 	for name := range want {
 		names = append(names, name)
 	}
-	for _, r := range reportSeededFiles(mainRepo, wt, names) {
+	for _, r := range reportSeededFiles(t.Context(), mainRepo, wt, names) {
 		if r.State != want[r.File] {
 			t.Errorf("%s is %q, want %q", r.File, r.State, want[r.File])
 		}

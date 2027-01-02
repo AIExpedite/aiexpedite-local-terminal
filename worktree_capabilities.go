@@ -41,6 +41,8 @@ func newWorktreeCapabilities() *worktreeCapabilities {
 		DiscardUnregistered: true,
 		DiscardReview:       true,
 		SnapshotExpiry:      true,
+
+		WorktreeInclude: true,
 	}
 }
 
@@ -119,6 +121,15 @@ type worktreeCapabilities struct {
 	// terminal-service sends it only to a computer that reports this, because an
 	// older build would look the name up on PATH.
 	SnapshotExpiry bool `json:"snapshotExpiry"`
+
+	// WorktreeInclude (DEVICE_WORKTREE_FEATURES.WORKTREE_INCLUDE):
+	// `__worktree_ensure__` honours `useWorktreeInclude` and copies a file only
+	// when git ignores it in the new worktree, and `__worktree_remove__` saves
+	// the files `includeFiles` and `useWorktreeInclude` name in its snapshot
+	// (worktree_include.go). terminal-service sends a list of files only to a
+	// computer that reports it, because an older build copies one without that
+	// check.
+	WorktreeInclude bool `json:"worktreeInclude"`
 
 	// The git facts (DEVICE_WORKTREE_GIT_FIELDS, T1.13), set by the machine-info
 	// gather (applyWorktreeGitVerdict), never by newMachineCapabilities: they

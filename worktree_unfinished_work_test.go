@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -825,6 +826,7 @@ func TestSpaceThatTheTrashStillHoldsIsNoFinalRefusal(t *testing.T) {
 // An ensure that failed after its command had answered did nothing that is still true.
 func TestOnlyAnEarlierEnsureThatSucceededIsToldOf(t *testing.T) {
 	fx := newWorktreeFixture(t)
+	wtWrite(t, filepath.Join(fx.MainRepo, ".git", "info", "exclude"), ".env.local\n")
 	wtWrite(t, filepath.Join(fx.MainRepo, ".env.local"), "SECRET=1\n")
 	req := fx.ensureReq("feature/x")
 	req.CopyUntracked = []string{".env.local"}
@@ -857,6 +859,41 @@ func TestOnlyAnEarlierEnsureThatSucceededIsToldOf(t *testing.T) {
 	gone.tellEarlier(worktreeEnsureResult{Created: true, Submodules: &worktreeSubmoduleResult{Present: true, Initialised: true}})
 	if missing.Submodules != timedOut || !there.Submodules.Initialised || gone.Submodules.Initialised {
 		t.Fatalf("submodules = %+v, %+v and %+v", missing.Submodules, there.Submodules, gone.Submodules)
+	}
+}
+
+// The lists of what was copied and what was not belong to the making, or to the reset,
+// that nobody was told of.
+func TestAnEarlierEnsureIsToldOfWithItsSeedLists(t *testing.T) {
+	skip := func(file, reason string) worktreeSeedSkip {
+		return worktreeSeedSkip{File: file, Source: seedSourceOwner, Reason: reason}
+	}
+	making := worktreeEnsureResult{Created: true, SeededNow: []string{".env", "b.local"},
+		SeedSources: map[string]string{".env": seedSourceOwner, "b.local": seedSourceWorktreeInclude},
+		SeedSkipped: []worktreeSeedSkip{skip("gone.local", seedSkipNotInRoot)}}
+	reset := worktreeEnsureResult{BranchReset: true, SeedSkipped: []worktreeSeedSkip{skip(".env", seedSkipNotIgnored)}}
+	for _, tc := range []struct {
+		name              string
+		now, earlier, say worktreeEnsureResult
+	}{
+		{"this one found the worktree", worktreeEnsureResult{}, making, making},
+		{"this one's reset took one out again", reset, making, worktreeEnsureResult{Created: true, BranchReset: true,
+			SeededNow: []string{"b.local"}, SeedSources: map[string]string{"b.local": seedSourceWorktreeInclude},
+			SeedSkipped: []worktreeSeedSkip{reset.SeedSkipped[0], making.SeedSkipped[0]}}},
+		{"this one found the branch reset", worktreeEnsureResult{}, reset, reset},
+		{"this one made the worktree", making, worktreeEnsureResult{Created: true, SeededNow: []string{"old"},
+			SeedSkipped: []worktreeSeedSkip{skip("old.local", seedSkipTooLarge)}}, making},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.now
+			got.tellEarlier(tc.earlier)
+			if !reflect.DeepEqual(got, tc.say) {
+				t.Fatalf("it says %+v, want %+v", got, tc.say)
+			}
+		})
+	}
+	if len(making.SeededNow) != 2 || len(making.SeedSources) != 2 {
+		t.Fatalf("the earlier answer was changed: %+v", making)
 	}
 }
 
