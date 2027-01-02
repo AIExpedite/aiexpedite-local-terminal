@@ -2011,9 +2011,9 @@ func TestSnapshotUncommittedWinsOverADiscard(t *testing.T) {
 // literals ARE the assertion.
 func TestDiscardVocabularyIsTheServers(t *testing.T) {
 	codes := []string{keptCodeNoGitPointer, keptCodeGitIsDirectory, keptCodePointerOutsideMainRepository,
-		keptCodeOtherRepository, keptCodeBackPointerMismatch, keptCodeNotListed, keptCodeChangedSinceReview}
+		keptCodeOtherRepository, keptCodeBackPointerMismatch, keptCodeNotListed, keptCodeChangedSinceReview, keptCodeWorktreeLocked}
 	want := []string{"no_git_pointer", "git_is_directory", "pointer_outside_main_repository",
-		"other_repository", "back_pointer_mismatch", "not_listed", "changed_since_review"}
+		"other_repository", "back_pointer_mismatch", "not_listed", "changed_since_review", "worktree_locked"}
 	if !slices.Equal(codes, want) {
 		t.Fatalf("codes = %v, want %v", codes, want)
 	}

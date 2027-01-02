@@ -719,12 +719,7 @@ func leftoverAddLock(adminDir string) bool {
 	if text == "initializing" {
 		return true
 	}
-	if hasIndex(adminDir) {
-		return false
-	}
-	locked, lerr := os.Lstat(filepath.Join(adminDir, "locked"))
-	named, nerr := os.Lstat(filepath.Join(adminDir, "gitdir"))
-	return lerr == nil && nerr == nil && !locked.ModTime().After(named.ModTime())
+	return !hasIndex(adminDir) && lockedBeforeNamed(adminDir)
 }
 
 // staleRecordKeepsWorkError is adminRecordKeepsWorkError for the record of the
@@ -920,6 +915,9 @@ func (u *unfinishedWorktree) holds(ctx context.Context) (unfinishedFinding, erro
 			what:       fmt.Sprintf("saved work that was being put back into it (commit %s), %s", shortCommit(u.mark.Restoring), next),
 			keptReason: keptReasonUncommittedWork, keptCode: keptCodeOperationInProgress,
 		}, nil
+	}
+	if reason, locked := ownerLock(u.adminDir); locked {
+		return unfinishedFinding{what: "a lock that somebody put on it with " + lockedBy(reason)}, nil
 	}
 	if u.adminDir == "" || u.mark != nil && recordIsGoing(u.adminDir) {
 		return u.holdsWithoutRecord(ctx)

@@ -230,7 +230,8 @@ func (r worktreeReview) contentPaths() []string {
 // workMark is a hash of the work in the worktree at root that git's status reads
 // the same when it changes: what a stopped operation set aside, the staged version
 // of every file, and each listed file, however many there are (markFiles). It also
-// returns what was set aside. After a move gitDir is the worktree's `--git-dir`.
+// returns what was set aside. A lock that somebody put on the worktree is in it too,
+// when there is one. After a move gitDir is the worktree's `--git-dir`.
 // An error is a read that ran out of time.
 func workMark(ctx context.Context, root string, listed []string, gitDir ...string) (mark string, aside setAside, err error) {
 	if aside, err = wtSetAside(ctx, root, gitDir...); err != nil {
@@ -245,6 +246,13 @@ func workMark(ctx context.Context, root string, listed []string, gitDir ...strin
 	}
 	h := sha256.New()
 	fmt.Fprintf(h, "%v\x00%d\x00%s", aside, len(staged), staged)
+	record, _, _ := resolveGitDirs(root)
+	if len(gitDir) > 0 {
+		record = strings.TrimPrefix(gitDir[0], "--git-dir=")
+	}
+	if reason, locked := ownerLock(record); locked {
+		fmt.Fprintf(h, "\x00locked\x00%s", reason)
+	}
 	if err := markFiles(ctx, h, root, listed); err != nil {
 		return "", aside, err
 	}
@@ -392,6 +400,9 @@ func reportWorktreeOnly(ctx context.Context, mainRepo string, mainErr error, wt 
 		return res
 	}
 	res.Report, res.Detail = report, unfinishedForReview(ctx, mainRepo, wt, report)
+	if reason, locked := ownerLock(adminDir); locked && !strings.Contains(res.Detail, lockedBy(reason)) {
+		res.addDetail("somebody locked this folder with " + lockedBy(reason) + "; a discard removes it all the same")
+	}
 	return res
 }
 
@@ -463,6 +474,9 @@ func reportWorktree(ctx context.Context, wt resolvedWorktreePath, adminDir strin
 	}
 	if err != nil || unmerged {
 		keep(keptReasonUncommittedWork, keptCodeOperationInProgress)
+	}
+	if _, locked := ownerLock(adminDir); locked {
+		keep(keptReasonUncommittedWork, keptCodeWorktreeLocked)
 	}
 	if report.DirtyCount != nil && *report.DirtyCount > 0 {
 		keep(keptReasonUncommittedWork, "")

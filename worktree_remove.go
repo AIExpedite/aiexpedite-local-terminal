@@ -408,6 +408,9 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	res.ChecksPassed = append(res.ChecksPassed, "registered_admin_dir")
 
 	discardReviewed := req.discardsUncommitted()
+	if !discardReviewed && res.keepLocked(mainRepo, adminDir, wt) {
+		return res, nil
+	}
 	discard := req.DiscardChanges && !req.SnapshotUncommitted && !discardReviewed
 
 	// A status that cannot be read stops every removal that needs it. A discard
@@ -749,6 +752,9 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		return res, nil
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use_before_delete")
+	if reviewed == nil && res.keepLocked(mainRepo, adminDir, wt) {
+		return res, nil
+	}
 
 	// The declared ignored files once more, here and after the rename to trash. No
 	// status shows one, so an edit since they were listed, of a file that was the
@@ -1011,6 +1017,11 @@ func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath
 		return res, fmt.Errorf("%s was not removed: a git pointer in the trash that names its admin record %s could not be unlinked yet (%s); nothing was removed, and the trash reaper unlinks it%s",
 			wt.Abs, adminDir, strings.Join(naming, ", "), heldNote)
 	}
+	if reason, locked := ownerLock(adminDir); locked {
+		res.Kept, res.KeptReason, res.KeptCode = true, keptReasonUncommittedWork, keptCodeWorktreeLocked
+		res.Detail = lockedGoneDetail(mainRepo, adminDir, wt.Abs, reason, "choose Check again") + heldNote
+		return res, nil
+	}
 	head, detached, err := recordHead(ctx, mainRepo, adminDir, req.SnapshotUncommitted)
 	if err != nil {
 		return res, fmt.Errorf("%s was not removed: the HEAD of its admin record %s cannot be read: %w", wt.Abs, adminDir, err)
@@ -1187,6 +1198,10 @@ func findAdminDirForPath(mainRepo, path string) (string, error) {
 func clearStaleAdminRecord(ctx context.Context, mainRepo, adminDir, path string) error {
 	if why := adminRecordNotOursError(adminDir, path); why != nil {
 		return fmt.Errorf("not clearing the admin record %s of %s: %v; nothing was changed", adminDir, path, why)
+	}
+	if reason, locked := ownerLock(adminDir); locked {
+		return policyRefusal(ruleStaleRecordKeepsWork,
+			lockedGoneDetail(mainRepo, adminDir, path, reason, "prepare again; nothing was changed"))
 	}
 	why, err := staleRecordKeepsWorkError(ctx, adminDir, path)
 	if err != nil {
@@ -1492,8 +1507,7 @@ func worktreeFeatureKeyOf(wt resolvedWorktreePath) string {
 // any is touched:
 //   - its folder is gone (Lstat says so; anything else, or an error, refuses);
 //   - no owner has locked it (the way to protect a worktree on an unmounted
-//     drive). The lock that git itself takes while it adds a worktree, left behind
-//     by one that was cut off, is no owner's (leftoverAddLock);
+//     drive, ownerLock);
 //   - its path is a platform worktree path under its own root
 //     (resolveWorktreePath on the root three levels up), so a person's own
 //     worktree, or another tool's, is never cleared;
@@ -1559,15 +1573,21 @@ func clearVanishedBranchHolder(ctx context.Context, mainRepo string, wt resolved
 		}
 		holderRoot := filepath.Dir(filepath.Dir(filepath.Dir(e.Path)))
 		holderWt, perr := resolveWorktreePath(holderRoot, e.Path)
-		locked := e.Locked
-		if locked {
-			if adminDir, aerr := findAdminDirForPath(mainRepo, e.Path); aerr == nil && adminDir != "" && leftoverAddLock(adminDir) {
-				locked = false
+		if e.Locked && perr == nil {
+			adminDir, aerr := findAdminDirForPath(mainRepo, e.Path)
+			reason, locked := ownerLock(adminDir)
+			if aerr != nil || adminDir == "" {
+				reason, locked = "what it says cannot be read", true
+			}
+			if locked {
+				return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
+					"git still records %q in a worktree: %s", branch,
+					lockedGoneDetail(mainRepo, adminDir, e.Path, reason, "prepare again; nothing was changed")))
 			}
 		}
-		if locked || perr != nil {
+		if perr != nil {
 			return false, nil, policyRefusal(ruleBranchHeldByWorktree, fmt.Sprintf(
-				"git still records %q in a worktree at %s that is gone from disk; it is not a platform worktree (or it is locked), so it was left alone: run git worktree prune in %s (or unlock it) and prepare again",
+				"git still records %q in a worktree at %s that is gone from disk; it is not a platform worktree, so it was left alone: if somebody moved it, run git worktree repair in its new place; if nobody needs it, run git worktree prune in %s; then prepare again",
 				branch, e.Path, mainRepo))
 		}
 		if key := worktreeFeatureKeyOf(holderWt); key == "" || key != worktreeFeatureKeyOf(wt) {
