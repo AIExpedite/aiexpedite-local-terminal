@@ -13,6 +13,7 @@
     "TestACommitThatOnlyItsRecordNamesKeepsAnUnfinishedFolder": 10.38,
     "TestACompanionThatWasCutOffIsMadeAgain": 2.35,
     "TestADiscardRunsNothingOfARepositoryInTheWorktree": 10.52,
+    "TestAFileCutShortInASubmoduleIsNobodys": 6.3,
     "TestAFileThatWasCopiedInPartIsThisApps": 3.21,
     "TestALiveFollowUpThatExpiresWhileWaitingForStdinIsNeverWritten": 0.7,
     "TestAMakingCutOffAfterTheIncludedFilesIsMadeAgain": 11.5,

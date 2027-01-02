@@ -887,9 +887,9 @@ func (u *unfinishedWorktree) filesNotOf(ctx context.Context, gitDir, commit stri
 	}
 	defer func() { _, _ = linkSafeRemoveAll(scratch) }()
 	ended := hasIndex(cmp.Or(u.adminDir, u.rest))
-	look := unfinishedLook{root: u.wt.Root, scratch: scratch, modules: filepath.Join(u.adminDir, "modules"), exact: u.mark == nil || ended}
+	look := unfinishedLook{root: u.wt.Root, scratch: scratch, modules: filepath.Join(u.adminDir, "modules"), exact: u.mark == nil}
 	if gitDir != u.adminDir {
-		look.elsewhere = gitDir
+		look.elsewhere, look.ended = gitDir, ended
 	}
 	entries, err := look.foreign(ctx, gitDir, u.wt.Abs, commit, "", 0)
 	if unopened := (*unopenedFolderError)(nil); errors.As(err, &unopened) {
@@ -1116,8 +1116,9 @@ type unfinishedLook struct {
 	scratch string
 	modules string
 	// elsewhere is a repository whose own files are in another folder, so its index says
-	// nothing of this one.
+	// nothing of this one. ended says instead that git had finished the checkout here.
 	elsewhere string
+	ended     bool
 	// exact: also without an index, a file that differs from the commit's is listed.
 	exact bool
 	n     int
@@ -1177,7 +1178,7 @@ func (l *unfinishedLook) foreign(ctx context.Context, gitDir, workTree, commit, 
 		}
 		found = append(found, inside...)
 	}
-	if !ended && !l.exact {
+	if !ended && !l.exact && !(gitDir == l.elsewhere && l.ended) {
 		return found, nil
 	}
 	if ended && hidden {
