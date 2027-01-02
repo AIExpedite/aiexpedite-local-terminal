@@ -417,7 +417,7 @@ func defaultBranchHeldElsewhere(ctx context.Context, repoPath, defaultBranch str
 		if e.Branch != defaultBranch {
 			continue
 		}
-		if pathIdentityKey(e.Path) != pathIdentityKey(repoPath) {
+		if !sameFolder(e.Path, repoPath) {
 			return true, nil
 		}
 	}

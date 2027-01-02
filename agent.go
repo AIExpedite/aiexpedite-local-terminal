@@ -457,6 +457,10 @@ func StartAgent(cfg *Config) {
 	browserPosterFor = func() browserPoster { return browserResultPoster }
 	registerDrainWorkSource(globalBrowserDispatcher.ActiveCount)
 
+	// A worktree whose making or reset goes on after its command answered holds an
+	// update's drain open too (each is bounded, worktreeWorkLimit).
+	registerDrainWorkSource(worktreeTurnsUnanswered)
+
 	// If the user disconnected from cloud in a previous session, skip the
 	// Pub/Sub loop entirely on boot. The tray "Reconnect to cloud" handler
 	// will start it explicitly when the user comes back online.

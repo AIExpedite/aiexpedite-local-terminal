@@ -67,7 +67,9 @@ func readFreeMB(root string, usage func(path string) (*disk.UsageStat, error), l
 
 // checkWorktreeCreateDiskFloor refuses, with rule disk_low, when the volume of
 // root is known to have less than worktreeCreateMinFreeMB free. Not known never
-// refuses; it leaves one line in the local log.
+// refuses; it leaves one line in the local log. While the app's own trash there is
+// still being emptied the refusal is not final: it is still_in_progress, and the next
+// ensure reads the space again.
 //
 // The detail names no path, because the refusal travels to the server.
 func checkWorktreeCreateDiskFloor(root string) error {
@@ -77,6 +79,12 @@ func checkWorktreeCreateDiskFloor(root string) error {
 		return nil
 	}
 	if free < worktreeCreateMinFreeMB {
+		if trashStillEmptying(root) {
+			enqueueTrashReap(root)
+			return policyRefusal(ruleStillInProgress, fmt.Sprintf(
+				"%d MB free; creating a worktree needs at least %d MB, and this app is still emptying its trash of removed worktrees on that disk; ensure it again in a moment",
+				free, worktreeCreateMinFreeMB))
+		}
 		return policyRefusal(ruleDiskLow,
 			fmt.Sprintf("%d MB free; creating a worktree needs at least %d MB", free, worktreeCreateMinFreeMB))
 	}

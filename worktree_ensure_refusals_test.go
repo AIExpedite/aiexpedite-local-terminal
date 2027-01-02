@@ -14,6 +14,10 @@ import (
 // half of WORKTREE_ENSURE_REFUSAL_RULES and WORKTREE_SUBMODULE_REASONS.
 func TestWorktreeBranchRefusalContract(t *testing.T) {
 	for got, want := range map[string]string{
+		rulePathNotRegistered:   "path_not_registered",
+		ruleStillInProgress:     "still_in_progress",
+		ruleIncompleteKeepsWork: "incomplete_keeps_work",
+
 		ruleBranchHeldByRoot:             "branch_held_by_root",
 		ruleWrongBranch:                  "wrong_branch",
 		ruleResetBlockedDirty:            "reset_blocked_dirty",
@@ -41,6 +45,21 @@ func TestWorktreeBranchRefusalContract(t *testing.T) {
 	detached := wrongBranchError(wtWorktreeState{Detached: true, Head: "0123456789abcdef"}, "feature/x")
 	if want := `worktree is on a detached HEAD at 0123456, expected "feature/x"`; !strings.HasSuffix(detached.Error(), want) {
 		t.Fatalf("refusal = %q, want it to end %q", detached, want)
+	}
+}
+
+// A folder at the worktree's path that git does not know is refused by name, and
+// is left as it is.
+func TestEnsureRefusesAFolderGitDoesNotKnow(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	req := fx.ensureReq("feature/not-ours")
+	dir := filepath.Join(fx.Root, filepath.FromSlash(req.Path))
+	wtWrite(t, filepath.Join(dir, "mine.txt"), "mine\n")
+
+	_, err := ensureWorktree(context.Background(), req)
+	assertEnsureRule(t, err, rulePathNotRegistered)
+	if got, rerr := os.ReadFile(filepath.Join(dir, "mine.txt")); rerr != nil || string(got) != "mine\n" {
+		t.Fatalf("the folder was touched: %q (%v)", got, rerr)
 	}
 }
 

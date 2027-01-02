@@ -589,6 +589,16 @@ func submoduleUnpublishedCommit(ctx context.Context, dir string, pins ...string)
 	return unpublishedCommit(ctx, dir, knownRepository(dir), pins...)
 }
 
+// submoduleUnpublishedCommitIn is submoduleUnpublishedCommit for a repository whose
+// files may no longer be where its own core.worktree says: git first enters that
+// folder, and ends when it is gone. workTree is a folder that exists.
+func submoduleUnpublishedCommitIn(ctx context.Context, dir, workTree string, pins ...string) (string, error) {
+	known := knownRepository(dir)
+	return unpublishedCommit(ctx, dir, func(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+		return known(ctx, dir, append(env, "GIT_WORK_TREE="+filepath.ToSlash(workTree)), args...)
+	}, pins...)
+}
+
 // unpublishedCommit is submoduleUnpublishedCommit for the repository that read reads.
 func unpublishedCommit(ctx context.Context, dir string, read gitReader, pins ...string) (string, error) {
 	out, err := read(ctx, dir, nil, append([]string{"rev-list", "-n", "1", "--exclude=refs/tags/*", "--all", "--not", "--remotes"}, pins...)...)
@@ -859,12 +869,13 @@ func submoduleWorkTree(ctx context.Context, sub submoduleGitDir, wtAbs string) (
 		return "", false, nil
 	}
 	if !filepath.IsAbs(workTree) {
-		workTree = filepath.Join(sub.Dir, workTree)
+		workTree = joinFromFolder(sub.Dir, workTree)
 	}
-	workTree = filepath.Clean(workTree)
-	if !isPathWithin(wtAbs, workTree) {
-		return "", false, fmt.Errorf("its work tree %s is outside the worktree %s", workTree, wtAbs)
+	inside, ok := pathInside(wtAbs, workTree)
+	if !ok {
+		return "", false, fmt.Errorf("its work tree %s is outside the worktree %s", filepath.Clean(workTree), wtAbs)
 	}
+	workTree = inside
 	info, serr := os.Lstat(workTree)
 	if serr != nil {
 		if os.IsNotExist(serr) {

@@ -190,7 +190,11 @@ func withoutGitPlace(environ []string) []string {
 
 // gitCall is what one git call gets beside its arguments, which are what an error
 // shows: options in front of the command, and variables that name its repository.
-type gitCall struct{ options, env []string }
+type gitCall struct {
+	options, env []string
+	// notedBy is the turn that notes the process while it runs (notingGit), or nil.
+	notedBy *worktreeTurn
+}
 
 // gitCallWithoutRepository answers for a git call whose context carries no
 // repository. A test that calls one function on its own replaces it.
@@ -407,7 +411,7 @@ func readDotGit(dir string) (gitDir string, folder bool, err error) {
 func joinUnlessAbs(dir, named string) string {
 	named = filepath.FromSlash(named)
 	if !filepath.IsAbs(named) {
-		named = filepath.Join(dir, named)
+		named = joinFromFolder(dir, named)
 	}
 	return filepath.Clean(named)
 }
@@ -511,15 +515,6 @@ func coreWorkTreeIn(config string) (files string, ok bool) {
 		files, ok = plain.String(), plain.Len() > 0 // the last one counts
 	}
 	return files, ok
-}
-
-// sameFolder reports whether two paths name one folder, links followed.
-func sameFolder(a, b string) bool {
-	if pathIdentityKey(a) == pathIdentityKey(b) {
-		return true
-	}
-	identity, err := identifyFolder(a)
-	return err == nil && identity.isAt(b)
 }
 
 // emptyGitFolder is a folder of this app that holds nothing: what git is told where it

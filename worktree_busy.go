@@ -30,7 +30,7 @@
 //
 // The mutex guards two maps and nothing else: no I/O, no other lock is taken
 // under it. Both forms of every directory, the cleaned absolute path and its
-// filepath.EvalSymlinks form, are computed before it is taken.
+// form with every link resolved, are computed before it is taken.
 //
 // A person's own terminal, an editor or a detached build never registers. On
 // Linux and macOS the busy check finds it by its current directory
@@ -141,7 +141,7 @@ func worktreeMinIdle(ms int64) time.Duration {
 const liveWorkDirCommandPrefix = "cmd:"
 
 // workDirForms is one directory as the fence compares it: the cleaned absolute
-// path, and its filepath.EvalSymlinks form (the cleaned path again when it
+// path, and its form with every link resolved (the cleaned path again when it
 // cannot be resolved, such as a directory that does not exist yet). Either
 // form inside a folder counts, so a directory reached through a link and one
 // named by its real path are the same directory.
@@ -165,8 +165,9 @@ func workDirFormsOf(dir string) (workDirForms, bool) {
 		}
 	}
 	clean := filepath.Clean(abs)
-	resolved := clean
-	if r, err := filepath.EvalSymlinks(clean); err == nil {
+	// EvalSymlinks leaves a Windows junction as it is, so that is resolved first.
+	resolved := resolveWorktreeRootLinks(clean)
+	if r, err := filepath.EvalSymlinks(resolved); err == nil {
 		resolved = filepath.Clean(r)
 	}
 	return workDirForms{clean: clean, resolved: resolved}, true

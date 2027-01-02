@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // worktreeResetTarget is the remote-tracking ref a reset moves the branch to.
@@ -218,8 +219,9 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 
 	// Once started, the move runs to its end although the caller may have stopped
 	// waiting: a git stopped in the middle leaves a half-moved tree and its index
-	// lock, and every later ensure would refuse that tree as uncommitted work. The
-	// network time limit, because a filter such as Git LFS downloads here.
+	// lock, and every later ensure would refuse that tree as uncommitted work. git
+	// has what is left of the limit of the turn's work (ctx), because a filter such
+	// as Git LFS downloads here.
 	moving := context.WithoutCancel(ctx)
 	if err := submodules.prepare(moving); err != nil {
 		return state, err
@@ -232,7 +234,15 @@ func resetWorktreeBranchToRemote(ctx context.Context, mainRepo string, wt resolv
 		}
 		return state, err
 	}
-	_, resetErr := wtGitNetwork(moving, wt.Abs, "reset", "--keep", "--no-recurse-submodules", target.Sha)
+	if t := worktreeTurnOf(ctx); t != nil {
+		t.resetting = &worktreeResetNote{From: state.Head, To: target.Sha, Target: target.Ref, OldTip: oldTip}
+		defer func() { t.resetting = nil }()
+	}
+	limit := worktreeWorkLimit
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = time.Until(deadline)
+	}
+	_, resetErr := wtRunGitIn(notingGit(moving), wt.Abs, limit, "reset", "--keep", "--no-recurse-submodules", target.Sha)
 	var left []string
 	if head, err := wtRevParse(moving, wt.Abs, "HEAD"); err == nil && head == target.Sha {
 		left = submodules.finish(moving)
