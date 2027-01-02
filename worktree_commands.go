@@ -1025,7 +1025,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 
 	if runtime.GOOS == "windows" {
 		// Deep node_modules under a worktree path easily passes MAX_PATH 260.
-		if _, err := wtGit(ctx, mainRepo, "config", "core.longpaths", "true"); err != nil {
+		if err := allowLongPathsInClone(ctx, mainRepo); err != nil {
 			res.Notes = append(res.Notes, "could not set core.longpaths: "+err.Error())
 		}
 	}
@@ -1084,6 +1084,19 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 		return defaultBranchUnknownError(true)
 	}
 	return runWorktreeAdd(ctx, mainRepo, wt, remote+"/"+defaultBranch, "--no-track", "-b", branch)
+}
+
+// allowLongPathsInClone turns core.longpaths on in the clone's own settings, unless they
+// say so already: git writes the whole file anew for every setting, also for one it holds,
+// and a power cut in that moment can damage it. A clone in which somebody turned the
+// setting off gets it turned on, because git could not check a deep folder out without it.
+func allowLongPathsInClone(ctx context.Context, mainRepo string) error {
+	// Settings that cannot be read are written to: git then says what is wrong.
+	if on, err := wtGitRead(ctx, mainRepo, "config", "--local", "--type=bool", "--get", "core.longpaths"); err == nil && on == "true" {
+		return nil
+	}
+	_, err := wtGit(ctx, mainRepo, "config", "core.longpaths", "true")
+	return err
 }
 
 // makeFeatureFolder makes `<root>/aixwt/<feature>` when it is absent. Below the
