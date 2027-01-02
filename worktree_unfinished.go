@@ -501,8 +501,9 @@ func (u *unfinishedWorktree) commonDir() string {
 // checkout fails takes back what it made: it unlocks the record, deletes that file by
 // file, and then the folder. Ended in the middle of it, as it is when its checkout is
 // ended first, it leaves a record that git cannot read. In such a one nothing is
-// anybody's, except an operation that was stopped and a submodule's repository, which git
-// puts into none that it makes.
+// anybody's, except an operation that was stopped, a submodule's repository, which git
+// puts into none that it makes, and what its index has that is not the commit's
+// (stagedInRest).
 func recordIsGoing(adminDir string) bool {
 	line := func(name string) string {
 		text, err := readAdminRecordFile(adminDir, name)
@@ -662,9 +663,9 @@ func leftoverAddLock(adminDir string) bool {
 // its submodules is git's own work, except for what somebody added: a change staged in
 // an index, or a commit that no remote has. err is a mark that cannot be read now.
 func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why, err error) {
+	var mark worktreeMark
 	wt, ok := worktreePathOfRecord(path)
 	if ok {
-		var mark worktreeMark
 		if mark, ok = readWorktreeMark(wt, makingMarkSuffix); mark.unreadable != nil {
 			return nil, fmt.Errorf("whether the worktree at %s was ever finished cannot be read now, so git's record of it was left alone: %w", path, mark.unreadable)
 		}
@@ -676,7 +677,19 @@ func staleRecordKeepsWorkError(ctx context.Context, adminDir, path string) (why,
 		return why, nil
 	}
 	if recordIsGoing(adminDir) {
-		return adminRecordSubmoduleReposError(adminDir), nil
+		if why := adminRecordSubmoduleReposError(adminDir); why != nil {
+			return why, nil
+		}
+		staged, err := stagedInRest(ctx, adminDir, mark)
+		switch {
+		case wtGitTimedOut(err):
+			return nil, err
+		case err != nil:
+			return fmt.Errorf("whether its index keeps staged changes cannot be read (%v)", err), nil
+		case staged.what != "":
+			return fmt.Errorf("it holds %s, which may be found nowhere else", staged.text()), nil
+		}
+		return nil, nil
 	}
 	if why, err := unfinishedRecordRefsError(ctx, adminDir); why != nil || err != nil {
 		return why, err
@@ -883,6 +896,11 @@ func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinished
 		if why != nil {
 			return unfinishedFinding{what: "in what is left of git's record of it: " + why.Error()}, nil
 		}
+		if u.mark != nil {
+			if staged, err := stagedInRest(ctx, record, *u.mark); err != nil || staged.what != "" {
+				return staged, err
+			}
+		}
 	}
 	finding, err := filesOtherThanGit(u.wt.Root, u.wt.Abs)
 	if err != nil || finding.what == "" || u.mark == nil {
@@ -897,6 +915,35 @@ func (u *unfinishedWorktree) holdsWithoutRecord(ctx context.Context) (unfinished
 		return finding, err
 	}
 	return u.filesNotOf(ctx, common, commit)
+}
+
+// stagedInRest is the finding of an index that is still there when git cannot read its
+// record any more. git writes the index at the end of the checkout, with what the commit
+// has. Anything else in it was staged by somebody, and may be in no file by now.
+func stagedInRest(ctx context.Context, record string, mark worktreeMark) (unfinishedFinding, error) {
+	if !hasIndex(record) {
+		return unfinishedFinding{}, nil
+	}
+	common, rev, commit := adminRecordBase(record), cmp.Or(mark.Commit, mark.At), ""
+	if isGitName(rev) {
+		var err error
+		if commit, err = commitOf(ctx, common, record, rev); err != nil {
+			return unfinishedFinding{}, err
+		}
+	}
+	if commit == "" {
+		return unfinishedFinding{what: "an index that cannot be compared with the commit it was made from"}, nil
+	}
+	changed, err := lookGit(ctx, common, record, []string{"GIT_INDEX_FILE=" + filepath.Join(record, "index")},
+		"diff-index", "--cached", "--name-status", "-z", "--no-renames", "--ignore-submodules=none", commit, "--")
+	if err != nil || len(changed) == 0 {
+		return unfinishedFinding{}, err
+	}
+	finding := unfinishedFinding{what: "what was staged in it"}
+	for entry := range slices.Chunk(changed, 2) {
+		finding.entries = append(finding.entries, strings.Join(entry, "  "))
+	}
+	return finding, nil
 }
 
 // filesNotOf is the finding of the files in the folder that are not commit's. gitDir is

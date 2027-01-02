@@ -238,6 +238,70 @@ func TestAWholeCheckoutThatGitWasTakingBackIsMadeAgain(t *testing.T) {
 	}
 }
 
+// What somebody staged can be in the index alone: here the file in the folder is as it was
+// again. The index outlives other parts of its record, and git cannot read it then.
+func TestWhatWasStagedKeepsAFolderWhoseRecordIsGoing(t *testing.T) {
+	type state struct {
+		name       string
+		gone       []string
+		folderGone bool
+	}
+	for i, state := range []state{
+		{name: "without the way to the repository", gone: []string{"commondir"}},
+		{name: "without the way to the folder either", gone: []string{"commondir", "gitdir"}},
+		{name: "without HEAD", gone: []string{"HEAD"}},
+		{name: "without the folder", gone: []string{"commondir"}, folderGone: true},
+	} {
+		t.Run(state.name, func(t *testing.T) {
+			fx := newWorktreeFixture(t)
+			cleanTrashLinkSafely(t, fx.Root)
+			newCheckoutGate(t, fx)
+			req, wt, record := fx.cutAfterCheckout(t, "staged-"+string(rune('a'+i)))
+			file, index := filepath.Join(wt.Abs, "before.txt"), filepath.Join(record, "index")
+			was, err := os.ReadFile(file)
+			mustDo(t, err)
+			asMade, err := os.ReadFile(index)
+			mustDo(t, err)
+			wtWrite(t, file, "mine\n")
+			wtMustGit(t, wt.Abs, "add", "before.txt")
+			wtWrite(t, file, string(was))
+			staged, err := os.ReadFile(index)
+			mustDo(t, err)
+			takeOff(t, record, state.gone...)
+			if state.folderGone {
+				takeOff(t, wt.Abs, ".")
+			}
+			want := "what was staged in it (1): before.txt"
+			keeps := func(why string) {
+				t.Helper()
+				_, err := ensureWorktree(context.Background(), req)
+				if err == nil || !strings.Contains(err.Error(), why) {
+					t.Fatalf("err = %v, want %q", err, why)
+				}
+				if state.folderGone {
+					return
+				}
+				if res := mustRemove(t, fx.removeReq(wt.Rel)); !res.Kept || res.Removed {
+					t.Fatalf("res = %+v, want the folder kept", res)
+				}
+			}
+			keeps(want)
+			if now, err := os.ReadFile(index); err != nil || !slices.Equal(now, staged) {
+				t.Fatalf("the index is not as it was: %v", err)
+			}
+			mustDo(t, os.WriteFile(index, make([]byte, len(staged)), 0o644))
+			keeps("index file corrupt")
+
+			mustDo(t, os.WriteFile(index, asMade, 0o644))
+			res, err := ensureWorktree(context.Background(), req)
+			if err != nil || !res.Created || res.Dirty {
+				t.Fatalf("res = %+v, err = %v, want it made again", res, err)
+			}
+			assertComplete(t, fx, res.Path)
+		})
+	}
+}
+
 // assertUndoneStates checks for each state that a file of somebody's keeps the folder, and
 // that without one an ensure makes the worktree again and a removal takes it away. Nothing
 // else of git's is touched.
