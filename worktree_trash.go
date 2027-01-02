@@ -2120,7 +2120,7 @@ func reapTrashEntries(root string) trashReapStats {
 		}
 		// From the root again, through no link: what the checks above read by
 		// path may have been swapped since.
-		stats, rerr := linkSafeRemoveWithin(root, path, pace)
+		stats, rerr := linkSafeRemoveWhatGoes(root, path, pace)
 		trashClaims.remove(path)
 		trashSettled.remove(path)
 		st.Deleted.add(stats)

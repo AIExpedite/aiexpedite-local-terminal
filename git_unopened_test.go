@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -44,9 +45,6 @@ func closedToGitAs(t *testing.T, parent, name string) (contents func(parent stri
 	mustDo(t, os.WriteFile(at(parent)+string(filepath.Separator)+"only-copy.txt", []byte("only here\n"), 0o644))
 	if prefix == "" {
 		mustDo(t, os.Chmod(at(parent), 0))
-		t.Cleanup(func() { _ = os.Chmod(at(parent), 0o755) })
-	} else {
-		t.Cleanup(func() { _, _ = linkSafeRemoveAll(filepath.Join(parent, name)) })
 	}
 	return func(parent string) string {
 		t.Helper()
@@ -62,6 +60,22 @@ func closedToGitAs(t *testing.T, parent, name string) (contents func(parent stri
 	}
 }
 
+// cleanClosedFolders removes root's worktrees and trash when the test ends, with what
+// closedToGit made, which a plain removal cannot take.
+func cleanClosedFolders(t *testing.T, root string) {
+	t.Helper()
+	t.Cleanup(func() {
+		aixwt := filepath.Join(root, worktreeRootSegment)
+		_ = filepath.WalkDir(aixwt, func(path string, d fs.DirEntry, err error) error {
+			if d != nil && d.IsDir() && slices.Contains(closedNames(), d.Name()) {
+				_ = os.Chmod(path, 0o755)
+			}
+			return nil
+		})
+		_, _ = linkSafeRemoveAll(aixwt)
+	})
+}
+
 func assertNamesUnopened(t *testing.T, text, folder string) {
 	t.Helper()
 	if !strings.Contains(text, "git could not open "+folder+",") {
@@ -75,7 +89,7 @@ func TestRemovalKeepsAFolderThatGitCannotOpen(t *testing.T) {
 	for _, name := range closedNames() {
 		t.Run(name, func(t *testing.T) {
 			fx, created := busyFixture(t, "feature/closed")
-			cleanTrashLinkSafely(t, fx.Root)
+			cleanClosedFolders(t, fx.Root)
 			contents := closedToGitAs(t, created.Path, name)
 			if status := wtMustGit(t, created.Path, "status", "--porcelain", "--untracked-files=all"); status != "" {
 				t.Fatalf("fixture: git shows %q", status)
@@ -106,7 +120,7 @@ func TestRemovalKeepsAFolderThatGitCannotOpen(t *testing.T) {
 // A confirmed feature delete gives up uncommitted files, these too, and says so.
 func TestConfirmedDeleteTakesAFolderThatGitCannotOpen(t *testing.T) {
 	fx, created := busyFixture(t, "feature/closed")
-	cleanTrashLinkSafely(t, fx.Root)
+	cleanClosedFolders(t, fx.Root)
 	name, _ := closedToGit(t, created.Path)
 	req := fx.removeReq(fx.wtPath("demo"))
 	req.DiscardChanges = true
@@ -121,7 +135,7 @@ func TestConfirmedDeleteTakesAFolderThatGitCannotOpen(t *testing.T) {
 // folder above this one, because a file in it is tracked.
 func TestRemovalTakesAnIgnoredFolderThatGitCannotOpen(t *testing.T) {
 	fx, path := snapshotFixture(t, "feature/closed", map[string]string{"db/.gitkeep": "", ".gitignore": "node_modules/\ndist/\nclosed/\nclosed./\n"}, nil)
-	cleanTrashLinkSafely(t, fx.Root)
+	cleanClosedFolders(t, fx.Root)
 	closedToGit(t, filepath.Join(path, "db"))
 	closedToGit(t, filepath.Join(path, "dist"))
 	assertRemoved(t, mustRemove(t, fx.removeReq(fx.wtPath("demo"))), path)
@@ -164,7 +178,7 @@ func TestOnlyWhatGitDoesNotIgnoreCountsAsUnopened(t *testing.T) {
 
 func TestRemovalPutsBackAFolderThatGitCannotOpenAfterTheRename(t *testing.T) {
 	fx, created := busyFixture(t, "feature/closed")
-	cleanTrashLinkSafely(t, fx.Root)
+	cleanClosedFolders(t, fx.Root)
 	var name string
 	var contents func(string) string
 	onTrashRename(t, func(entry string) { name, contents = closedToGit(t, entry) })
@@ -178,7 +192,7 @@ func TestRemovalPutsBackAFolderThatGitCannotOpenAfterTheRename(t *testing.T) {
 
 func TestRemovalKeepsASubmoduleWithAFolderThatGitCannotOpen(t *testing.T) {
 	sw := newSubmoduleWorktree(t, "feature/closed-sub")
-	cleanTrashLinkSafely(t, sw.fx.Root)
+	cleanClosedFolders(t, sw.fx.Root)
 	name, contents := closedToGit(t, sw.sub)
 	res := mustRemove(t, sw.fx.removeReq(sw.fx.wtPath("demo")))
 	assertKept(t, res, keptReasonStateUnreadable, "", sw.path)
@@ -201,6 +215,7 @@ func TestRemovalKeepsASubmoduleWithAFolderThatGitCannotOpen(t *testing.T) {
 
 func TestEnsureTellsOfAFolderThatGitCannotOpen(t *testing.T) {
 	fx, created := busyFixture(t, "feature/closed")
+	cleanClosedFolders(t, fx.Root)
 	name, _ := closedToGit(t, created.Path)
 	res, err := ensureWorktree(context.Background(), fx.ensureReq("feature/closed"))
 	if err != nil {
