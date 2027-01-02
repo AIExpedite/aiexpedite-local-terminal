@@ -627,7 +627,7 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 			if serr != nil {
 				return putBack(serr.Error())
 			}
-			run = snapshotStatusRunner(snap.index)
+			run = snapshotStatusRunner(snap)
 		}
 		why, changed, found := trashEntryChanged(ctx, run, wt.Abs, adminDir, entry)
 		if changed {

@@ -137,6 +137,8 @@ type worktreeSnapshot struct {
 	// leaves out of the worktree.
 	folders []string
 	leftOut []string
+	// The files that W holds under another name (worktree_snapshot_names.go).
+	renamed []savedFile
 
 	paths          []string
 	pathCount      int
@@ -211,7 +213,7 @@ func snapshotFailure(step string, err error) error {
 	if saysDiskIsFull(why) {
 		code = keptCodeDiskTooLowToSave
 	}
-	return &snapshotRefusedError{code: code, detail: fmt.Sprintf("the uncommitted work could not be saved (%s): %s", step, why)}
+	return &snapshotRefusedError{code: code, detail: fmt.Sprintf("the uncommitted work could not be saved (%s): %s%s", step, why, reservedNameNote(err))}
 }
 
 // snapshotErrorText is err for a person: for a git call the end of its stderr,
@@ -360,7 +362,7 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 		parents, s.staged = append(parents, staged), true
 	}
 
-	tree, err := worktreeTreeInto(ctx, wt.Abs, s.index, ignored)
+	tree, renamed, err := worktreeTreeInto(ctx, wt.Abs, s.index, ignored, maxSnapshotBytes-s.bytes)
 	if err != nil {
 		for _, rel := range ignored {
 			if info, lerr := os.Lstat(filepath.Join(wt.Abs, filepath.FromSlash(rel))); lerr != nil || !info.Mode().IsRegular() {
@@ -369,6 +371,16 @@ func snapshotUncommittedWork(ctx context.Context, mainRepo string, wt resolvedWo
 			}
 		}
 		return nil, snapshotFailure("saving the files", err)
+	}
+	s.renamed = renamed
+	for _, f := range renamed {
+		s.bytes += f.size
+		// measureUncommittedWork counted what Windows finds by that name: the file,
+		// nothing, or a device.
+		if info, err := os.Lstat(filepath.Join(wt.Abs, filepath.FromSlash(f.path))); err == nil {
+			s.bytes -= info.Size()
+		}
+		s.leftOut = append(s.leftOut, f.as)
 	}
 	if s.commit, err = snapshotCommit(ctx, mainRepo, tree, parents, "aix snapshot "+name, date); err != nil {
 		return nil, snapshotFailure("saving the files", err)
@@ -706,7 +718,8 @@ func snapshotCommit(ctx context.Context, mainRepo, tree string, parents []string
 }
 
 // worktreeTreeInto stages everything in worktree, and the files of ignored, into
-// index, a COPY of its index and never the real one, and returns that tree.
+// index, a COPY of its index and never the real one, and returns that tree. A file that
+// git cannot take is in it under another name; room is how many bytes those may have.
 //
 // Each of ignored goes in with `update-index --add`, not `add -f`: that reads a
 // name as the name of a file, and fails on one it cannot add, where `add -f`
@@ -716,43 +729,52 @@ func snapshotCommit(ctx context.Context, mainRepo, tree string, parents []string
 // size and time (to the second) of a file older than the index, so a file
 // rewritten at the same size in the second the add read it would pass every
 // check that follows; of a file as new as the index, git compares the content.
-func worktreeTreeInto(ctx context.Context, worktree, index string, ignored []string) (string, error) {
+func worktreeTreeInto(ctx context.Context, worktree, index string, ignored []string, room int64) (string, []savedFile, error) {
 	call := snapshotGitCall{dir: worktree, index: index}
 	before := time.Now().Add(-snapshotTimeGrain)
 	// `git add` goes into every checked-out submodule that it is not told to leave out.
 	// The commit each of those is at is put in by hand.
 	submodules, err := recordedSubmodules(ctx, worktree, index)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var checkedOut, leaveOut []string
 	for _, sub := range submodules {
 		there, err := isOnDisk(worktree, sub+"/.git")
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if there {
 			checkedOut, leaveOut = append(checkedOut, sub), append(leaveOut, ":(exclude,literal)"+sub)
 		}
 	}
-	if _, err := call.run(ctx, append([]string{"add", "-A", "--", "."}, leaveOut...)...); err != nil {
-		return "", err
+	_, addErr := call.run(ctx, append([]string{"add", "-A", "--", "."}, leaveOut...)...)
+	if addErr != nil {
+		if err := call.addAllItCan(ctx, addErr, leaveOut); err != nil {
+			return "", nil, err
+		}
 	}
 	if err := addSubmoduleCommits(ctx, call, checkedOut); err != nil {
-		return "", err
+		return "", nil, err
+	}
+	var renamed []savedFile
+	if addErr != nil {
+		if renamed, err = call.saveUnderOtherNames(ctx, addErr, room); err != nil {
+			return "", nil, err
+		}
 	}
 	if len(ignored) > 0 {
 		add := call
 		add.stdin = strings.Join(ignored, "\x00") + "\x00"
 		if _, err := add.run(ctx, "update-index", "--add", "-z", "--stdin"); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	tree, err := call.value(ctx, "write-tree") // may rewrite the index too
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return tree, os.Chtimes(index, before, before)
+	return tree, renamed, os.Chtimes(index, before, before)
 }
 
 // addSubmoduleCommits puts the commit that each of submodules is at into the index of
@@ -790,7 +812,7 @@ func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 	if err != nil {
 		return snapshotFailure(step, err)
 	}
-	first, _, _ := strings.Cut(unsavedStatusEntries(out), "\x00")
+	first, _, _ := strings.Cut(unsavedStatusEntries(out, s.renamed...), "\x00")
 	if first == "" {
 		sub, foreign, err := changedSubmodule(ctx, worktree, s.index)
 		if err != nil {
@@ -822,8 +844,8 @@ func (s *worktreeSnapshot) verify(ctx context.Context, worktree string) error {
 }
 
 // checkUnseen proves what no status of the index copy shows, so it runs wherever
-// that status does: no folder of W's files is a repository of its own, and no
-// file the index leaves out has appeared. worktree is the path the answer names,
+// that status does: no folder of W's files is a repository of its own, no file the
+// index leaves out has appeared, and one saved under another name is as it was saved. worktree is the path the answer names,
 // at is where its files are: in the trash, after the rename.
 func (s *worktreeSnapshot) checkUnseen(worktree, at string) error {
 	const step = "checking what was saved"
@@ -841,6 +863,14 @@ func (s *worktreeSnapshot) checkUnseen(worktree, at string) error {
 			return &snapshotRefusedError{detail: fmt.Sprintf(
 				"%s appeared in %s while its uncommitted work was being saved, so nothing was removed", name, worktree)}
 		}
+	}
+	changed, err := changedSinceSaved(at, s.renamed)
+	if err != nil {
+		return snapshotFailure(step, err)
+	}
+	if changed != "" {
+		return &snapshotRefusedError{detail: fmt.Sprintf(
+			"%s in %s was changed while its uncommitted work was being saved, so nothing was removed", changed, worktree)}
 	}
 	return nil
 }
@@ -887,13 +917,14 @@ func (s *worktreeSnapshot) treeOfIndex(ctx context.Context, index string) (strin
 // snapshot's index copy, the entries the snapshot does not hold: the second
 // column compares the copy with the files on disk, so anything but a space
 // there is a change since, `??` included. An entry that does not parse is kept
-// too. "" means the snapshot holds everything.
-func unsavedStatusEntries(out string) string {
+// too. "" means the snapshot holds everything. renamed are files that it holds under
+// another name.
+func unsavedStatusEntries(out string, renamed ...savedFile) string {
 	recs := splitNul(out)
 	var left strings.Builder
 	for i := 0; i < len(recs); i++ {
 		rec := recs[i]
-		if len(rec) < 4 || rec[2] != ' ' || rec[1] != ' ' {
+		if (len(rec) < 4 || rec[2] != ' ' || rec[1] != ' ') && !isSaved(rec, renamed) {
 			left.WriteString(rec + "\x00")
 		}
 		// A rename or copy is two records: the new path, then the old one.
@@ -907,13 +938,13 @@ func unsavedStatusEntries(out string) string {
 // snapshotStatusRunner runs the statuses of the check after the rename against
 // a snapshot's index copy, and returns only what the snapshot does not hold: a
 // clean tree for that check.
-func snapshotStatusRunner(index string) wtGitRunner {
+func snapshotStatusRunner(s *worktreeSnapshot) wtGitRunner {
 	return func(ctx context.Context, dir string, args ...string) (string, error) {
-		out, err := snapshotGitCall{dir: dir, index: index}.run(ctx, args...)
+		out, err := snapshotGitCall{dir: dir, index: s.index}.run(ctx, args...)
 		if err != nil {
 			return "", err
 		}
-		return unsavedStatusEntries(out), nil
+		return unsavedStatusEntries(out, s.renamed...), nil
 	}
 }
 

@@ -459,7 +459,7 @@ func (r *snapshotRestore) compare(ctx context.Context) (restoreFinding, error) {
 	if err := r.forgetStats(ctx, index, onDisk); err != nil {
 		return none, err
 	}
-	nowTree, err := worktreeTreeInto(ctx, r.wt.Abs, index, ignored)
+	nowTree, _, err := worktreeTreeInto(ctx, r.wt.Abs, index, ignored, 0)
 	if err != nil {
 		return none, err
 	}
