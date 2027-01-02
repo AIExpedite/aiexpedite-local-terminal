@@ -28,6 +28,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -35,9 +36,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/mod/semver"
@@ -70,12 +73,18 @@ type wtGitError struct {
 	// its "does not exist". A removal answers busy `status_timeout` instead
 	// (worktree_remove.go).
 	TimedOut bool
+	// NotStarted is true when git never ran: this computer had no memory for it just
+	// then, say. That is no answer of git either, and is treated like one that timed out.
+	NotStarted bool
 }
 
 func (e *wtGitError) Error() string {
 	msg := strings.TrimSpace(e.Stderr)
 	if msg == "" {
 		msg = e.Err.Error()
+	}
+	if e.NotStarted {
+		msg = gitNotStartedText(e.Err)
 	}
 	if e.TimedOut {
 		msg += " (timed out)"
@@ -85,18 +94,55 @@ func (e *wtGitError) Error() string {
 
 func (e *wtGitError) Unwrap() error { return e.Err }
 
-// wtGitTimedOut reports whether err is, or wraps, a git call that ran out of
-// time (wtGitError.TimedOut), or a bare context error from a caller that never
-// reached git.
+// gitNotStartedKey holds, in a context, the *atomic.Bool that is set when a git call on it
+// could not be started, for checks that answer with a sentence and not with the error.
+type gitNotStartedKey struct{}
+
+func gitNotStartedText(err error) string { return "git could not be started just now: " + err.Error() }
+
+// wtGitTimedOut reports whether err is, or wraps, a git call that came to no answer:
+// it ran out of time (wtGitError.TimedOut) or never started (NotStarted), or a bare
+// context error from a caller that never reached git. It proves nothing either way, so
+// the caller says "not now" and is asked again.
 func wtGitTimedOut(err error) bool {
 	if err == nil {
 		return false
 	}
 	var ge *wtGitError
 	if errors.As(err, &ge) {
-		return ge.TimedOut
+		return ge.TimedOut || ge.NotStarted
 	}
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+// gitDidNotStart reports whether err, of a finished cmd, means that git never ran. One
+// that is not there is not that: git is not installed.
+func gitDidNotStart(cmd *exec.Cmd, err error) bool {
+	if cmd.Process == nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	var exit *exec.ExitError
+	if runtime.GOOS != "windows" || !errors.As(err, &exit) {
+		return false
+	}
+	// Windows started the process and gave it up before git's first line.
+	switch uint32(exit.ExitCode()) {
+	case 0xC0000017, // STATUS_NO_MEMORY
+		0xC000009A, // STATUS_INSUFFICIENT_RESOURCES
+		0xC000012D, // STATUS_COMMITMENT_LIMIT
+		0xC0000142: // STATUS_DLL_INIT_FAILED
+		return true
+	}
+	return false
+}
+
+// gitSaidNo reports whether err is the "no" of a git that was asked with -q: exit code 1,
+// and not a word. Any other failure is a question that got no answer.
+func gitSaidNo(err error) bool {
+	var ge *wtGitError
+	var exit *exec.ExitError
+	return !wtGitTimedOut(err) && errors.As(err, &ge) && strings.TrimSpace(ge.Stderr) == "" &&
+		errors.As(ge.Err, &exit) && exit.ExitCode() == 1
 }
 
 // wtRunGitIn runs one git command in dir with a timeout, returning trimmed
@@ -212,8 +258,12 @@ func runGitCall(ctx context.Context, dir string, timeout time.Duration, call git
 		// Read before the deferred cancel runs, so it says only whether the
 		// deadline passed or the caller's context ended.
 		timedOut := cctx.Err() != nil
+		notStarted := !timedOut && gitDidNotStart(cmd, err)
+		if noted, ok := ctx.Value(gitNotStartedKey{}).(*atomic.Bool); ok && notStarted {
+			noted.Store(true)
+		}
 		return stdout.String(), stderr.String(), &wtGitError{Args: slices.Concat([]string{"-C", dir}, args),
-			Stderr: stderr.String(), Err: err, TimedOut: timedOut}
+			Stderr: stderr.String(), Err: err, TimedOut: timedOut, NotStarted: notStarted}
 	}
 	return stdout.String(), stderr.String(), nil
 }
@@ -522,6 +572,8 @@ type wtWorktreeState struct {
 	// porcelain lines as git wrote them, the first one's leading space
 	// included, and those of submodules in the same form (worktreeStatus).
 	DirtyPaths []string `json:"dirtyPaths,omitempty"`
+	// dirtyCount is how many there are, before the sample is cut.
+	dirtyCount int
 	// dirtyFiles is up to wtMaxParsedDirtyPaths of the dirty PATHS, parsed out
 	// of those lines (parsePorcelainStatusPath): relative to the
 	// worktree, slash-separated, unquoted, a rename's destination. Never
@@ -531,6 +583,9 @@ type wtWorktreeState struct {
 	// stands that is none of this one's. Nobody looked into them, so a caller that
 	// would delete or move files treats them as work.
 	foreign []string
+	// headErr is why HEAD or the branch could not be read, when git did not say that there
+	// is none. Head and Detached mean nothing then.
+	headErr error
 	// unopened is a folder that git could not open. Its name is among the dirty paths,
 	// because nobody knows what is in it.
 	unopened *unopenedFolderError
@@ -596,6 +651,8 @@ func readWorktreeHead(ctx context.Context, path string, failOnTimeout bool) (wtW
 		st.Head = head
 	} else if failOnTimeout && wtGitTimedOut(err) {
 		return st, err
+	} else if !gitSaidNo(err) {
+		st.headErr = err
 	}
 	// Not --short: git then answers `heads/<branch>` when a tag has the same name.
 	branch, berr := wtReadStateGit(ctx, path, "symbolic-ref", "-q", "HEAD")
@@ -605,8 +662,29 @@ func readWorktreeHead(ctx context.Context, path string, failOnTimeout bool) (wtW
 		return st, berr
 	} else {
 		st.Detached = true
+		if berr != nil && !gitSaidNo(berr) {
+			st.headErr = cmp.Or(st.headErr, berr)
+		}
 	}
 	return st, nil
+}
+
+// readBranchState is wtReadStateStrict for an ensure that decides by the branch: what git
+// could not tell about HEAD is an error, which is asked again, and never another branch.
+func readBranchState(ctx context.Context, path string) (wtWorktreeState, error) {
+	st, err := wtReadStateStrict(ctx, path)
+	if err == nil {
+		err = st.headUnread()
+	}
+	return st, err
+}
+
+// headUnread is the error of a state whose HEAD or branch could not be read, or nil.
+func (st wtWorktreeState) headUnread() error {
+	if st.headErr == nil {
+		return nil
+	}
+	return fmt.Errorf("which branch the worktree is on could not be read: %w", st.headErr)
 }
 
 // readWorktreeState is wtReadState, and with failOnTimeout wtReadStateStrict.
@@ -627,13 +705,13 @@ func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wt
 			st.foreign = append(st.foreign, e.path)
 			continue
 		}
-		st.Dirty = true
-		if len(st.DirtyPaths) < wtMaxDirtySample {
-			st.DirtyPaths = append(st.DirtyPaths, e.line)
-		}
-		if e.path != "" && len(st.dirtyFiles) < wtMaxParsedDirtyPaths {
-			st.dirtyFiles = append(st.dirtyFiles, e.path)
-		}
+		st.addDirty(e.line, e.path)
+	}
+	var said *wtGitError
+	if failOnTimeout && st.headErr != nil && !errors.As(st.headErr, &said) {
+		// git read the status of this folder a moment later, so the call before it did not
+		// reach git.
+		return st, &wtGitError{Args: []string{"-C", path, "rev-parse", "HEAD"}, Err: st.headErr, NotStarted: true}
 	}
 	if st.Branch != "" {
 		if counts, cerr := wtReadStateGit(ctx, path, "rev-list", "--left-right", "--count", "@{u}...HEAD"); cerr == nil {
@@ -646,6 +724,19 @@ func readWorktreeState(ctx context.Context, path string, failOnTimeout bool) (wt
 		}
 	}
 	return st, nil
+}
+
+// addDirty counts one uncommitted or untracked path, as git's status lists it. path is ""
+// when the line did not parse.
+func (st *wtWorktreeState) addDirty(line, path string) {
+	st.Dirty = true
+	st.dirtyCount++
+	if len(st.DirtyPaths) < wtMaxDirtySample {
+		st.DirtyPaths = append(st.DirtyPaths, line)
+	}
+	if path != "" && len(st.dirtyFiles) < wtMaxParsedDirtyPaths {
+		st.dirtyFiles = append(st.dirtyFiles, path)
+	}
 }
 
 // parsePorcelainStatusPath returns the path of one `git status --porcelain`
@@ -749,8 +840,7 @@ func wtRevParse(ctx context.Context, repo, rev string) (string, error) {
 func wtRevParseWith(ctx context.Context, run wtGitRunner, repo, rev string) (string, error) {
 	out, err := run(ctx, repo, "rev-parse", "--verify", "-q", rev)
 	if err != nil {
-		var ge *wtGitError
-		if errors.As(err, &ge) && !ge.TimedOut && strings.TrimSpace(ge.Stderr) == "" {
+		if gitSaidNo(err) {
 			return "", nil
 		}
 		return "", err

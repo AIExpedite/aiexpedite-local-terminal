@@ -186,13 +186,7 @@ func (st *wtWorktreeState) addUnseen(ctx context.Context, path string) error {
 	}
 	st.hidden, st.ownGit = hidden, ownGit
 	for _, e := range hidden {
-		st.Dirty = true
-		if len(st.DirtyPaths) < wtMaxDirtySample {
-			st.DirtyPaths = append(st.DirtyPaths, e.line())
-		}
-		if len(st.dirtyFiles) < wtMaxParsedDirtyPaths {
-			st.dirtyFiles = append(st.dirtyFiles, e.path)
-		}
+		st.addDirty(e.line(), e.path)
 	}
 	return nil
 }

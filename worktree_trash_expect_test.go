@@ -1,0 +1,264 @@
+// File: worktree_trash_expect_test.go
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"syscall"
+	"testing"
+)
+
+// cutOffRemoval runs a removal that ends right after the move into the trash, as when the
+// app or the computer stops there, and returns the entry and the worktree's git record.
+func cutOffRemoval(t *testing.T, fx wtFixture, path string, req worktreeRemoveRequest) (entry, record string) {
+	t.Helper()
+	record = adminDirOf(t, fx, path)
+	prev := worktreeRemoveAfterTrashRename
+	worktreeRemoveAfterTrashRename = func(string) { panic("the power is off") }
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("premise: the removal never moved the folder")
+			}
+		}()
+		mustRemove(t, req)
+	}()
+	worktreeRemoveAfterTrashRename = prev
+	entry = onlyTrashEntry(t, fx.Root)
+	releaseTrashEntryActive(entry) // the next start knows nothing of it
+	return entry, record
+}
+
+// cutOffCase is one way to remove a folder with uncommitted files.
+type cutOffCase struct {
+	name string
+	make func(t *testing.T) (fx wtFixture, path string, req worktreeRemoveRequest)
+}
+
+func cutOffCases() []cutOffCase {
+	dirty := func(t *testing.T, path string) {
+		wtWrite(t, filepath.Join(path, "README.md"), "edited\n")
+		wtWrite(t, filepath.Join(path, "staged.txt"), "staged\n")
+		wtMustGit(t, path, "add", "staged.txt")
+		wtWrite(t, filepath.Join(path, "new", "note.txt"), "a note\n")
+	}
+	return []cutOffCase{
+		{"saved in a snapshot", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
+			fx, path := snapshotFixture(t, "feature/cut-off", nil, nil)
+			dirty(t, path)
+			return fx, path, fx.snapshotReq()
+		}},
+		{"given up by its owner", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
+			fx, created := busyFixture(t, "feature/cut-off")
+			dirty(t, created.Path)
+			return fx, created.Path, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
+		}},
+		{"of a deleted feature", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
+			fx, created := busyFixture(t, "feature/cut-off")
+			dirty(t, created.Path)
+			req := fx.removeReq(fx.wtPath("demo"))
+			req.DiscardChanges = true
+			return fx, created.Path, req
+		}},
+	}
+}
+
+// The next start runs the check that the removal did not come to, and finishes it.
+func TestARemovalThatWasCutOffIsFinished(t *testing.T) {
+	cases := append(cutOffCases(),
+		cutOffCase{"saved in a snapshot, of a sparse checkout", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
+			fx, path := snapshotFixture(t, "feature/cut-off", map[string]string{"in/a.txt": "a\n", "out/b.txt": "b\n"}, nil)
+			wtMustGit(t, path, "sparse-checkout", "set", "in")
+			wtWrite(t, filepath.Join(path, "in", "a.txt"), "edited\n")
+			return fx, path, fx.snapshotReq()
+		}},
+		cutOffCase{"given up by its owner, with a worktree in it", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
+			fx, created, inner := innerFixture(t, "feature/inner")
+			wtWrite(t, filepath.Join(created.Path, "README.md"), "edited\n")
+			wtWrite(t, filepath.Join(inner, "README.md"), "edited too\n")
+			return fx, created.Path, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
+		}},
+	)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			isolateTrashRoots(t)
+			isolateTrashRecords(t)
+			fx, path, req := c.make(t)
+			_, record := cutOffRemoval(t, fx, path, req)
+			refs := snapshotRefsOf(t, fx)
+
+			reapWorktreeTrash(fx.Root)
+
+			if left := trashEntryNames(t, fx.Root); len(left) != 0 {
+				t.Fatalf("the trash still holds %v", left)
+			}
+			if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("its git record is still there (%v)", err)
+			}
+			res := mustRemove(t, req)
+			assertRemoved(t, res, path)
+			if len(res.HeldEntries) != 0 {
+				t.Errorf("held = %v, want none", res.HeldEntries)
+			}
+			if !req.SnapshotUncommitted {
+				return
+			}
+			assertSnapshotted(t, fx, res, path)
+			if now := snapshotRefsOf(t, fx); len(now) != 1 || len(refs) != 1 || now[0] != refs[0] {
+				t.Errorf("refs = %v, and %v before the start, want the one the removal made", now, refs)
+			}
+		})
+	}
+}
+
+// What landed in the folder after the move is found by that check as well, and the folder
+// is kept for its owner.
+func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
+	writes := map[string]func(t *testing.T, fx wtFixture, entry string) (kept string){
+		"a new file": func(t *testing.T, _ wtFixture, entry string) string {
+			wtWrite(t, filepath.Join(entry, "late.txt"), "late\n")
+			return "late.txt"
+		},
+		"a file that was listed before": func(t *testing.T, _ wtFixture, entry string) string {
+			wtWrite(t, filepath.Join(entry, "new", "note.txt"), "b note\n")
+			return "new/note.txt"
+		},
+		"a commit": func(t *testing.T, _ wtFixture, entry string) string {
+			wtMustGit(t, entry, "commit", "-q", "-m", "late")
+			return "staged.txt"
+		},
+		// A confirmed delete leaves a commit alone that its branch keeps.
+		"a commit on no branch": func(t *testing.T, _ wtFixture, entry string) string {
+			wtMustGit(t, entry, "checkout", "-q", "--detach")
+			wtMustGit(t, entry, "commit", "-q", "-m", "late")
+			return "staged.txt"
+		},
+		"no saved copy any more": func(t *testing.T, fx wtFixture, _ string) string {
+			wtMustGit(t, fx.MainRepo, "update-ref", "-d", nonEmptyLines(wtMustGit(t, fx.MainRepo, "for-each-ref", "--format=%(refname)", "refs/aix/"))[0])
+			return "new/note.txt"
+		},
+	}
+	cases := cutOffCases()
+	snapshot, discard, deleted := cases[0], cases[1], cases[2]
+	for _, c := range []struct {
+		cutOffCase
+		write string
+	}{
+		{snapshot, "a new file"}, {snapshot, "a file that was listed before"}, {snapshot, "a commit"}, {snapshot, "no saved copy any more"},
+		{discard, "a new file"}, {discard, "a file that was listed before"}, {discard, "a commit"},
+		{deleted, "a commit on no branch"},
+	} {
+		t.Run(c.name+"/"+c.write, func(t *testing.T) {
+			isolateTrashRoots(t)
+			isolateTrashRecords(t)
+			fx, path, req := c.make(t)
+			entry, _ := cutOffRemoval(t, fx, path, req)
+			file := writes[c.write](t, fx, entry)
+
+			reapWorktreeTrash(fx.Root)
+
+			held := entry + trashHeldSuffix
+			if _, err := os.Stat(filepath.Join(held, filepath.FromSlash(file))); err != nil {
+				t.Fatalf("the folder was not kept with %s: %v (the trash holds %v)", file, err, trashEntryNames(t, fx.Root))
+			}
+			if res := mustRemove(t, req); len(res.HeldEntries) != 1 || res.HeldEntries[0] != held {
+				t.Errorf("held = %v, want %s", res.HeldEntries, held)
+			}
+		})
+	}
+}
+
+// Nothing is left behind in the record of a folder that stays where it is.
+func TestAFolderThatStaysIsNotExpectedInTheTrash(t *testing.T) {
+	noted := func(t *testing.T, record string) {
+		t.Helper()
+		for _, name := range []string{trashExpectFile, trashExpectIndex} {
+			if _, err := os.Lstat(filepath.Join(record, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s is in the record of a folder that stayed (%v)", name, err)
+			}
+		}
+	}
+	for _, c := range cutOffCases()[:2] {
+		t.Run(c.name, func(t *testing.T) {
+			fx, path, req := c.make(t)
+			record := adminDirOf(t, fx, path)
+			t.Run("the move is refused", func(t *testing.T) {
+				var errno error = syscall.EBUSY
+				if runtime.GOOS == "windows" {
+					errno = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+				}
+				stubTrashRenamePause(t)
+				stubTrashRename(t, func(from, to string) error {
+					if _, err := os.Lstat(filepath.Join(record, trashExpectFile)); err != nil {
+						t.Errorf("premise: nothing was noted before the move: %v", err)
+					}
+					return &os.LinkError{Op: "rename", Old: from, New: to, Err: errno}
+				})
+				assertRemoveBusy(t, mustRemove(t, req), worktreeBusyRenameDenied)
+				noted(t, record)
+			})
+			t.Run("it is put back", func(t *testing.T) {
+				onTrashRename(t, func(entry string) { wtWrite(t, filepath.Join(entry, "late.txt"), "late\n") })
+				if res := mustRemove(t, req); res.Removed {
+					t.Fatalf("res = %+v, want the folder back", res)
+				}
+				assertStillRegistered(t, fx, path)
+				noted(t, record)
+			})
+		})
+	}
+}
+
+// A note that is damaged, or about another entry, says nothing: the folder is compared
+// with its commit.
+func TestADamagedNoteOfWhatTheTrashMustMatchIsNotUsed(t *testing.T) {
+	for name, damage := range map[string]func(t *testing.T, record string){
+		"cut short": func(t *testing.T, record string) { wtWrite(t, filepath.Join(record, trashExpectFile), `{"entry":"`) },
+		"without index": func(t *testing.T, record string) {
+			if err := os.Remove(filepath.Join(record, trashExpectIndex)); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateTrashRoots(t)
+			isolateTrashRecords(t)
+			fx, path, req := cutOffCases()[0].make(t)
+			entry, record := cutOffRemoval(t, fx, path, req)
+			damage(t, record)
+			reapWorktreeTrash(fx.Root)
+			if _, err := os.Stat(entry + trashHeldSuffix); err != nil {
+				t.Errorf("the folder was not kept: %v", err)
+			}
+		})
+	}
+}
+
+// A check whose git could not be started decides nothing: the folder waits for the next
+// one.
+func TestARemovalThatWasCutOffWaitsForGit(t *testing.T) {
+	isolateTrashRoots(t)
+	isolateTrashRecords(t)
+	fx, path, req := cutOffCases()[0].make(t)
+	entry, _ := cutOffRemoval(t, fx, path, req)
+
+	broken := true
+	stubSnapshotGit(t, func(args []string, run func() (string, string, error)) (string, string, error) {
+		if broken && slices.Contains(args, "write-tree") {
+			defer breakGit(t)()
+		}
+		return run()
+	})
+	reapWorktreeTrash(fx.Root)
+	if got := onlyTrashEntry(t, fx.Root); got != entry {
+		t.Fatalf("the trash holds %s, want %s left for a later sweep", got, entry)
+	}
+	broken = false
+	reapWorktreeTrash(fx.Root)
+	if left := trashEntryNames(t, fx.Root); len(left) != 0 {
+		t.Errorf("the trash still holds %v", left)
+	}
+}

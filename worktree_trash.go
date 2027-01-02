@@ -46,9 +46,10 @@
 // worktree creation unlink pending pointers first, each checked-out
 // submodule's before the worktree's own; one that cannot be unlinked refuses
 // the creation. Such an entry's check after the rename may not have finished,
-// so the sweep runs it first (unless the removal recorded that it passed, or
-// that it was a discard, which has none: trashSettledMarker), and keeps the
-// entry as `.held` when it finds a write. The root is remembered before the
+// so the sweep runs it first (unless the removal recorded that it passed:
+// trashSettledMarker), against what the removal noted before the rename when the
+// folder was not clean (worktree_trash_expect.go), and keeps the entry as `.held`
+// when it finds a write. The root is remembered before the
 // rename, so the boot reap finds it. While a removal runs, no worktree is
 // created in its feature folder, and while a creation runs, no removal takes
 // that folder (holdWorktreeCreation).
@@ -119,6 +120,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -563,13 +565,16 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 		snap.undoRef(ctx)
 		return res, fmt.Errorf("%s was not removed: the worktrees in it could not be noted: %w", wt.Abs, err)
 	}
-	entry, busyErr, err := renameWorktreeIntoTrash(wt)
+	expect := expectationOf(snap, unseen)
+	entry, busyErr, err := renameWorktreeIntoTrash(wt, func(entry string) { expect.write(adminDir, entry) })
 	if err != nil {
+		expect.forget(adminDir)
 		unseen.forgetInner()
 		snap.undoRef(ctx)
 		return res, err
 	}
 	if busyErr != nil {
+		expect.forget(adminDir)
 		unseen.forgetInner()
 		snap.undoRef(ctx)
 		res.setBusy(worktreeBusyRenameDenied, 0, renameDeniedDetail(wt, busyErr))
@@ -583,6 +588,7 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 		if err == nil {
 			// Only once the folder is back: one that stays in the trash as
 			// `.held` keeps its snapshot too, and the list of the worktrees in it.
+			expect.forget(adminDir)
 			snap.undoRef(ctx)
 			unseen.forgetInner()
 		}
@@ -614,6 +620,9 @@ func removeThroughTrash(ctx context.Context, wt resolvedWorktreePath, proved fol
 			serr := snap.checkUnseen(wt.Abs, entry)
 			if serr == nil {
 				serr = snap.checkRecord(ctx)
+			}
+			if late := (*snapshotNotNowError)(nil); errors.As(serr, &late) {
+				return putBack(late.afterMove())
 			}
 			if serr != nil {
 				return putBack(serr.Error())
@@ -785,7 +794,9 @@ func renameDeniedDetail(wt resolvedWorktreePath, err error) string {
 // app that stops at any point after it, before the removal finishes, still
 // finds the entry at its next start, and every later pointer sweep reaches it
 // wherever the next worktree is created.
-func renameWorktreeIntoTrash(wt resolvedWorktreePath) (entry string, busyErr, err error) {
+//
+// before, which may be nil, is called with the entry when nothing has moved yet.
+func renameWorktreeIntoTrash(wt resolvedWorktreePath, before func(entry string)) (entry string, busyErr, err error) {
 	trashDirMu.Lock()
 	defer trashDirMu.Unlock()
 	trash, created, err := ensureTrashDir(wt.Root)
@@ -803,6 +814,9 @@ func renameWorktreeIntoTrash(wt resolvedWorktreePath) (entry string, busyErr, er
 		return "", nil, err
 	}
 	rememberTrashRoot(wt.Root)
+	if before != nil {
+		before(entry)
+	}
 	// The folders the rename moves, proved again at its moment (aixwt and the
 	// trash were, by ensureTrashDir): the path policy proved them link-free
 	// seconds of proofs ago, and a feature folder or worktree swapped for a
@@ -1448,14 +1462,15 @@ func trashEntryHeldOnDisk(entry string) (bool, error) {
 // An entry whose pointer still names a record keeps it until the check after
 // the rename has passed: a `.held` or kept entry keeps its files and is never
 // checked; a removal that recorded the entry settled (trashSettledMarker, a
-// discard included) is not checked again; any other runs the check against the
-// record and the worktree path the record names, or, for a worktree that was
+// discard included) is not checked again; one whose removal noted what it must
+// still match is held against that (worktree_trash_expect.go); any other runs the check
+// against the record and the worktree path the record names, or, for a worktree that was
 // never finished, the look its removal stopped before (unfinishedInTrash):
 // files that git had not checked out are no write. Clean, its pointers go and
 // the reaper may delete it. A write, or a check that cannot run, keeps the
 // entry as `<entry>.held` (or in place, by a marker, when that rename fails),
-// and then its pointers go; a check cut short by the caller's context keeps
-// nothing and leaves the pointer for a later sweep, and so does an entry kept
+// and then its pointers go; a check cut short by the caller's context, or whose
+// git could not be started, keeps nothing and leaves the pointer for a later sweep, and so does an entry kept
 // only in this process's memory (its marker could not be written,
 // trashEntryHeldOnDisk): its pointer is what a later process checks it by.
 //
@@ -1500,11 +1515,21 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 				return adminDir, fmt.Errorf("whether it was ever finished cannot be read now: %w", uerr)
 			}
 		}
+		var expect *trashExpectation
+		if foreign == nil && unfinished == nil {
+			expect = readTrashExpectation(entry, adminDir, oldAbs)
+			defer expect.cleanup()
+		}
+		var notStarted atomic.Bool
+		ctx := context.WithValue(ctx, gitNotStartedKey{}, &notStarted)
 		switch {
 		case foreign != nil:
 			why, changed = fmt.Sprintf("%s was not deleted: its pointer does not lead to the record of the worktree it was (%v)", entry, foreign), true
 		case unfinished != nil:
 			why = unfinished.changedInTrash(ctx, entry)
+			changed = why != ""
+		case expect != nil:
+			why, moved = expect.changedInTrash(ctx, oldAbs, adminDir, entry)
 			changed = why != ""
 		default:
 			why, changed, moved = trashEntryChanged(ctx, trashEntryStatus, oldAbs, adminDir, entry)
@@ -1518,6 +1543,9 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 			if cerr := ctx.Err(); cerr != nil {
 				return adminDir, fmt.Errorf("%s; the check ran out of the command's time (%v), so the entry is left for a later sweep", why, cerr)
 			}
+			if notStarted.Load() {
+				return adminDir, fmt.Errorf("%s; git could not be started for the check, so the entry is left for a later sweep", why)
+			}
 			kept, herr := holdTrashLeftover(trash, entry)
 			if herr != nil {
 				return adminDir, fmt.Errorf("%s; it could not be kept on disk (%w), so its pointer is left", why, herr)
@@ -1526,6 +1554,10 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 			entry, held = kept, true
 		} else {
 			checked = unfinished == nil
+			if expect != nil {
+				// Once its pointers begin to go, the check would not pass again.
+				markTrashEntrySettled(entry, adminDir)
+			}
 		}
 	}
 	if held && foreign == nil {
@@ -1873,6 +1905,32 @@ func heldTrashEntriesOf(wt resolvedWorktreePath) []string {
 		}
 	}
 	return held
+}
+
+// heldTrashFoldersOf is where the folders of heldTrashEntriesOf are: beside its marker,
+// for one kept in place.
+func heldTrashFoldersOf(wt resolvedWorktreePath) []string {
+	var folders []string
+	for _, name := range heldTrashEntriesOf(wt) {
+		marked := filepath.Join(trashDirOf(wt.Root), name)
+		for _, folder := range []string{marked, strings.TrimSuffix(marked, trashHeldSuffix)} {
+			if info, err := os.Lstat(folder); err == nil && info.IsDir() {
+				folders = append(folders, folder)
+			}
+		}
+	}
+	return folders
+}
+
+// heldTrashNote tells a person about them, after another sentence. "" when there are none.
+func heldTrashNote(wt resolvedWorktreePath) string {
+	held := heldTrashFoldersOf(wt)
+	if len(held) == 0 {
+		return ""
+	}
+	logLocalOnly("[worktree-trash] %s is gone, and its earlier removal kept %s for its owner", wt.Abs, strings.Join(held, ", "))
+	return "; an earlier removal of this path kept a folder in the trash for its owner, because something was written into it while it was being removed, or that could not be ruled out: " +
+		strings.Join(held[:min(len(held), maxHeldEntries)], ", ") + "; it is never deleted automatically. Look at what is in it, and delete the folder when nobody needs it"
 }
 
 // ─── the reaper ─────────────────────────────────────────────────────────────

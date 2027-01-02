@@ -398,11 +398,10 @@ type worktreeEnsureRequest struct {
 	// companion, while its git is below worktreeMinGitVersion: rule
 	// git_too_old, with nothing created (worktreeGitFloorGate). Without it such
 	// a worktree is created as before, with a git_too_old note. terminal-service
-	// is to send it only under TERMINAL_WORKTREE_GIT_FLOOR=enforce, and only to
-	// a computer that reports `capabilities.worktree.gitVersion` (Not built
-	// (T1.14)); nothing sends it yet. An older desktop app ignores it and
-	// creates the worktree, which is today's behaviour. The reuse of an
-	// existing worktree is never refused.
+	// sends it only under TERMINAL_WORKTREE_GIT_FLOOR=enforce, and only to a
+	// computer that reports `capabilities.worktree.gitVersion`. An older desktop
+	// app ignores it and creates the worktree. The reuse of an existing worktree
+	// is never refused.
 	//
 	// It also decides the submodules of a new worktree on a git that lacks a
 	// submodule security fix (gitSubmoduleSafe): with it they are left out,
@@ -802,7 +801,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	branchDecides := onBranch && (req.RefuseOtherBranch || resetting)
 	readState := wtReadState
 	if branchDecides {
-		readState = wtReadStateStrict
+		readState = readBranchState
 	}
 	state, serr := readState(ctx, wt.Abs)
 	if serr != nil {

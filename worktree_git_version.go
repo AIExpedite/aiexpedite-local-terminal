@@ -7,10 +7,11 @@
 //
 //   - does git meet the worktree FLOOR (gitMeetsWorktreeFloor)? The floor is
 //     2.23.0, the release that brought `git switch` and `git restore`, which a
-//     root restore and a snapshot restore use. Below it terminal-service is to
-//     place no new worktree on this computer (Not built (T1.14)), and when an
-//     ensure asks (`enforceGitFloor`) ensureWorktree refuses to create one,
-//     rule git_too_old;
+//     root restore and a snapshot restore use. Below it terminal-service
+//     places no new worktree on this computer under
+//     TERMINAL_WORKTREE_GIT_FLOOR=enforce, and when an ensure asks
+//     (`enforceGitFloor`) ensureWorktree refuses to create one, rule
+//     git_too_old;
 //   - is git patched for the vulnerabilities a branch-controlled `.gitmodules`
 //     reaches (gitSubmoduleSafe)? On one that is not, a new worktree's
 //     submodules are left out (reason `git_unpatched`) when the ensure asks for
@@ -23,10 +24,9 @@
 // A VERSION THAT DOES NOT PARSE IS UNKNOWN, NEVER OLD. git missing, a probe
 // that timed out, or a line this file cannot read reports none of the three
 // values and refuses nothing. shared-constants `deviceGitBelowWorktreeFloor`
-// (T1.1), the one reader terminal-service is to use (Not built (T1.14)), reads
-// an absent `gitMeetsFloor` as not below the floor, so an unknown version
-// never turns worktrees off. For the submodules alone an unknown version reads
-// as not safe.
+// (T1.1), the one reader terminal-service uses, reads an absent `gitMeetsFloor`
+// as not below the floor, so an unknown version never turns worktrees off. For
+// the submodules alone an unknown version reads as not safe.
 //
 // A version compare cannot see a fix that a distribution backported (Ubuntu's
 // patched 2.43.0, Apple Git's own builds), so such a computer reads as not
@@ -54,10 +54,8 @@ const worktreeMinGitVersion = "2.23.0"
 // ruleGitTooOld is the policy rule of an ensure that refused to create a worktree
 // on a git below worktreeMinGitVersion. It travels to the server in the
 // refusal's text, "path policy refused (git_too_old): …", so it is persisted
-// vocabulary. T4.1 is to declare it in shared-constants with the other ensure
-// refusals, as WORKTREE_ENSURE_REFUSAL_RULES.GIT_TOO_OLD (Not built (T4.1)),
-// copying this word exactly; until then this constant and
-// TestWorktreeGitFloorContract are its only definition.
+// vocabulary: shared-constants WORKTREE_ENSURE_REFUSAL_RULES.GIT_TOO_OLD, pinned
+// by TestWorktreeGitFloorContract.
 const ruleGitTooOld = "git_too_old"
 
 // gitVersionLinePattern reads the line `git --version` prints: the words
@@ -253,9 +251,9 @@ var worktreeGitVersion = func() (string, bool) {
 //     version is never treated as old;
 //   - at or above the floor: nothing;
 //   - below it, with enforce (the request's `enforceGitFloor`, which
-//     terminal-service is to send only under TERMINAL_WORKTREE_GIT_FLOOR=enforce,
-//     Not built (T1.14)): policyRefusal(ruleGitTooOld, …). The caller returns
-//     it before it creates anything;
+//     terminal-service sends only under TERMINAL_WORKTREE_GIT_FLOOR=enforce):
+//     policyRefusal(ruleGitTooOld, …). The caller returns it before it creates
+//     anything;
 //   - below it, without enforce: the note "git_too_old: git <v> is below
 //     2.23.0", and the caller creates the worktree as before.
 //

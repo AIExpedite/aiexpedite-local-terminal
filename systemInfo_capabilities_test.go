@@ -465,9 +465,8 @@ func TestCapabilities_OmitTheGitVerdictWhenTheVersionDoesNotParse(t *testing.T) 
 // Contract pin of the wire shape: `gitVersion`, `gitMeetsFloor` and
 // `gitSubmoduleSafe` are shared-constants DEVICE_WORKTREE_GIT_FIELDS, and
 // shared-constants deviceGitBelowWorktreeFloor reads `gitMeetsFloor` at
-// exactly this place. terminal-service is to read it through that function and
-// to send `enforceGitFloor` only where `gitVersion` is present (Not built
-// (T1.14)). The literal IS the assertion.
+// exactly this place. terminal-service reads it through that function and sends
+// `enforceGitFloor` only where `gitVersion` is present. The literal IS the assertion.
 func TestCapabilities_GitVerdictWireShape(t *testing.T) {
 	pinWorktreeGitVersion(t, "2.56.1", true)
 	raw, err := json.Marshal(gatheredCapabilities(t).Worktree)

@@ -1785,8 +1785,7 @@ func TestRemoveWorktreeDiscardChangesStillKeepsOnABranchMismatch(t *testing.T) {
 // 2.20.1).
 const wtTestGitBelowFloor = "2.20.0"
 
-// Contract pin: `enforceGitFloor` is the request field terminal-service is to
-// send (Not built (T1.14)). The literal IS the assertion; a rename would leave
+// Contract pin: `enforceGitFloor` is the request field terminal-service sends. The literal IS the assertion; a rename would leave
 // every computer creating worktrees below the floor under `enforce`, because
 // an unknown field is ignored.
 func TestEnsureRequestDecodesEnforceGitFloor(t *testing.T) {

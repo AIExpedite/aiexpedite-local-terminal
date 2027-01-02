@@ -163,8 +163,8 @@ func (s *worktreeSnapshot) cleanup() {
 
 // snapshotRefusedError is a snapshot that was not taken, and what the removal
 // answers: kept `uncommitted_work` with code, or busy `changing` when code is
-// empty. Any other error of this file is one the command returns as its own
-// (git ran out of time), which the server asks about again.
+// empty. Any other error of this file is of a git that ran out of time or never started
+// (snapshotNotNowError), which a removal answers busy `status_timeout`.
 type snapshotRefusedError struct {
 	code   string
 	detail string
@@ -172,12 +172,39 @@ type snapshotRefusedError struct {
 
 func (e *snapshotRefusedError) Error() string { return e.detail }
 
-// snapshotFailure is the error for a step that failed: out of time stays a
-// command error, a full disk is kept `disk_too_low_to_save`, and anything else
+// snapshotNotNowError is a step of a snapshot that came to no answer (wtGitTimedOut). What
+// the steps before it saved has no name, so nobody can take it for a snapshot.
+type snapshotNotNowError struct {
+	step string
+	err  error
+}
+
+func (e *snapshotNotNowError) Error() string {
+	return fmt.Sprintf("the uncommitted work was not saved this time (%s): %s. Nothing was removed, and it is tried again later", e.step, e.why())
+}
+
+// afterMove is Error for the check after the move, which the saving came before.
+func (e *snapshotNotNowError) afterMove() string {
+	return fmt.Sprintf("the folder was not removed this time (%s): %s", e.step, e.why())
+}
+
+func (e *snapshotNotNowError) why() string {
+	why := "git did not finish in time (timed out)"
+	var ge *wtGitError
+	if errors.As(e.err, &ge) && ge.NotStarted {
+		why = gitNotStartedText(ge.Err)
+	}
+	return why
+}
+
+func (e *snapshotNotNowError) Unwrap() error { return e.err }
+
+// snapshotFailure is the error for a step that failed: one without an answer is
+// snapshotNotNowError, a full disk is kept `disk_too_low_to_save`, and anything else
 // is kept `snapshot_failed`.
 func snapshotFailure(step string, err error) error {
 	if wtGitTimedOut(err) {
-		return fmt.Errorf("saving the uncommitted work ran out of time (%s): %w", step, err)
+		return &snapshotNotNowError{step: step, err: err}
 	}
 	why := snapshotErrorText(err)
 	code := keptCodeSnapshotFailed
@@ -407,8 +434,9 @@ func removeLeftSnapshotTempDirs(base string) {
 // copyIndexKeepingTime copies a git index WITH its modification time. git
 // trusts an entry's recorded size and time unless the file is as new as the
 // index itself: a copy dated now would hide an edit of the same size made in
-// the second the index was written, and that edit would not be saved.
-func copyIndexKeepingTime(src, dst string) error {
+// the second the index was written, and that edit would not be saved. written is that
+// time, for a src that is a copy itself.
+func copyIndexKeepingTime(src, dst string, written ...time.Time) error {
 	from, err := openStrictBase(filepath.Dir(src))
 	if err != nil {
 		return err
@@ -423,7 +451,8 @@ func copyIndexKeepingTime(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	return os.Chtimes(dst, info.ModTime(), info.ModTime())
+	at := append(written, info.ModTime())[0]
+	return os.Chtimes(dst, at, at)
 }
 
 // showHiddenEdits clears, in the index copy, the two marks that make git report

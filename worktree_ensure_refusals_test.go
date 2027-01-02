@@ -25,6 +25,7 @@ func TestWorktreeBranchRefusalContract(t *testing.T) {
 		ruleResetBlockedIgnoredOverwrite: "reset_blocked_ignored_overwrite",
 		ruleResetBlockedNoTarget:         "reset_blocked_no_target",
 		ruleResetIncomplete:              "reset_incomplete",
+		ruleResetOldTipNotSaved:          "reset_old_tip_not_saved",
 		ruleSnapshotRefOutsideFeature:    "snapshot_ref_outside_feature",
 		ruleSnapshotRestoreFailed:        "snapshot_restore_failed",
 

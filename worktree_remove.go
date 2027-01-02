@@ -152,8 +152,8 @@ type worktreeRemoveRequest struct {
 	// a git command (`recent_git_activity`) or an edit to a dirty file
 	// (`recent_edit`) inside that window (worktree_busy.go). Zero or less
 	// means none; above 30 days reads as 30 days (worktreeMinIdle). Only the
-	// pass sends it, and only to a computer that reports `scopedBusy` (T1.8,
-	// not built): an owner who has just committed must not be told their
+	// pass sends it, and only to a computer that reports `scopedBusy` (T1.8):
+	// an owner who has just committed must not be told their
 	// folder is busy, so a feature delete and the owner's routes never do.
 	MinIdleMs int64 `json:"minIdleMs"`
 }
@@ -240,7 +240,16 @@ type worktreeRemoveResult struct {
 	// ChecksPassed names the device-side proofs that held, in order, so a
 	// removal is reported rather than merely claimed.
 	ChecksPassed []string `json:"checksPassed,omitempty"`
-	DirtyPaths   []string `json:"dirtyPaths,omitempty"`
+	// DirtyPaths is a sample of the uncommitted and untracked paths, at most
+	// wtMaxDirtySample. A kept answer whose status was read says how many there are,
+	// and which commit HEAD is at, "" for none.
+	DirtyPaths []string `json:"dirtyPaths,omitempty"`
+	DirtyCount *int     `json:"dirtyCount,omitempty"`
+	Head       string   `json:"head,omitempty"`
+	// HeldEntries is the folders, by their full paths, that a removal of this path held
+	// back in the trash for their owner because a write landed in them. They are never
+	// deleted automatically. At most maxHeldEntries.
+	HeldEntries []string `json:"heldEntries,omitempty"`
 	// ChangesDiscarded is true when DiscardChanges removed a tree that held
 	// uncommitted or unpushed work, or may have, because its state could not be
 	// read; and for every folder an owner discarded.
@@ -253,13 +262,29 @@ type worktreeRemoveResult struct {
 	FeatureDirRemoved bool `json:"featureDirRemoved,omitempty"`
 }
 
+// maxHeldEntries bounds HeldEntries.
+const maxHeldEntries = 20
+
 func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktreeRemoveResult, err error) {
 	var res worktreeRemoveResult
+	var read *wtWorktreeState // the state, once its status was read
 	wt, err := resolveWorktreePath(req.Root, req.Path)
 	if err != nil {
 		return res, err
 	}
 	defer func() {
+		if !out.Removed && wtGitTimedOut(err) {
+			// Whatever step it was of: git said nothing, and nothing was removed.
+			out.setBusy(worktreeBusyStatusTimeout, 0, err.Error())
+			err = nil
+		}
+		if out.Kept && out.Report == nil && read != nil {
+			out.DirtyCount, out.Head = &read.dirtyCount, read.Head
+		}
+		if !req.ReportOnly {
+			held := heldTrashFoldersOf(wt)
+			out.HeldEntries = held[:min(len(held), maxHeldEntries)]
+		}
 		if out.Removed {
 			forgetRemovedWorktree(wt)
 		}
@@ -322,7 +347,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 				return res, serr
 			}
 			res.Removed = true
-			res.Detail = "no directory and no admin record for this path"
+			res.Detail = "no directory and no admin record for this path" + heldTrashNote(wt)
 			res.reportLostSnapshot(req, saved)
 			return res, nil
 		}
@@ -428,6 +453,8 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 			}
 			return res, nil
 		}
+	} else {
+		read = &state
 	}
 	// Where a submodule's pins are read (worktree_remove_proofs.go): the commits
 	// the main repository's default branch records for it, now and at its merge
@@ -566,7 +593,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 				// untracked files, which are precisely what git cannot recover.
 				res.Kept, res.KeptReason = true, keptReasonUncommittedWork
 				res.DirtyPaths = state.DirtyPaths
-				res.Detail = fmt.Sprintf("%d uncommitted or untracked path(s)", len(state.DirtyPaths))
+				res.Detail = fmt.Sprintf("%d uncommitted or untracked path(s)", state.dirtyCount)
 				if note := hiddenEditsNote(state.hidden); note != "" {
 					res.addDetail(note)
 				}
@@ -852,7 +879,8 @@ func worktreeIdentity(wt resolvedWorktreePath) (folderIdentity, error) {
 
 // setSnapshotNotTaken turns res into the answer for a snapshot that was not
 // taken (snapshotRefusedError): kept `uncommitted_work` with its code, or busy
-// `changing`. Any other err is returned, for the command to answer with.
+// `changing`. Any other err is returned: one that ran out of time is answered busy
+// `status_timeout` (removeWorktree).
 func (res *worktreeRemoveResult) setSnapshotNotTaken(state wtWorktreeState, err error) error {
 	var refused *snapshotRefusedError
 	if !errors.As(err, &refused) {
@@ -987,13 +1015,7 @@ func removeRecordOfGoneFolderFenced(ctx context.Context, wt resolvedWorktreePath
 			kickTrashReaper(p.Root)
 		}
 	}
-	held := heldTrashEntriesOf(wt)
-	heldNote := ""
-	if len(held) > 0 {
-		heldNote = fmt.Sprintf("; an earlier removal of this path kept a folder in the trash for its owner, because a write landed in it while it was being removed: %s (in %s); it is never deleted automatically",
-			strings.Join(held, ", "), trashDirOf(wt.Root))
-		logLocalOnly("[worktree-trash] %s is gone, and its earlier removal kept %s in %s for its owner", wt.Abs, strings.Join(held, ", "), trashDirOf(wt.Root))
-	}
+	heldNote := heldTrashNote(wt)
 	adminDir, aerr := findAdminDirForPath(mainRepo, wt.Abs)
 	if aerr != nil {
 		return res, aerr

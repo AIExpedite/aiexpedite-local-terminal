@@ -86,8 +86,8 @@ const (
 	worktreeBusyProcessCwd = "process_cwd"
 	// The rename to trash was refused three times (worktree_trash.go).
 	worktreeBusyRenameDenied = "rename_denied"
-	// Files changed between the proofs and the rename (worktree_trash.go; the
-	// snapshot's verify is T2.4, not built).
+	// Files changed between the proofs and the rename (worktree_trash.go), or
+	// while a snapshot was being taken (verify in worktree_snapshot.go).
 	worktreeBusyChanging = "changing"
 	// With minIdleMs: the newest HEAD reflog entry is younger than it.
 	// Carries busyObservedAgeMs.

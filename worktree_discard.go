@@ -826,7 +826,10 @@ func (d *reviewedDiscard) keepChanged(ctx context.Context, wt resolvedWorktreePa
 	if report.StatusError != "" {
 		res.KeptReason = keptReasonStateUnreadable
 	}
-	res.DirtyPaths = report.DirtySample[:min(len(report.DirtySample), wtMaxDirtySample)]
+	res.DirtyPaths, res.DirtyCount = report.DirtySample[:min(len(report.DirtySample), wtMaxDirtySample)], report.DirtyCount
+	if report.Head != nil {
+		res.Head = *report.Head
+	}
 	res.Detail = "changed since it was reviewed, so nothing was removed: " + why
 	for _, note := range report.notes {
 		res.addDetail(note)
@@ -895,7 +898,7 @@ func discardUnregisteredFolder(ctx context.Context, wt resolvedWorktreePath, pro
 		return res, nil
 	}
 
-	entry, busyErr, err := renameWorktreeIntoTrash(wt)
+	entry, busyErr, err := renameWorktreeIntoTrash(wt, nil)
 	if err != nil {
 		return res, err
 	}

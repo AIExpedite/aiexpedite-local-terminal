@@ -1109,10 +1109,10 @@ func TestWtReadersReturnATimeoutRatherThanAnAnswer(t *testing.T) {
 		t.Fatalf("is-ancestor = %v, %v, want the timeout", ok, err)
 	}
 	// An ordinary miss is still an answer.
-	missing := func(context.Context, string, ...string) (string, error) {
-		return "", &wtGitError{Args: []string{"rev-parse"}, Err: errors.New("exit status 1")}
-	}
-	if sha, err := wtRevParseWith(context.Background(), missing, "repo", "HEAD"); err != nil || sha != "" {
+	repo := tempRootDir(t)
+	wtMustGit(t, repo, "init", "-q")
+	git := func(_ context.Context, dir string, args ...string) (string, error) { return personsGit(dir, args...) }
+	if sha, err := wtRevParseWith(context.Background(), git, repo, "HEAD"); err != nil || sha != "" {
 		t.Fatalf("rev-parse of a missing ref = %q, %v, want not found", sha, err)
 	}
 }

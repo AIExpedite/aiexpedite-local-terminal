@@ -1007,7 +1007,7 @@ func TestSnapshotFailures(t *testing.T) {
 		verb string // the git command that fails
 		err  error
 		warn string // or only warns
-		code string // "" is a command error
+		code string // "" is busy, as any git call without an answer
 	}{
 		{name: "the disk is full", verb: "add", err: fail("error: file write error: No space left on device\nfatal: updating files failed", false), code: keptCodeDiskTooLowToSave},
 		{name: "the disk is full, in Windows' words", verb: "commit-tree", err: fail("There is not enough space on the disk.", false), code: keptCodeDiskTooLowToSave},
@@ -1035,15 +1035,13 @@ func TestSnapshotFailures(t *testing.T) {
 			if failed == 0 {
 				t.Fatalf("git %s never ran", tc.verb)
 			}
-			if tc.code == "" {
-				if err == nil || !strings.Contains(err.Error(), "timed out") {
-					t.Fatalf("res = %+v, err = %v, want a command error naming the timeout", res, err)
-				}
-				assertNotSnapshotted(t, fx, worktreeRemoveResult{}, path)
-				return
-			}
 			if err != nil {
 				t.Fatalf("removeWorktree: %v", err)
+			}
+			if tc.code == "" {
+				assertRemoveBusy(t, res, worktreeBusyStatusTimeout)
+				assertNotSnapshotted(t, fx, res, path)
+				return
 			}
 			assertSnapshotKept(t, fx, res, path, tc.code)
 		})

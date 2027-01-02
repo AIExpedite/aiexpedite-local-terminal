@@ -1770,7 +1770,7 @@ func (u *unfinishedWorktree) removeEmptyFolder() error {
 // the trash nothing would say that it is still to be looked at, so until it was, the
 // reaper must keep it, also after a restart of the app.
 func (u *unfinishedWorktree) putAwayWithoutRecord(ctx context.Context, res worktreeRemoveResult) (worktreeRemoveResult, error) {
-	entry, busyErr, err := renameWorktreeIntoTrash(u.wt)
+	entry, busyErr, err := renameWorktreeIntoTrash(u.wt, nil)
 	if err != nil {
 		return res, err
 	}

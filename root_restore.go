@@ -299,7 +299,7 @@ func restoreRootCheckout(ctx context.Context, req rootRestoreRequest) (rootResto
 	// Condition 1: clean (uncommitted AND untracked).
 	if state.Dirty {
 		return refuseRestore(res, restoreReasonNotClean,
-			fmt.Sprintf("%d uncommitted or untracked path(s)", len(state.DirtyPaths)))
+			fmt.Sprintf("%d uncommitted or untracked path(s)", state.dirtyCount))
 	}
 	if len(state.foreign) > 0 {
 		return refuseRestore(res, restoreReasonNotClean,

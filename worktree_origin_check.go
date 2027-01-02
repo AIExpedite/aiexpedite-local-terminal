@@ -179,6 +179,9 @@ func worktreeGitDetail(mainRepo string, err error) string {
 		if strings.TrimSpace(text) == "" && !timedOut {
 			text = ge.Err.Error()
 		}
+		if ge.NotStarted {
+			text, timedOut = gitNotStartedText(ge.Err), false
+		}
 	}
 	for _, path := range checkoutPathSpellings(mainRepo) {
 		text = strings.ReplaceAll(text, path, "<checkout>")
