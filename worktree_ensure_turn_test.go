@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -137,6 +138,44 @@ func TestTenEnsuresMakeOneWorktree(t *testing.T) {
 		t.Fatalf("%d ensures say that they made the worktree, want 1", created)
 	}
 	assertComplete(t, fx, resolvedReq(t, req).Abs)
+}
+
+// Two worktrees that name each other as a companion do not wait for each other for
+// ever: one of them answers without its companion, and the other then gets at its own.
+func TestTwoWorktreesThatAreEachOthersCompanionBothAnswer(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	gate := newCheckoutGate(t, fx)
+	one, two := fx.ensureReq("feature/one"), fx.featureReq(wtTestAnotherFeatureFolder, "feature/two")
+	companion := func(req worktreeEnsureRequest) []worktreeCompanionSpec {
+		return []worktreeCompanionSpec{{MainRepo: fx.MainRepo, Path: filepath.ToSlash(req.Path), DefaultBranch: fx.Default, Remote: "origin"}}
+	}
+	one.Companions, two.Companions = companion(two), companion(one)
+
+	gate.close()
+	answers := []<-chan ensureAnswer{ensureInBackground(context.Background(), one), ensureInBackground(context.Background(), two)}
+	mustComeTrue(t, "each has its own folder", func() bool {
+		return worktreeAtWork(resolvedReq(t, one)) && worktreeAtWork(resolvedReq(t, two))
+	})
+	gate.open()
+	without := 0
+	for _, answered := range answers {
+		select {
+		case answer := <-answered:
+			if answer.err != nil || !answer.res.Created || len(answer.res.Companions) != 1 {
+				t.Fatalf("res = %+v, err = %v", answer.res, answer.err)
+			}
+			if c := answer.res.Companions[0]; c.Reason == ruleStillInProgress {
+				without++
+			} else if c.Error != "" {
+				t.Fatalf("companion = %+v", c)
+			}
+		case <-time.After(2 * time.Minute):
+			t.Fatal("the two wait for each other")
+		}
+	}
+	if without != 1 {
+		t.Fatalf("%d of the two answered without their companion, want 1", without)
+	}
 }
 
 // The reset of a regenerated branch goes on past its command, and an ensure that

@@ -58,6 +58,9 @@ type worktreeTurn struct {
 	// resetting is what the reset mark of the next git says (noteForGit).
 	resetting *worktreeResetNote
 
+	// waits: this ensure waits for the folder of a companion. Under worktreeTurns.mu.
+	waits bool
+
 	mu    sync.Mutex
 	doing string
 	// unanswered: the command has answered still_in_progress, and this goes on.
@@ -96,7 +99,7 @@ func ensureWorktree(ctx context.Context, req worktreeEnsureRequest) (worktreeEns
 	}
 	ctx, grace, cancel := contextToAnswerIn(ctx)
 	defer cancel()
-	turn, err := takeWorktreeTurn(ctx, wt)
+	turn, err := takeWorktreeTurn(ctx, wt, nil)
 	if err != nil {
 		return worktreeEnsureResult{}, err
 	}
@@ -141,9 +144,16 @@ func contextToAnswerIn(ctx context.Context) (answer context.Context, grace time.
 // that has it. It refuses with still_in_progress when ctx ends first, and when the
 // wait leaves less than half of the time: what an ensure does before its work, a
 // fetch first of all, would then fail for want of time.
-func takeWorktreeTurn(ctx context.Context, wt resolvedWorktreePath) (*worktreeTurn, error) {
+//
+// holding is the turn that the ensure has already, when wt is a companion of that
+// worktree, or nil. With one it is refused, too, where waiting could have no end
+// (mayWaitFor).
+func takeWorktreeTurn(ctx context.Context, wt resolvedWorktreePath, holding *worktreeTurn) (*worktreeTurn, error) {
 	began := time.Now()
 	mine := &worktreeTurn{wt: wt, done: make(chan struct{}), doing: "preparing it"}
+	if holding != nil {
+		defer holding.waitsNoMore()
+	}
 	for waited := false; ; waited = true {
 		other := mine.claim()
 		if deadline, ok := ctx.Deadline(); waited && ok && time.Until(deadline) < deadline.Sub(began)/2 {
@@ -156,12 +166,34 @@ func takeWorktreeTurn(ctx context.Context, wt resolvedWorktreePath) (*worktreeTu
 		if other == nil {
 			return mine, nil
 		}
+		if holding != nil && !holding.mayWaitFor(other) {
+			return nil, other.stillInProgress()
+		}
 		select {
 		case <-other.done:
 		case <-ctx.Done():
 			return nil, other.stillInProgress()
 		}
 	}
+}
+
+// mayWaitFor notes that t's ensure waits for other's, to get at a companion. It says no
+// while other's waits for a companion itself: two worktrees that name each other would
+// each keep its own folder and wait for the other's.
+func (t *worktreeTurn) mayWaitFor(other *worktreeTurn) bool {
+	worktreeTurns.mu.Lock()
+	defer worktreeTurns.mu.Unlock()
+	if other.waits {
+		return false
+	}
+	t.waits = true
+	return true
+}
+
+func (t *worktreeTurn) waitsNoMore() {
+	worktreeTurns.mu.Lock()
+	t.waits = false
+	worktreeTurns.mu.Unlock()
 }
 
 // claim gives t its folder, or returns the turn that has it.

@@ -831,7 +831,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		// The same switch the top-level fetch above honours (a reset overrides
 		// it there only), and the same git floor.
 		turn.does("the companion worktree " + filepath.ToSlash(c.Path))
-		companion := ensureCompanion(command, req.Root, c, !fetchDisabled, req.EnforceGitFloor)
+		companion := ensureCompanion(command, req.Root, c, turn, !fetchDisabled, req.EnforceGitFloor)
 		// The note is about this computer's git, not about one worktree, so an
 		// ensure that created several below the floor carries it once.
 		if companion.gitFloorNote != "" && !slices.Contains(res.Notes, companion.gitFloorNote) {
@@ -979,10 +979,13 @@ func makeFeatureFolder(wt resolvedWorktreePath) error {
 // (worktreeGitFloorGate): with enforceGitFloor, a git below it refuses the
 // companion with its rule as the Reason and nothing created; without it, the
 // companion is created and the note goes to the ensure's notes.
+//
+// holding is the turn of the worktree whose companion it is.
 func ensureCompanion(
 	ctx context.Context,
 	root string,
 	c worktreeCompanionSpec,
+	holding *worktreeTurn,
 	fetchRemotes bool,
 	enforceGitFloor bool,
 ) worktreeCompanionResult {
@@ -1007,7 +1010,7 @@ func ensureCompanion(
 	}
 	// A companion is a worktree like any other: one ensure at a time, and complete
 	// or not there (worktree_ensure_turn.go, worktree_unfinished.go).
-	turn, err := takeWorktreeTurn(ctx, wt)
+	turn, err := takeWorktreeTurn(ctx, wt, holding)
 	if err != nil {
 		out.Error = err.Error()
 		out.Reason = worktreePolicyRuleOf(err)

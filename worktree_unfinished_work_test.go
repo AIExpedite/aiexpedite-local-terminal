@@ -787,3 +787,39 @@ func TestACompanionThatIsTheWorktreeItselfIsSkipped(t *testing.T) {
 		t.Fatalf("res = %+v, err = %v, want the worktree and a note", res, err)
 	}
 }
+
+// An ensure that follows a removal of the same worktree makes it again, and its mark
+// stays, although the removal drops what this app kept of the folder that is gone.
+func TestARemovalLeavesTheMarkOfTheNextMaking(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	req := fx.ensureReq("feature/x")
+	wt := resolvedReq(t, req)
+	marked := func() bool { _, marked := readWorktreeMark(wt, makingMarkSuffix); return marked }
+
+	// The next making has written its mark, and git has not made the folder yet.
+	release, err := holdWorktreeCreation(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaveMark(t, fx, wt)
+	if res := mustRemove(t, fx.removeReq(wt.Rel)); !res.Removed || !marked() {
+		t.Fatalf("res = %+v, the mark is there: %v", res, marked())
+	}
+	release()
+
+	// It was cut off, and left a folder.
+	if err := os.MkdirAll(wt.Abs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if forgetRemovedWorktree(wt); !marked() {
+		t.Fatal("the mark of a folder that is there was dropped")
+	}
+
+	// Without a folder the mark is about nothing.
+	if err := os.Remove(wt.Abs); err != nil {
+		t.Fatal(err)
+	}
+	if res := mustRemove(t, fx.removeReq(wt.Rel)); !res.Removed || marked() {
+		t.Fatalf("res = %+v, the mark is there: %v", res, marked())
+	}
+}

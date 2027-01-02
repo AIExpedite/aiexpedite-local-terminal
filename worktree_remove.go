@@ -254,12 +254,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 	defer func() {
 		if out.Removed {
-			// A few tries: one that stays is about nothing, and the next making of the
-			// worktree replaces it.
-			for _, suffix := range []string{makingMarkSuffix, resetMarkSuffix} {
-				_ = removeWorktreeMark(wt, suffix, 0)
-			}
-			_, _ = takeUntoldOutcome(wt)
+			forgetRemovedWorktree(wt)
 		}
 	}()
 	res.Path, res.Rel = wt.Abs, wt.Rel

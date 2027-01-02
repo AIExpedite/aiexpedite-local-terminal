@@ -1137,7 +1137,7 @@ func TestEnsureIsRefusedWhileARemovalHoldsTheFeatureFolder(t *testing.T) {
 		companion = ensureCompanion(ctx, fx.Root, worktreeCompanionSpec{
 			MainRepo: fx.MainRepo, Path: filepath.Join(filepath.Dir(fx.wtPath("demo")), "lib"+wtTestRepoDiscriminator),
 			DefaultBranch: fx.Default, Remote: "origin",
-		}, false, false)
+		}, nil, false, false)
 		_, serr := os.Stat(filepath.Join(adminDir, "HEAD"))
 		recordIntact = serr == nil
 	})

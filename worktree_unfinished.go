@@ -172,6 +172,27 @@ func removeWorktreeMark(wt resolvedWorktreePath, suffix string, patience time.Du
 	return tryWorktreeMark(patience, func() error { return removeOneWithin(wt.Root, worktreeMarkPath(wt, suffix)) })
 }
 
+// forgetRemovedWorktree drops what this app keeps of a worktree that a removal found
+// gone or took away: its marks, and what its last ensure did and told nobody. An ensure
+// that follows the removal makes the worktree again and writes a mark of its own, which
+// must stay. So this takes the fence, which that ensure's work excludes, and looks that no
+// folder stands there. A mark that is left behind is about nothing, and the next making
+// replaces it.
+func forgetRemovedWorktree(wt resolvedWorktreePath) {
+	release, _, fenced := fenceFeatureFolder(filepath.Dir(wt.Abs))
+	if !fenced {
+		return
+	}
+	defer release()
+	if _, err := os.Lstat(wt.Abs); !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	for _, suffix := range []string{makingMarkSuffix, resetMarkSuffix} {
+		_ = removeWorktreeMark(wt, suffix, 0) // a few tries
+	}
+	_, _ = takeUntoldOutcome(wt)
+}
+
 // gitRuns is what is known of the git a mark names.
 func (m worktreeMark) gitRuns() processProbeResult {
 	switch {
