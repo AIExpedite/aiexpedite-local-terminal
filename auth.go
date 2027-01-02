@@ -343,7 +343,8 @@ func (ts *WIFTokenSource) getOIDCToken() (string, error) {
 			payload["collectedAt"] = mi.CollectedAt
 		}
 		// Tier 1+2 additions (machine task-routability hints).
-		if len(mi.GPU) > 0 {
+		// An empty list clears a card that is no longer there; nil says nothing.
+		if mi.GPU != nil {
 			payload["gpu"] = mi.GPU
 		}
 		if mi.Battery != nil {
