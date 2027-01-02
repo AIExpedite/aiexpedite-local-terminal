@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -680,6 +681,14 @@ func TestPathIsIgnoredReadsThePattern(t *testing.T) {
 	for _, answer := range []string{"", ".gitignore\x003\x00/.env\x00"} {
 		if got, err := pathIsIgnored(".env", func(string, ...string) (string, error) { return answer, nil }); err == nil {
 			t.Errorf("%q: ignored = %v, want an error", answer, got)
+		}
+	}
+	// git's "no" is exit code 1. On Windows a git killed at its deadline has it too.
+	exit := exec.Command("git", "config", "--get", "aix.no-such-key").Run()
+	for _, timedOut := range []bool{false, true} {
+		git := func(string, ...string) (string, error) { return "", &wtGitError{Err: exit, TimedOut: timedOut} }
+		if got, err := pathIsIgnored(".env", git); got || (err != nil) != timedOut {
+			t.Errorf("timed out %v: ignored = %v, %v", timedOut, got, err)
 		}
 	}
 }

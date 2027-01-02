@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -479,6 +481,96 @@ func TestEnsureResetThatStopsHalfWayLeavesTheFileOut(t *testing.T) {
 		t.Fatalf("the error does not say where the files are: %v", err)
 	}
 	assertTellsNoSecret(t, res, err)
+}
+
+// Files with rules can be ignored by one another, in any order, or by themselves alone.
+// What was taken out goes back all the same, and stays out where that is no longer so.
+func TestEnsureResetThatFailsPutsTheRulesBack(t *testing.T) {
+	const secret = includeTestSecret + "\n"
+	for name, tc := range map[string]struct {
+		excludes      string            // core.excludesFile
+		before, after string            // the root .gitignore of the branch and of the target
+		files         map[string]string // in both checkouts, ignored before and not after
+	}{
+		"one below the other": {before: "/rules/.gitignore\n", files: map[string]string{
+			"rules/.gitignore": "/sub/.gitignore\n", "rules/sub/.gitignore": "*.key\n", "rules/sub/a.key": secret,
+		}},
+		"each ignores the other": {excludes: "tools/ignores", after: "!.gitignore\n", files: map[string]string{
+			"tools/.gitignore": "/ignores\n", "tools/ignores": ".gitignore\n/a.key\n", "a.key": secret,
+		}},
+		"one that ignores itself": {excludes: "ignores", after: "!/ignores\n", files: map[string]string{
+			"ignores": "/ignores\n/a.key\n", "a.key": secret,
+		}},
+	} {
+		for _, backwards := range []bool{false, true} {
+			if backwards && len(tc.files) == 2 {
+				continue // one file with rules has no order
+			}
+			t.Run(fmt.Sprintf("%s, named backwards %v", name, backwards), func(t *testing.T) {
+				fx := newWorktreeFixture(t)
+				useLineFeeds(t, fx.MainRepo)
+				if tc.excludes != "" {
+					wtMustGit(t, fx.MainRepo, "config", "core.excludesFile", tc.excludes)
+				}
+				rulesAre := func(text string) string {
+					return fx.publish(t, func(seed string) {
+						wtWrite(t, filepath.Join(seed, ".gitignore"), text)
+						wtMustGit(t, seed, "add", "-A")
+					})
+				}
+				rulesAre(tc.before)
+				wtMustGit(t, fx.MainRepo, "pull", "-q", "origin", "main")
+				req := fx.resetReq()
+				req.ResetBranchToRemote = false
+				path := mustEnsure(t, req).Path
+				oldTip := commitIn(t, path, "discarded.txt")
+				rulesAre(tc.after)
+				for name, body := range tc.files {
+					wtWrite(t, filepath.Join(fx.MainRepo, filepath.FromSlash(name)), body)
+					wtWrite(t, filepath.Join(path, filepath.FromSlash(name)), body)
+				}
+				req.ResetBranchToRemote = true
+				req.CopyUntracked = slices.Sorted(maps.Keys(tc.files))
+				if backwards {
+					slices.Reverse(req.CopyUntracked)
+				}
+				before, lock := treeOf(t, path), gitIndexOf(t, path)+".lock"
+				prev := worktreeResetBeforeMove
+				t.Cleanup(func() { worktreeResetBeforeMove = prev })
+				failsWhen := func(halfWay func()) error {
+					worktreeResetBeforeMove = func() {
+						for name := range tc.files {
+							assertAbsent(t, filepath.Join(path, filepath.FromSlash(name)))
+						}
+						halfWay()
+						wtWrite(t, lock, "")
+					}
+					res, err := ensureWorktree(context.Background(), req)
+					assertEnsureRule(t, err, ruleResetIncomplete)
+					if localBranchSha(t, fx, resetTestBranch) != oldTip {
+						t.Fatal("premise: the branch moved")
+					}
+					assertTellsNoSecret(t, res, err)
+					if err := os.Remove(lock); err != nil {
+						t.Fatal(err)
+					}
+					return err
+				}
+
+				failsWhen(func() {})
+				assertSameTree(t, "the worktree", before, treeOf(t, path))
+
+				err := failsWhen(func() { wtWrite(t, filepath.Join(path, ".gitignore"), tc.after) })
+				for name, body := range tc.files {
+					assertAbsent(t, filepath.Join(path, filepath.FromSlash(name)))
+					assertBody(t, filepath.Join(fx.MainRepo, filepath.FromSlash(name)), body)
+					if !strings.Contains(err.Error(), name) {
+						t.Errorf("err = %v, want %s named", err, name)
+					}
+				}
+			})
+		}
+	}
 }
 
 // Edited between the plan and the move, after another was taken out already.

@@ -44,9 +44,10 @@ var resetIgnoreCheckGit = wtRunGitFull
 // has.
 type exposedFile struct {
 	worktreeSeedFile
-	body []byte
-	info fs.FileInfo // as it was when it was taken out
-	out  bool        // it is out of the worktree
+	rules bool // git reads from it what it ignores
+	body  []byte
+	info  fs.FileInfo // as it was when it was taken out
+	out   bool        // it is out of the worktree
 }
 
 // exposedFiles are those of one reset.
@@ -101,7 +102,7 @@ func planExposedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreeP
 		if !ignored {
 			continue
 		}
-		file := &exposedFile{worktreeSeedFile: f}
+		file := &exposedFile{worktreeSeedFile: f, rules: excludes.holdsRules(f.File)}
 		same, err := p.readRootCopy(ctx, file)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
@@ -111,13 +112,13 @@ func planExposedFiles(ctx context.Context, mainRepo string, wt resolvedWorktreeP
 			onlyHere = append(onlyHere, f.File+" ("+p.why(err)+")")
 		case !same:
 			onlyHere = append(onlyHere, f.File)
-		case excludes.holdsRules(f.File):
+		case file.rules:
 			withRules = append(withRules, file)
 		default:
 			p.files = append(p.files, file)
 		}
 	}
-	// Out last and back first: the others can be ignored by them alone.
+	// Out last, and back first (putBack): the others can be ignored by them alone.
 	p.files = append(p.files, withRules...)
 	if len(onlyHere) > 0 {
 		return p, policyRefusal(ruleResetBlockedDirty, fmt.Sprintf(
@@ -471,29 +472,61 @@ func (p *exposedFiles) takeOutOne(ctx context.Context, f *exposedFile) error {
 // putBack undoes takeOut when the branch did not move. A reset that stopped half
 // way can have written the target's .gitignore already, so a file goes back only
 // where git ignores it.
+//
+// Those with rules can be ignored by one another, whatever their order, or by
+// themselves alone. So all of them go back first, and what git then does not ignore
+// comes out again.
 func (p *exposedFiles) putBack(ctx context.Context) error {
+	failed := map[*exposedFile]error{}
+	var rules []*exposedFile
+	for _, f := range p.files {
+		if f.out && f.rules {
+			if failed[f] = p.write(f); failed[f] == nil {
+				f.out = false
+				rules = append(rules, f)
+			}
+		}
+	}
+	for i := 0; i < len(rules); {
+		f := rules[i]
+		if failed[f] = p.mustBeIgnored(ctx, f); failed[f] == nil {
+			i++
+			continue
+		}
+		err := tryWorktreeMark(worktreeMarkPatience, func() error { return removeOneWithin(p.wt.Root, p.pathOf(f)) })
+		if f.out = err == nil; !f.out {
+			failed[f] = fmt.Errorf("%s, and it could not be taken out again: %s", p.why(failed[f]), p.why(err))
+		}
+		rules, i = slices.Delete(rules, i, i+1), 0 // the others may have been ignored by it
+	}
+	for _, f := range p.files {
+		if !f.out || f.rules {
+			continue
+		}
+		if failed[f] = p.mustBeIgnored(ctx, f); failed[f] == nil {
+			failed[f] = p.write(f)
+		}
+		f.out = failed[f] != nil
+	}
 	var left []string
-	for _, f := range slices.Backward(p.files) {
-		if !f.out {
-			continue
-		}
-		ignored, err := wtPathIsIgnored(ctx, p.wt.Abs, f.File)
-		if err == nil && !ignored {
-			err = errors.New("git does not ignore it there any more")
-		}
-		if err == nil {
-			err = p.write(f)
-		}
-		if err != nil {
+	for _, f := range p.files {
+		if err := failed[f]; err != nil {
 			left = append(left, f.File+" ("+p.why(err)+")")
-			continue
 		}
-		f.out = false
 	}
 	if len(left) > 0 {
 		return errors.New("not put back in the worktree: " + sampleOf(left))
 	}
 	return nil
+}
+
+// mustBeIgnored is an error unless git ignores f in the worktree as it is now.
+func (p *exposedFiles) mustBeIgnored(ctx context.Context, f *exposedFile) error {
+	ignored, err := wtPathIsIgnored(ctx, p.wt.Abs, f.File)
+	if err == nil && !ignored {
+		err = errors.New("git does not ignore it there any more")
+	}
+	return err
 }
 
 // write puts f back with the mode and the time it had.

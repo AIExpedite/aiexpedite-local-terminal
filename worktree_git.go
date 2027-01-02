@@ -896,8 +896,9 @@ func wtPathIsIgnored(ctx context.Context, worktree, rel string) (bool, error) {
 
 // pathIsIgnored is wtPathIsIgnored through run, in the checkout rel is a path in.
 // `check-ignore` exits 0 when a pattern matches, 1 when none does, and >1 on a real
-// error. The `./` makes a name that starts with `:` a plain one: check-ignore does not
-// take --literal-pathspecs.
+// error. A git that is killed at its deadline exits 1 on Windows too, and said nothing.
+// The `./` makes a name that starts with `:` a plain one: check-ignore does not take
+// --literal-pathspecs.
 func pathIsIgnored(rel string, run func(stdin string, args ...string) (string, error)) (bool, error) {
 	out, err := run("./"+rel+"\x00", "check-ignore", "-v", "-z", "--stdin")
 	if err == nil {
@@ -907,12 +908,9 @@ func pathIsIgnored(rel string, run func(stdin string, args ...string) (string, e
 		}
 		return ignored[rel], err
 	}
-	var ge *wtGitError
-	if errors.As(err, &ge) {
-		var ee *exec.ExitError
-		if errors.As(ge.Err, &ee) && ee.ExitCode() == 1 {
-			return false, nil
-		}
+	var exit *exec.ExitError
+	if !wtGitTimedOut(err) && errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
 	}
 	return false, err
 }

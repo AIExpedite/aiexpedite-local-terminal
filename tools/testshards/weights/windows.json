@@ -296,6 +296,7 @@
     "TestEnsureResetTellsFoldersApartByTheirCapitals": 4.5,
     "TestEnsureResetThatDidNotFinishIsReported": 3.2,
     "TestEnsureResetThatFailsPutsTheFilesBack": 8.04,
+    "TestEnsureResetThatFailsPutsTheRulesBack": 30,
     "TestEnsureResetThatStopsHalfWayLeavesTheFileOut": 3.94,
     "TestEnsureResetUsesTheRepositoryOfASubmoduleItHadBefore": 22.94,
     "TestEnsureResetWaitsForGitsAnswerAboutItsTarget": 7.96,
