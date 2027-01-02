@@ -356,20 +356,24 @@ func TestEnsureRefusesABranchWithoutACommit(t *testing.T) {
 	}
 }
 
-// A git that ran out of time says nothing about the branch.
-func TestEnsureReadsANewFoldersCommitAgainAfterATimeout(t *testing.T) {
+// A git that ran out of time says nothing about the branch: the ensure is to be asked
+// again, and refuses nothing.
+func TestAReadThatRanOutOfTimeIsNoLostBranch(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	prior, timedOut := wtReadStateGit, false
-	wtReadStateGit = func(ctx context.Context, dir string, args ...string) (string, error) {
+	setForTest(t, &wtReadStateGit, func(ctx context.Context, dir string, args ...string) (string, error) {
 		if !timedOut && args[0] == "rev-parse" {
 			timedOut = true
 			return "", &wtGitError{Args: args, Err: context.DeadlineExceeded, TimedOut: true}
 		}
 		return prior(ctx, dir, args...)
+	})
+	req := fx.fetchingReq(lostBranch)
+	if _, err := ensureWorktree(context.Background(), req); !timedOut || !wtGitTimedOut(err) || worktreePolicyRuleOf(err) != "" {
+		t.Fatalf("timed out %v, err = %v, want the timeout and no refusal", timedOut, err)
 	}
-	t.Cleanup(func() { wtReadStateGit = prior })
-	if res := mustEnsureRes(t, fx.fetchingReq(lostBranch)); !timedOut || !res.Created || res.Head == "" {
-		t.Errorf("timed out %v, res = %+v", timedOut, res)
+	if res := mustEnsureRes(t, req); !res.Created || res.Head == "" {
+		t.Errorf("asked again: res = %+v", res)
 	}
 }
 

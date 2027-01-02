@@ -369,8 +369,9 @@ func TestAFailedFetchNamesTheLockInItsWay(t *testing.T) {
 	leaveLock(t, lock, 26*time.Hour)
 	res := mustEnsureRes(t, req)
 	want := " (" + lock + " was written 1 day ago. If no git is running in this repository, delete that file.)"
-	if len(res.Notes) != 1 || !strings.HasPrefix(res.Notes[0], "fetch failed: ") || !strings.HasSuffix(res.Notes[0], want) {
-		t.Errorf("notes = %q, want them to end in %q", res.Notes, want)
+	if len(res.Notes) != 2 || !strings.HasPrefix(res.Notes[0], "fetch failed: ") || !strings.HasSuffix(res.Notes[0], want) ||
+		res.Notes[1] != "Fetching everything failed, so main was fetched by name." {
+		t.Errorf("notes = %q, want the first to end in %q", res.Notes, want)
 	}
 	assertThere(t, lock)
 }

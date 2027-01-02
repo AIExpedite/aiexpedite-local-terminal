@@ -183,8 +183,8 @@ func TestAPlantedCommondirIsNeverFollowed(t *testing.T) {
 		}
 	})
 
-	// Commands that only work in the worktree do so as if it were not there. Those that
-	// move its branch, or delete it, want its record whole.
+	// Commands that only look at the worktree do so as if it were not there. Those that
+	// hand it out, or delete it, want its record whole.
 	t.Run("in the record of the worktree", func(t *testing.T) {
 		gitDir, planted := plantRepository(t, path)
 		record, err := wtAdminDir(ctx, fx.MainRepo, path)
@@ -196,7 +196,7 @@ func TestAPlantedCommondirIsNeverFollowed(t *testing.T) {
 		planted.mustRun(t, path, "status")
 		for _, c := range fx.worktreeCommands() {
 			touchFiles(t, path)
-			said, wantNothing := c.said(ctx), !c.removes && c.name != "ensure with a reset"
+			said, wantNothing := c.said(ctx), !c.removes && !strings.HasPrefix(c.name, "ensure")
 			if (said == "") != wantNothing {
 				t.Errorf("%s says %q", c.name, said)
 			}
