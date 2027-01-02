@@ -78,8 +78,8 @@ func TestEnsureStartsAtTheBaseWhenTheRemoteHasNoSuchBranchAnyMore(t *testing.T) 
 	wtMustGit(t, fx.MainRepo, "fetch", "-q", "origin", "+refs/heads/feature/x:refs/remotes/origin/feature/x")
 	wtMustGit(t, fx.Remote, "update-ref", "-d", "refs/heads/feature/x")
 	base := fx.seedCommit(t, "newer.txt")
-	if res := mustEnsureRes(t, fx.fetchingReq("feature/x")); !res.Created || res.Head != base || len(res.Notes) != 0 {
-		t.Errorf("res = %+v, want it at the base %s", res, base)
+	if res := mustEnsureRes(t, fx.fetchingReq("feature/x")); !res.Created || res.Head != base || len(res.Notes) != 0 || res.Behind != 0 || res.AheadBehindAgainst != "default" {
+		t.Errorf("res = %+v, want it at the base %s, and counted against that", res, base)
 	}
 }
 
@@ -162,6 +162,35 @@ func TestEnsureOfflineGoesOnOnlyWithABranchThatIsHere(t *testing.T) {
 				t.Errorf("res = %+v, want it created with a note", res)
 			}
 		})
+	}
+}
+
+// A plain fetch can fail for good because of one branch that has nothing to do with the
+// feature. The remote is then asked for the branches that matter.
+func TestEnsureGoesOnWhenThePlainFetchAlwaysFails(t *testing.T) {
+	fx := newWorktreeFixture(t)
+	wtMustGit(t, fx.MainRepo, "config", "--add", "remote.origin.fetch", "+refs/heads/gone:refs/remotes/origin/gone")
+	work := fx.pushedElsewhere(t, "feature/there")
+	base := fx.seedCommit(t, "newer.txt")
+	for branch, want := range map[string]string{"feature/x": base, "feature/there": work} {
+		req := fx.featureReq(strings.ReplaceAll(branch, "/", "-")+"-0123456789ab", branch)
+		req.Fetch = nil
+		res := mustEnsureRes(t, req)
+		if res.Head != want || res.Fetched || !hasNote(res, "fetch failed: ") || hasNote(res, "fetches only some branches") {
+			t.Errorf("%s: res = %+v, want it at %s", branch, res, want)
+		}
+	}
+}
+
+// Such a clone never hears that the remote deleted a branch, and nobody could rename one
+// that is not there.
+func TestEnsureTakesAnOldNameOnTheRemoteForANote(t *testing.T) {
+	fx := newWorktreeFixture(t).cloned(t, "--single-branch")
+	needFoldingDisk(t, fx)
+	wtMustGit(t, fx.MainRepo, "update-ref", "refs/remotes/origin/Feature/Mine", "HEAD")
+	base := fx.seedCommit(t, "newer.txt")
+	if res := mustEnsureRes(t, fx.fetchingReq("feature/mine")); res.Head != base || !hasNote(res, `origin had the branch "Feature/Mine"`) {
+		t.Errorf("res = %+v, want it at the base %s", res, base)
 	}
 }
 

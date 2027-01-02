@@ -133,14 +133,15 @@ var worktreeAskRemoteTimeout = 30 * time.Second
 
 // fetchWhatThePlainOneLeft goes after this call's ordinary fetch, whose outcome f is:
 // it asks for those of names that the fetch did not cover. An ordinary clone fetches
-// every branch, so there nothing is asked.
+// every branch, so nothing is asked there, unless that fetch failed.
 func (f *worktreeFetchOutcome) fetchWhatThePlainOneLeft(ctx context.Context, mainRepo, remote string, settings remoteSettings, names ...string) {
 	f.SomeBranches, f.refspecs = !settings.fetchesEveryBranch(remote), settings.refspecs
-	if f.Skipped || !f.SomeBranches || wtGitTimedOut(f.Err) {
+	if f.Skipped || !f.SomeBranches && f.Err == nil || wtGitTimedOut(f.Err) {
 		return
 	}
-	// A plain fetch fails for good once the one branch it names is gone from the remote,
-	// so its failure says nothing about the others.
+	// One branch can make a plain fetch fail for good: one that the settings name and the
+	// remote has no more, or two that this disk takes for one. That says nothing about
+	// the others.
 	names = slices.DeleteFunc(slices.Clone(names), func(name string) bool {
 		return name == "" || f.Err == nil && slices.Contains(settings.refspecs, trackingRefspec(remote, name))
 	})
@@ -186,7 +187,7 @@ func (f worktreeFetchOutcome) notes(ctx context.Context) []string {
 		switch {
 		case asked.answer == branchFetched:
 			fetched = append(fetched, name)
-		case asked.err != nil:
+		case asked.err != nil && f.SomeBranches:
 			notes = append(notes, fmt.Sprintf("fetch failed: this clone fetches only some branches, and fetching %s by name failed: %s",
 				name, worktreeGitDetail(gitRepositoryOf(ctx).folder.path, asked.err)))
 		}
@@ -200,7 +201,11 @@ func (f worktreeFetchOutcome) notes(ctx context.Context) []string {
 	if len(fetched) > 1 {
 		verb = "were"
 	}
-	notes = append(notes, fmt.Sprintf("This clone fetches only some branches, so %s %s fetched by name.", strings.Join(fetched, " and "), verb))
+	why := "This clone fetches only some branches"
+	if !f.SomeBranches {
+		why = "Fetching everything failed"
+	}
+	notes = append(notes, fmt.Sprintf("%s, so %s %s fetched by name.", why, strings.Join(fetched, " and "), verb))
 	if _, err := os.Stat(filepath.Join(gitRepositoryOf(ctx).shared, "shallow")); err == nil {
 		notes = append(notes, "This clone holds only part of the history, so git may not be able to merge or compare branches here. "+
 			"git fetch --unshallow completes it.")

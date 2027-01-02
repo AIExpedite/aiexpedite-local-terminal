@@ -77,7 +77,7 @@ func freshWorktreeResetTarget(ctx context.Context, mainRepo, remote, branch, def
 		}
 		if sha != "" {
 			target := worktreeResetTarget{Ref: ref, Sha: sha}
-			if !fetch.SomeBranches {
+			if !fetch.SomeBranches && fetch.Err == nil {
 				target.Remote = remote
 			}
 			return target, nil

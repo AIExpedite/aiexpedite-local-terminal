@@ -10,7 +10,8 @@
 //     other, also where it is checked out (lookAtBranchNames refuses the second);
 //   - a clone that has `Feature/Login` keeps `feature/x` in the folder `Feature`. All
 //     is well until git packs its branches: then `feature/x` is called `Feature/x`, and
-//     a worktree on it has no commit any more (putBackLostBranch).
+//     a worktree on it has no commit any more, or is at an older one again that git had
+//     packed under its own name (putBackLostBranch).
 //
 // On every disk git keeps no `team/x` beside a branch `team`.
 //
@@ -20,6 +21,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -38,17 +40,17 @@ type branchRef struct{ name, sha string }
 // branchNames is what lookAtBranchNames found.
 type branchNames struct {
 	// stored is the worktree's own branch under the name the disk gave it, when git
-	// finds it under no other.
+	// finds it under no other, or only an older commit of it.
 	stored branchRef
 	notes  []string
 }
 
 // lookAtBranchNames refuses a NEW worktree whose branch this clone cannot keep apart
-// from another one, or not beside it. entries are git's records of the worktrees.
-// fresh says that this call's fetch brought every branch of the remote.
+// from another one, or not beside it. entries are git's records of the worktrees, and
+// fetch is what this call's fetches did.
 //
 // A worktree that stands is never refused for its name: that would strand its work.
-func lookAtBranchNames(ctx context.Context, mainRepo, remote, branch string, entries []gitWorktreeEntry, fresh bool) (branchNames, error) {
+func lookAtBranchNames(ctx context.Context, mainRepo, remote, branch string, entries []gitWorktreeEntry, fetch worktreeFetchOutcome) (branchNames, error) {
 	var found branchNames
 	local, onRemote, err := listBranchRefs(ctx, mainRepo, remote)
 	if err != nil {
@@ -67,13 +69,23 @@ func lookAtBranchNames(ctx context.Context, mainRepo, remote, branch string, ent
 		return found, err
 	}
 	exists, existsThere := hasBranch(local, branch), hasBranch(onRemote, branch)
+	fresh := !fetch.Skipped && fetch.Err == nil && !fetch.SomeBranches
 	if look.folds {
+		// What an earlier fetch left may be gone from the remote. It only matters while
+		// the branch itself can be read nowhere else: one file stands for both here.
+		old := !fresh && (exists || fetch.named[branch].answer == branchAbsent || fetch.named[branch].answer == branchFetched)
+		if !exists && len(here.stored) > 1 && here.twin == "" {
+			here.twin = here.stored[0].name // nothing tells which of them is the branch
+		}
 		switch {
 		case here.twin != "":
 			return found, policyRefusal(ruleBranchDiffersInCapitals, fmt.Sprintf(
 				"This repository already has the branch %q. On this computer it and %q are the same branch to git. "+
 					"Rename %q (git branch -m %s <new name>), or use exactly %q as the feature's branch.",
 				here.twin, branch, here.twin, here.twin, here.twin))
+		case there.twin != "" && old:
+			found.notes = append(found.notes, fmt.Sprintf(
+				"%s had the branch %q when it was last asked, and Windows and Mac computers cannot tell it from %q", remote, there.twin, branch))
 		case there.twin != "" && existsThere:
 			return found, policyRefusal(ruleBranchDiffersInCapitals, fmt.Sprintf(
 				"%s has both %q and %q. On this computer they are the same branch to git, so it cannot tell them apart. "+
@@ -84,8 +96,8 @@ func lookAtBranchNames(ctx context.Context, mainRepo, remote, branch string, ent
 					"Rename %q on %s, or use exactly %q as the feature's branch.",
 				remote, there.twin, branch, there.twin, remote, there.twin))
 		}
-		if !exists {
-			found.stored = here.stored
+		if found.stored, err = look.wentOnAs(here.stored); err != nil {
+			return found, err
 		}
 	} else if there.twin != "" {
 		found.notes = append(found.notes, fmt.Sprintf(
@@ -187,8 +199,8 @@ func (l branchLook) same(a, b string) bool {
 
 // branchTwins is who else has the name of the branch in other capitals.
 type branchTwins struct {
-	twin   string    // another branch
-	stored branchRef // the branch itself, in the folder of another one
+	twin   string      // another branch
+	stored []branchRef // the branch itself, in the folder of another one
 }
 
 func (l branchLook) twinsIn(refs []branchRef, local bool) (branchTwins, error) {
@@ -205,7 +217,7 @@ func (l branchLook) twinsIn(refs []branchRef, local bool) (branchTwins, error) {
 			}
 		}
 		if ours {
-			twins.stored = r
+			twins.stored = append(twins.stored, r)
 		} else if twins.twin == "" {
 			twins.twin = r.name
 		}
@@ -241,6 +253,28 @@ func (l branchLook) storedUnder(r branchRef, refs []branchRef) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// wentOnAs is the one of stored that holds what the branch came to last: the only one
+// while git finds the branch under no other name, and else the one that the branch's own
+// log ends at, when git finds an older commit of it.
+func (l branchLook) wentOnAs(stored []branchRef) (branchRef, error) {
+	if len(stored) == 0 {
+		return branchRef{}, nil
+	}
+	if !hasBranch(l.local, l.branch) {
+		return stored[0], nil
+	}
+	last, err := wtGitRead(l.ctx, l.mainRepo, "rev-list", "--walk-reflogs", "-n", "1", "refs/heads/"+l.branch, "--")
+	if wtGitTimedOut(err) {
+		return branchRef{}, err
+	}
+	for _, r := range stored {
+		if err == nil && r.sha == last {
+			return r, nil
+		}
+	}
+	return branchRef{}, nil
 }
 
 // inTheWay is the first name that is a whole leading part of the branch's, or that the
@@ -281,10 +315,10 @@ const headLogLimit = 16 << 20
 // putBackMessage is what git's own log says about the steps below.
 const putBackMessage = "AI Expedite: branch put back"
 
-// putBackLostBranch gives the branch of the worktree at path its commits back after git
-// filed them under the same name in other capitals. It returns what to tell a person, or
-// "" when there was nothing to put back or no proof of what was lost. state is a read of
-// the worktree, which is out of date after a note. The files are not touched.
+// putBackLostBranch gives the branch of a worktree its commits back after git filed them
+// under the same name in other capitals. It returns what to tell a person, or "" when
+// there was nothing to put back or no proof of what was lost. state is a read of the
+// worktree, which is out of date after a note. The files are not touched.
 //
 // The proof is the worktree's own log: it names the commit the worktree was at, and
 // exactly one branch of that name in other capitals holds it. git checks once more that
@@ -294,31 +328,78 @@ func putBackLostBranch(ctx context.Context, mainRepo string, wt resolvedWorktree
 		return "", nil
 	}
 	moves := headMoves(adminDir)
-	lost := lastCommitOf(moves)
-	if state.Head != "" {
-		// Somebody committed on the empty branch, so that commit has no history.
-		if lost = commitCutOff(moves); lost == "" {
+	lost, cut := lastCommitOf(moves), commitCutOff(moves)
+	if lost == "" {
+		return "", nil
+	}
+	later := state.Head == lost
+	if later {
+		// Nothing is missing, unless somebody committed on what git had left of the branch.
+		if lost = cut; lost == "" {
 			return "", nil
 		}
-	}
-	if lost == "" {
+	} else if state.Head != "" && !reached(moves, state.Head) {
+		// The branch was moved from elsewhere. Git's own clean-up only takes it back.
 		return "", nil
 	}
 	local, _, err := listBranchRefs(ctx, mainRepo, "")
 	if err != nil {
 		return "", err
 	}
-	var stored []string
+	var twins, stored []string
 	for _, r := range local {
-		if r.sha == lost && r.name != state.Branch && sameBranchFile(r.name, state.Branch) {
-			stored = append(stored, r.name)
+		if r.name != state.Branch && sameBranchFile(r.name, state.Branch) {
+			twins = append(twins, r.name)
+			if r.sha == lost {
+				stored = append(stored, r.name)
+			}
 		}
 	}
-	if len(stored) != 1 {
+	found := len(stored) == 1
+	if len(twins) == 0 || !found && !later {
 		return "", nil
 	}
-	was, saved := strings.Repeat("0", len(lost)), ""
-	if state.Head != "" {
+	// A commit without the earlier ones took their place under the other name too, so no
+	// branch may hold them any more. First, because the log shows it only until the move.
+	saved := ""
+	if cut != "" && !(later && found) {
+		if saved, err = saveUnheldCommit(ctx, mainRepo, wt, cut); err != nil {
+			return "", fmt.Errorf("saving the earlier commits of the branch: %w", err)
+		}
+	}
+	note := ""
+	if found {
+		if note, err = moveLostBranchBack(ctx, mainRepo, wt, state, later, lost, stored[0], local); err != nil {
+			return "", err
+		}
+	}
+	if saved != "" {
+		note = strings.TrimSpace(fmt.Sprintf("%s git lost earlier commits of the branch %q when it stored it as %q, and the folder went on without them. "+
+			"They are saved on the branch %q.", note, state.Branch, twins[0], saved))
+	}
+	return note, nil
+}
+
+// saveUnheldCommit gives a commit that no branch holds a rescue branch, and returns its
+// name, or "" when there is nothing to save.
+func saveUnheldCommit(ctx context.Context, mainRepo string, wt resolvedWorktreePath, commit string) (string, error) {
+	out, err := wtGitRead(ctx, mainRepo, "rev-list", "--ignore-missing", "-n", "1", commit, "--not", "--branches", "--remotes")
+	if err != nil || out == "" {
+		return "", err
+	}
+	ref, err := rescueRefOf(wt)
+	if err != nil {
+		return "", err
+	}
+	return createLocalRescueBranch(ctx, mainRepo, ref, commit)
+}
+
+// moveLostBranchBack moves the branch of state to lost, which git holds under the name
+// stored, and returns what to tell a person. later says that the folder is at a commit
+// made after the loss, which is saved first.
+func moveLostBranchBack(ctx context.Context, mainRepo string, wt resolvedWorktreePath, state wtWorktreeState, later bool, lost, stored string, local []branchRef) (string, error) {
+	was, saved := cmp.Or(state.Head, strings.Repeat("0", len(lost))), ""
+	if later {
 		joined, err := wtIsAncestor(ctx, wt.Abs, lost, state.Head)
 		if err != nil || joined {
 			return "", err
@@ -330,14 +411,13 @@ func putBackLostBranch(ctx context.Context, mainRepo string, wt resolvedWorktree
 		if err != nil {
 			return "", fmt.Errorf("saving the commit that was made meanwhile: %w", err)
 		}
-		was = state.Head
 	}
 	if _, err := wtGit(ctx, wt.Abs, "update-ref", "-m", putBackMessage, "refs/heads/"+state.Branch, lost, was); err != nil {
 		return "", err
 	}
 	look := branchLook{branch: state.Branch}
 	because, remedy := "", ""
-	others := slices.DeleteFunc(slices.Clone(local), func(r branchRef) bool { return r.name == stored[0] })
+	others := slices.DeleteFunc(slices.Clone(local), func(r branchRef) bool { return r.name == stored })
 	if other := look.folderTwin(others); other != "" {
 		because = fmt.Sprintf(" because this clone also has %q", other)
 		remedy = fmt.Sprintf(" Rename %q to keep this from happening again.", other)
@@ -345,10 +425,10 @@ func putBackLostBranch(ctx context.Context, mainRepo string, wt resolvedWorktree
 	if saved != "" {
 		return fmt.Sprintf("git had stored the branch %q as %q%s, and a commit was then made without the earlier ones. "+
 			"The earlier commits are back. The later commit is saved on the branch %q, and what it contained shows as changes again.%s",
-			state.Branch, stored[0], because, saved, remedy), nil
+			state.Branch, stored, because, saved, remedy), nil
 	}
 	return fmt.Sprintf("git had stored the branch %q as %q%s. It was put back; no commit was lost.%s",
-		state.Branch, stored[0], because, remedy), nil
+		state.Branch, stored, because, remedy), nil
 }
 
 // withLostBranchBack is state after putBackLostBranch, with its note: state itself when
@@ -429,6 +509,10 @@ func headMoves(adminDir string) []headMove {
 	return moves
 }
 
+func reached(moves []headMove, commit string) bool {
+	return slices.ContainsFunc(moves, func(m headMove) bool { return m.to == commit })
+}
+
 func lastCommitOf(moves []headMove) string {
 	if len(moves) == 0 || strings.Trim(moves[len(moves)-1].to, "0") == "" {
 		return ""
@@ -436,15 +520,18 @@ func lastCommitOf(moves []headMove) string {
 	return moves[len(moves)-1].to
 }
 
-// commitCutOff is the commit a worktree was at when a commit without a history was made
-// in it, or "": its log then starts again from nothing, and never comes back to it.
+// commitCutOff is the commit a worktree was at when a commit without it was made there,
+// or "": its log then goes on from nothing, or from an older commit, and never comes back
+// to it. git drops old lines from a log, so one that goes on from a commit it does not
+// name shows nothing.
 func commitCutOff(moves []headMove) string {
 	for i := len(moves) - 1; i > 0; i-- {
-		if strings.Trim(moves[i].from, "0") != "" {
+		from := moves[i].from
+		if from == moves[i-1].to || strings.Trim(from, "0") != "" && !reached(moves[:i], from) {
 			continue
 		}
 		before := lastCommitOf(moves[:i])
-		if slices.ContainsFunc(moves[i:], func(m headMove) bool { return m.to == before }) {
+		if reached(moves[i:], before) {
 			return ""
 		}
 		return before

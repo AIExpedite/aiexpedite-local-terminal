@@ -715,8 +715,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		// BEFORE anything changes: past this point `git worktree add` would answer
 		// its raw "invalid reference".
 		if onBranch {
-			fresh := res.Fetched && !fetch.SomeBranches
-			if names, err = lookAtBranchNames(ctx, mainRepo, remote, branch, entries, fresh); err != nil {
+			if names, err = lookAtBranchNames(ctx, mainRepo, remote, branch, entries, fetch); err != nil {
 				return res, err
 			}
 			res.Notes = append(res.Notes, names.notes...)
@@ -836,14 +835,12 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	if serr != nil {
 		return res, serr
 	}
-	if !res.Created {
-		var note string
-		if state, note, err = withLostBranchBack(ctx, mainRepo, wt, worktreeRecordOf(mainRepo, wt.Abs), state, readState); err != nil {
-			return res, err
-		}
-		if note != "" {
-			res.Notes = append(res.Notes, note)
-		}
+	state, back, err := withLostBranchBack(ctx, mainRepo, wt, worktreeRecordOf(mainRepo, wt.Abs), state, readState)
+	if err != nil {
+		return res, err
+	}
+	if back != "" {
+		res.Notes = append(res.Notes, back)
 	}
 	if branchDecides && state.Branch != branch {
 		return res, wrongBranchError(state, branch)
@@ -911,7 +908,11 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	}
 	res.HasUpstream = state.HasUpstream
 	if state.Branch != "" {
-		res.Ahead, res.Behind, res.AheadBehindAgainst = wtAheadBehind(ctx, wt.Abs, remote, state.Branch, defaultBranch)
+		own := state.Branch
+		if fetch.named[own].answer == branchAbsent {
+			own = "" // what is left of it here is not on the remote any more
+		}
+		res.Ahead, res.Behind, res.AheadBehindAgainst = wtAheadBehind(ctx, wt.Abs, remote, own, defaultBranch)
 	}
 	if onBranch && state.Branch != branch {
 		res.Notes = append(res.Notes,
@@ -1055,20 +1056,20 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 		return branchHeldByLiveWorktreeError(branch, e.Path)
 	}
 
-	localExists, err := wtLocalBranchExists(ctx, mainRepo, branch)
+	local, err := wtRevParse(ctx, mainRepo, "refs/heads/"+branch)
 	if err != nil {
 		return err
 	}
-	if !localExists && names.stored.name != "" {
+	if names.stored.name != "" && local != names.stored.sha {
 		if _, err := wtGit(ctx, mainRepo, "update-ref", "-m", putBackMessage, "refs/heads/"+branch,
-			names.stored.sha, strings.Repeat("0", len(names.stored.sha))); err != nil {
+			names.stored.sha, cmp.Or(local, strings.Repeat("0", len(names.stored.sha)))); err != nil {
 			return err
 		}
-		localExists = true
+		local = names.stored.sha
 		res.Notes = append(res.Notes, fmt.Sprintf("git had stored the branch %q as %q. It was put back; no commit was lost.",
 			branch, names.stored.name))
 	}
-	if localExists {
+	if local != "" {
 		// Attach it UNCHANGED. No -b, no -B, no reset.
 		return runWorktreeAdd(ctx, mainRepo, wt, branch)
 	}
