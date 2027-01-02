@@ -47,9 +47,9 @@
 // submodule's before the worktree's own; one that cannot be unlinked refuses
 // the creation. Such an entry's check after the rename may not have finished,
 // so the sweep runs it first (unless the removal recorded that it passed:
-// trashSettledMarker), against what the removal noted before the rename when the
-// folder was not clean (worktree_trash_expect.go), and keeps the entry as `.held`
-// when it finds a write. The root is remembered before the
+// trashSettledMarker), against what the removal noted before the rename
+// (worktree_trash_expect.go), and keeps the entry as `.held` when it finds a
+// write or a commit that came in since. The root is remembered before the
 // rename, so the boot reap finds it. While a removal runs, no worktree is
 // created in its feature folder, and while a creation runs, no removal takes
 // that folder (holdWorktreeCreation).
@@ -1467,11 +1467,12 @@ func trashEntryHeldOnDisk(entry string) (bool, error) {
 // An entry whose pointer still names a record keeps it until the check after
 // the rename has passed: a `.held` or kept entry keeps its files and is never
 // checked; a removal that recorded the entry settled (trashSettledMarker, a
-// discard included) is not checked again; one whose removal noted what it must
-// still match is held against that (worktree_trash_expect.go); any other runs the check
-// against the record and the worktree path the record names, or, for a worktree that was
-// never finished, the look its removal stopped before (unfinishedInTrash):
-// files that git had not checked out are no write. Clean, its pointers go and
+// discard included) is not checked again; any other is held against what its removal
+// noted that it must still match (worktree_trash_expect.go), or, for a worktree that was
+// never finished, runs the look its removal stopped before (unfinishedInTrash):
+// files that git had not checked out are no write. An entry without a note is
+// compared with its commit, and with a record that names nothing else
+// (changedWithoutNote). Clean, its pointers go and
 // the reaper may delete it. A write, or a check that cannot run, keeps the
 // entry as `<entry>.held` (or in place, by a marker, when that rename fails),
 // and then its pointers go; a check cut short by the caller's context, or whose
@@ -1538,19 +1539,8 @@ func settleTrashEntryPointer(ctx context.Context, trash, entry string) (string, 
 			why, moved = expect.changedInTrash(ctx, oldAbs, adminDir, entry)
 			changed = why != ""
 		default:
-			why, changed, moved = trashEntryChanged(ctx, trashEntryStatus, oldAbs, adminDir, entry)
-			inner := listedInner(adminDir, oldAbs)
-			for _, in := range inner {
-				if !changed && !in.gone {
-					why, changed, _ = trashEntryChanged(ctx, trashEntryStatus, in.path, in.adminDir, filepath.Join(entry, in.rel))
-				}
-			}
-			if !changed {
-				unseen := &unseenWork{adminDir: adminDir, wt: resolvedWorktreePath{Abs: oldAbs}, inner: inner}
-				if late := unseen.newInner(entry); late != "" {
-					why, changed = fmt.Sprintf("%s was not deleted: %s", entry, late), true
-				}
-			}
+			why, moved = changedWithoutNote(ctx, oldAbs, adminDir, entry)
+			changed = why != ""
 		}
 		if changed {
 			if cerr := ctx.Err(); cerr != nil {

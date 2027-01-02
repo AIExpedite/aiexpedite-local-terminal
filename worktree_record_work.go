@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -204,19 +205,20 @@ func (r recordWork) saveStaged(ctx context.Context, rescueRef string) (*worktree
 	return s, s.createRef(ctx)
 }
 
-// snapshotWithStaged is the newest snapshot under prefix whose second parent, which is what
-// was staged, has tree.
+// snapshotWithStaged is the newest snapshot under prefix that was made at the commit r is at,
+// its first parent, and whose second parent, which is what was staged, has tree. One made at
+// another commit is no copy of this work: it cannot be put back here (restoreParkedSnapshot).
 func (r recordWork) snapshotWithStaged(ctx context.Context, prefix, tree string) (*worktreeSnapshot, error) {
 	refs, err := listSnapshotRefs(ctx, r.mainRepo, prefix)
 	if err != nil {
 		return nil, err
 	}
 	for _, ref := range refs {
-		staged, err := wtRevParse(ctx, r.mainRepo, ref.commit+"^2^{tree}")
+		made, err := wtGitRead(ctx, r.mainRepo, "rev-parse", ref.commit+"^1", ref.commit+"^2^{tree}")
 		if wtGitTimedOut(err) {
 			return nil, err
 		}
-		if err == nil && staged == tree {
+		if err == nil && slices.Equal(nonEmptyLines(made), []string{r.head, tree}) {
 			return &worktreeSnapshot{ref: ref.name, commit: ref.commit, staged: true}, nil
 		}
 	}

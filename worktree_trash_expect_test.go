@@ -35,7 +35,7 @@ func cutOffRemoval(t *testing.T, fx wtFixture, path string, req worktreeRemoveRe
 	return entry, record
 }
 
-// cutOffCase is one way to remove a folder with uncommitted files.
+// cutOffCase is one way to remove a folder.
 type cutOffCase struct {
 	name string
 	make func(t *testing.T) (fx wtFixture, path string, req worktreeRemoveRequest)
@@ -65,6 +65,11 @@ func cutOffCases() []cutOffCase {
 			req := fx.removeReq(fx.wtPath("demo"))
 			req.DiscardChanges = true
 			return fx, created.Path, req
+		}},
+		{"clean", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
+			fx, path := snapshotFixture(t, "feature/cut-off", map[string]string{"lib/own.txt": "own\n"}, map[string]string{"core.autocrlf": "false"})
+			ignoredPlace(t, fx)
+			return fx, path, fx.removeReq(fx.wtPath("demo"))
 		}},
 	}
 }
@@ -99,6 +104,15 @@ func TestARemovalThatWasCutOffIsFinished(t *testing.T) {
 			wtWrite(t, filepath.Join(inner, "README.md"), "edited too\n")
 			return fx, created.Path, fx.discardReq(fx.wtPath("demo"), reviewOf(t, fx, fx.wtPath("demo")))
 		}},
+		cutOffCase{"clean, with a worktree in it, and commits of both that got a branch", func(t *testing.T) (wtFixture, string, worktreeRemoveRequest) {
+			fx, created, inner := innerFixture(t, "")
+			for _, dir := range []string{created.Path, inner} {
+				wtMustGit(t, dir, "checkout", "-q", "--detach")
+				ownCommit(t, dir)
+				ownRef(t, dir, "only a ref has it")
+			}
+			return fx, created.Path, fx.removeReq(fx.wtPath("demo"))
+		}},
 	)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -132,43 +146,52 @@ func TestARemovalThatWasCutOffIsFinished(t *testing.T) {
 	}
 }
 
-// What landed in the folder after the move is found by that check as well, and the folder
-// is kept for its owner.
+// lateWrites is what can come into a folder, or only into git's record of it, after the move.
+// Each returns a file of the folder, and the commit it made.
+var lateWrites = map[string]func(t *testing.T, fx wtFixture, entry string) (file, commit string){
+	"a new file": func(t *testing.T, _ wtFixture, entry string) (string, string) {
+		wtWrite(t, filepath.Join(entry, "late.txt"), "late\n")
+		return "late.txt", ""
+	},
+	"a file that was listed before": func(t *testing.T, _ wtFixture, entry string) (string, string) {
+		wtWrite(t, filepath.Join(entry, "new", "note.txt"), "b note\n")
+		return "new/note.txt", ""
+	},
+	"a declared file": func(t *testing.T, _ wtFixture, entry string) (string, string) {
+		wtWrite(t, filepath.Join(entry, ".env"), "TOKEN=late\n")
+		return ".env", ""
+	},
+	"a commit": func(t *testing.T, _ wtFixture, entry string) (string, string) {
+		return "README.md", ownCommit(t, entry)
+	},
+	// A confirmed delete leaves a commit alone that its branch keeps.
+	"a commit on no branch": func(t *testing.T, _ wtFixture, entry string) (string, string) {
+		wtMustGit(t, entry, "checkout", "-q", "--detach")
+		return "README.md", ownCommit(t, entry)
+	},
+	"a commit under a ref of its own": func(t *testing.T, _ wtFixture, entry string) (string, string) {
+		return "README.md", ownRef(t, entry, "late")
+	},
+	"an edit that git was told to hide": func(t *testing.T, _ wtFixture, entry string) (string, string) {
+		wtMustGit(t, entry, "update-index", "--assume-unchanged", "README.md")
+		wtWrite(t, filepath.Join(entry, "README.md"), "hidden\n")
+		return "README.md", ""
+	},
+	"a repository over its files": func(t *testing.T, _ wtFixture, entry string) (string, string) {
+		ownRepository(t, filepath.Join(entry, "lib"), false)
+		return "lib/.git/HEAD", ""
+	},
+	"no saved copy any more": func(t *testing.T, fx wtFixture, _ string) (string, string) {
+		wtMustGit(t, fx.MainRepo, "update-ref", "-d", nonEmptyLines(wtMustGit(t, fx.MainRepo, "for-each-ref", "--format=%(refname)", "refs/aix/"))[0])
+		return "new/note.txt", ""
+	},
+}
+
+// What came after the move is found by that check as well, and the folder is kept for its
+// owner. A commit that no branch has gets one with the next removal.
 func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
-	writes := map[string]func(t *testing.T, fx wtFixture, entry string) (kept string){
-		"a new file": func(t *testing.T, _ wtFixture, entry string) string {
-			wtWrite(t, filepath.Join(entry, "late.txt"), "late\n")
-			return "late.txt"
-		},
-		"a file that was listed before": func(t *testing.T, _ wtFixture, entry string) string {
-			wtWrite(t, filepath.Join(entry, "new", "note.txt"), "b note\n")
-			return "new/note.txt"
-		},
-		"a declared file": func(t *testing.T, _ wtFixture, entry string) string {
-			wtWrite(t, filepath.Join(entry, ".env"), "TOKEN=late\n")
-			return ".env"
-		},
-		"a commit": func(t *testing.T, _ wtFixture, entry string) string {
-			wtMustGit(t, entry, "commit", "-q", "-m", "late")
-			return "staged.txt"
-		},
-		// A confirmed delete leaves a commit alone that its branch keeps.
-		"a commit on no branch": func(t *testing.T, _ wtFixture, entry string) string {
-			wtMustGit(t, entry, "checkout", "-q", "--detach")
-			wtMustGit(t, entry, "commit", "-q", "-m", "late")
-			return "staged.txt"
-		},
-		"a commit under a ref of its own": func(t *testing.T, _ wtFixture, entry string) string {
-			ownRef(t, entry, "late")
-			return "new/note.txt"
-		},
-		"no saved copy any more": func(t *testing.T, fx wtFixture, _ string) string {
-			wtMustGit(t, fx.MainRepo, "update-ref", "-d", nonEmptyLines(wtMustGit(t, fx.MainRepo, "for-each-ref", "--format=%(refname)", "refs/aix/"))[0])
-			return "new/note.txt"
-		},
-	}
 	cases := cutOffCases()
-	snapshot, discard, deleted := cases[0], cases[1], cases[2]
+	snapshot, discard, deleted, clean := cases[0], cases[1], cases[2], cases[3]
 	for _, c := range []struct {
 		cutOffCase
 		write string
@@ -176,13 +199,15 @@ func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
 		{snapshot, "a new file"}, {snapshot, "a file that was listed before"}, {snapshot, "a commit"}, {snapshot, "no saved copy any more"},
 		{discard, "a new file"}, {discard, "a file that was listed before"}, {discard, "a commit"},
 		{declaredCutOff, "a declared file"}, {deleted, "a commit on no branch"}, {deleted, "a commit under a ref of its own"},
+		{clean, "a new file"}, {clean, "a commit on no branch"}, {clean, "a commit under a ref of its own"},
+		{clean, "an edit that git was told to hide"}, {clean, "a repository over its files"},
 	} {
 		t.Run(c.name+"/"+c.write, func(t *testing.T) {
 			isolateTrashRoots(t)
 			isolateTrashRecords(t)
 			fx, path, req := c.make(t)
 			entry, _ := cutOffRemoval(t, fx, path, req)
-			file := writes[c.write](t, fx, entry)
+			file, commit := lateWrites[c.write](t, fx, entry)
 
 			reapWorktreeTrash(fx.Root)
 
@@ -192,6 +217,34 @@ func TestARemovalThatWasCutOffKeepsALateWrite(t *testing.T) {
 			}
 			if res := mustRemove(t, req); len(res.HeldEntries) != 1 || res.HeldEntries[0] != held {
 				t.Errorf("held = %v, want %s", res.HeldEntries, held)
+			}
+			if commit != "" && !req.DiscardChanges && wtMustGit(t, fx.MainRepo, "for-each-ref", "--contains", commit, "refs/heads") == "" {
+				t.Errorf("no branch has the commit %s", commit)
+			}
+		})
+	}
+}
+
+// One in a worktree inside keeps the folder too, and git's record of that worktree still
+// names it.
+func TestARemovalThatWasCutOffKeepsALateCommitOfAWorktreeInside(t *testing.T) {
+	for write, ref := range map[string]string{"a commit on no branch": "HEAD", "a commit under a ref of its own": "refs/worktree/keep"} {
+		t.Run(write, func(t *testing.T) {
+			isolateTrashRecords(t)
+			fx, created, _ := innerFixture(t, "helper")
+			req := fx.removeReq(fx.wtPath("demo"))
+			entry, _ := cutOffRemoval(t, fx, created.Path, req)
+			_, commit := lateWrites[write](t, fx, filepath.Join(entry, ".claude", "worktrees", "helper"))
+
+			reapWorktreeTrash(fx.Root)
+
+			held := entry + trashHeldSuffix
+			if res := mustRemove(t, req); len(res.HeldEntries) != 1 || res.HeldEntries[0] != held {
+				t.Fatalf("held = %v, want %s (the trash holds %v)", res.HeldEntries, held, trashEntryNames(t, fx.Root))
+			}
+			reapWorktreeTrash(fx.Root)
+			if got := wtMustGit(t, fx.MainRepo, "rev-parse", "worktrees/helper/"+ref); got != commit {
+				t.Errorf("%s of the worktree inside is at %s, want %s", ref, got, commit)
 			}
 		})
 	}
@@ -249,7 +302,8 @@ func TestAFolderThatStaysIsNotExpectedInTheTrash(t *testing.T) {
 			}
 		}
 	}
-	for _, c := range cutOffCases()[:2] {
+	cases := cutOffCases()
+	for _, c := range []cutOffCase{cases[0], cases[1], cases[3]} { // a confirmed delete takes a late file too
 		t.Run(c.name, func(t *testing.T) {
 			fx, path, req := c.make(t)
 			record := adminDirOf(t, fx, path)
@@ -308,6 +362,59 @@ func TestADamagedNoteOfWhatTheTrashMustMatchIsNotUsed(t *testing.T) {
 			reapWorktreeTrash(fx.Root)
 			if _, err := os.Stat(entry + trashHeldSuffix); err != nil {
 				t.Errorf("the folder was not kept: %v", err)
+			}
+		})
+	}
+}
+
+// An older version of the app noted nothing, nor does one whose disk is full. What no status
+// shows then keeps the folder, because nothing says that the removal had seen it.
+func TestAFolderWithoutANoteIsKeptForWhatItsStatusLeavesOut(t *testing.T) {
+	inner := func(t *testing.T, fx wtFixture, path string) { addInnerWorktree(t, fx, path, "helper", "helper") }
+	late := func(write string) func(t *testing.T, fx wtFixture, entry string) {
+		return func(t *testing.T, fx wtFixture, entry string) { lateWrites[write](t, fx, entry) }
+	}
+	for name, tc := range map[string]struct {
+		before, since func(t *testing.T, fx wtFixture, dir string)
+		goes          bool
+	}{
+		"nothing":                      {goes: true},
+		"a commit that its branch has": {goes: true, since: late("a commit")},
+		"a commit that got a branch":   {goes: true, before: late("a commit on no branch")},
+		"a commit on no branch":        {since: late("a commit on no branch")},
+		"a ref of its own":             {before: late("a commit under a ref of its own")},
+		"edits that were set aside": {since: func(t *testing.T, _ wtFixture, entry string) {
+			wtWrite(t, filepath.Join(entry, "README.md"), "edited\n")
+			wtMustGit(t, entry, "update-ref", "MERGE_AUTOSTASH", wtMustGit(t, entry, "stash", "create"))
+			wtMustGit(t, entry, "checkout", "-q", "--", "README.md")
+		}},
+		"a hidden edit":               {since: late("an edit that git was told to hide")},
+		"a repository over its files": {since: late("a repository over its files")},
+		"a worktree inside":           {before: inner},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateTrashRoots(t)
+			isolateTrashRecords(t)
+			fx, path, req := cutOffCases()[3].make(t)
+			if tc.before != nil {
+				tc.before(t, fx, path)
+			}
+			entry, record := cutOffRemoval(t, fx, path, req)
+			for _, note := range []string{trashExpectFile, innerListFile} {
+				mustDo(t, os.RemoveAll(filepath.Join(record, note)))
+			}
+			if tc.since != nil {
+				tc.since(t, fx, entry)
+			}
+
+			reapWorktreeTrash(fx.Root)
+
+			left := trashEntryNames(t, fx.Root)
+			if tc.goes && len(left) != 0 {
+				t.Fatalf("the trash still holds %v", left)
+			}
+			if !tc.goes && (len(left) != 1 || left[0] != filepath.Base(entry)+trashHeldSuffix) {
+				t.Fatalf("the trash holds %v, want the folder kept", left)
 			}
 		})
 	}

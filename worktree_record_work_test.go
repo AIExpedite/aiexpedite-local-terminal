@@ -209,6 +209,34 @@ func TestWhatASnapshotHasIsNotSavedAgain(t *testing.T) {
 	}
 }
 
+// A copy of the same files that was made at another commit cannot be put back at this one,
+// so these get a copy of their own.
+func TestWhatASnapshotOfAnotherCommitHasIsSavedAgain(t *testing.T) {
+	stage := func(dir string) {
+		wtWrite(t, filepath.Join(dir, "README.md"), "staged\n")
+		wtMustGit(t, dir, "add", "-A")
+	}
+	fx, path, first := parked(t, nil, nil, stage)
+	fx.freshWorktree(t, path)
+	record, head := adminDirOf(t, fx, path), ownCommit(t, path)
+	stage(path)
+	_, err := linkSafeRemoveAll(path)
+	mustDo(t, err)
+
+	saved := mustRemove(t, fx.removeReq(fx.wtPath("demo")))
+
+	assertRecordGone(t, fx, saved, record)
+	if saved.Recovered || !saved.Staged || saved.SnapshotRef == first.SnapshotRef {
+		t.Fatalf("res = %+v, want a copy beside %s", saved, first.SnapshotRef)
+	}
+	if at := wtMustGit(t, fx.MainRepo, "rev-parse", saved.SnapshotRef+"^1"); at != head {
+		t.Errorf("the copy was made at %s, want %s", at, head)
+	}
+	res, err := ensureWorktree(context.Background(), fx.restoreSnapshotReq(saved))
+	mustDo(t, err)
+	assertRestored(t, res, saved, false)
+}
+
 // A confirmed delete gave up what was not committed.
 func TestAConfirmedDeleteOfAGoneFolderSavesNoStagedFiles(t *testing.T) {
 	fx, record, _, _ := stagedOnly(t)

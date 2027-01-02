@@ -5,14 +5,16 @@
 //
 // A removal looks at the folder once more after the move, because a write can land in it
 // until then. When the app or the computer stops before that look, the next start has to
-// do it. A clean folder is compared with its own commit. One whose work was saved, or
-// whose owner gave it up, is not clean, and against its commit every one of those files
-// would read as a late write: the folder would be held back for ever.
+// do it. The folder alone does not say what the removal knew. One whose work was saved, or
+// whose owner gave it up, would read as full of late writes and be held back for ever. And
+// in a clean one a commit that no branch has shows in no status: nothing says that it was
+// not there before.
 //
-// So what the removal knows is written into the worktree's git record before the move,
+// So every removal writes what it knows into the worktree's git record before the move,
 // for the one entry it is about, and settleTrashEntryPointer runs the removal's own check
-// with it. A clean removal writes nothing. When the file cannot be written the removal
-// goes on, and a folder that was cut off is compared with its commit.
+// with it. When the file cannot be written the removal goes on. A folder that was cut off
+// then, or by an older version of the app, which wrote nothing, is held back for anything
+// that is not known to be safe (changedWithoutNote).
 //
 // One thing is not looked at again here. A removal that saves work compares the ignored
 // files that the owner declared (`.env` and the like) once more after the move
@@ -20,14 +22,15 @@
 // from the root checkout's were saved before the move, and are compared with the saved copy
 // like the rest. What can be lost is an edit of one that was still the root's copy, made in
 // the moment between the last look before the move and the move, when the app then stops
-// before the look after it. That is accepted: a clean removal would have to leave a note
-// too, and the root's copy may have changed since then, so only the time of the file would
-// say who changed what, which a copied file or a set-back clock gets wrong.
+// before the look after it. That is accepted: the root's copy may have changed since then,
+// so only the time of the file would say who changed what, which a copied file or a
+// set-back clock gets wrong.
 // -----------------------------------------------------------------------------
 
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,7 +56,8 @@ type trashExpectation struct {
 	// Names is ownNamesOf.
 	Names string        `json:"names"`
 	State expectedState `json:"state"`
-	// At most one of the two is there. Neither is a confirmed delete of the whole feature.
+	// At most one of the three is there. None is a confirmed delete of the whole feature.
+	Clean    bool              `json:"clean,omitempty"` // nothing was uncommitted
 	Snapshot *expectedSnapshot `json:"snapshot,omitempty"`
 	Discard  *expectedDiscard  `json:"discard,omitempty"`
 	Inner    []expectedInner   `json:"inner,omitempty"`
@@ -133,13 +137,13 @@ var errExpectedStatus = errors.New("git could not read its status before the mov
 
 // ─── before the move ────────────────────────────────────────────────────────
 
-// expectationOf is what the folder of one removal must still match, nil for a clean one
-// and for one that was never finished, which the sweep knows by itself.
+// expectationOf is what the folder of one removal must still match, nil for one that was
+// never finished, which the sweep knows by itself.
 func expectationOf(snap *worktreeSnapshot, unseen *unseenWork) *trashExpectation {
-	if unseen == nil || snap == nil && !unseen.givesUpFiles() {
+	if unseen == nil {
 		return nil
 	}
-	x := &trashExpectation{Names: unseen.names, State: stateToExpect(unseen.state)}
+	x := &trashExpectation{Names: unseen.names, State: stateToExpect(unseen.state), Clean: snap == nil && !unseen.givesUpFiles()}
 	if snap != nil {
 		x.Snapshot = &expectedSnapshot{Ref: snap.ref, Commit: snap.commit, Head: snap.head, StagedTree: snap.stagedTree,
 			Folders: bytesOf(snap.folders), LeftOut: bytesOf(snap.leftOut), Links: bytesOf(snap.links)}
@@ -261,7 +265,7 @@ func readTrashExpectation(entry, adminDir, oldAbs string) *trashExpectation {
 	}
 	if err != nil {
 		x.cleanup()
-		logLocalOnly("[worktree-trash] the index that %s is to be compared with cannot be read (%v); it is compared with its commit", entry, err)
+		logLocalOnly("[worktree-trash] the index that %s is to be compared with cannot be read (%v)", entry, err)
 		return nil
 	}
 	return &x
@@ -281,7 +285,7 @@ func (x *trashExpectation) cleanup() {
 // and then which submodules it found.
 func (x *trashExpectation) changedInTrash(ctx context.Context, oldAbs, adminDir, entry string) (why string, moved []trashMovedSubmodule) {
 	unseen := &unseenWork{mainRepo: entry, adminDir: adminDir, wt: resolvedWorktreePath{Abs: oldAbs}, names: x.Names,
-		state: x.State.state(), saved: x.Snapshot != nil, discards: x.Snapshot == nil && x.Discard == nil}
+		state: x.State.state(), saved: x.Snapshot != nil, discards: !x.Clean && x.Snapshot == nil && x.Discard == nil}
 	expected := map[string]expectedInner{}
 	for _, in := range x.Inner {
 		expected[in.Record] = in
@@ -301,6 +305,10 @@ func (x *trashExpectation) changedInTrash(ctx context.Context, oldAbs, adminDir,
 	}
 
 	switch {
+	case x.Clean:
+		if why, _, moved = trashEntryChanged(ctx, trashEntryStatus, oldAbs, adminDir, entry); why != "" {
+			return why, nil
+		}
 	case x.Snapshot != nil:
 		if why, moved = x.changedSinceSnapshot(ctx, oldAbs, adminDir, entry); why != "" {
 			return why, nil
@@ -344,6 +352,32 @@ func (x *trashExpectation) changedSinceSnapshot(ctx context.Context, oldAbs, adm
 	}
 	why, _, moved := trashEntryChanged(ctx, snapshotStatusRunner(snap), oldAbs, adminDir, entry)
 	return why, moved
+}
+
+// changedWithoutNote is changedInTrash for an entry of which nothing was noted. Nothing says
+// what its removal had seen, so whatever the status leaves out counts as new, and so does
+// work that only the record names.
+func changedWithoutNote(ctx context.Context, oldAbs, adminDir, entry string) (why string, moved []trashMovedSubmodule) {
+	if why, _, moved = trashEntryChanged(ctx, trashEntryStatus, oldAbs, adminDir, entry); why != "" {
+		return why, nil
+	}
+	unseen := &unseenWork{mainRepo: entry, adminDir: adminDir, wt: resolvedWorktreePath{Abs: oldAbs}, names: ownNamesOf(ctx, entry, adminDir)}
+	if why = unseen.changedInTrash(ctx, entry); why != "" {
+		return why, nil
+	}
+	left := adminRecordOperationStateError(adminDir)
+	if left == nil {
+		var err error
+		left, err = recordOwnRefsError(ctx, adminDir)
+		left = cmp.Or(left, err)
+	}
+	if left == nil {
+		left = adminRecordDetachedCommitError(ctx, adminDir)
+	}
+	if left != nil {
+		return fmt.Sprintf("%s was not deleted: of git's record of it, %v", entry, left), nil
+	}
+	return "", moved
 }
 
 // ─── to and from the file ───────────────────────────────────────────────────
