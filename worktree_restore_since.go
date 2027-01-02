@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -108,15 +107,19 @@ func clearRecordOfSavedWork(ctx context.Context, mainRepo string, wt resolvedWor
 	if _, marked := readWorktreeMark(wt, makingMarkSuffix); marked {
 		return false, nil
 	}
-	if _, err := os.Lstat(filepath.Join(adminDir, "locked")); !errors.Is(err, fs.ErrNotExist) {
-		return false, nil // somebody asked git to keep it
+	if _, locked := ownerLock(adminDir); locked {
+		return false, nil
 	}
 	if _, err := wtGitRead(ctx, adminDir, "--git-dir="+adminDir, "--work-tree="+adminDir, "diff-index", "--cached", "--quiet", found.commit+"^2", "--"); err != nil {
 		return false, wtTimeoutOnly(err)
 	}
+	ownRefs, err := recordOwnRefsError(ctx, adminDir)
+	if err != nil {
+		return false, err
+	}
 	// Every other check of adminRecordKeepsWorkError.
-	for _, why := range []error{adminRecordSubmoduleReposError(adminDir), adminRecordOperationStateError(adminDir), adminRecordRefTableError(adminDir),
-		adminRecordWorktreeRefsError(adminDir), adminRecordDetachedCommitError(ctx, adminDir), adminRecordNotOursError(adminDir, wt.Abs)} {
+	for _, why := range []error{adminRecordSubmoduleReposError(adminDir), adminRecordOperationStateError(adminDir), ownRefs,
+		adminRecordDetachedCommitError(ctx, adminDir), adminRecordNotOursError(adminDir, wt.Abs)} {
 		if why != nil {
 			return false, nil
 		}

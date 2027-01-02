@@ -289,7 +289,7 @@
     "TestEnsureFindsABranchThatACloneOfOneBranchDoesNotFetch": 6.87,
     "TestEnsureFindsItsOwnBranchUnderAnotherName": 8.14,
     "TestEnsureFindsTheWorkOfARemovalNobodyHeardOf": 10.21,
-    "TestEnsureFindsTheWorkOfARemovalThatWasCutOff": 14.5,
+    "TestEnsureFindsTheWorkOfARemovalThatWasCutOff": 28.2,
     "TestEnsureFinishesACutOffRestoreOfFoundWork": 51.16,
     "TestEnsureFinishesTheSubmodulesOfAStoppedReset": 37.82,
     "TestEnsureGoesOnAfterTheOneFetchedBranchIsGone": 1.89,
