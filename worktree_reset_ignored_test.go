@@ -31,7 +31,7 @@ var exposedTestFiles = map[string]string{
 func exposedFixture(t *testing.T, after string) (fx wtFixture, path, oldTip, target string) {
 	t.Helper()
 	fx = newWorktreeFixture(t)
-	wtMustGit(t, fx.MainRepo, "config", "core.autocrlf", "false")
+	useLineFeeds(t, fx.MainRepo)
 	fx.publish(t, func(seed string) {
 		wtWrite(t, filepath.Join(seed, ".gitignore"), "/.env\n/keep.env\n/secrets/\n")
 		wtWrite(t, filepath.Join(seed, "config", ".gitignore"), "local.json\n")

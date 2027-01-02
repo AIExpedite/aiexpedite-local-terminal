@@ -22,7 +22,7 @@ import (
 func includeFixture(t *testing.T, rootIgnore, branchIgnore string, rootFiles map[string]string) wtFixture {
 	t.Helper()
 	fx := newWorktreeFixture(t)
-	wtMustGit(t, fx.MainRepo, "config", "core.autocrlf", "false")
+	useLineFeeds(t, fx.MainRepo)
 	seed := filepath.Join(fx.Base, "seed")
 	wtWrite(t, filepath.Join(seed, ".gitignore"), rootIgnore)
 	wtWrite(t, filepath.Join(seed, "config", "base.json"), "{}\n")
@@ -41,6 +41,15 @@ func includeFixture(t *testing.T, rootIgnore, branchIgnore string, rootFiles map
 		wtWrite(t, filepath.Join(fx.MainRepo, filepath.FromSlash(name)), body)
 	}
 	return fx
+}
+
+// useLineFeeds has the files of repo, a fresh clone, as they are committed. Setting it is
+// not enough: git would take a file it had checked out with CRLF for an edited one.
+func useLineFeeds(t *testing.T, repo string) {
+	t.Helper()
+	wtMustGit(t, repo, "config", "core.autocrlf", "false")
+	wtMustGit(t, repo, "read-tree", "--empty")
+	wtMustGit(t, repo, "reset", "-q", "--hard")
 }
 
 const includeTestSecret = "s3cr3t-value"
