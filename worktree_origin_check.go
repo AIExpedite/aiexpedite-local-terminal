@@ -37,21 +37,22 @@ import (
 // takes the answer naming it along, and the creation that did not need it.
 const worktreeCreationReserve = 30 * time.Second
 
-// worktreeBaseFetchTimeout bounds the extra single-branch fetch. A var so a test can stop a
-// slow one without waiting for it.
-var worktreeBaseFetchTimeout = 30 * time.Second
-
 // worktreeGitDetailMaxChars bounds git's own words in a refusal.
 // terminal-service keeps 512 characters of the whole answer.
 const worktreeGitDetailMaxChars = 300
 
-// worktreeFetchOutcome is what ensureWorktree's general fetch did, for the
-// base-ref check.
+// worktreeFetchOutcome is what the fetches of an ensure did.
 type worktreeFetchOutcome struct {
 	// Skipped is true when the request disabled fetching.
 	Skipped bool
-	// Err is the fetch's failure, nil when it succeeded or was skipped.
+	// Err is the plain fetch's failure, nil when it succeeded or was skipped.
 	Err error
+	// SomeBranches: the clone's settings fetch only some of the remote's branches. Then,
+	// and after a plain fetch that failed, named is what the remote said about those asked
+	// for by name (worktree_fetch_by_name.go).
+	SomeBranches bool
+	refspecs     []string
+	named        map[string]namedBranch
 }
 
 // worktreeFetchBudget is how long a fetch may run now: the network timeout, or
@@ -65,28 +66,31 @@ func worktreeFetchBudget(ctx context.Context) time.Duration {
 	return min(wtGitNetworkTimeout, time.Until(deadline)-worktreeCreationReserve)
 }
 
-// assertWorktreeRemote refuses with remote_missing when mainRepo has no URL
-// configured for remote. Only git saying so counts: a read that timed out or
-// failed in any other way is returned as an ordinary error, because "missing"
-// takes this computer out of routing for the repository.
 func assertWorktreeRemote(ctx context.Context, mainRepo, remote string) error {
-	url, err := wtGit(ctx, mainRepo, "config", "--get-all", "remote."+remote+".url")
-	if err != nil && !gitConfigKeyAbsent(err) {
-		return err
-	}
-	if strings.TrimSpace(url) != "" {
-		return nil
+	_, err := usableRemote(ctx, mainRepo, remote)
+	return err
+}
+
+// usableRemote is what mainRepo's settings say about remote. It refuses with
+// remote_missing when mainRepo has no URL configured for it. Only git saying so
+// counts: a read that timed out or failed in any other way is returned as an
+// ordinary error, because "missing" takes this computer out of routing for the
+// repository.
+func usableRemote(ctx context.Context, mainRepo, remote string) (remoteSettings, error) {
+	settings, err := readRemoteSettings(ctx, mainRepo, remote)
+	if err != nil || strings.TrimSpace(settings.url) != "" {
+		return settings, err
 	}
 	// `git config` answers "absent" too when it will not read this repository's
 	// configuration at all (a folder owned by another user), so git must also
 	// accept the repository before its silence means anything.
 	if _, err := wtGit(ctx, mainRepo, "rev-parse", "--git-dir"); err != nil {
-		return err
+		return settings, err
 	}
-	return policyRefusal(ruleRemoteMissing, fmt.Sprintf("this checkout has no %s remote", remote))
+	return settings, policyRefusal(ruleRemoteMissing, fmt.Sprintf("this checkout has no %s remote", remote))
 }
 
-// gitConfigKeyAbsent reports whether a failed `git config --get-all` means the
+// gitConfigKeyAbsent reports whether a failed `git config --get…` means the
 // key is not set: exit code 1 from a git that answered. A git killed at its
 // deadline exits 1 on Windows too, so a timeout is never absence.
 func gitConfigKeyAbsent(err error) bool {
@@ -100,69 +104,84 @@ func gitConfigKeyAbsent(err error) bool {
 // a branch that exists locally or on the remote needs no base, any other (and
 // every detached request) needs refs/remotes/<remote>/<defaultBranch>.
 //
-// A request with no branch or no default branch passes: createWorktree refuses
-// it by name, without calling git on a reference that does not exist.
+// A branch that exists nowhere here, while the remote could not be asked for it,
+// is not taken for a new one: work pushed from another computer would be left
+// behind, and the feature would start again from a base that may be old.
+//
+// A request with no branch passes: createWorktree refuses it by name.
 func assertWorktreeBaseRef(ctx context.Context, mainRepo, remote string,
 	req worktreeEnsureRequest, fetch worktreeFetchOutcome) error {
+	branch, base := strings.TrimSpace(req.Branch), strings.TrimSpace(req.DefaultBranch)
 	if !req.Detach {
-		branch := strings.TrimSpace(req.Branch)
 		if branch == "" {
 			return nil
 		}
 		if exists, err := wtLocalBranchExists(ctx, mainRepo, branch); err != nil || exists {
 			return err
 		}
-		if exists, err := wtRemoteBranchExists(ctx, mainRepo, remote, branch); err != nil || exists {
+		if asked := fetch.named[branch]; asked.answer == branchNotFetched {
+			return policyRefusal(ruleFetchFailed, fmt.Sprintf("%s has the branch %s, and fetching it failed: %s",
+				remote, branch, worktreeGitDetail(mainRepo, asked.err)))
+		}
+		if exists, err := fetch.onRemote(ctx, mainRepo, remote, branch); err != nil || exists {
 			return err
 		}
 	}
-	base := strings.TrimSpace(req.DefaultBranch)
-	if base == "" {
-		return nil
+	var unasked error
+	if !req.Detach {
+		unasked = fetch.failureOf(branch)
 	}
-	if exists, err := wtRemoteBranchExists(ctx, mainRepo, remote, base); err != nil || exists {
+	if base == "" && unasked == nil {
+		return defaultBranchUnknownError(!req.Detach)
+	}
+	baseExists, err := fetch.onRemote(ctx, mainRepo, remote, base)
+	switch {
+	case err != nil:
 		return err
+	case unasked != nil && (baseExists || base == ""):
+		return policyRefusal(ruleFetchFailed, fmt.Sprintf(
+			"the branch %s is not in this checkout, and whether %s has it is not known, because fetching from it failed: %s",
+			branch, remote, worktreeGitDetail(mainRepo, unasked)))
+	case baseExists && !req.Detach && fetch.failureOf(base) != nil:
+		return policyRefusal(ruleFetchFailed, fmt.Sprintf("%s/%s may be out of date in this checkout, and fetching it failed: %s",
+			remote, base, worktreeGitDetail(mainRepo, fetch.failureOf(base))))
+	case baseExists:
+		return nil
 	}
 	absent := fmt.Sprintf("%s/%s is not in this checkout", remote, base)
 	if fetch.Skipped {
 		return policyRefusal(ruleFetchFailed, absent+", and the request disabled fetching")
 	}
-	if fetch.Err != nil {
+	asked, ok := fetch.named[base]
+	if !ok && fetch.Err != nil {
 		return policyRefusal(ruleFetchFailed, fmt.Sprintf("%s, and fetching from %s failed: %s",
 			absent, remote, worktreeGitDetail(mainRepo, fetch.Err)))
 	}
-	return fetchWorktreeBaseBranch(ctx, mainRepo, remote, base, absent)
+	if !ok {
+		// A plain fetch of every branch did not bring it: the remote has none, or has
+		// it only since a moment ago.
+		asked = fetchBranchesByName(ctx, mainRepo, remote, base)[base]
+	}
+	switch {
+	case asked.answer == branchFetched:
+		return nil
+	case asked.answer == branchAbsent:
+		return policyRefusal(ruleBaseBranchMissing, fmt.Sprintf("%s has no branch %s", remote, base))
+	case errors.Is(asked.err, errNoTimeToFetch):
+		return policyRefusal(ruleFetchFailed, absent+", and "+errNoTimeToFetch.Error())
+	}
+	return policyRefusal(ruleFetchFailed, fmt.Sprintf("%s, and fetching it from %s failed: %s",
+		absent, remote, worktreeGitDetail(mainRepo, asked.err)))
 }
 
-// fetchWorktreeBaseBranch fetches one branch into its tracking ref, after a
-// general fetch that succeeded without bringing it: a single-branch clone,
-// whose configured refspec names only its own branch, or a remote that has no
-// such branch. The refspec is an argument, so the clone's configuration stays
-// as its owner set it.
-//
-// Only git's own "couldn't find remote ref" is base_branch_missing, which stops
-// the run. Everything else, a translated message included, is fetch_failed,
-// which is retried.
-func fetchWorktreeBaseBranch(ctx context.Context, mainRepo, remote, base, absent string) error {
-	timeout := min(worktreeBaseFetchTimeout, worktreeFetchBudget(ctx))
-	if timeout <= 0 {
-		return policyRefusal(ruleFetchFailed, absent+", and no time was left to fetch it")
+// defaultBranchUnknownError is the refusal of a worktree with nothing to start from:
+// one on a new branch, or a companion, which has no branch.
+func defaultBranchUnknownError(newBranch bool) error {
+	why := "AI Expedite does not know which branch this repository starts from"
+	if newBranch {
+		why += ", and the feature's branch does not exist yet"
 	}
-	refspec := fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", base, remote, base)
-	_, err := wtRunGitIn(ctx, mainRepo, timeout, wtFetchArgs([]string{"--no-tags"}, remote, refspec)...)
-	if err != nil {
-		var ge *wtGitError
-		if errors.As(err, &ge) && !ge.TimedOut &&
-			strings.Contains(strings.ToLower(ge.Stderr), "couldn't find remote ref") {
-			return policyRefusal(ruleBaseBranchMissing, fmt.Sprintf("%s has no branch %s", remote, base))
-		}
-		return policyRefusal(ruleFetchFailed, fmt.Sprintf("%s, and fetching it from %s failed: %s",
-			absent, remote, worktreeGitDetail(mainRepo, err)))
-	}
-	if exists, err := wtRemoteBranchExists(ctx, mainRepo, remote, base); err != nil || exists {
-		return err
-	}
-	return policyRefusal(ruleFetchFailed, absent+", although fetching it reported success")
+	return policyRefusal(ruleDefaultBranchUnknown, why+". Set the default branch in the repository's settings and start again.")
 }
 
 // worktreeGitDetail is git's own account of a failure, fit to leave this

@@ -590,11 +590,9 @@ func TestEnsureResetWhereTheTargetHasNoSubmodule(t *testing.T) {
 func TestEnsureResetPutsASubmoduleBackWhenTheBranchDidNotMove(t *testing.T) {
 	sw := newSubmoduleWorktree(t, resetTestBranch)
 	sw.fx.publish(t, func(seed string) { wtMustGit(t, seed, "rm", "-q", "-f", "--cached", "sub") })
-	lock := gitIndexOf(t, sw.path) + ".lock"
-	wtWrite(t, lock, "")
 	old := headOf(t, sw.sub)
 
-	_, err := ensureWorktree(context.Background(), sw.fx.resetReq())
+	lock, _, err := sw.fx.resetWhileLocked(t, sw.path)
 	assertEnsureRule(t, err, ruleResetIncomplete)
 	if err := os.Remove(lock); err != nil {
 		t.Fatal(err)

@@ -367,6 +367,8 @@ func TestGitLeavesOutWhatTheCheckoutsSettingsName(t *testing.T) {
 	// A command as the address of the remote: the fetch fails, as for one that is away.
 	t.Run("addresses", func(t *testing.T) {
 		fx := newWorktreeFixture(t)
+		// Without it, a failed fetch is the refusal of a new worktree.
+		wtMustGit(t, fx.MainRepo, "branch", "feature/planted")
 		for _, row := range []plantedSetting{
 			{name: "an ext:: address", premise: fetchOrigin,
 				settings: func(_ *testing.T, _ wtFixture, p plantedProgram) []string {

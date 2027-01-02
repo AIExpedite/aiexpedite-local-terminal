@@ -47,6 +47,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -285,8 +286,8 @@ func safeRefComponent(part string) bool {
 }
 
 // plainRefName is the ref-name rule that the rescue branch (validateRescueRef)
-// and the remote and default branch a submodule's pin is read from
-// (submoduleParentOf) share, so the two cannot drift apart. s passes when
+// and the remote a submodule's pin is read from (submoduleParentOf) share, so
+// the two cannot drift apart. s passes when
 // safeRefNamePattern matches it (letters, digits, `.`, `_`, `-` and `/`), it
 // holds no `..` and has no `.lock` ending, and every component passes
 // safeRefComponent, which refuses an empty one (`//`, a trailing `/`) and one
@@ -303,6 +304,21 @@ func plainRefName(s string) bool {
 		}
 	}
 	return true
+}
+
+// branchNamePattern is every character a branch may have that the server works on:
+// letters, marks and digits of any script, and seven signs.
+var branchNamePattern = regexp.MustCompile(`^[\p{L}\p{N}_][\p{L}\p{M}\p{N}._/#+@-]*$`)
+
+// isSafeBranchName is the server's own rule for a branch, shared-constants
+// isSafeGitBranchName: a team names its default branch as it likes, and a name that is
+// taken there and not here proves nothing for ever.
+func isSafeBranchName(name string) bool {
+	return len(name) <= 240 && utf8.RuneCountInString(name) <= 160 && name != "HEAD" &&
+		isGitName(name) && branchNamePattern.MatchString(name) &&
+		!slices.ContainsFunc(strings.Split(name, "/"), func(part string) bool {
+			return strings.HasPrefix(part, "-") || strings.HasSuffix(part, ".")
+		})
 }
 
 // refComponentFromFolder turns a repository FOLDER name into something usable
@@ -479,6 +495,8 @@ type worktreeCompanionResult struct {
 	// wire: ensureWorktree moves it into the ensure's own notes, once per
 	// ensure, beside the one the worktree's own creation adds.
 	gitFloorNote string
+	// notes go the same way.
+	notes []string
 }
 
 // worktreeSubmoduleResult is what a NEW worktree's submodules did. Absent
@@ -593,18 +611,30 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	res.Path, res.Rel = wt.Abs, wt.Rel
 
 	if wt.Exists {
+		notes, jerr := turn.joinMoved(ctx, mainRepo, branch, req.Detach)
+		if jerr != nil {
+			return res, jerr
+		}
+		res.Notes = append(res.Notes, notes...)
 		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &req, &res)
 		if cerr != nil {
 			return res, cerr
 		}
 		wt.Exists = !cleared
 	}
+	if wt.Exists {
+		notes, lerr := clearLeftLocks(ctx, worktreeRecordOf(mainRepo, wt.Abs), gitLockPatience)
+		res.Notes = append(res.Notes, notes...)
+		if lerr != nil {
+			return res, lerr
+		}
+	}
 
 	// A NEW worktree needs the remote: without one its branch could never be
 	// pushed, even when that branch already exists here. A worktree that stands
 	// is reused whatever the remote says, because it may hold work that a run
 	// moved to another computer would leave behind.
-	noRemote := assertWorktreeRemote(ctx, mainRepo, remote)
+	remoteIs, noRemote := usableRemote(ctx, mainRepo, remote)
 	if !wt.Exists {
 		if noRemote != nil {
 			return res, noRemote
@@ -616,7 +646,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	}
 
 	// Step 1: one fetch in the main checkout serves every worktree. A failed one
-	// is a note while the base ref is already here (assertWorktreeBaseRef). A
+	// is a note while the branch is already here (assertWorktreeBaseRef). A
 	// stalled one ends while there is still time to create or to say so.
 	if !fetch.Skipped {
 		ferr := noRemote
@@ -625,18 +655,22 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		}
 		if ferr != nil {
 			fetch.Err = ferr
-			res.Notes = append(res.Notes, "fetch failed: "+ferr.Error())
+			res.Notes = append(res.Notes, "fetch failed: "+ferr.Error()+lockInTheWayOf(ferr, gitRepositoryOf(ctx).shared))
 		} else {
 			res.Fetched = true
 		}
 	}
+	if noRemote == nil {
+		own := branch
+		if req.Detach {
+			own = ""
+		}
+		fetch.fetchWhatThePlainOneLeft(ctx, mainRepo, remote, remoteIs, own, defaultBranch)
+		res.Notes = append(res.Notes, fetch.notes(ctx)...)
+	}
 	var resetTarget worktreeResetTarget
 	if resetting {
-		if fetch.Err != nil {
-			return res, policyRefusal(ruleResetBlockedFetchFailed, fmt.Sprintf("fetching from %s failed: %s",
-				remote, worktreeGitDetail(mainRepo, fetch.Err)))
-		}
-		if resetTarget, err = freshWorktreeResetTarget(ctx, mainRepo, remote, branch, defaultBranch); err != nil {
+		if resetTarget, err = freshWorktreeResetTarget(ctx, mainRepo, remote, branch, defaultBranch, fetch); err != nil {
 			return res, err
 		}
 	}
@@ -670,6 +704,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	//     server; the paths go only to the local agent.log.
 	parentErr := assertWorktreeParentOutsideRepository(wt.Root)
 
+	var names branchNames
 	switch {
 	case wt.Exists && !registered:
 		// Never clobber a directory git does not know about: it may be a
@@ -690,10 +725,21 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		if gitNote != "" {
 			res.Notes = append(res.Notes, gitNote)
 		}
-		// The ref the branch is cut from, also BEFORE anything changes: past this
-		// point `git worktree add` would answer its raw "invalid reference".
-		if berr := assertWorktreeBaseRef(ctx, mainRepo, remote, req, fetch); berr != nil {
-			return res, berr
+		// The branch's name beside the others, and the ref it is cut from, also
+		// BEFORE anything changes: past this point `git worktree add` would answer
+		// its raw "invalid reference".
+		if onBranch {
+			if names, err = lookAtBranchNames(ctx, mainRepo, remote, branch, entries, fetch); err != nil {
+				return res, err
+			}
+			res.Notes = append(res.Notes, names.notes...)
+		}
+		if names.stored.name == "" {
+			// A reset without a default branch has its own refusal, below.
+			berr := assertWorktreeBaseRef(ctx, mainRepo, remote, req, fetch)
+			if berr != nil && !(resetting && worktreePolicyRuleOf(berr) == ruleDefaultBranchUnknown) {
+				return res, berr
+			}
 		}
 		// Nor is a worktree created for a reset that has nothing to reset to.
 		if resetting && resetTarget.Sha == "" {
@@ -780,7 +826,7 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 				}
 			}
 		}
-		if cerr := createWorktree(ctx, mainRepo, wt, req, remote, entries, &res); cerr != nil {
+		if cerr := createWorktree(ctx, mainRepo, wt, req, remote, entries, names, fetch, &res); cerr != nil {
 			return res, cerr
 		}
 		res.Created = true
@@ -803,8 +849,18 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	if serr != nil {
 		return res, serr
 	}
+	state, back, err := withLostBranchBack(ctx, mainRepo, wt, worktreeRecordOf(mainRepo, wt.Abs), state, readBranchState)
+	if err != nil {
+		return res, err
+	}
+	if back != "" {
+		res.Notes = append(res.Notes, back)
+	}
 	if branchDecides && state.Branch != branch {
 		return res, wrongBranchError(state, branch)
+	}
+	if state.Head == "" {
+		return res, branchWithoutCommitError(state.Branch)
 	}
 	// Before seeding and the submodules, so both start from the tree it leaves.
 	if resetting {
@@ -866,7 +922,11 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 	}
 	res.HasUpstream = state.HasUpstream
 	if state.Branch != "" {
-		res.Ahead, res.Behind, res.AheadBehindAgainst = wtAheadBehind(ctx, wt.Abs, remote, state.Branch, defaultBranch)
+		own := state.Branch
+		if fetch.named[own].answer == branchAbsent {
+			own = "" // what is left of it here is not on the remote any more
+		}
+		res.Ahead, res.Behind, res.AheadBehindAgainst = wtAheadBehind(ctx, wt.Abs, remote, own, defaultBranch)
 	}
 	if onBranch && state.Branch != branch {
 		res.Notes = append(res.Notes,
@@ -914,6 +974,9 @@ func ensureWorktreeInTurn(ctx context.Context, req worktreeEnsureRequest, turn *
 		// ensure that created several below the floor carries it once.
 		if companion.gitFloorNote != "" && !slices.Contains(res.Notes, companion.gitFloorNote) {
 			res.Notes = append(res.Notes, companion.gitFloorNote)
+		}
+		for _, note := range companion.notes {
+			res.Notes = append(res.Notes, "companion "+filepath.ToSlash(c.Path)+": "+note)
 		}
 		res.Companions = append(res.Companions, companion)
 	}
@@ -973,13 +1036,13 @@ func branchHeldByRootError(mainRepo, branch, defaultBranch string) error {
 // worktree whose folder had been deleted ("already holds", the incident behind
 // branch_held_by_worktree). The check below stays as the last guard.
 func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePath,
-	req worktreeEnsureRequest, remote string, entries []gitWorktreeEntry, res *worktreeEnsureResult) error {
+	req worktreeEnsureRequest, remote string, entries []gitWorktreeEntry, names branchNames, fetch worktreeFetchOutcome, res *worktreeEnsureResult) error {
 	defaultBranch := strings.TrimSpace(req.DefaultBranch)
 	branch := strings.TrimSpace(req.Branch)
 
 	if runtime.GOOS == "windows" {
 		// Deep node_modules under a worktree path easily passes MAX_PATH 260.
-		if _, err := wtGit(ctx, mainRepo, "config", "core.longpaths", "true"); err != nil {
+		if err := allowLongPathsInClone(ctx, mainRepo); err != nil {
 			res.Notes = append(res.Notes, "could not set core.longpaths: "+err.Error())
 		}
 	}
@@ -989,7 +1052,7 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 
 	if req.Detach {
 		if defaultBranch == "" {
-			return errors.New("a companion needs defaultBranch to detach at")
+			return defaultBranchUnknownError(false)
 		}
 		target := remote + "/" + defaultBranch
 		return runWorktreeAdd(ctx, mainRepo, wt, target, "--detach")
@@ -1010,25 +1073,47 @@ func createWorktree(ctx context.Context, mainRepo string, wt resolvedWorktreePat
 		return branchHeldByLiveWorktreeError(branch, e.Path)
 	}
 
-	localExists, err := wtLocalBranchExists(ctx, mainRepo, branch)
+	local, err := wtRevParse(ctx, mainRepo, "refs/heads/"+branch)
 	if err != nil {
 		return err
 	}
-	if localExists {
+	if names.stored.name != "" && local != names.stored.sha {
+		if _, err := wtGit(ctx, mainRepo, "update-ref", "-m", putBackMessage, "refs/heads/"+branch,
+			names.stored.sha, cmp.Or(local, strings.Repeat("0", len(names.stored.sha)))); err != nil {
+			return err
+		}
+		local = names.stored.sha
+		res.Notes = append(res.Notes, fmt.Sprintf("git had stored the branch %q as %q. It was put back; no commit was lost.",
+			branch, names.stored.name))
+	}
+	if local != "" {
 		// Attach it UNCHANGED. No -b, no -B, no reset.
 		return runWorktreeAdd(ctx, mainRepo, wt, branch)
 	}
-	remoteExists, err := wtRemoteBranchExists(ctx, mainRepo, remote, branch)
+	remoteExists, err := fetch.onRemote(ctx, mainRepo, remote, branch)
 	if err != nil {
 		return err
 	}
 	if remoteExists {
-		return runWorktreeAdd(ctx, mainRepo, wt, remote+"/"+branch, "--track", "-b", branch)
+		return runWorktreeAdd(ctx, mainRepo, wt, remote+"/"+branch, fetch.trackOption(remote, branch), "-b", branch)
 	}
 	if defaultBranch == "" {
-		return fmt.Errorf("neither %q nor %s/%s exists and no defaultBranch was given to branch from", branch, remote, branch)
+		return defaultBranchUnknownError(true)
 	}
 	return runWorktreeAdd(ctx, mainRepo, wt, remote+"/"+defaultBranch, "--no-track", "-b", branch)
+}
+
+// allowLongPathsInClone turns core.longpaths on in the clone's own settings, unless they
+// say so already: git writes the whole file anew for every setting, also for one it holds,
+// and a power cut in that moment can damage it. A clone in which somebody turned the
+// setting off gets it turned on, because git could not check a deep folder out without it.
+func allowLongPathsInClone(ctx context.Context, mainRepo string) error {
+	// Settings that cannot be read are written to: git then says what is wrong.
+	if on, err := wtGitRead(ctx, mainRepo, "config", "--local", "--type=bool", "--get", "core.longpaths"); err == nil && on == "true" {
+		return nil
+	}
+	_, err := wtGit(ctx, mainRepo, "config", "core.longpaths", "true")
+	return err
 }
 
 // makeFeatureFolder makes `<root>/aixwt/<feature>` when it is absent. Below the
@@ -1099,6 +1184,11 @@ func ensureCompanion(
 	// Read again: the turn may have been waited for.
 	_, lerr := os.Lstat(wt.Abs)
 	if wt.Exists = lerr == nil; wt.Exists {
+		if out.notes, err = turn.joinMoved(ctx, mainRepo, "", true); err != nil {
+			out.Error = err.Error()
+			out.Reason = worktreePolicyRuleOf(err)
+			return out
+		}
 		cleared, cerr := turn.clearUnfinished(ctx, mainRepo, &worktreeEnsureRequest{}, &worktreeEnsureResult{})
 		if cerr != nil {
 			out.Error = cerr.Error()
@@ -1107,9 +1197,15 @@ func ensureCompanion(
 		}
 		wt.Exists = !cleared
 	}
+	if wt.Exists {
+		// Only a companion that has to move needs its locks, and git says so then.
+		notes, _ := clearLeftLocks(ctx, worktreeRecordOf(mainRepo, wt.Abs), 0)
+		out.notes = append(out.notes, notes...)
+	}
 	if defaultBranch == "" {
-		out.Error = "companion has no defaultBranch"
-		out.Reason = "no_default_branch"
+		err := defaultBranchUnknownError(false)
+		out.Error = err.Error()
+		out.Reason = worktreePolicyRuleOf(err)
 		return out
 	}
 	// The disk floor of a missing companion, ahead of its fetch, as above.
@@ -1143,14 +1239,17 @@ func ensureCompanion(
 	// `fetchSkipped` keeps that distinguishable from a fetch that was tried and
 	// failed, because the two mean different things about how stale the target
 	// below may be. (Both: Codex, PR #230.)
+	fetch := worktreeFetchOutcome{Skipped: !fetchRemotes}
 	if fetchRemotes {
 		// A failed fetch is NOT fatal: the ref may still be good enough, and
 		// refusing a whole refresh because one companion's network call failed
 		// is worse than proceeding and reporting. The staleness is then bounded
 		// by whatever the last successful fetch left, and `fetchFailed` says so.
-		ferr := assertWorktreeRemote(ctx, mainRepo, remote)
+		remoteIs, ferr := usableRemote(ctx, mainRepo, remote)
 		if ferr == nil {
-			_, ferr = wtGitNetwork(ctx, mainRepo, wtFetchArgs([]string{"--prune"}, remote)...)
+			_, fetch.Err = wtGitNetwork(ctx, mainRepo, wtFetchArgs([]string{"--prune"}, remote)...)
+			fetch.fetchWhatThePlainOneLeft(ctx, mainRepo, remote, remoteIs, defaultBranch)
+			ferr = fetch.failureOf(defaultBranch)
 		}
 		if ferr != nil {
 			out.FetchFailed = true
@@ -1160,7 +1259,7 @@ func ensureCompanion(
 		out.FetchSkipped = true
 	}
 	target, err := wtRevParse(ctx, mainRepo, "refs/remotes/"+remote+"/"+defaultBranch)
-	if err != nil || target == "" {
+	if err != nil || target == "" || fetch.named[defaultBranch].answer == branchAbsent {
 		out.Error = fmt.Sprintf("%s/%s does not exist locally", remote, defaultBranch)
 		out.Reason = "default_branch_missing"
 		return out

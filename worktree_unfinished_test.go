@@ -44,6 +44,13 @@ func newCheckoutGate(t *testing.T, fx wtFixture) checkoutGate {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The other gits that run on a computer in the same second are not this test's.
+	setForTest(t, &gitProcesses, func(ctx context.Context, limit time.Time) ([]gitProcess, error) {
+		running, err := listGitProcesses(ctx, limit)
+		return slices.DeleteFunc(running, func(p gitProcess) bool {
+			return !strings.Contains(strings.Join(append(p.args, p.dir), " "), filepath.Base(fx.Base))
+		}), err
+	})
 	wtMustGit(t, fx.Base, "config", "--global", "filter.gate.smudge",
 		fmt.Sprintf("%q %s %q", filepath.ToSlash(program), checkoutGateArg, filepath.ToSlash(g.dir)))
 	wtMustGit(t, fx.Base, "config", "--global", "filter.gate.clean", "cat")

@@ -162,9 +162,9 @@ func TestAssertWorktreeBaseRefEdges(t *testing.T) {
 		fx := newWorktreeFixture(t)
 		personsGitSetting(t, "remote.origin.uploadpack", "sleep 20; git-upload-pack")
 		before := readGitConfig(t, fx.MainRepo)
-		prior := worktreeBaseFetchTimeout
-		worktreeBaseFetchTimeout = 300 * time.Millisecond
-		t.Cleanup(func() { worktreeBaseFetchTimeout = prior })
+		prior := worktreeAskRemoteTimeout
+		worktreeAskRemoteTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { worktreeAskRemoteTimeout = prior })
 
 		started := time.Now()
 		err := assertWorktreeBaseRef(ctx, fx.MainRepo, "origin", devReq(fx), worktreeFetchOutcome{})
@@ -192,25 +192,16 @@ func TestAssertWorktreeBaseRefEdges(t *testing.T) {
 			t.Fatalf("a fetch ran after the window closed (exists = %v, %v)", exists, err)
 		}
 	})
-	t.Run("no default branch keeps the creation's own error", func(t *testing.T) {
-		fx := newWorktreeFixture(t)
-		req := fx.fetchingReq("feature/x")
-		req.DefaultBranch = ""
-		_, err := ensureWorktree(ctx, req)
-		if err == nil || !strings.Contains(err.Error(), "no defaultBranch was given") {
-			t.Fatalf("err = %v", err)
-		}
-	})
 }
 
 // A fetch that stalls, rather than fails, must not use the whole deadline: the
 // server stops listening when it ends, so nothing would name the cause.
 func TestEnsureStalledFetchStillAnswers(t *testing.T) {
-	stalled := func(t *testing.T, keepBase bool) (worktreeEnsureResult, error) {
+	stalled := func(t *testing.T, branchHere bool) (worktreeEnsureResult, error) {
 		t.Helper()
 		fx := newWorktreeFixture(t)
-		if !keepBase {
-			fx.dropTrackingRefs(t)
+		if branchHere {
+			wtMustGit(t, fx.MainRepo, "branch", "feature/x")
 		}
 		personsGitSetting(t, "remote.origin.uploadpack", "sleep 20; git-upload-pack")
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeCreationReserve+2*time.Second)
@@ -222,14 +213,14 @@ func TestEnsureStalledFetchStillAnswers(t *testing.T) {
 		}
 		return res, err
 	}
-	t.Run("without the base ref it is fetch_failed", func(t *testing.T) {
+	t.Run("without the branch it is fetch_failed", func(t *testing.T) {
 		_, err := stalled(t, false)
 		assertEnsureRule(t, err, ruleFetchFailed)
 		if !strings.Contains(err.Error(), "timed out") {
 			t.Fatalf("the refusal should say it timed out: %v", err)
 		}
 	})
-	t.Run("with the base ref the worktree is created", func(t *testing.T) {
+	t.Run("with the branch the worktree is created", func(t *testing.T) {
 		res, err := stalled(t, true)
 		if err != nil || !res.Created || res.Fetched {
 			t.Fatalf("created = %v, fetched = %v, err = %v", res.Created, res.Fetched, err)

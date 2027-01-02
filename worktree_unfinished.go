@@ -813,11 +813,20 @@ func (u *unfinishedWorktree) gitWorks() string {
 			return ""
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(u.adminDir, "index.lock")); err != nil {
+	lock, err := os.Lstat(filepath.Join(u.adminDir, "index.lock"))
+	if err != nil {
 		return ""
 	}
 	if quiet := time.Since(u.lastWrite()); quiet < worktreeQuietAfter {
 		return fmt.Sprintf("a checkout of it that this app does not know wrote a file %s ago", max(quiet, 0).Round(time.Second))
+	}
+	// A large file, or a filter, can keep a checkout from writing for longer.
+	git, err := gitThatMayHold(context.Background(), adminRecordBase(u.adminDir), lock.ModTime())
+	switch {
+	case err != nil:
+		return fmt.Sprintf("whether git still makes it cannot be read now (%v)", err)
+	case git != 0:
+		return fmt.Sprintf("a git that was running when it was begun still runs (process number %d)", git)
 	}
 	return ""
 }

@@ -173,7 +173,7 @@ func (d *strictDir) lstat(name string) (strictEntry, error) {
 	if err != nil {
 		return strictEntry{}, err
 	}
-	e := strictEntry{name: name, size: st.Size}
+	e := strictEntry{name: name, size: st.Size, modified: time.Unix(st.Mtim.Unix())}
 	switch uint32(st.Mode) & unix.S_IFMT {
 	case unix.S_IFDIR:
 		e.kind = strictFolder

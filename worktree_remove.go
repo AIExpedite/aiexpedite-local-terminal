@@ -67,6 +67,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -255,6 +256,8 @@ type worktreeRemoveResult struct {
 	// uncommitted or unpushed work, or may have, because its state could not be
 	// read; and for every folder an owner discarded.
 	ChangesDiscarded bool `json:"changesDiscarded,omitempty"`
+	// Notes are what was put right in the folder before it was judged, for a person.
+	Notes []string `json:"notes,omitempty"`
 	// Report is what is in the folder now: the answer to ReportOnly, with
 	// Removed, Kept and Busy all false, and beside `changed_since_review`.
 	Report *worktreeRemoveReport `json:"report,omitempty"`
@@ -325,10 +328,10 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		// the raw name would build a branch `git push` refuses — and it would
 		// refuse it at the LAST moment, after the removal decided the work was
 		// rescuable.
-		rescueRef = "aix/rescue/" + refComponentFromFolder(wt.FeatureFolder) +
-			"/" + refComponentFromFolder(wt.RepoFolder)
+		rescueRef, err = rescueRefOf(wt)
+	} else {
+		rescueRef, err = validateRescueRef(rescueRef)
 	}
-	rescueRef, err = validateRescueRef(rescueRef)
 	if err != nil {
 		return res, err
 	}
@@ -403,6 +406,18 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 	}
 	res.ChecksPassed = append(res.ChecksPassed, "folder_not_in_use")
 	worktreeRemoveAfterBusyCheck()
+	notJoined := ""
+	if mainErr == nil && !req.discardsUnregistered() {
+		note, why, jerr := joinMovedForRemoval(ctx, mainRepo, wt, req.Branch)
+		notJoined = why
+		if jerr != nil {
+			res.setBusy(worktreeBusyStatusTimeout, 0, jerr.Error())
+			return res, nil
+		}
+		if note != "" {
+			res.Notes = append(res.Notes, note)
+		}
+	}
 	if mainErr == nil {
 		discards := req.DiscardChanges && !req.SnapshotUncommitted || req.discardsUncommitted() ||
 			req.discardsUnregistered() && worktreeRecordOf(mainRepo, wt.Abs) == ""
@@ -426,7 +441,7 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		if req.discardsUnregistered() && registrationCodeDiscardable(code) {
 			return discardUnregisteredFolder(ctx, wt, proved, mainRepo, req, res)
 		}
-		res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonNotRegistered, code, err.Error()
+		res.Kept, res.KeptReason, res.KeptCode, res.Detail = true, keptReasonNotRegistered, code, cmp.Or(notJoined, err.Error())
 		return res, nil
 	}
 	res.AdminDir = adminDir
@@ -456,6 +471,19 @@ func removeWorktree(ctx context.Context, req worktreeRemoveRequest) (out worktre
 		}
 	} else {
 		read = &state
+	}
+	// A branch that lost its commits to a name in other capitals gets them back first:
+	// without them every file reads as new, and the folder would be kept for ever. One
+	// that cannot be put back is judged as it is.
+	if back, note, berr := withLostBranchBack(ctx, mainRepo, wt, adminDir, state, removeWorktreeReadState); wtGitTimedOut(berr) {
+		res.setBusy(worktreeBusyStatusTimeout, 0, berr.Error())
+		return res, nil
+	} else if note != "" {
+		res.Notes = append(res.Notes, note)
+		if state, stateErr = back, berr; stateErr != nil && !discard && !discardReviewed {
+			res.Kept, res.KeptReason, res.Detail = true, keptReasonStateUnreadable, stateErr.Error()
+			return res, nil
+		}
 	}
 	// Where a submodule's pins are read (worktree_remove_proofs.go): the commits
 	// the main repository's default branch records for it, now and at its merge

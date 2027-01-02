@@ -495,7 +495,7 @@ func TestRemoteFetchesEveryBranch(t *testing.T) {
 		for _, r := range tc.refspecs {
 			wtMustGit(t, fx.MainRepo, "config", "--add", "remote.origin.fetch", r)
 		}
-		if got, err := remoteFetchesEveryBranch(context.Background(), fx.MainRepo, "origin"); err != nil || got != tc.want {
+		if got, err := readRemoteSettings(context.Background(), fx.MainRepo, "origin"); err != nil || got.fetchesEveryBranch("origin") != tc.want {
 			t.Errorf("%q: %v, %v; want %v", tc.refspecs, got, err, tc.want)
 		}
 	}
@@ -514,14 +514,30 @@ func TestEnsureResetNeverMovesAnotherBranch(t *testing.T) {
 	}
 }
 
-// A reset git could not carry out. A stopped git leaves its index lock behind,
-// which fails the reset on every platform.
+// resetWhileLocked resets the branch the way an ensure does when another git took the
+// index lock after the ensure had looked for one (worktree_stale_lock.go). That fails the
+// reset on every platform. The lock stays.
+func (fx wtFixture) resetWhileLocked(t *testing.T, path string) (lock string, res worktreeEnsureResult, err error) {
+	t.Helper()
+	wtMustGit(t, fx.MainRepo, "fetch", "origin")
+	state, err := wtReadStateStrict(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock = gitIndexOf(t, path) + ".lock"
+	wtWrite(t, lock, "")
+	req, target := fx.resetReq(), "origin/"+resetTestBranch
+	_, err = resetWorktreeBranchToRemote(context.Background(), fx.MainRepo, resolvedReq(t, req), req,
+		worktreeResetTarget{Ref: target, Sha: wtMustGit(t, fx.MainRepo, "rev-parse", target)}, state, &res)
+	return lock, res, err
+}
+
+// A reset git could not carry out.
 func TestEnsureResetThatDidNotFinishIsReported(t *testing.T) {
 	fx := newWorktreeFixture(t)
 	path, oldTip, _ := fx.regenerated(t)
-	wtWrite(t, gitIndexOf(t, path)+".lock", "")
 
-	res, err := ensureWorktree(context.Background(), fx.resetReq())
+	_, res, err := fx.resetWhileLocked(t, path)
 	assertEnsureRule(t, err, ruleResetIncomplete)
 	for _, want := range []string{oldTip, fx.rescueRef(), "origin/" + resetTestBranch} {
 		if !strings.Contains(err.Error(), want) {

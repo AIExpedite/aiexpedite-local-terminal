@@ -266,6 +266,7 @@
     "TestDiscoverKeepsPartialStoreAtDeadline": 1.5,
     "TestEditsThatGitWasToldToHide": 22.74,
     "TestEditsThatOnlyTheRecordNamesGetABranch": 2.3,
+    "TestEndRetiredWebTerminal": 0.51,
     "TestEnsureAnswersAStandingFolderWhateverOtherNamesThereAre": 1.43,
     "TestEnsureAsksAgainWhenTheBranchCannotBeRead": 2.93,
     "TestEnsureBelowTheGitFloorCarriesItsNoteOnceForAWorktreeAndACompanion": 1.47,

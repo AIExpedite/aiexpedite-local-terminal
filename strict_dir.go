@@ -38,6 +38,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Why a name was refused. Each reads on from the path: "<path> is a symlink or
@@ -76,6 +77,8 @@ type strictEntry struct {
 	name string
 	kind strictEntryKind
 	size int64
+	// modified is when it was last written.
+	modified time.Time
 }
 
 // strictDir is an open folder. It is used by one goroutine at a time, except for

@@ -31,6 +31,16 @@ const (
 	// The worktree is on another branch, or on a detached HEAD.
 	ruleWrongBranch = "wrong_branch"
 
+	// The repository has the branch's name in other capitals, and this disk does not
+	// tell the two apart (worktree_ref_names.go).
+	ruleBranchDiffersInCapitals = "branch_differs_in_capitals"
+	// Another branch is a whole leading part of the name, or the other way round.
+	ruleBranchNameInTheWay = "branch_name_in_the_way"
+	// The worktree's HEAD names no commit, and what it named could not be found.
+	ruleBranchWithoutCommit = "branch_without_commit"
+	// The branch exists nowhere, and no default branch is known to start it from.
+	ruleDefaultBranchUnknown = "default_branch_unknown"
+
 	// The reset_blocked_* rules: a reset was asked for and not done, and the
 	// branch is where it was (worktree_branch_reset.go).
 	ruleResetBlockedDirty            = "reset_blocked_dirty"
